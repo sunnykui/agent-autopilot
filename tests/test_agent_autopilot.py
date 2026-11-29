@@ -8875,6 +8875,506 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_v19_crash_accounting_resume_verify_separation_and_referee_retry(self) -> None:
+        """Schema v19 migration, NULL-outcome closure, verify/review separation, referee retry/refund, converging bonus round, and non-amnesic resume."""
+        import sqlite3
+        from ap_core.chef_loop import ModelTurnResult, execute_chef_issue_pipeline
+        from ap_core.db import AutopilotDB
+        from ap_core.git_gate import ensure_managed_bare_repo
+        from ap_core.github_flow import FakeGitHubTransport
+        from ap_core.models import WorkflowConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 1. Verify v18 -> v19 external_ops table rebuild preserves rows and allows 'supervisor_merge'
+            mig_dbp = base / "v18_mig.db"
+            raw_c = sqlite3.connect(str(mig_dbp))
+            raw_c.execute(
+                """
+                CREATE TABLE external_ops (
+                    op_id TEXT PRIMARY KEY, op_seq INTEGER NOT NULL, unit_key TEXT NOT NULL,
+                    project_id TEXT NOT NULL DEFAULT '', pr_id TEXT, op_type TEXT NOT NULL,
+                    owner_kind TEXT NOT NULL CHECK(owner_kind IN ('worker', 'supervisor_admin')),
+                    owner_epoch INTEGER NOT NULL, claim_epoch INTEGER, candidate_sha TEXT,
+                    authorized_base_ref TEXT, authorized_head_ref TEXT, ref_id_hmac TEXT,
+                    payload_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, grant_token TEXT,
+                    send_consumed INTEGER NOT NULL DEFAULT 0, remote_receipt_id TEXT, unsent_proof TEXT,
+                    conflicting_pr_id TEXT, error_detail TEXT, superseded_by_op_id TEXT,
+                    authorized_attempt_id TEXT, prepared_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                )
+                """
+            )
+            raw_c.execute(
+                "INSERT INTO external_ops(op_id, op_seq, unit_key, op_type, owner_kind, owner_epoch, status, prepared_at, updated_at) "
+                "VALUES ('op-old-1', 1, 'o/r#1', 'push_branch', 'worker', 1, 'succeeded_verified', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            )
+            raw_c.commit()
+            raw_c.close()
+            db_mig = AutopilotDB(mig_dbp)
+            try:
+                eo_sql = str(db_mig._conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='external_ops'").fetchone()["sql"])
+                self.assertIn("supervisor_merge", eo_sql)
+                self.assertEqual(db_mig._conn.execute("SELECT COUNT(*) AS c FROM external_ops").fetchone()["c"], 1)
+            finally:
+                db_mig.close()
+
+            # 2. Verify finish_reclaim_leases_free backfills NULL outcome -> 'failed:killed'
+            repo_main = base / "repo"
+            base_sha = _init_git_repo(repo_main)
+            sroot = base / "state"
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                cfg = WorkflowConfig(
+                    project_id="v19-demo",
+                    kind="issue",
+                    enabled=True,
+                    repos=("org/v19",),
+                    workspace_path=str(repo_main),
+                    trust_tier="T1",
+                    writer_family="codex",
+                    referee_families=("claude",),
+                    write_scope=("src/**",),
+                    verify_cmd="python3 -c 'import sys; sys.path.insert(0, \"src\"); import calc; assert calc.add(2, 3) == 5'",
+                    extra={"direct_writer": True, "max_review_rounds": 2, "max_verify_retries": 3},
+                )
+                db.upsert_project(cfg)
+                db.ensure_lease_slots("v19-demo", ["s1"], sroot / "locks")
+                mg = ensure_managed_bare_repo(repo_main, base / "mg.git")
+                adv_dir = sroot / "advisory" / "v19-demo"
+
+                db.ensure_work_unit(unit_key="org/v19#10", project_id="v19-demo", repo="org/v19", issue_number=10)
+                ce0 = db.claim_and_reserve(
+                    unit_key="org/v19#10", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w0.service", expected_cgroup_dir="/cg/0",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-10",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-v0.tok",
+                )
+                db.begin_reclaim_claim(ce0)
+                self.assertTrue(db.finish_reclaim_leases_free(ce0, cleanup_rc=0, unit_terminated=True, worktree_clean=True))
+                self.assertEqual(db.get_claim(ce0)["outcome"], "failed:killed")
+
+                # 3. Verify: (a) 2 verify failures do NOT burn review_rounds_used, (b) referee transient error retries once & succeeds,
+                #    (c) converging trajectory [2, 1] under max_review_rounds=2 gets +1 bonus round -> APPROVE!
+                db.ensure_work_unit(unit_key="org/v19#11", project_id="v19-demo", repo="org/v19", issue_number=11)
+                ce1 = db.claim_and_reserve(
+                    unit_key="org/v19#11", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w1.service", expected_cgroup_dir="/cg/1",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-11",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-v1.tok",
+                )
+
+                class _V19Runner:
+                    def __init__(self) -> None:
+                        self.w = 0
+                        self.r_calls = 0
+
+                    def run_scout(self, **kw: Any) -> ModelTurnResult:
+                        raise AssertionError("direct_writer skips scout")
+
+                    def run_writer(self, **kw: Any) -> ModelTurnResult:
+                        self.w += 1
+                        wt = Path(kw["worktree"])
+                        if self.w <= 2:
+                            # First 2 turns fail verify_ring (should NOT consume review_rounds_used!)
+                            (wt / "src" / "calc.py").write_text(f"def add(a, b):\n    return a - b  # bad {self.w}\n", encoding="utf-8")
+                        else:
+                            (wt / "src" / "calc.py").write_text(f"def add(a, b):\n    return a + b  # good {self.w}\n", encoding="utf-8")
+                        return ModelTurnResult(raw_stdout=f"writer turn {self.w}")
+
+                    def run_referee(self, **kw: Any) -> ModelTurnResult:
+                        self.r_calls += 1
+                        if self.r_calls == 1:
+                            # Transient malformed JSON on first try -> should retry ONCE within same attempt!
+                            return ModelTurnResult(raw_stdout="not-json-transient-glitch")
+                        if self.r_calls == 2:
+                            # Round 1 succeeds on retry -> 2 defects
+                            return ModelTurnResult(raw_stdout=json.dumps({
+                                "round_index": 1, "verdict": "REVISE", "defect_count": 2,
+                                "three_col_defects": [
+                                    {"location": "src/calc.py:1", "failure_case": "case 1", "minimal_fix": "fix 1"},
+                                    {"location": "src/calc.py:2", "failure_case": "case 2", "minimal_fix": "fix 2"},
+                                ],
+                                "uncertainties": [],
+                            }))
+                        if self.r_calls == 3:
+                            # Round 2 converges 2 -> 1 defect -> triggers +1 bonus round (up to global ceiling 3)!
+                            return ModelTurnResult(raw_stdout=json.dumps({
+                                "round_index": 2, "verdict": "REVISE", "defect_count": 1,
+                                "three_col_defects": [
+                                    {"location": "src/calc.py:2", "failure_case": "case 2", "minimal_fix": "fix 2"},
+                                ],
+                                "uncertainties": [],
+                            }))
+                        return ModelTurnResult(raw_stdout=json.dumps({
+                            "round_index": 3, "verdict": "APPROVE", "defect_count": 0,
+                            "three_col_defects": [], "uncertainties": [],
+                        }))
+
+                r19 = _V19Runner()
+                res11 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg, unit_key="org/v19#11", repo="org/v19",
+                    issue_summary="#11 Verify sep + referee retry + bonus round", claim_epoch=ce1,
+                    managed_gitdir=mg, worktree_dir=base / "wt11", repo_main=repo_main,
+                    run_dir=base / "run11", advisory_dir=adv_dir, model_runner=r19,
+                    gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-v19",
+                )
+                self.assertEqual(res11["status"], "published")
+                self.assertEqual(res11["defect_trajectory"], [2, 1, 0])
+                self.assertEqual(r19.r_calls, 4)  # 1 glitch + 3 review rounds
+                # Check PR size metrics recorded on verify_receipts (non-null!)
+                vr11 = db._conn.execute(
+                    "SELECT changed_files_count, diff_lines_count FROM verify_receipts WHERE unit_key = 'org/v19#11' AND exit_code = 0"
+                ).fetchone()
+                self.assertIsNotNone(vr11)
+                self.assertEqual(int(vr11["changed_files_count"]), 1)
+                self.assertGreater(int(vr11["diff_lines_count"]), 0)
+                db.record_claim_outcome(ce1, "succeeded")
+                db.finish_reclaim_leases_free(ce1, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # 4. Persistent referee hard error refunds review_rounds_used AND non-amnesic resume restores tree/defects
+                db.ensure_work_unit(unit_key="org/v19#12", project_id="v19-demo", repo="org/v19", issue_number=12)
+                ce2 = db.claim_and_reserve(
+                    unit_key="org/v19#12", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w2.service", expected_cgroup_dir="/cg/2",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-12",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-v2.tok",
+                )
+
+                class _CrashAfterR1Runner:
+                    def __init__(self) -> None:
+                        self.w = 0
+
+                    def run_scout(self, **kw: Any) -> ModelTurnResult:
+                        raise AssertionError("skip")
+
+                    def run_writer(self, **kw: Any) -> ModelTurnResult:
+                        self.w += 1
+                        (Path(kw["worktree"]) / "src" / "calc.py").write_text(
+                            f"def add(a, b):\n    return a + b  # resumed marker {self.w}\n", encoding="utf-8"
+                        )
+                        return ModelTurnResult(raw_stdout=f"w{self.w}")
+
+                    def run_referee(self, **kw: Any) -> ModelTurnResult:
+                        if self.w == 1:
+                            return ModelTurnResult(raw_stdout=json.dumps({
+                                "round_index": 1, "verdict": "REVISE", "defect_count": 1,
+                                "three_col_defects": [{"location": "src/calc.py:2", "failure_case": "persist defect X", "minimal_fix": "fix X"}],
+                                "uncertainties": [],
+                            }))
+                        # Round 2 persistent crash on both tries -> must refund round 2 back to 1!
+                        raise RuntimeError("transient referee outage")
+
+                with self.assertRaises(AutopilotError):
+                    execute_chef_issue_pipeline(
+                        db=db, cfg=cfg, unit_key="org/v19#12", repo="org/v19",
+                        issue_summary="#12 Crash & resume", claim_epoch=ce2,
+                        managed_gitdir=mg, worktree_dir=base / "wt12", repo_main=repo_main,
+                        run_dir=base / "run12a", advisory_dir=adv_dir, model_runner=_CrashAfterR1Runner(),
+                        gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-v19b",
+                    )
+                # Round 2 crashed -> refunded back to 1!
+                self.assertEqual(int(db.get_unit("org/v19#12")["review_rounds_used"]), 1)
+                db.record_claim_outcome(ce2, "failed:AutopilotError")
+                db.finish_reclaim_leases_free(ce2, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # Re-claim unit #12 -> worktree must start with resumed marker AND prompt must contain persist defect X;
+                # leaving worktree unchanged on first turn triggers EmptyCandidateError (doesn't waste Referee)!
+                with db.immediate_tx():
+                    db._conn.execute("UPDATE work_units SET waiting_until = NULL WHERE unit_key = 'org/v19#12'")
+                ce3 = db.claim_and_reserve(
+                    unit_key="org/v19#12", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w3.service", expected_cgroup_dir="/cg/3",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-12",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-v3.tok",
+                )
+                seen_on_resume: dict[str, Any] = {}
+
+                class _ResumeRunner:
+                    def __init__(self) -> None:
+                        self.w = 0
+
+                    def run_scout(self, **kw: Any) -> ModelTurnResult:
+                        raise AssertionError("skip")
+
+                    def run_writer(self, **kw: Any) -> ModelTurnResult:
+                        self.w += 1
+                        wt = Path(kw["worktree"])
+                        if self.w == 1:
+                            seen_on_resume["initial_file"] = (wt / "src" / "calc.py").read_text(encoding="utf-8")
+                            seen_on_resume["prompt"] = str(kw["prompt"])
+                            # Actually apply the fix on turn 1
+                            (wt / "src" / "calc.py").write_text("def add(a, b):\n    return a + b  # fixed X\n", encoding="utf-8")
+                        return ModelTurnResult(raw_stdout="resumed fix")
+
+                    def run_referee(self, **kw: Any) -> ModelTurnResult:
+                        return ModelTurnResult(raw_stdout=json.dumps({
+                            "round_index": 2, "verdict": "APPROVE", "defect_count": 0,
+                            "three_col_defects": [], "uncertainties": [],
+                        }))
+
+                res12 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg, unit_key="org/v19#12", repo="org/v19",
+                    issue_summary="#12 Crash & resume", claim_epoch=ce3,
+                    managed_gitdir=mg, worktree_dir=base / "wt12b", repo_main=repo_main,
+                    run_dir=base / "run12b", advisory_dir=adv_dir, model_runner=_ResumeRunner(),
+                    gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-v19c",
+                )
+                self.assertEqual(res12["status"], "published")
+                self.assertIn("resumed marker", seen_on_resume["initial_file"])
+                self.assertIn("persist defect X", seen_on_resume["prompt"])
+            finally:
+                db.close()
+
+    def test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation(self) -> None:
+        """End-to-end PR follow-up (draft revert + requeue + watermark + trusted reviews), supervised auto-merge, prod CD gate, and merged-only maturation."""
+        from unittest import mock
+        from ap_core.chef_loop import ModelTurnResult, execute_chef_issue_pipeline
+        from ap_core.db import AutopilotDB
+        from ap_core.dream import count_matureable_runs, run_dream_consolidation
+        from ap_core.git_gate import ensure_managed_bare_repo
+        from ap_core.github_flow import FakeGitHubTransport, reconcile_published_prs_for_project
+        from ap_core.models import PrSnapshot, WorkflowConfig
+        from ap_core.onboard import inspect_repo_prod_cd_risk, onboard_project
+        from ap_core.routine_flow import probe_github_issues_zero_token
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 1. Production CD Gate: push-to-main kubectl prod deploy without environment -> flagged & blocks T3 onboard!
+            bad_repo = base / "bad_cd_repo"
+            _init_git_repo(bad_repo)
+            wf_dir = bad_repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "deploy-prod.yml").write_text(
+                "on:\n  pull_request:\n  push:\n    branches:\n      - main\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: kubectl apply -f k8s/prod/\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(bad_repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bad_repo), "commit", "-m", "add prod deploy"], check=True, capture_output=True)
+            bad_cd = inspect_repo_prod_cd_risk(repo_dir=bad_repo, base_ref="main")
+            self.assertTrue(bad_cd["auto_prod_deploy_on_base"])
+            self.assertIn("deploy-prod.yml", bad_cd["flagged_workflows"])
+            with self.assertRaises(AutopilotError):
+                onboard_project(
+                    project_id="bad-cd", kind="issue", workspace_path=bad_repo, repos=["org/bad"],
+                    authorized_base_ref="main", trust_tier="T3", config_root=base / "cfg", state_root=base / "st",
+                )
+
+            # Safe repo: dev-only image workflow + manual dispatch prod release -> passes CD gate!
+            repo_main = base / "safe_repo"
+            _init_git_repo(repo_main)
+            swf = repo_main / ".github" / "workflows"
+            swf.mkdir(parents=True)
+            (swf / "dev-images.yml").write_text(
+                "on:\n  push:\n    branches: [main]\njobs:\n  dev:\n    runs-on: ubuntu-latest\n    steps:\n      - run: docker push dev-registry/app:latest\n",
+                encoding="utf-8",
+            )
+            (swf / "release.yml").write_text(
+                "on:\n  workflow_dispatch:\njobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n      - run: gh release create v1.0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(repo_main), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_main), "commit", "-m", "add safe workflows"], check=True, capture_output=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(repo_main), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+            safe_cd = inspect_repo_prod_cd_risk(repo_dir=repo_main, base_ref="main")
+            self.assertFalse(safe_cd["auto_prod_deploy_on_base"])
+            wf_tree_sha = safe_cd["workflows_tree_sha"]
+            self.assertNotIn(wf_tree_sha, ("", "none", "unknown"))
+
+            # 2. Full PR follow-up (CI red -> revert to draft -> requeue -> DB-prioritized probe -> push update to SAME PR -> CI green -> auto-merge!)
+            sroot = base / "state2"
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                cfg = WorkflowConfig(
+                    project_id="auto-t3",
+                    kind="issue",
+                    enabled=True,
+                    repos=("org/safe",),
+                    workspace_path=str(repo_main),
+                    trust_tier="T3",
+                    writer_family="codex",
+                    referee_families=("claude",),
+                    write_scope=("src/**",),
+                    merge_paths=("src/**",),
+                    verify_cmd="python3 -c 'import sys; sys.path.insert(0, \"src\"); import calc; assert calc.add(2, 3) == 5'",
+                    extra={
+                        "direct_writer": True,
+                        "max_review_rounds": 2,
+                        "pr_followup_enabled": True,
+                        "auto_merge_pr": True,
+                        "allow_single_token_auto_merge": True,
+                        "auto_merge_min_soak_sec": 300,
+                        "prod_cd_gate_workflows_sha": wf_tree_sha,
+                    },
+                )
+                db.upsert_project(cfg)
+                db.ensure_lease_slots("auto-t3", ["s1"], sroot / "locks")
+                mg = ensure_managed_bare_repo(repo_main, base / "mg2.git")
+                adv_dir = sroot / "advisory" / "auto-t3"
+                tr = FakeGitHubTransport()
+
+                class _SimpleApproveRunner:
+                    def __init__(self, tag: str) -> None:
+                        self.tag = tag
+                        self.seen_prompt = ""
+
+                    def run_scout(self, **kw: Any) -> ModelTurnResult:
+                        raise AssertionError("skip")
+
+                    def run_writer(self, **kw: Any) -> ModelTurnResult:
+                        self.seen_prompt = str(kw["prompt"])
+                        (Path(kw["worktree"]) / "src" / "calc.py").write_text(
+                            f"def add(a, b):\n    return a + b  # {self.tag}\n", encoding="utf-8"
+                        )
+                        return ModelTurnResult(raw_stdout=f"fix {self.tag}")
+
+                    def run_referee(self, **kw: Any) -> ModelTurnResult:
+                        return ModelTurnResult(raw_stdout=json.dumps({
+                            "round_index": 1, "verdict": "APPROVE", "defect_count": 0,
+                            "three_col_defects": [], "uncertainties": [],
+                        }))
+
+                # First publish opens Ready PR_1
+                db.ensure_work_unit(unit_key="org/safe#1", project_id="auto-t3", repo="org/safe", issue_number=1)
+                ce1 = db.claim_and_reserve(
+                    unit_key="org/safe#1", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w1.service", expected_cgroup_dir="/cg/1",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-1",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-s1.tok",
+                )
+                res1 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg, unit_key="org/safe#1", repo="org/safe",
+                    issue_summary="#1 First pass", claim_epoch=ce1, managed_gitdir=mg,
+                    worktree_dir=base / "wt1", repo_main=repo_main, run_dir=base / "run1",
+                    advisory_dir=adv_dir, model_runner=_SimpleApproveRunner("pass1"),
+                    gh_transport=tr, hmac_secret=b"sec-t3",
+                )
+                self.assertEqual(res1["status"], "published")
+                pr_id = res1["pr_id"]
+                cand1 = res1["candidate_sha"]
+                self.assertFalse(tr.prs[pr_id].is_draft)
+                db.record_claim_outcome(ce1, "succeeded")
+                db.finish_reclaim_leases_free(ce1, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # Simulate CI failure on PR_1 -> supervisor MUST revert Ready -> Draft AND requeue!
+                tr.prs[pr_id] = PrSnapshot(
+                    **{**tr.prs[pr_id].__dict__, "mergeable": "MERGEABLE", "checks_state": "FAILURE", "failed_checks": ("ci/unit-tests",)}
+                )
+                disp_ep = db.bump_dispatcher_epoch()
+                fres1 = reconcile_published_prs_for_project(
+                    db=db, cfg=cfg, transport=tr, dispatcher_epoch=disp_ep, dispatcher_lock_held=True,
+                    snapshots_by_unit={"org/safe#1": tr.prs[pr_id]},
+                    managed_gitdir_by_repo={"org/safe": (mg, base_sha)},
+                )
+                self.assertEqual(fres1["requeued_units"], ["org/safe#1"])
+                self.assertTrue(tr.prs[pr_id].is_draft, "Must revert PR to Draft before requeuing so push_branch succeeds!")
+                self.assertEqual(db.get_unit("org/safe#1")["status"], "queued")
+                self.assertIn("ci/unit-tests", str(db.get_unit("org/safe#1")["pr_feedback_text"]))
+
+                # DB-queued PR follow-up unit is surfaced by probe_github_issues_zero_token even if gh returns []!
+                with mock.patch("ap_core.routine_flow.subprocess.run", return_value=mock.Mock(returncode=0, stdout="[]", stderr="")):
+                    prb = probe_github_issues_zero_token(cfg, db)
+                self.assertTrue(prb["actionable"])
+                self.assertEqual(prb["candidates"][0]["unit_key"], "org/safe#1")
+                self.assertTrue(prb["candidates"][0]["is_pr_followup"])
+
+                # Follow-up worker updates SAME PR_1, receives nonce-tagged untrusted_pr_feedback, and clears pr_feedback_text!
+                ce2 = db.claim_and_reserve(
+                    unit_key="org/safe#1", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w2.service", expected_cgroup_dir="/cg/2",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-1",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-s2.tok",
+                )
+                runner2 = _SimpleApproveRunner("pass2")
+                res2 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg, unit_key="org/safe#1", repo="org/safe",
+                    issue_summary="#1 Followup pass", claim_epoch=ce2, managed_gitdir=mg,
+                    worktree_dir=base / "wt2", repo_main=repo_main, run_dir=base / "run2",
+                    advisory_dir=adv_dir, model_runner=runner2,
+                    gh_transport=tr, hmac_secret=b"sec-t3",
+                )
+                self.assertEqual(res2["status"], "published")
+                self.assertEqual(res2["pr_id"], pr_id, "Follow-up must update existing PR without creating duplicate!")
+                self.assertIn("<untrusted_pr_feedback nonce=", runner2.seen_prompt)
+                self.assertIn("ci/unit-tests", runner2.seen_prompt)
+                self.assertIsNone(db.get_unit("org/safe#1")["pr_feedback_text"])
+                cand2 = res2["candidate_sha"]
+                self.assertNotEqual(cand2, cand1)
+                db.record_claim_outcome(ce2, "succeeded")
+                db.finish_reclaim_leases_free(ce2, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # Unmerged PR under pr_followup_enabled MUST NOT mature even 72h later — AND running dream prematurely
+                # must NOT mark the unit as already matured (superseded run gets matured_clean=2, not 1)!
+                future_72h = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=72)
+                self.assertEqual(count_matureable_runs(db, workflows=[cfg], now=future_72h), 0)
+                pre_dream = run_dream_consolidation(db, state_root=sroot, workflows=[cfg], now=future_72h)
+                self.assertEqual(pre_dream["matured_runs"], 0)
+                self.assertEqual(int(db.get_project_row("auto-t3")["clean_matured_runs"]), 0)
+
+                # Simulate CI green on cand2 -> blocked during soak window, blocked when max_merges=0, blocked when base unavailable!
+                tr.prs[pr_id] = PrSnapshot(
+                    **{**tr.prs[pr_id].__dict__, "mergeable": "MERGEABLE", "checks_state": "SUCCESS", "failed_checks": ()}
+                )
+                after_soak = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=600)
+                # Healthy PR when max_merges=0 MUST defer (NEVER fall through to 24h stale escalation even at +48h!)
+                after_48h = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=48)
+                disp_ep_zero = db.bump_dispatcher_epoch()
+                fres_zero = reconcile_published_prs_for_project(
+                    db=db, cfg=cfg, transport=tr, dispatcher_epoch=disp_ep_zero, dispatcher_lock_held=True,
+                    snapshots_by_unit={"org/safe#1": tr.prs[pr_id]},
+                    managed_gitdir_by_repo={"org/safe": (mg, base_sha)},
+                    now=after_48h,
+                    max_merges=0,
+                )
+                self.assertEqual(fres_zero["auto_merged_units"], [])
+                self.assertEqual(fres_zero["escalated_units"], [])
+                self.assertTrue(any("merge_budget_exhausted" in d["reason"] for d in fres_zero["deferred_merges"]))
+                disp_ep_nobase = db.bump_dispatcher_epoch()
+                fres_nobase = reconcile_published_prs_for_project(
+                    db=db, cfg=cfg, transport=tr, dispatcher_epoch=disp_ep_nobase, dispatcher_lock_held=True,
+                    snapshots_by_unit={"org/safe#1": tr.prs[pr_id]},
+                    managed_gitdir_by_repo=None,
+                    now=after_soak,
+                )
+                self.assertEqual(fres_nobase["auto_merged_units"], [])
+                self.assertTrue(any("prod_cd_gate_base_unavailable" in d["reason"] for d in fres_nobase["deferred_merges"]))
+
+                disp_ep2 = db.bump_dispatcher_epoch()
+                fres_soak = reconcile_published_prs_for_project(
+                    db=db, cfg=cfg, transport=tr, dispatcher_epoch=disp_ep2, dispatcher_lock_held=True,
+                    snapshots_by_unit={"org/safe#1": tr.prs[pr_id]},
+                    managed_gitdir_by_repo={"org/safe": (mg, base_sha)},
+                    now=dt.datetime.now(dt.timezone.utc),
+                )
+                self.assertEqual(fres_soak["merged_units"], [])
+                self.assertTrue(any("soak_window" in d["reason"] for d in fres_soak["deferred_merges"]))
+
+                # After soak window elapses -> supervised auto-merge executes merge_pr & marks unit done!
+                disp_ep3 = db.bump_dispatcher_epoch()
+                fres_merge = reconcile_published_prs_for_project(
+                    db=db, cfg=cfg, transport=tr, dispatcher_epoch=disp_ep3, dispatcher_lock_held=True,
+                    snapshots_by_unit={"org/safe#1": tr.prs[pr_id]},
+                    managed_gitdir_by_repo={"org/safe": (mg, base_sha)},
+                    now=after_soak,
+                )
+                self.assertEqual(fres_merge["auto_merged_units"], ["org/safe#1"])
+                self.assertEqual(fres_merge["merged_units"], ["org/safe#1"])
+                self.assertEqual(tr.prs[pr_id].state, "MERGED")
+                u_done = db.get_unit("org/safe#1")
+                self.assertEqual(u_done["status"], "done")
+                self.assertEqual(u_done["terminal_state"], "done")
+                self.assertIsNotNone(u_done["merged_at"])
+
+                # Honest maturation: 72h after merge, matures EXACTLY ONCE (not twice for 2 published runs!)
+                future_after_merge = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=72)
+                self.assertEqual(count_matureable_runs(db, workflows=[cfg], now=future_after_merge), 1)
+                dres = run_dream_consolidation(db, state_root=sroot, workflows=[cfg], now=future_after_merge)
+                self.assertEqual(dres["matured_runs"], 1)
+                self.assertEqual(int(db.get_project_row("auto-t3")["clean_matured_runs"]), 1)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

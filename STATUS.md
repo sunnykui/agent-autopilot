@@ -41,6 +41,12 @@
    - **防裁判“移动球门”与跨重试缺陷保留**：明确仅报 `HIGH/MED` 缺陷（`LOW`/nit 放 `uncertainties` 并 `APPROVE`），第 2+ 轮传入 `<previous_round_defects>` 并在中间空候选/越界/密钥/验收失败重试中保留未闭环缺陷；同步落库每轮最多前 3 条唯一缺陷（路径级目录聚类 `_area_from_paths`）。
    - **`PITFALLS.md` 30 天 TTL 自然衰退与跨项目签名隔离**：`record_pitfall` 签名纳入 `project_id` 防跨项目主键撞车，`sync_project_pitfalls_markdown` 与 `dream` 统一过滤超 30 天未再触发条目（全部过期时覆写清空旧文件）。
    - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **68/68 全绿** + `claude-opus-5-5` 三轮对抗性审查 **APPROVE**。
+8. **`schema_version = 19`：崩溃记账止血 + 不失忆续做 + 零 Token PR 跟进与安全自动合 PR 闭环 + 生产 CD 闸门（2026-11-29）**：
+   - **彻底消除 `NULL outcome` 与单裁判单点失败**：`worker-exec` 兜底记录未捕获异常（含 `outcome_recorded` 防覆写守卫），`finish_reclaim_leases_free` 对被 SIGTERM/OOM 强杀的认领回填 `failed:killed`；单裁判偶发异常在共享超时内自动重试 1 次（独立 `turn_id`），仍失败时退还 `review_rounds_used` 不白烧轮次。
+   - **不失忆续做与轮次记账分离**：验收失败独立计数（`extra.max_verify_retries`，不挤占审查轮次）且按 `(base_sha, dod_cmd, touched_paths)` 缓存基线验证；收敛轨迹 `[..., 2, 1]` 在低于全局上限时自动授予 +1 收敛加时轮；重认领时自动 `cherry-pick --no-commit` + `reset --mixed` 恢复上次候选树与未闭环缺陷（或带随机 nonce 标签的 PR 反馈），并比对树哈希拦截无改动空提交；新增 PR 体积护栏（`changed_files_count` / `diff_lines_count`，默认可空、超限留 Draft）。
+   - **零 Token PR 跟进与安全自动合 PR 闭环（全部默认关闭，按项目 `extra.pr_followup_enabled` / `extra.auto_merge_pr` 显式开启）**：独立于 WIP/日限额的调度巡检循环监听 `published` 单元的真实 CI / 冲突 / 可信评审（仅 `OWNER/MEMBER/COLLABORATOR` 且排除机器人自身）与水位防循环；红 CI/冲突/新返工意见时先将 Ready PR 退回 Draft 再重排入队，且 `probe` 优先认领数据库在途跟进 PR；新增不可重放、受 `veto` 即时作废的 `supervisor_merge` 属主通道，经离线回执校验（取冻结与实时较低档位、禁含受保护路径、验体积与 `merge_paths`）、浸泡期、每 tick 全局至多 1 次自动合并、实时快照复查及 `expectedHeadOid` 原子执行合并；`dream` 成熟度按 `unit_key` 去重并在开启跟进时严格要求真实合并后满 48 小时。
+   - **生产发布闸门（合 PR ≠ 上生产）**：新增 `inspect_repo_prod_cd_risk` 扫描 `.github/workflows` 拦截“推主干即无保护部署生产”的工作流，接入 `onboard`（拒授 T3/T4）、`doctor` 透出与自动合 PR 前强制校验（且要求操作者对权威基线 `.github/workflows` 树哈希签注 `extra.prod_cd_gate_workflows_sha`，工作流变更即自动失效）。
+   - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **70/70 全绿** + `claude-fable-5-2` 开工前架构挑刺 + 三轮对抗性代码审查 **APPROVE**。
 
 ---
 

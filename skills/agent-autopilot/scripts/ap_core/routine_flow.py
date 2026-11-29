@@ -70,8 +70,33 @@ def probe_github_issues_zero_token(
         env["GH_TOKEN"] = tok
 
     candidates: list[dict[str, Any]] = []
+    seen_ukeys: set[str] = set()
     blocked_units: list[str] = []
     repo_errors: dict[str, str] = {}
+
+    # Always prioritize DB-queued PR follow-up units (in-flight WIP with an existing bound PR) BEFORE new issues,
+    # even if labels on the original GitHub issue changed!
+    for fu in db.list_queued_pr_followup_units(cfg.project_id, limit=20):
+        ukey_f = str(fu["unit_key"])
+        repo_f = str(fu.get("repo") or "")
+        if not repo_f or (cfg.repos and repo_f not in cfg.repos):
+            continue
+        scope_f = db.resolve_unit_scope_and_pending(ukey_f)
+        if scope_f.any_veto != 0 or scope_f.pending_cnt != 0:
+            blocked_units.append(ukey_f)
+            continue
+        seen_ukeys.add(ukey_f)
+        candidates.append(
+            {
+                "unit_key": ukey_f,
+                "repo": repo_f,
+                "number": int(fu.get("issue_number") or 0),
+                "title": f"PR follow-up ({ukey_f})",
+                "priority": -1,
+                "is_pr_followup": True,
+            }
+        )
+
     skip_set = {s.lower() for s in cfg.skip_labels}
     prio_set = {s.lower() for s in cfg.priority_labels}
     req_labels_ordered: list[str] = []
@@ -117,6 +142,8 @@ def probe_github_issues_zero_token(
         for item in issues:
             num = int(item["number"])
             ukey = f"{repo}#{num}"
+            if ukey in seen_ukeys:
+                continue
             lbls = {str(l.get("name") or "").lower() for l in (item.get("labels") or [])}
             if req_set and not req_set.issubset(lbls):
                 continue
@@ -602,9 +629,18 @@ def probe_project_zero_token(cfg: WorkflowConfig, db: AutopilotDB) -> dict[str, 
             return probe_lark_payments_zero_token(cfg, db)
         if cfg.routine_driver == "dream":
             from .dream import count_matureable_runs
+            from .models import default_config_root, parse_workflow_file
 
             cnt = db._conn.execute("SELECT COUNT(*) AS c FROM pitfalls").fetchone()["c"]
-            hist = count_matureable_runs(db)
+            all_wfs: list[WorkflowConfig] = []
+            proj_dir = default_config_root() / "projects"
+            if proj_dir.is_dir():
+                for wp in sorted(proj_dir.glob("*/WORKFLOW.md")):
+                    try:
+                        all_wfs.append(parse_workflow_file(wp))
+                    except Exception:
+                        continue
+            hist = count_matureable_runs(db, workflows=all_wfs or None)
             cutoff_7d = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=7)).replace(microsecond=0).isoformat()
             claims_7d = db._conn.execute(
                 "SELECT COUNT(*) AS c FROM run_claims WHERE created_at >= ?",

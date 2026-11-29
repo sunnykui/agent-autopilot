@@ -47,6 +47,7 @@ from ap_core.github_flow import (  # noqa: E402
     execute_granted_op,
     fetch_pr_unveto_snapshot,
     reconcile_op,
+    reconcile_published_prs_for_project,
 )
 from ap_core.models import (  # noqa: E402
     POLICY_MANIFEST,
@@ -76,7 +77,7 @@ from ap_core.host_guard import (  # noqa: E402
     load_global_limits,
     sample_host_pressure,
 )
-from ap_core.onboard import import_legacy_autopilot_state, onboard_project  # noqa: E402
+from ap_core.onboard import import_legacy_autopilot_state, inspect_repo_prod_cd_risk, onboard_project  # noqa: E402
 from ap_core.routine_flow import delegated_precheck_cooldown_active, probe_project_zero_token  # noqa: E402
 from ap_core.sandbox import (  # noqa: E402
     AllowlistConnectProxyServer,
@@ -248,10 +249,15 @@ def _resolve_strict_project_gh_transport(
                 )
         # Authoritative valid config present -> take credential mode EXCLUSIVELY from `cfg` (never resurrecting old DB token_file!)
         cfg_tf_clean = (cfg.token_file or "").strip()
+        cfg_mtf_clean = (cfg.merge_token_file or "").strip()
+        m_tok: str | None = None
+        if cfg_mtf_clean:
+            with contextlib.suppress(AutopilotError):
+                m_tok = read_nonempty_token_file(cfg_mtf_clean)
         if cfg_tf_clean:
             tok = read_nonempty_token_file(cfg_tf_clean)
-            return LiveGitHubCliTransport(token=tok, cache_dir=cache_dir, require_explicit_token=True)
-        return LiveGitHubCliTransport(token=None, cache_dir=cache_dir, require_explicit_token=False)
+            return LiveGitHubCliTransport(token=tok, merge_token=m_tok, cache_dir=cache_dir, require_explicit_token=True)
+        return LiveGitHubCliTransport(token=None, merge_token=m_tok, cache_dir=cache_dir, require_explicit_token=False)
 
     if prow is None or prow.get("token_mode") not in ("ambient", "dedicated"):
         raise AutopilotError(
@@ -1202,6 +1208,9 @@ def supervisor_recover_and_reconcile(
             if all_term and not has_unres_worker:
                 db.mark_veto_remote_synced(urow["unit_key"])
 
+    # Never replay stale-epoch supervisor_merge ops across ticks; abort them cleanly before reconciling.
+    db.abort_stale_supervisor_merge_ops(dispatcher_epoch)
+
     old_prep = [
         dict(r)
         for r in db._conn.execute(
@@ -1825,6 +1834,8 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
     rcache_fd: int | None = None
     run_dir_fd: int | None = None
     tbc_fd: int | None = None
+    ce_validated: int | None = None
+    outcome_recorded = False
     try:
         wfs = {w.project_id: w for w in load_all_workflows()}
         if args.project not in wfs:
@@ -1834,6 +1845,7 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
         cl = db.get_claim(ce)
         if not cl or cl["state"] != "active" or cl["project_id"] != args.project or cl["unit_key"] != args.unit_key:
             raise AutopilotError(f"Claim mismatch or inactive in worker-exec (claim_epoch={ce})")
+        ce_validated = ce
         if not verify_self_in_expected_cgroup(cl["expected_cgroup_dir"]):
             raise AutopilotError(
                 f"Refusing worker-exec outside registered cgroup {cl['expected_cgroup_dir']}"
@@ -1960,12 +1972,24 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
             )
         except QuotaExhaustedError as qexc:
             db.record_claim_outcome(ce, f"waiting_quota:{qexc.wake_at_iso}")
+            outcome_recorded = True
             print(json.dumps({"status": "waiting_quota", "wake_at": qexc.wake_at_iso, "family": qexc.family}, ensure_ascii=False))
             return 0
         ok_pub = res.get("status") == "published"
         db.record_claim_outcome(ce, "succeeded" if ok_pub else f"failed:{res.get('status')}")
+        outcome_recorded = True
         print(json.dumps(res, ensure_ascii=False))
         return 0 if ok_pub else 1
+    except Exception as exc_unhandled:
+        if ce_validated is not None and not outcome_recorded:
+            with contextlib.suppress(Exception):
+                db.record_claim_outcome(ce_validated, f"failed:{type(exc_unhandled).__name__}")
+            with contextlib.suppress(Exception):
+                db.record_unit_last_error_best_effort(
+                    args.unit_key,
+                    f"worker_exec_{type(exc_unhandled).__name__}: {sanitize_terminal_text(str(exc_unhandled), 360)}",
+                )
+        raise
     finally:
         if tbc_fd is not None:
             with contextlib.suppress(OSError):
@@ -2199,6 +2223,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "tier": w.trust_tier,
                 "writer_family": w.writer_family,
                 "referee_families": list(resolve_cross_family_referees(w.writer_family, w.referee_families)),
+                **(
+                    {
+                        "prod_cd_gate": inspect_repo_prod_cd_risk(
+                            repo_dir=Path(w.workspace_path).expanduser().resolve() if w.workspace_path else None,
+                            base_ref=w.authorized_base_ref,
+                        )
+                    }
+                    if w.kind in ("issue", "delegated")
+                    else {}
+                ),
             }
             for w in workflows
         ],
@@ -2622,18 +2656,95 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     finally:
         db_ro_p.close()
 
+    # Phase 2b: Independent zero-token PR follow-up snapshot fetch (NEVER starved by WIP caps, daily caps, or host pressure!)
+    pr_followup_snaps: dict[str, dict[str, Any]] = {}
+    pr_followup_policy_vers: dict[str, str] = {}
+    pr_followup_mg_by_proj: dict[str, dict[str, tuple[Path, str]]] = {}
+    db_ro_pr = AutopilotDB(sroot / "autopilot.db", readonly=True)
+    try:
+        for pid, wf in sorted(wfs.items()):
+            if not wf.enabled or wf.kind != "issue" or not bool(wf.extra.get("pr_followup_enabled")):
+                continue
+            pub_units = db_ro_pr.list_published_units_for_followup(pid, limit=20)
+            if not pub_units:
+                continue
+            try:
+                tr_pr = _resolve_strict_project_gh_transport(db_ro_pr, pid, wfs)
+            except AutopilotError:
+                continue
+            snaps_p: dict[str, Any] = {}
+            mg_p: dict[str, tuple[Path, str]] = {}
+            for pu in pub_units:
+                uk_p = str(pu["unit_key"])
+                rp_p = str(pu.get("repo") or "")
+                pr_id_p = str(pu.get("pr_id") or "")
+                if not rp_p or not pr_id_p:
+                    continue
+                sp = tr_pr.fetch_pr_snapshot(rp_p, pr_id_p)
+                if sp is not None:
+                    snaps_p[uk_p] = sp
+                if (
+                    bool(wf.extra.get("auto_merge_pr"))
+                    and rp_p not in mg_p
+                    and sp is not None
+                    and sp.state == "OPEN"
+                ):
+                    with contextlib.suppress(AutopilotError, subprocess.SubprocessError, OSError):
+                        rc_m = repo_cache_dir(wf.project_id, rp_p)
+                        ws_m = Path(wf.workspace_path).expanduser().resolve() if wf.workspace_path else None
+                        lws_m = ws_m if (ws_m and len(wf.repos) <= 1) else None
+                        mg_m = ensure_managed_bare_repo(lws_m, rc_m / "managed.git")
+                        tok_m = read_nonempty_token_file(wf.token_file) if (wf.token_file or "").strip() else None
+                        bsha_m = fetch_authorized_base_into_managed(
+                            managed_gitdir=mg_m, repo_slug=rp_p, authorized_base_ref=wf.authorized_base_ref, gh_token=tok_m
+                        )
+                        mg_p[rp_p] = (mg_m, bsha_m)
+            if snaps_p:
+                pr_followup_snaps[pid] = snaps_p
+                pr_followup_policy_vers[pid] = wf.policy_version
+                if mg_p:
+                    pr_followup_mg_by_proj[pid] = mg_p
+    finally:
+        db_ro_pr.close()
+
     # Phase 3: Re-acquire dispatcher.lock, RE-READ WORKFLOW.md to reject concurrent policy changes, and submit!
     # Defer `dream` (pitfall consolidation + self-evolution audit) until AFTER releasing dispatcher.lock so audit/disk errors
     # never block dispatch of other projects!
     deferred_dream_pids: list[str] = []
     deferred_wfs: list[WorkflowConfig] = []
     executed: list[dict[str, Any]] = []
+    pr_followup_results: list[dict[str, Any]] = []
     with acquire_dispatcher_lock(sroot):
         db = AutopilotDB(sroot / "autopilot.db")
         try:
             disp_epoch = db.bump_dispatcher_epoch()
             fresh_wfs = {w.project_id: w for w in load_all_workflows()}
             deferred_wfs = list(fresh_wfs.values())
+            merges_remaining_tick = 1
+            for pid_pr in sorted(pr_followup_snaps.keys()):
+                fw_pr = fresh_wfs.get(pid_pr)
+                if fw_pr is None or not fw_pr.enabled or fw_pr.policy_version != pr_followup_policy_vers.get(pid_pr):
+                    continue
+                try:
+                    tr_pr_live = _resolve_strict_project_gh_transport(db, pid_pr, fresh_wfs)
+                    has_sep_m = bool((fw_pr.merge_token_file or "").strip() and tr_pr_live._merge_token)
+                    m_login = (tr_pr_live.merge_login or "") if has_sep_m else ""
+                    fres = reconcile_published_prs_for_project(
+                        db=db,
+                        cfg=fw_pr,
+                        transport=tr_pr_live,
+                        dispatcher_epoch=disp_epoch,
+                        dispatcher_lock_held=True,
+                        snapshots_by_unit=pr_followup_snaps[pid_pr],
+                        managed_gitdir_by_repo=pr_followup_mg_by_proj.get(pid_pr),
+                        max_merges=merges_remaining_tick,
+                        has_separate_merge_token=has_sep_m,
+                        merge_login=m_login,
+                    )
+                    merges_remaining_tick = max(0, merges_remaining_tick - len(fres.get("auto_merged_units") or []))
+                    pr_followup_results.append(fres)
+                except (AutopilotError, subprocess.SubprocessError, OSError) as exc_pr:
+                    pr_followup_results.append({"project_id": pid_pr, "error": sanitize_terminal_text(str(exc_pr), 200)})
             for pid in sorted(probed_map.keys()):
                 fresh_wf = fresh_wfs.get(pid)
                 if fresh_wf is None or not fresh_wf.enabled or fresh_wf.policy_version != probed_policy_vers.get(pid):
@@ -2760,6 +2871,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 "recovery": rec,
                 "host_gate": host_gate,
                 "probe_plan": plan,
+                "pr_followup": pr_followup_results,
                 "executed": executed,
             },
             ensure_ascii=False,
@@ -2850,7 +2962,7 @@ def cmd_veto(args: argparse.Namespace) -> int:
                     )
                     seq_ab = db._next_counter_in_tx("op_seq")
                     db._conn.execute(
-                        f"UPDATE external_ops SET status = 'aborted_pre_send', op_seq = ?, updated_at = ? WHERE owner_kind = 'worker' AND status = 'prepared_local' AND unit_key IN ({u_marks})",
+                        f"UPDATE external_ops SET status = 'aborted_pre_send', op_seq = ?, updated_at = ? WHERE owner_kind IN ('worker', 'supervisor_merge') AND status = 'prepared_local' AND unit_key IN ({u_marks})",
                         (seq_ab, ts, *targets),
                     )
                 crows_q = db._conn.execute(

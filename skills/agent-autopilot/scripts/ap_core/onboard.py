@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
 from .db import AutopilotDB
 from .models import (
+    AutopilotError,
     WorkflowConfig,
     default_config_root,
     default_state_root,
@@ -18,6 +22,206 @@ from .models import (
     now_iso,
     render_workflow_markdown,
 )
+
+_PROD_CD_ACTION_RE = re.compile(
+    r"(kubectl\s+apply|helm\s+(?:upgrade|install)|terraform\s+apply|aws\s+ecs\s+update-service|"
+    r"fly(?:ctl)?\s+deploy|vercel\s+[^\n]*--prod|wrangler\s+(?:deploy|publish)|npm\s+publish|"
+    r"gh\s+release\s+create|docker\s+push|aws\s+ecr|deploy-prod|deploy_prod|production\s+deploy)",
+    re.IGNORECASE,
+)
+_PROD_KEYWORD_RE = re.compile(r"\b(prod|production|live|release)\b", re.IGNORECASE)
+_NON_PROD_ONLY_RE = re.compile(r"\b(dev|staging|preview|validation|test|ci)\b", re.IGNORECASE)
+_ENV_BLOCK_RE = re.compile(r"^\s*environment\s*:", re.MULTILINE)
+
+
+def _workflow_triggers_push_to_base(yml_text: str, base_ref: str) -> bool:
+    """Conservative static check for whether a GitHub Actions workflow triggers on `push` to `base_ref`."""
+    # Match inline `on: [push, ...]` or `on: push` strictly on the SAME line (never `\s*` across newlines!).
+    m_inline = re.search(r"(?m)^(?:on|\"on\"|'on')[ \t]*:[ \t]*([^\r\n#]+)", yml_text)
+    if m_inline:
+        rhs = m_inline.group(1).strip()
+        if rhs:
+            return bool(re.search(r"\bpush\b", rhs))
+    m_on = re.search(r"(?m)^(?:on|\"on\"|'on')[ \t]*:[ \t]*(?:#[^\r\n]*)?$", yml_text)
+    if not m_on:
+        return False
+    after_on = yml_text[m_on.end() :]
+    on_lines: list[str] = []
+    for ln in after_on.splitlines():
+        if ln.strip() and not ln.lstrip().startswith("#") and not ln[0].isspace():
+            break
+        on_lines.append(ln)
+    on_block = "\n".join(on_lines)
+    m_push = re.search(r"(?m)^[ \t]+(?:push|\"push\"|'push')[ \t]*:(.*)$", on_block)
+    if not m_push:
+        return False
+    push_indent = len(m_push.group(0)) - len(m_push.group(0).lstrip(" \t"))
+    sub_lines: list[str] = []
+    for ln in on_block[m_push.end() :].splitlines():
+        if ln.strip() and (len(ln) - len(ln.lstrip(" \t"))) <= push_indent:
+            break
+        sub_lines.append(ln)
+    sub_block = "\n".join(sub_lines)
+    if not sub_block.strip():
+        return True  # Unfiltered `push:` triggers on all branches including base_ref!
+    has_tags_only = bool(re.search(r"(?m)^[ \t]+tags[ \t]*:", sub_block)) and not bool(
+        re.search(r"(?m)^[ \t]+branches[ \t]*:", sub_block)
+    )
+    if has_tags_only:
+        return False
+    m_br = re.search(r"(?m)^[ \t]+branches[ \t]*:[ \t]*([^\r\n#]*)", sub_block)
+    if not m_br:
+        return True  # `push:` with only `paths:` still triggers on base_ref!
+    br_inline = m_br.group(1).strip()
+    if br_inline:
+        return base_ref in br_inline or "*" in br_inline
+    br_indent = len(m_br.group(0)) - len(m_br.group(0).lstrip(" \t"))
+    for ln in sub_block[m_br.end() :].splitlines():
+        if ln.strip() and (len(ln) - len(ln.lstrip(" \t"))) <= br_indent:
+            break
+        if base_ref in ln or "*" in ln:
+            return True
+    return False
+
+
+def _read_workflows_from_managed_gitdir(managed_gitdir: Path, base_sha: str) -> tuple[str, dict[str, str]]:
+    """Read `(workflows_tree_sha, {filename: text})` from authoritative `managed_gitdir` at `base_sha`."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "HOME": "/tmp",
+        "LANG": "C.UTF-8",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_DIR": str(managed_gitdir.resolve()),
+    }
+    base_chk = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{base_sha}^{{tree}}"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if base_chk.returncode != 0 or not base_chk.stdout.strip():
+        return "unknown", {}
+    rev = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{base_sha}:.github/workflows"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if rev.returncode != 0 or not rev.stdout.strip():
+        return "none", {}
+    tree_sha = rev.stdout.strip()
+    ls = subprocess.run(
+        ["git", "ls-tree", "-r", "--name-only", tree_sha],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    files: dict[str, str] = {}
+    if ls.returncode == 0:
+        for rel in sorted(x.strip() for x in ls.stdout.splitlines() if x.strip()):
+            if not rel.endswith((".yml", ".yaml")):
+                continue
+            show = subprocess.run(
+                ["git", "show", f"{tree_sha}:{rel}"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if show.returncode == 0:
+                files[rel] = show.stdout
+    return tree_sha, files
+
+
+def _read_workflows_from_repo_dir(repo_dir: Path) -> tuple[str, dict[str, str]]:
+    """Read `(deterministic_sha, {filename: text})` from a local workspace `.github/workflows`."""
+    wf_dir = repo_dir / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return "none", {}
+    # Prefer git tree hash at HEAD if workspace is a git repo so it matches managed_gitdir's base_sha tree hash!
+    git_tree = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--verify", "HEAD:.github/workflows"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    files: dict[str, str] = {}
+    h = hashlib.sha256()
+    for p in sorted(wf_dir.iterdir()):
+        if p.is_file() and not p.is_symlink() and p.suffix.lower() in (".yml", ".yaml"):
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            files[p.name] = txt
+            h.update(p.name.encode("utf-8") + b"\0" + txt.encode("utf-8") + b"\0")
+    if git_tree.returncode == 0 and git_tree.stdout.strip():
+        return git_tree.stdout.strip(), files
+    return (h.hexdigest()[:40] if files else "none"), files
+
+
+def inspect_repo_prod_cd_risk(
+    *,
+    repo_dir: Path | None = None,
+    managed_gitdir: Path | None = None,
+    base_sha: str | None = None,
+    base_ref: str = "main",
+) -> dict[str, Any]:
+    """Static veto gate checking whether pushing/merging to `base_ref` can trigger un-gated production deploys.
+
+    Note: A clean scan NEVER alone authorizes auto-merge (external CD like Vercel/Argo is invisible to workflow scans);
+    auto-merge additionally requires operator attestation bound to `workflows_tree_sha` (`extra.prod_cd_gate_workflows_sha`).
+    """
+    if managed_gitdir is not None and base_sha:
+        tree_sha, files = _read_workflows_from_managed_gitdir(managed_gitdir, base_sha)
+        if tree_sha == "unknown":
+            return {
+                "workflows_tree_sha": "unknown",
+                "workflows_scanned": 0,
+                "auto_prod_deploy_on_base": True,
+                "flagged_workflows": ["<unreadable_base_tree>"],
+                "unverified_environments": [],
+            }
+    elif repo_dir is not None and repo_dir.is_dir():
+        tree_sha, files = _read_workflows_from_repo_dir(repo_dir)
+    else:
+        return {
+            "workflows_tree_sha": "unknown",
+            "workflows_scanned": 0,
+            "auto_prod_deploy_on_base": True,
+            "flagged_workflows": ["<unreadable_repo_workflows>"],
+            "unverified_environments": [],
+        }
+
+    flagged: list[str] = []
+    unverified_envs: list[str] = []
+    for fname, content in sorted(files.items()):
+        if not _workflow_triggers_push_to_base(content, base_ref):
+            continue
+        has_action = bool(_PROD_CD_ACTION_RE.search(content))
+        fname_l = fname.lower()
+        is_dev_only_name = bool(_NON_PROD_ONLY_RE.search(fname_l)) and not bool(_PROD_KEYWORD_RE.search(fname_l))
+        has_prod_word = bool(_PROD_KEYWORD_RE.search(fname_l)) or bool(_PROD_KEYWORD_RE.search(content))
+        # Distinguish dev-only image builds (e.g. `jp-dev-images.yml` with zero `prod`/`production` refs) from prod CD!
+        if has_action and has_prod_word and not is_dev_only_name:
+            if _ENV_BLOCK_RE.search(content):
+                unverified_envs.append(fname)
+            else:
+                flagged.append(fname)
+    return {
+        "workflows_tree_sha": tree_sha,
+        "workflows_scanned": len(files),
+        "auto_prod_deploy_on_base": bool(flagged),
+        "flagged_workflows": flagged,
+        "unverified_environments": unverified_envs,
+    }
 
 
 def _discover_exemplar_files(repo_dir: Path, max_files: int = 8) -> dict[str, list[str]]:
@@ -173,6 +377,17 @@ def onboard_project(
         prompt_body=default_body,
     )
 
+    prod_cd_gate = (
+        inspect_repo_prod_cd_risk(repo_dir=ws_resolved, base_ref=authorized_base_ref)
+        if kind in ("issue", "delegated")
+        else {"workflows_tree_sha": "none", "workflows_scanned": 0, "auto_prod_deploy_on_base": False, "flagged_workflows": [], "unverified_environments": []}
+    )
+    if trust_tier in ("T3", "T4") and prod_cd_gate["auto_prod_deploy_on_base"]:
+        raise AutopilotError(
+            f"Refusing onboard at {trust_tier}: push-to-{authorized_base_ref} production deploy workflow(s) detected without environment gate: "
+            f"{prod_cd_gate['flagged_workflows']}"
+        )
+
     if overwrite or not workflow_path.exists():
         import uuid as _uuid
         from .models import parse_workflow_file
@@ -247,6 +462,7 @@ def onboard_project(
         "project_map": str(pmap_path),
         "feature_map": str(fmap_path),
         "pitfalls": str(pit_path),
+        "prod_cd_gate": prod_cd_gate,
     }
 
 

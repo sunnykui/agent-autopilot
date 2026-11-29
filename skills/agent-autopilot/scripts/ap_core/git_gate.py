@@ -53,6 +53,8 @@ class CandidateGateResult:
     review_bundle_dir: Path
     clean_tree_fd: int | None = None
     review_bundle_fd: int | None = None
+    changed_files_count: int = 0
+    diff_lines_count: int | None = None
 
     def close_fds(self) -> None:
         for fd in (self.clean_tree_fd, self.review_bundle_fd):
@@ -1629,6 +1631,26 @@ def sample_and_gate_worktree(
     )
     candidate_sha = ct_res.stdout.strip()
 
+    changed_files_count = len(raw_paths)
+    diff_lines_count: int | None = None
+    ns_res = subprocess.run(
+        ["git", "diff", "--numstat", base_sha, candidate_sha],
+        env=mg_env,
+        check=False,
+        timeout=20,
+        capture_output=True,
+        text=True,
+    )
+    if ns_res.returncode == 0:
+        dl_total = 0
+        for ln in (ns_res.stdout or "").splitlines():
+            cols = ln.split("\t")
+            if len(cols) >= 3:
+                for c in (cols[0], cols[1]):
+                    if c.isdigit():
+                        dl_total += int(c)
+        diff_lines_count = dl_total
+
     exp_tag = f"{candidate_sha[:12]}-{uuid.uuid4().hex[:6]}"
     clean_tree_dir, ct_fd = export_verified_clean_tree(
         managed_gitdir=mg_real,
@@ -1659,7 +1681,101 @@ def sample_and_gate_worktree(
         review_bundle_dir=bundle_dir,
         clean_tree_fd=ct_fd,
         review_bundle_fd=rb_fd,
+        changed_files_count=changed_files_count,
+        diff_lines_count=diff_lines_count,
     )
+
+
+def get_commit_tree_oid(*, managed_gitdir: Path, commit_sha: str) -> str | None:
+    """Return the tree OID for a valid commit in managed_gitdir, or None if absent."""
+    sha = str(commit_sha or "").strip()
+    if not sha or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+        return None
+    env = _safe_git_env(git_dir=managed_gitdir.resolve())
+    proc = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{sha}^{{tree}}"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def try_resume_candidate_into_worktree(
+    *,
+    managed_gitdir: Path,
+    wt_gitdir: Path,
+    worktree: Path,
+    base_sha: str,
+    previous_candidate_sha: str,
+) -> tuple[bool, str | None, str]:
+    """Best-effort non-amnesic resume: apply previous candidate commit onto fresh base_sha worktree.
+
+    Returns `(applied, old_tree_oid, note)`. On any conflict or error, resets cleanly back to `base_sha`
+    and includes a compact diff excerpt in `note` so the Writer does not start blind.
+    """
+    mg = managed_gitdir.resolve()
+    wt = worktree.resolve()
+    wgd = wt_gitdir.resolve()
+    old_tree = get_commit_tree_oid(managed_gitdir=mg, commit_sha=previous_candidate_sha)
+    if not old_tree:
+        return False, None, ""
+    wt_env = _safe_git_env(git_dir=wgd, git_common_dir=mg, work_tree=wt)
+    wt_env.update(
+        {
+            "GIT_AUTHOR_NAME": "agent-autopilot",
+            "GIT_AUTHOR_EMAIL": "autopilot@local.invalid",
+            "GIT_COMMITTER_NAME": "agent-autopilot",
+            "GIT_COMMITTER_EMAIL": "autopilot@local.invalid",
+        }
+    )
+    cp = subprocess.run(
+        ["git", "cherry-pick", "--no-commit", previous_candidate_sha],
+        env=wt_env,
+        cwd=str(wt),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if cp.returncode == 0:
+        # Unstage index back to base_sha (and drop CHERRY_PICK_HEAD) while keeping resumed edits cleanly in the worktree!
+        rst = subprocess.run(
+            ["git", "reset", "--mixed", base_sha],
+            env=wt_env,
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if rst.returncode == 0:
+            with contextlib.suppress(Exception):
+                verify_dot_git_integrity(wt, wgd)
+                return True, old_tree, f"Resumed previous candidate `{previous_candidate_sha[:12]}` cleanly onto base `{base_sha[:12]}`."
+    # Conflict or failure: abort cleanly back to untouched base_sha and capture compact stat/patch excerpt
+    subprocess.run(["git", "cherry-pick", "--abort"], env=wt_env, cwd=str(wt), capture_output=True, timeout=15, check=False)
+    subprocess.run(["git", "reset", "--hard", base_sha], env=wt_env, cwd=str(wt), capture_output=True, timeout=30, check=False)
+    subprocess.run(["git", "clean", "-ffdx"], env=wt_env, cwd=str(wt), capture_output=True, timeout=30, check=False)
+    verify_dot_git_integrity(wt, wgd)
+    stat_p = subprocess.run(
+        ["git", "show", "--stat", "--format=", previous_candidate_sha],
+        env=_safe_git_env(git_dir=mg),
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    stat_txt = (stat_p.stdout or "").strip()[:1200]
+    conflict_msg = (cp.stderr or cp.stdout or "merge conflict").strip()[:400]
+    note = (
+        f"Previous candidate `{previous_candidate_sha[:12]}` conflicted when rebasing onto new base `{base_sha[:12]}` "
+        f"({conflict_msg}). Worktree was reset to `{base_sha[:12]}`.\n"
+        f"Previous changed files summary:\n{stat_txt}"
+    )
+    return False, old_tree, note
 
 
 def verify_worktree_clean(*, managed_gitdir: Path, wt_gitdir: Path, worktree: Path) -> bool:

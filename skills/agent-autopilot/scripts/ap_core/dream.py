@@ -206,25 +206,83 @@ def sync_project_pitfalls_markdown(
     return pit_md
 
 
-def count_matureable_runs(db: AutopilotDB, *, now: dt.datetime | None = None) -> int:
-    """Count clean published runs eligible for Dream 48h maturation (shared by precheck and consolidator)."""
+def _select_matureable_runs(
+    db: AutopilotDB,
+    *,
+    workflows: list[WorkflowConfig] | None = None,
+    now: dt.datetime | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return `(eligible_latest_rows, superseded_run_ids)` for 48h clean maturation.
+
+    Deduplicates per `unit_key` (only the latest published run counts toward `clean_matured_runs`),
+    and for projects with `extra.pr_followup_enabled=True` requires real GitHub merge (`merged_at <= cutoff`
+    and `merged_head_oid == current_candidate_sha`).
+    """
     ref_now = now or now_utc()
     maturity_hours = int(POLICY_MANIFEST["chef_pipeline"]["staircase_maturity_hours"])
     cutoff_iso = (ref_now - dt.timedelta(hours=maturity_hours)).replace(microsecond=0).isoformat()
-    row = db._conn.execute(
-        """
-        SELECT COUNT(*) AS c
+    followup_pids = {
+        wf.project_id for wf in (workflows or []) if bool(wf.extra.get("pr_followup_enabled"))
+    }
+    has_merged_cols = db._table_has_column("work_units", "merged_at") and db._table_has_column(
+        "work_units", "merged_head_oid"
+    )
+    extra_sel = ", u.merged_at, u.merged_head_oid, u.current_candidate_sha, u.pr_id" if has_merged_cols else ""
+    raw_rows = db._conn.execute(
+        f"""
+        SELECT h.run_id, h.project_id, h.unit_key, h.completed_at{extra_sel}
         FROM run_history h
         JOIN work_units u ON u.unit_key = h.unit_key
         WHERE h.status = 'published'
           AND h.matured_clean = 0
-          AND h.completed_at <= ?
           AND u.veto_pending = 0
           AND COALESCE(u.terminal_state, '') != 'needs-human'
-        """,
-        (cutoff_iso,),
-    ).fetchone()
-    return int(row["c"]) if row else 0
+        ORDER BY h.completed_at DESC, h.run_id DESC
+        """
+    ).fetchall()
+
+    # Track units that already have a matured run so follow-up runs never double-count the same unit.
+    already_matured_units = {
+        str(r["unit_key"])
+        for r in db._conn.execute(
+            "SELECT DISTINCT unit_key FROM run_history WHERE status = 'published' AND matured_clean = 1"
+        ).fetchall()
+    }
+    seen_units: set[str] = set()
+    eligible: list[dict[str, Any]] = []
+    superseded_ids: list[str] = []
+    for row in raw_rows:
+        d = dict(row)
+        uk = str(d["unit_key"])
+        if uk in already_matured_units or uk in seen_units:
+            superseded_ids.append(str(d["run_id"]))
+            continue
+        seen_units.add(uk)
+        pid = str(d["project_id"])
+        if pid in followup_pids and has_merged_cols:
+            m_at = str(d.get("merged_at") or "").strip()
+            m_oid = str(d.get("merged_head_oid") or "").strip()
+            cand = str(d.get("current_candidate_sha") or "").strip()
+            if not m_at or m_at > cutoff_iso:
+                continue
+            if m_oid and cand and m_oid != cand:
+                continue
+        else:
+            if str(d.get("completed_at") or "") > cutoff_iso:
+                continue
+        eligible.append(d)
+    return eligible, superseded_ids
+
+
+def count_matureable_runs(
+    db: AutopilotDB,
+    *,
+    workflows: list[WorkflowConfig] | None = None,
+    now: dt.datetime | None = None,
+) -> int:
+    """Count clean published runs eligible for Dream 48h maturation (shared by precheck and consolidator)."""
+    eligible, _ = _select_matureable_runs(db, workflows=workflows, now=now)
+    return len(eligible)
 
 
 def _compute_system_metrics(
@@ -1137,24 +1195,13 @@ def run_dream_consolidation(
     maturity_hours = int(POLICY_MANIFEST["chef_pipeline"]["staircase_maturity_hours"])
     max_chars = int(POLICY_MANIFEST["chef_pipeline"]["max_pitfall_rule_chars"])
 
-    # 1. Mature clean runs older than 48h without subsequent veto/rollback on the same unit
-    cutoff_iso = (ref_now - dt.timedelta(hours=maturity_hours)).replace(microsecond=0).isoformat()
+    # 1. Mature clean runs older than 48h without subsequent veto/rollback on the same unit (deduped per unit_key)
     matured_count = 0
     with db.immediate_tx():
-        rows = db._conn.execute(
-            """
-            SELECT h.run_id, h.project_id, h.unit_key
-            FROM run_history h
-            JOIN work_units u ON u.unit_key = h.unit_key
-            WHERE h.status = 'published'
-              AND h.matured_clean = 0
-              AND h.completed_at <= ?
-              AND u.veto_pending = 0
-              AND COALESCE(u.terminal_state, '') != 'needs-human'
-            """,
-            (cutoff_iso,),
-        ).fetchall()
-        for r in rows:
+        eligible_rows, superseded_ids = _select_matureable_runs(db, workflows=workflows, now=ref_now)
+        for sup_id in superseded_ids:
+            db._conn.execute("UPDATE run_history SET matured_clean = 2 WHERE run_id = ?", (sup_id,))
+        for r in eligible_rows:
             db._conn.execute("UPDATE run_history SET matured_clean = 1 WHERE run_id = ?", (r["run_id"],))
             db._conn.execute(
                 "UPDATE projects SET clean_matured_runs = clean_matured_runs + 1, updated_at = ? WHERE project_id = ?",

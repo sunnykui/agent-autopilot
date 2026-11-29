@@ -20,6 +20,7 @@ from .models import (
     ScopeConflictError,
     SendGrant,
     ensure_secure_dir,
+    sanitize_terminal_text,
 )
 
 _LITERAL_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -47,6 +48,9 @@ class TransportResult:
 
 class GitHubTransport(Protocol):
     """Abstract single-mutation GitHub transport for live gh/git and deterministic fault-injection tests."""
+
+    @property
+    def merge_login(self) -> str | None: ...
 
     @property
     def bot_login(self) -> str | None: ...
@@ -422,8 +426,9 @@ def execute_granted_op(
         raise AutopilotError(f"Op {grant.op_id} is not in_flight")
 
     def _abort_before_network(unsent_tag: str, detail: str) -> dict[str, Any]:
-        # Worker pre-send abort settles to not_executed; supervisor_admin stays unknown_paused WITH unsent_proof so recovery retries!
-        target_st = "not_executed" if grant.owner_kind == "worker" else "unknown_paused"
+        # Worker & supervisor_merge pre-send abort settles to not_executed (never blindly replayed);
+        # supervisor_admin stays unknown_paused WITH unsent_proof so recovery retries revocations!
+        target_st = "not_executed" if grant.owner_kind in ("worker", "supervisor_merge") else "unknown_paused"
         return db.complete_op_status(
             grant.op_id,
             expected_current_statuses=("in_flight",),
@@ -516,18 +521,47 @@ def execute_granted_op(
                     )
 
     if op_type in ("enqueue_pr", "merge_pr"):
-        if op_type == "merge_pr" and not has_separate_merge_token:
-            _abort_before_network("pre_send_missing_separate_merge_token_cap_T2", "missing separate merge_token")
-            raise AutopilotError("merge_pr requires separate merge_token; capped at T2")
-        ok_prot, prot_reason = transport.inspect_branch_protection(
-            repo,
-            str(grant.authorized_base_ref or ""),
-            for_merge_pr=(op_type == "merge_pr"),
-            has_separate_merge_token=has_separate_merge_token,
-        )
-        if not ok_prot:
-            _abort_before_network(f"pre_send_protection_cap_T2:{prot_reason}", prot_reason)
-            raise AutopilotError(prot_reason)
+        if grant.owner_kind == "supervisor_merge" and op_type == "merge_pr":
+            need_sep = bool(raw_payload.get("use_merge_token", True))
+            if need_sep and not has_separate_merge_token:
+                _abort_before_network("pre_send_missing_separate_merge_token", "missing separate merge_token")
+                raise AutopilotError("supervisor_merge requires separate merge_token")
+            if not eff_pr_id:
+                _abort_before_network("pre_send_missing_pr_id", "missing bound pr_id")
+                raise AutopilotError("supervisor_merge requires bound pr_id")
+            snap_sm = transport.fetch_pr_snapshot(repo, eff_pr_id, snapshot_seq=db.current_op_seq())
+            if snap_sm is None:
+                return _abort_before_network("pre_send_pr_unreadable", "PR snapshot unreadable before supervisor_merge")
+            allow_no_ci = bool(raw_payload.get("allow_merge_without_ci", False))
+            checks_ok = snap_sm.checks_state == "SUCCESS" or (allow_no_ci and snap_sm.checks_state == "NONE")
+            if (
+                snap_sm.state != "OPEN"
+                or snap_sm.is_draft
+                or snap_sm.head_ref_oid != str(grant.candidate_sha or "")
+                or snap_sm.base_ref_name != str(grant.authorized_base_ref or "")
+                or snap_sm.mergeable != "MERGEABLE"
+                or snap_sm.review_decision == "CHANGES_REQUESTED"
+                or not checks_ok
+            ):
+                return _abort_before_network(
+                    "pre_send_live_pr_gate_not_ready",
+                    f"state={snap_sm.state} draft={snap_sm.is_draft} head_match={snap_sm.head_ref_oid == str(grant.candidate_sha or '')} "
+                    f"base_match={snap_sm.base_ref_name == str(grant.authorized_base_ref or '')} mergeable={snap_sm.mergeable} "
+                    f"review={snap_sm.review_decision} checks={snap_sm.checks_state}",
+                )
+        else:
+            if op_type == "merge_pr" and not has_separate_merge_token:
+                _abort_before_network("pre_send_missing_separate_merge_token_cap_T2", "missing separate merge_token")
+                raise AutopilotError("merge_pr requires separate merge_token; capped at T2")
+            ok_prot, prot_reason = transport.inspect_branch_protection(
+                repo,
+                str(grant.authorized_base_ref or ""),
+                for_merge_pr=(op_type == "merge_pr"),
+                has_separate_merge_token=has_separate_merge_token,
+            )
+            if not ok_prot:
+                _abort_before_network(f"pre_send_protection_cap_T2:{prot_reason}", prot_reason)
+                raise AutopilotError(prot_reason)
 
     expected_old_oid: str | None = urow.get("last_confirmed_head_oid") or call_payload.get("expected_old_oid")
     if grant.owner_kind == "worker" and eff_pr_id is not None and op_type in (
@@ -606,11 +640,16 @@ def execute_granted_op(
             expected_old_oid=expected_old_oid,
         )
     else:
+        eff_use_merge_tok = (
+            bool(raw_payload.get("use_merge_token", True))
+            if grant.owner_kind == "supervisor_merge"
+            else (op_type == "merge_pr")
+        )
         tr = transport.send_single_mutation(
             repo=repo,
             op_type=op_type,
             payload=call_payload,
-            use_merge_token=(op_type == "merge_pr"),
+            use_merge_token=eff_use_merge_tok,
         )
 
     if simulate_crash_after_send:
@@ -618,8 +657,10 @@ def execute_granted_op(
 
     if not tr.ok:
         if tr.unsent_proof:
-            if grant.owner_kind == "worker":
-                if "lease" in tr.unsent_proof.lower() or "expectedheadoid" in tr.unsent_proof.lower():
+            if grant.owner_kind in ("worker", "supervisor_merge"):
+                if grant.owner_kind == "worker" and (
+                    "lease" in tr.unsent_proof.lower() or "expectedheadoid" in tr.unsent_proof.lower()
+                ):
                     db.mark_unit_needs_human(grant.unit_key, f"{op_type} server lease/OID rejected: {tr.error_detail}", non_veto=True)
                 return db.complete_op_status(
                     grant.op_id,
@@ -680,7 +721,7 @@ def reconcile_op(
         return row
     if not sender_confirmed_terminated:
         return row
-    if row["owner_kind"] == "supervisor_admin" and dispatcher_epoch < int(row["owner_epoch"]):
+    if row["owner_kind"] in ("supervisor_admin", "supervisor_merge") and dispatcher_epoch < int(row["owner_epoch"]):
         return row
 
     op_type = str(row["op_type"])
@@ -695,7 +736,7 @@ def reconcile_op(
     scope = db.resolve_unit_scope_and_pending(unit_key, pr_id=row["pr_id"])
     eff_pr_id = scope.eff_pr_id
 
-    if row["owner_kind"] == "worker" and unsent_proof:
+    if row["owner_kind"] in ("worker", "supervisor_merge") and unsent_proof:
         return db.complete_op_status(
             op_id,
             expected_current_statuses=("in_flight", "unknown_paused"),
@@ -1047,6 +1088,25 @@ class LiveGitHubCliTransport:
         return env
 
     @property
+    def merge_login(self) -> str | None:
+        """Query live identity for the separate merge token (returns None when unset or invalid)."""
+        if not (self._merge_token or "").strip():
+            return None
+        try:
+            proc = subprocess.run(
+                ["gh", "api", "user", "--jq", ".login"],
+                env=self._gh_env(use_merge_token=True),
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+        except Exception:
+            return None
+        login = proc.stdout.strip() if proc.returncode == 0 else ""
+        return login or None
+
+    @property
     def bot_login(self) -> str | None:
         """Always query live credential identity (never returning stale cached login if ambient gh auth switched)."""
         try:
@@ -1224,8 +1284,34 @@ class LiveGitHubCliTransport:
               node(id:$id){
                 ... on PullRequest {
                   id number state isDraft headRefOid headRefName baseRefName body
+                  mergedAt mergeable mergeStateStatus reviewDecision
                   autoMergeRequest { enabledAt }
                   mergeQueueEntry { id enqueuedAt enqueuer { login } }
+                  commits(last:1) {
+                    nodes {
+                      commit {
+                        statusCheckRollup {
+                          state
+                          contexts(first:50) {
+                            nodes {
+                              __typename
+                              ... on CheckRun { name status conclusion }
+                              ... on StatusContext { context state }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  reviews(last:10, states:[CHANGES_REQUESTED]) {
+                    nodes {
+                      submittedAt
+                      authorAssociation
+                      author { login }
+                      commit { oid }
+                      body
+                    }
+                  }
                 }
               }
             }
@@ -1264,6 +1350,8 @@ class LiveGitHubCliTransport:
                     tl_complete = False
                     break
 
+            checks_state, failed_checks = _parse_pr_status_checks(n)
+            rev_excerpt, rev_at, rev_oid = _parse_trusted_change_requests(n, bot_login=self.bot_login)
             mq = n.get("mergeQueueEntry") or {}
             return PrSnapshot(
                 pr_id=n["id"],
@@ -1280,6 +1368,15 @@ class LiveGitHubCliTransport:
                 auto_merge_enabled=bool(n.get("autoMergeRequest")),
                 snapshot_seq=snapshot_seq,
                 body=n.get("body") or "",
+                mergeable=str(n.get("mergeable") or ""),
+                merge_state_status=str(n.get("mergeStateStatus") or ""),
+                review_decision=str(n.get("reviewDecision") or ""),
+                checks_state=checks_state,
+                failed_checks=failed_checks,
+                review_comments_excerpt=rev_excerpt,
+                latest_change_request_at=rev_at,
+                latest_change_request_oid=rev_oid,
+                merged_at=n.get("mergedAt"),
             )
         except Exception:
             return None
@@ -1593,11 +1690,113 @@ class LiveGitHubCliTransport:
             return TransportResult(False, unsent_proof=None, error_detail=str(exc))
 
 
+_SAFE_CHECK_NAME_RE = re.compile(r"[^A-Za-z0-9._:/ -]+")
+_TRUSTED_REVIEW_ASSOCS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_FAIL_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"})
+_PASS_CONCLUSIONS = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+
+
+def _sanitize_check_name(raw: str) -> str:
+    cleaned = _SAFE_CHECK_NAME_RE.sub("_", str(raw or "").strip())
+    return cleaned[:80] or "unnamed_check"
+
+
+def _parse_pr_status_checks(pr_node: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    """Return `(checks_state, failed_check_names)` from GraphQL PullRequest statusCheckRollup.
+
+    Fail-closed: if ANY check is still queued/in-progress, returns `PENDING` (never `FAILURE` prematurely,
+    never `SUCCESS` while pending).
+    """
+    cnodes = ((pr_node.get("commits") or {}).get("nodes")) or []
+    rollup = (((cnodes[-1] or {}).get("commit") or {}).get("statusCheckRollup")) if cnodes else None
+    if not rollup:
+        return "NONE", ()
+    contexts = ((rollup.get("contexts") or {}).get("nodes")) or []
+    rollup_state = str(rollup.get("state") or "").upper()
+    if not contexts:
+        if rollup_state == "SUCCESS":
+            return "SUCCESS", ()
+        if rollup_state in ("FAILURE", "ERROR"):
+            return "FAILURE", ("statusCheckRollup",)
+        if rollup_state in ("PENDING", "EXPECTED"):
+            return "PENDING", ()
+        return "NONE", ()
+
+    any_pending = False
+    failed: list[str] = []
+    any_completed_pass = False
+    for ctx in contexts:
+        if not isinstance(ctx, dict):
+            continue
+        tname = str(ctx.get("__typename") or "")
+        if tname == "CheckRun" or "conclusion" in ctx:
+            st = str(ctx.get("status") or "").upper()
+            conc = str(ctx.get("conclusion") or "").upper()
+            nm = _sanitize_check_name(str(ctx.get("name") or "check"))
+            if st != "COMPLETED":
+                any_pending = True
+            elif conc in _FAIL_CONCLUSIONS:
+                failed.append(nm)
+            elif conc in _PASS_CONCLUSIONS:
+                any_completed_pass = True
+            else:
+                any_pending = True
+        else:
+            st = str(ctx.get("state") or "").upper()
+            nm = _sanitize_check_name(str(ctx.get("context") or "status"))
+            if st in ("PENDING", "EXPECTED"):
+                any_pending = True
+            elif st in ("FAILURE", "ERROR"):
+                failed.append(nm)
+            elif st == "SUCCESS":
+                any_completed_pass = True
+            else:
+                any_pending = True
+
+    if any_pending:
+        return "PENDING", tuple(failed[:10])
+    if failed:
+        return "FAILURE", tuple(failed[:10])
+    if any_completed_pass and rollup_state in ("", "SUCCESS"):
+        return "SUCCESS", ()
+    return "PENDING", ()
+
+
+def _parse_trusted_change_requests(
+    pr_node: dict[str, Any], *, bot_login: str | None = None
+) -> tuple[str, str | None, str | None]:
+    """Extract latest CHANGES_REQUESTED review ONLY from OWNER/MEMBER/COLLABORATOR (never untrusted public commenters or bot)."""
+    bot_l = str(bot_login or "").strip().lower()
+    rnodes = ((pr_node.get("reviews") or {}).get("nodes")) or []
+    trusted: list[dict[str, Any]] = []
+    for rv in rnodes:
+        if not isinstance(rv, dict):
+            continue
+        assoc = str(rv.get("authorAssociation") or "").upper()
+        login = str((rv.get("author") or {}).get("login") or "").strip()
+        if assoc not in _TRUSTED_REVIEW_ASSOCS:
+            continue
+        if bot_l and login.lower() == bot_l:
+            continue
+        trusted.append(rv)
+    if not trusted:
+        return "", None, None
+    trusted.sort(key=lambda x: str(x.get("submittedAt") or ""))
+    latest = trusted[-1]
+    sub_at = str(latest.get("submittedAt") or "").strip() or None
+    c_oid = str((latest.get("commit") or {}).get("oid") or "").strip() or None
+    author = _sanitize_check_name(str((latest.get("author") or {}).get("login") or "reviewer"))
+    body = sanitize_terminal_text(str(latest.get("body") or "").strip(), 1000)
+    excerpt = f"@{author} ({sub_at or 'unknown'}): {body}" if body else f"@{author} requested changes"
+    return excerpt[:1200], sub_at, c_oid
+
+
 @dataclass
 class FakeGitHubTransport:
     """Deterministic in-memory GitHub transport with hooks for every race/fault-injection test."""
 
     bot_login: str | None = "autopilot-bot"
+    merge_login: str | None = "autopilot-merger"
     branches: dict[tuple[str, str], str] = field(default_factory=dict)
     prs: dict[str, PrSnapshot] = field(default_factory=dict)
     comments: dict[str, list[str]] = field(default_factory=dict)
@@ -1780,6 +1979,309 @@ class FakeGitHubTransport:
             self.prs[pid] = PrSnapshot(**{**snap.__dict__, "auto_merge_enabled": False})
             return TransportResult(True, remote_receipt_id=f"rcpt-noam-{pid}")
         if op_type == "merge_pr":
-            self.prs[pid] = PrSnapshot(**{**snap.__dict__, "state": "MERGED", "merge_queue_entry_id": None})
+            self.prs[pid] = PrSnapshot(
+                **{
+                    **snap.__dict__,
+                    "state": "MERGED",
+                    "merge_queue_entry_id": None,
+                    "merged_at": snap.merged_at or "2026-11-29T12:00:00+00:00",
+                }
+            )
             return TransportResult(True, remote_receipt_id=f"rcpt-merge-{pid}")
         raise AutopilotError(f"Unknown op_type in FakeGitHubTransport: {op_type}")
+
+
+def _parse_iso_utc_safe(raw: Any) -> dt.datetime | None:
+    if not raw:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def reconcile_published_prs_for_project(
+    *,
+    db: AutopilotDB,
+    cfg: Any,
+    transport: GitHubTransport,
+    dispatcher_epoch: int,
+    dispatcher_lock_held: bool,
+    snapshots_by_unit: dict[str, PrSnapshot],
+    managed_gitdir_by_repo: dict[str, tuple[Path, str]] | None = None,
+    now: dt.datetime | None = None,
+    max_merges: int = 1,
+    has_separate_merge_token: bool = False,
+    merge_login: str = "",
+) -> dict[str, Any]:
+    """Zero-token PR follow-up & safe supervised auto-merge state machine for `published` issue units."""
+    from .models import now_iso, now_utc
+    from .onboard import inspect_repo_prod_cd_risk
+
+    ref_now = now or now_utc()
+    merged_units: list[str] = []
+    auto_merged_units: list[str] = []
+    requeued_units: list[str] = []
+    escalated_units: list[str] = []
+    deferred_merges: list[dict[str, str]] = []
+    merges_done = 0
+
+    extra = dict(getattr(cfg, "extra", None) or {})
+    raw_max_cycles = extra.get("max_pr_followup_cycles")
+    max_cycles = min(5, max(1, int(raw_max_cycles))) if isinstance(raw_max_cycles, int) and not isinstance(raw_max_cycles, bool) else 3
+    raw_soak = extra.get("auto_merge_min_soak_sec")
+    min_soak_sec = max(0, int(raw_soak)) if isinstance(raw_soak, int) and not isinstance(raw_soak, bool) else 300
+    raw_stale_h = extra.get("pr_stale_timeout_hours")
+    stale_timeout_hours = max(1, int(raw_stale_h)) if isinstance(raw_stale_h, int) and not isinstance(raw_stale_h, bool) else 24
+    allow_no_ci = bool(extra.get("allow_merge_without_ci", False))
+    auto_merge_enabled = bool(extra.get("auto_merge_pr", False)) and str(cfg.trust_tier) in ("T3", "T4")
+    allow_single_tok = bool(extra.get("allow_single_token_auto_merge", False))
+    raw_mf = extra.get("max_pr_changed_files")
+    max_files = int(raw_mf) if isinstance(raw_mf, int) and not isinstance(raw_mf, bool) else 25
+    raw_ml = extra.get("max_pr_diff_lines")
+    max_lines = int(raw_ml) if isinstance(raw_ml, int) and not isinstance(raw_ml, bool) else 1200
+
+    for unit in db.list_published_units_for_followup(cfg.project_id, limit=20):
+        uk = str(unit["unit_key"])
+        repo = str(unit.get("repo") or "")
+        pr_id = str(unit.get("pr_id") or "")
+        cand = str(unit.get("current_candidate_sha") or "")
+        if not repo or not pr_id or not cand:
+            continue
+        snap = snapshots_by_unit.get(uk)
+        if snap is None:
+            continue
+        scope = db.resolve_unit_scope_and_pending(uk, pr_id=pr_id)
+        if scope.any_veto != 0 or scope.pending_cnt != 0:
+            continue
+
+        if snap.state == "MERGED":
+            if db.mark_unit_merged(uk, merged_at=snap.merged_at or now_iso(), merged_head_oid=snap.head_ref_oid):
+                merged_units.append(uk)
+            continue
+
+        if snap.state == "CLOSED":
+            if db.mark_published_unit_needs_human_if_unchanged(
+                uk, expected_candidate_sha=cand, reason="PR closed without merging"
+            ):
+                escalated_units.append(uk)
+            continue
+
+        if snap.state != "OPEN":
+            continue
+
+        if snap.head_ref_oid != cand:
+            if db.mark_published_unit_needs_human_if_unchanged(
+                uk,
+                expected_candidate_sha=cand,
+                reason=f"External commit pushed to PR branch ({snap.head_ref_oid[:12]} != {cand[:12]}); refusing overwrite",
+            ):
+                escalated_units.append(uk)
+            continue
+
+        pub_at_str = str(unit.get("published_at") or unit.get("updated_at") or "")
+        pub_dt = _parse_iso_utc_safe(pub_at_str)
+        cr_dt = _parse_iso_utc_safe(snap.latest_change_request_at)
+        has_fresh_cr = bool(
+            snap.latest_change_request_at
+            and (
+                (snap.latest_change_request_oid and snap.latest_change_request_oid == cand)
+                or (cr_dt is not None and pub_dt is not None and cr_dt > pub_dt)
+            )
+        )
+        is_conflict = snap.mergeable == "CONFLICTING" or snap.merge_state_status == "DIRTY"
+        is_ci_fail = snap.checks_state == "FAILURE"
+
+        if is_conflict or is_ci_fail or has_fresh_cr:
+            # push_branch strictly enforces that an existing PR is Draft; revert Ready -> Draft BEFORE re-queuing!
+            if not snap.is_draft:
+                tr_d = transport.send_single_mutation(
+                    repo=repo,
+                    op_type="convert_pr_to_draft",
+                    payload={"pullRequestId": pr_id},
+                )
+                if not tr_d.ok:
+                    deferred_merges.append({"unit_key": uk, "reason": f"draft_revert_failed:{tr_d.error_detail}"})
+                    continue
+            tags: list[str] = []
+            fb_parts: list[str] = [f"PR follow-up triggered for head `{cand[:12]}` against `{cfg.authorized_base_ref}`:"]
+            if is_conflict:
+                tags.append("conflict")
+                fb_parts.append(
+                    f"- Merge conflict detected (mergeable={snap.mergeable}, mergeStateStatus={snap.merge_state_status}); "
+                    "rebase cleanly onto latest base branch and resolve all conflicts."
+                )
+            if is_ci_fail:
+                tags.append("ci_failure")
+                chk_list = ", ".join(snap.failed_checks) if snap.failed_checks else "CI check failed"
+                fb_parts.append(f"- GitHub CI checks failed on commit `{cand[:12]}`: {chk_list}")
+            if has_fresh_cr:
+                tags.append("changes_requested")
+                fb_parts.append(f"- Trusted reviewer requested changes:\n{snap.review_comments_excerpt}")
+            watermark = f"{cand}:{'+'.join(tags)}:{','.join(snap.failed_checks)}:{snap.latest_change_request_at or ''}"
+            rq_st = db.requeue_unit_for_pr_followup(
+                uk,
+                expected_candidate_sha=cand,
+                feedback_text="\n".join(fb_parts),
+                watermark=watermark,
+                max_cycles=max_cycles,
+            )
+            if rq_st == "requeued":
+                requeued_units.append(uk)
+            elif rq_st == "exhausted":
+                escalated_units.append(uk)
+            continue
+
+        checks_ok = snap.checks_state == "SUCCESS" or (allow_no_ci and snap.checks_state == "NONE")
+        if (
+            auto_merge_enabled
+            and not snap.is_draft
+            and snap.mergeable == "MERGEABLE"
+            and snap.base_ref_name == cfg.authorized_base_ref
+            and snap.review_decision != "CHANGES_REQUESTED"
+            and checks_ok
+        ):
+            # 0. Enforce per-tick auto-merge budget INSIDE this branch so healthy PRs NEVER fall through to stale timeout!
+            if int(max_merges) <= 0 or merges_done >= int(max_merges):
+                deferred_merges.append({"unit_key": uk, "reason": "merge_budget_exhausted"})
+                continue
+            # 1. Enforce soak window fail-closed so CI checks finish registering and humans have a veto window.
+            if min_soak_sec > 0:
+                if pub_dt is None:
+                    deferred_merges.append({"unit_key": uk, "reason": "soak_window:unparseable_published_at"})
+                    continue
+                elapsed_sec = (ref_now - pub_dt).total_seconds()
+                if elapsed_sec < min_soak_sec:
+                    deferred_merges.append({"unit_key": uk, "reason": f"soak_window:{int(elapsed_sec)}s/{min_soak_sec}s"})
+                    continue
+
+            # 2. Enforce separate merge token unless operator explicitly opted into single-token auto-merge.
+            use_sep_tok = bool(str(getattr(cfg, "merge_token_file", "") or "").strip())
+            if use_sep_tok:
+                if not has_separate_merge_token or not merge_login:
+                    deferred_merges.append({"unit_key": uk, "reason": "waiting_merge_token"})
+                    continue
+                bot_l = str(transport.bot_login or "").strip()
+                if bot_l and merge_login == bot_l:
+                    deferred_merges.append({"unit_key": uk, "reason": "merge_token_same_login_as_worker"})
+                    continue
+            elif not allow_single_tok:
+                deferred_merges.append({"unit_key": uk, "reason": "missing_merge_token_or_single_token_opt_in"})
+                continue
+
+            # 3. Enforce Production CD Gate strictly from authoritative managed_gitdir@base_sha (NEVER fall back to local workspace!)
+            mg_info = (managed_gitdir_by_repo or {}).get(repo)
+            if mg_info is None:
+                deferred_merges.append({"unit_key": uk, "reason": "prod_cd_gate_base_unavailable"})
+                continue
+            cd_gate = inspect_repo_prod_cd_risk(
+                managed_gitdir=mg_info[0], base_sha=mg_info[1], base_ref=cfg.authorized_base_ref
+            )
+            attested_sha = str(extra.get("prod_cd_gate_workflows_sha") or "").strip()
+            if cd_gate["auto_prod_deploy_on_base"]:
+                deferred_merges.append(
+                    {"unit_key": uk, "reason": f"prod_cd_gate_veto:{cd_gate['flagged_workflows']}"}
+                )
+                continue
+            if not attested_sha or attested_sha != str(cd_gate["workflows_tree_sha"]):
+                deferred_merges.append(
+                    {
+                        "unit_key": uk,
+                        "reason": f"prod_cd_gate_attestation_mismatch:expected={cd_gate['workflows_tree_sha']},got={attested_sha or 'unset'}",
+                    }
+                )
+                continue
+
+            # 4. Re-fetch LIVE PR snapshot inside dispatcher.lock right before preparing supervisor_merge op!
+            live_snap = transport.fetch_pr_snapshot(repo, pr_id, snapshot_seq=db.current_op_seq())
+            live_checks_ok = bool(
+                live_snap is not None
+                and (live_snap.checks_state == "SUCCESS" or (allow_no_ci and live_snap.checks_state == "NONE"))
+            )
+            if (
+                live_snap is None
+                or live_snap.state != "OPEN"
+                or live_snap.is_draft
+                or live_snap.head_ref_oid != cand
+                or live_snap.base_ref_name != cfg.authorized_base_ref
+                or live_snap.mergeable != "MERGEABLE"
+                or live_snap.review_decision == "CHANGES_REQUESTED"
+                or not live_checks_ok
+            ):
+                deferred_merges.append({"unit_key": uk, "reason": "live_snapshot_changed_before_merge"})
+                continue
+
+            try:
+                op_id = db.prepare_supervisor_merge_op(
+                    unit_key=uk,
+                    dispatcher_epoch=dispatcher_epoch,
+                    dispatcher_lock_held=dispatcher_lock_held,
+                    candidate_sha=cand,
+                    live_cfg_tier=str(cfg.trust_tier),
+                    live_merge_paths=tuple(cfg.merge_paths),
+                    live_base_ref=str(cfg.authorized_base_ref),
+                    live_merge_method=str(cfg.merge_method),
+                    use_merge_token=use_sep_tok,
+                    merge_login=merge_login if use_sep_tok else str(transport.bot_login or ""),
+                    allow_merge_without_ci=allow_no_ci,
+                    max_changed_files=max_files,
+                    max_diff_lines=max_lines,
+                )
+                grant = db.promote_op_to_in_flight(
+                    op_id,
+                    caller_owner_kind="supervisor_merge",
+                    caller_epoch=dispatcher_epoch,
+                    dispatcher_lock_held=dispatcher_lock_held,
+                    all_scope_workers_terminated=True,
+                )
+                if not grant.granted:
+                    deferred_merges.append({"unit_key": uk, "reason": "supervisor_merge_grant_denied"})
+                    continue
+                m_res = execute_granted_op(
+                    grant=grant,
+                    db=db,
+                    transport=transport,
+                    repo=repo,
+                    has_separate_merge_token=has_separate_merge_token if use_sep_tok else False,
+                )
+                if m_res.get("status") == "succeeded_verified":
+                    db.mark_unit_merged(uk, merged_at=now_iso(), merged_head_oid=cand)
+                    merged_units.append(uk)
+                    auto_merged_units.append(uk)
+                    merges_done += 1
+                else:
+                    deferred_merges.append({"unit_key": uk, "reason": f"merge_status:{m_res.get('status')}"})
+            except AutopilotError as exc:
+                deferred_merges.append({"unit_key": uk, "reason": sanitize_terminal_text(str(exc), 200)})
+            continue
+
+        # 5. Stale/stuck PR timeout exit (non-draft PRs stuck in BEHIND/BLOCKED/PENDING beyond stale_timeout_hours)
+        if (
+            not snap.is_draft
+            and pub_dt is not None
+            and (ref_now - pub_dt).total_seconds() >= stale_timeout_hours * 3600
+            and (
+                snap.merge_state_status in ("BEHIND", "BLOCKED")
+                or snap.checks_state == "PENDING"
+                or auto_merge_enabled
+            )
+        ):
+            if db.mark_published_unit_needs_human_if_unchanged(
+                uk,
+                expected_candidate_sha=cand,
+                reason=(
+                    f"PR stalled >={stale_timeout_hours}h "
+                    f"(mergeable={snap.mergeable}, mergeState={snap.merge_state_status}, checks={snap.checks_state}, review={snap.review_decision})"
+                ),
+            ):
+                escalated_units.append(uk)
+
+    return {
+        "project_id": cfg.project_id,
+        "merged_units": merged_units,
+        "auto_merged_units": auto_merged_units,
+        "requeued_units": requeued_units,
+        "escalated_units": escalated_units,
+        "deferred_merges": deferred_merges,
+    }

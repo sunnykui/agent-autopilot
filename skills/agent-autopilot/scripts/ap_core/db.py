@@ -103,6 +103,12 @@ CREATE TABLE IF NOT EXISTS work_units (
     blocked_protected_paths_json TEXT,
     current_review_attempt_id TEXT,
     current_approved_attempt_id TEXT,
+    pr_followup_cycles INTEGER NOT NULL DEFAULT 0,
+    pr_feedback_text TEXT,
+    pr_feedback_watermark TEXT,
+    published_at TEXT,
+    merged_at TEXT,
+    merged_head_oid TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -158,7 +164,7 @@ CREATE TABLE IF NOT EXISTS external_ops (
     project_id TEXT NOT NULL DEFAULT '',
     pr_id TEXT,
     op_type TEXT NOT NULL,
-    owner_kind TEXT NOT NULL CHECK(owner_kind IN ('worker', 'supervisor_admin')),
+    owner_kind TEXT NOT NULL CHECK(owner_kind IN ('worker', 'supervisor_admin', 'supervisor_merge')),
     owner_epoch INTEGER NOT NULL,
     claim_epoch INTEGER,
     candidate_sha TEXT,
@@ -189,6 +195,8 @@ CREATE TABLE IF NOT EXISTS verify_receipts (
     exit_code INTEGER NOT NULL,
     ui_verified INTEGER NOT NULL DEFAULT 0,
     touched_paths_json TEXT NOT NULL DEFAULT '[]',
+    changed_files_count INTEGER,
+    diff_lines_count INTEGER,
     artifact_dir TEXT NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY(unit_key, candidate_sha)
@@ -380,6 +388,14 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("run_history", "cost_known_turns", "INTEGER NOT NULL DEFAULT 0"),
     ("run_history", "total_turns", "INTEGER NOT NULL DEFAULT 0"),
     ("turn_usage_ledger", "cost_known", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_units", "pr_followup_cycles", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_units", "pr_feedback_text", "TEXT"),
+    ("work_units", "pr_feedback_watermark", "TEXT"),
+    ("work_units", "published_at", "TEXT"),
+    ("work_units", "merged_at", "TEXT"),
+    ("work_units", "merged_head_oid", "TEXT"),
+    ("verify_receipts", "changed_files_count", "INTEGER"),
+    ("verify_receipts", "diff_lines_count", "INTEGER"),
 )
 
 
@@ -507,6 +523,61 @@ class AutopilotDB:
                         raise AutopilotError(f"review_receipts migration row-count mismatch: {cnt_after} != {cnt_before}")
                     self._conn.execute("DROP TABLE review_receipts")
                     self._conn.execute("ALTER TABLE review_receipts_v17 RENAME TO review_receipts")
+                # Migrate legacy external_ops CHECK(owner_kind IN ('worker', 'supervisor_admin')) -> add 'supervisor_merge'
+                eo_sql_row = self._conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'external_ops'"
+                ).fetchone()
+                eo_sql = str(eo_sql_row["sql"] or "") if eo_sql_row else ""
+                if eo_sql and "'supervisor_merge'" not in eo_sql:
+                    eo_cnt_before = int(self._conn.execute("SELECT COUNT(*) AS c FROM external_ops").fetchone()["c"])
+                    self._conn.execute("DROP TABLE IF EXISTS external_ops_v19")
+                    self._conn.execute(
+                        """
+                        CREATE TABLE external_ops_v19 (
+                            op_id TEXT PRIMARY KEY,
+                            op_seq INTEGER NOT NULL,
+                            unit_key TEXT NOT NULL,
+                            project_id TEXT NOT NULL DEFAULT '',
+                            pr_id TEXT,
+                            op_type TEXT NOT NULL,
+                            owner_kind TEXT NOT NULL CHECK(owner_kind IN ('worker', 'supervisor_admin', 'supervisor_merge')),
+                            owner_epoch INTEGER NOT NULL,
+                            claim_epoch INTEGER,
+                            candidate_sha TEXT,
+                            authorized_base_ref TEXT,
+                            authorized_head_ref TEXT,
+                            ref_id_hmac TEXT,
+                            payload_json TEXT NOT NULL DEFAULT '{}',
+                            status TEXT NOT NULL,
+                            grant_token TEXT,
+                            send_consumed INTEGER NOT NULL DEFAULT 0,
+                            remote_receipt_id TEXT,
+                            unsent_proof TEXT,
+                            conflicting_pr_id TEXT,
+                            error_detail TEXT,
+                            superseded_by_op_id TEXT,
+                            authorized_attempt_id TEXT,
+                            prepared_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    eo_cols = (
+                        "op_id, op_seq, unit_key, project_id, pr_id, op_type, owner_kind, owner_epoch, claim_epoch, "
+                        "candidate_sha, authorized_base_ref, authorized_head_ref, ref_id_hmac, payload_json, status, "
+                        "grant_token, send_consumed, remote_receipt_id, unsent_proof, conflicting_pr_id, error_detail, "
+                        "superseded_by_op_id, authorized_attempt_id, prepared_at, updated_at"
+                    )
+                    self._conn.execute(f"INSERT INTO external_ops_v19({eo_cols}) SELECT {eo_cols} FROM external_ops")
+                    eo_cnt_after = int(self._conn.execute("SELECT COUNT(*) AS c FROM external_ops_v19").fetchone()["c"])
+                    if eo_cnt_after != eo_cnt_before:
+                        raise AutopilotError(f"external_ops v19 migration row-count mismatch: {eo_cnt_after} != {eo_cnt_before}")
+                    self._conn.execute("DROP TABLE external_ops")
+                    self._conn.execute("ALTER TABLE external_ops_v19 RENAME TO external_ops")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS idx_external_ops_unit ON external_ops(unit_key, status)")
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_external_ops_pr ON external_ops(pr_id, status) WHERE pr_id IS NOT NULL"
+                    )
                 # Move any legacy unattributed (`claim_epoch IS NULL`) receipts out of active tables into `receipt_audit_log`
                 # so new claim-bound receipts never overwrite them or collide with legacy PKs!
                 legacy_vr = self._conn.execute(
@@ -1577,7 +1648,7 @@ class AutopilotDB:
         dispatcher_lock_held: bool = False,
         all_scope_workers_terminated: bool = False,
     ) -> SendGrant:
-        if caller_owner_kind not in ("worker", "supervisor_admin"):
+        if caller_owner_kind not in ("worker", "supervisor_admin", "supervisor_merge"):
             raise AutopilotError(f"Invalid caller_owner_kind: {caller_owner_kind!r}")
 
         with self.immediate_tx():
@@ -1649,6 +1720,49 @@ class AutopilotDB:
                             )
                         except AutopilotError:
                             return SendGrant(False, op_id, op_type, caller_owner_kind, caller_epoch, unit_key=unit_key)
+            elif caller_owner_kind == "supervisor_merge":
+                cur_disp = self.get_dispatcher_epoch()
+                if (
+                    not dispatcher_lock_held
+                    or caller_epoch != cur_disp
+                    or int(row["owner_epoch"]) != cur_disp
+                    or op_type != "merge_pr"
+                    or scope.any_veto != 0
+                    or not all_scope_workers_terminated
+                ):
+                    return SendGrant(False, op_id, op_type, caller_owner_kind, caller_epoch, unit_key=unit_key)
+                u_marks = ",".join("?" for _ in scope.scope_units)
+                other_pend = self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS c FROM external_ops
+                    WHERE op_id != ?
+                      AND (unit_key IN ({u_marks}) OR (? IS NOT NULL AND pr_id = ?))
+                      AND status IN ('prepared_local', 'in_flight', 'unknown_paused')
+                    """,
+                    (op_id, *scope.scope_units, scope.eff_pr_id, scope.eff_pr_id),
+                ).fetchone()["c"]
+                unreleased_claims = self._conn.execute(
+                    f"SELECT COUNT(*) AS c FROM run_claims WHERE unit_key IN ({u_marks}) AND state IN ('active', 'reclaiming')",
+                    (*scope.scope_units,),
+                ).fetchone()["c"]
+                if int(other_pend) != 0 or int(unreleased_claims) != 0:
+                    return SendGrant(False, op_id, op_type, caller_owner_kind, caller_epoch, unit_key=unit_key)
+                try:
+                    pl_m = json.loads(row["payload_json"] or "{}")
+                    self._verify_supervisor_merge_receipts_in_tx(
+                        unit_key=unit_key,
+                        eff_pr_id=scope.eff_pr_id,
+                        candidate_sha=str(row["candidate_sha"] or ""),
+                        expected_attempt_id=row["authorized_attempt_id"],
+                        live_cfg_tier=str(pl_m.get("live_cfg_tier") or "T1"),
+                        live_merge_paths=tuple(pl_m.get("live_merge_paths") or ()),
+                        live_base_ref=str(row["authorized_base_ref"] or ""),
+                        live_merge_method=str(pl_m.get("mergeMethod") or "SQUASH"),
+                        max_changed_files=pl_m.get("max_pr_changed_files"),
+                        max_diff_lines=pl_m.get("max_pr_diff_lines"),
+                    )
+                except AutopilotError:
+                    return SendGrant(False, op_id, op_type, caller_owner_kind, caller_epoch, unit_key=unit_key)
             else:
                 cur_disp = self.get_dispatcher_epoch()
                 if (
@@ -1730,7 +1844,7 @@ class AutopilotDB:
                 # Commit the unsent settlement (`send_consumed=0`) & quarantine BEFORE raising ScopeConflictError outside `immediate_tx`!
                 ts = now_iso()
                 seq = self._next_counter_in_tx("op_seq")
-                settled_st = "not_executed" if row["owner_kind"] == "worker" else "unknown_paused"
+                settled_st = "not_executed" if row["owner_kind"] in ("worker", "supervisor_merge") else "unknown_paused"
                 self._conn.execute(
                     """
                     UPDATE external_ops
@@ -1863,7 +1977,7 @@ class AutopilotDB:
                 f"""
                 UPDATE external_ops
                 SET status = 'aborted_pre_send', op_seq = ?, updated_at = ?
-                WHERE owner_kind = 'worker'
+                WHERE owner_kind IN ('worker', 'supervisor_merge')
                   AND status = 'prepared_local'
                   AND (unit_key IN ({u_marks}) OR (? IS NOT NULL AND pr_id = ?))
                 """,
@@ -2659,8 +2773,8 @@ class AutopilotDB:
                     eff_cost_known = 1
             ts = now_iso()
             self._conn.execute(
-                "UPDATE work_units SET status = 'published', failure_streak = 0, updated_at = ? WHERE unit_key = ?",
-                (ts, unit_key),
+                "UPDATE work_units SET status = 'published', failure_streak = 0, pr_feedback_text = NULL, published_at = ?, updated_at = ? WHERE unit_key = ?",
+                (ts, ts, unit_key),
             )
             if claim_epoch is not None:
                 existing = self._conn.execute(
@@ -2790,7 +2904,7 @@ class AutopilotDB:
                 (seq, ts, claim_epoch),
             )
             self._conn.execute(
-                "UPDATE run_claims SET state = 'released', released_at = ? WHERE claim_epoch = ?",
+                "UPDATE run_claims SET state = 'released', outcome = COALESCE(outcome, 'failed:killed'), released_at = ? WHERE claim_epoch = ?",
                 (ts, claim_epoch),
             )
             self._conn.execute(
@@ -2829,6 +2943,8 @@ class AutopilotDB:
         artifact_dir: str,
         touched_paths: list[str] | tuple[str, ...] = (),
         claim_epoch: int | None = None,
+        changed_files_count: int | None = None,
+        diff_lines_count: int | None = None,
     ) -> None:
         with self.immediate_tx():
             if claim_epoch is None:
@@ -2848,6 +2964,8 @@ class AutopilotDB:
                                 "exit_code": int(exit_code),
                                 "ui_verified": bool(ui_verified),
                                 "touched_paths": list(touched_paths),
+                                "changed_files_count": changed_files_count,
+                                "diff_lines_count": diff_lines_count,
                                 "artifact_dir": artifact_dir,
                             },
                             ensure_ascii=False,
@@ -2867,8 +2985,9 @@ class AutopilotDB:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO verify_receipts(
-                    unit_key, candidate_sha, claim_epoch, dod_cmd, exit_code, ui_verified, touched_paths_json, artifact_dir, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    unit_key, candidate_sha, claim_epoch, dod_cmd, exit_code, ui_verified,
+                    touched_paths_json, changed_files_count, diff_lines_count, artifact_dir, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     unit_key,
@@ -2878,6 +2997,8 @@ class AutopilotDB:
                     int(exit_code),
                     int(ui_verified),
                     json.dumps(list(touched_paths)),
+                    int(changed_files_count) if changed_files_count is not None else None,
+                    int(diff_lines_count) if diff_lines_count is not None else None,
                     artifact_dir,
                     now_iso(),
                 ),
@@ -3007,6 +3128,7 @@ class AutopilotDB:
         quota_wake_at: str | None = None,
         quota_reason: str = "referee_quota_window",
         force_failed: bool = False,
+        refund_on_error: bool = False,
     ) -> dict[str, Any]:
         """Atomically persist all valid referee receipts for `attempt_id` and seal consensus state (`approved`/`revise`/`aborted_quota`/`failed`)."""
         with self.immediate_tx():
@@ -3125,10 +3247,22 @@ class AutopilotDB:
                     "UPDATE review_attempts SET state = ?, settled_at = ? WHERE attempt_id = ?",
                     (final_state, ts, attempt_id),
                 )
-                self._conn.execute(
-                    "UPDATE work_units SET current_approved_attempt_id = NULL, updated_at = ? WHERE unit_key = ? AND current_review_attempt_id = ?",
-                    (ts, unit_key, attempt_id),
-                )
+                if refund_on_error:
+                    self._conn.execute(
+                        """
+                        UPDATE work_units
+                        SET current_approved_attempt_id = NULL,
+                            review_rounds_used = CASE WHEN review_rounds_used = ? THEN MAX(0, review_rounds_used - 1) ELSE review_rounds_used END,
+                            updated_at = ?
+                        WHERE unit_key = ? AND current_review_attempt_id = ?
+                        """,
+                        (round_idx, ts, unit_key, attempt_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE work_units SET current_approved_attempt_id = NULL, updated_at = ? WHERE unit_key = ? AND current_review_attempt_id = ?",
+                        (ts, unit_key, attempt_id),
+                    )
             elif all(v == "APPROVE" and dc == 0 for v, dc in valid_verdicts.values()):
                 final_state = "approved"
                 self._conn.execute(
@@ -3809,3 +3943,484 @@ class AutopilotDB:
                 (next_idx, new_cap, now_iso(), project_id),
             )
             return new_cap
+
+    # --- Schema v19: Crash-safe resume, PR follow-up, and supervised auto-merge helpers ---
+
+    def _table_has_column(self, table: str, column: str) -> bool:
+        cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        return column in cols
+
+    def record_unit_last_error_best_effort(self, unit_key: str, error_msg: str) -> None:
+        """Record a worker crash error on a running unit without overwriting an existing needs-human reason."""
+        with self.immediate_tx():
+            self._conn.execute(
+                """
+                UPDATE work_units
+                SET last_error = ?, updated_at = ?
+                WHERE unit_key = ?
+                  AND COALESCE(terminal_state, '') != 'needs-human'
+                  AND status = 'running'
+                """,
+                (str(error_msg)[:500], now_iso(), unit_key),
+            )
+
+    def get_latest_review_defects(self, unit_key: str, candidate_sha: str = "") -> list[dict[str, str]]:
+        """Return deduplicated defects from the most recent `revise` review attempt for `unit_key` (preferring `candidate_sha`)."""
+        att = None
+        if candidate_sha:
+            att = self._conn.execute(
+                """
+                SELECT attempt_id FROM review_attempts
+                WHERE unit_key = ? AND candidate_sha = ? AND state = 'revise'
+                ORDER BY round_index DESC, created_at DESC LIMIT 1
+                """,
+                (unit_key, candidate_sha),
+            ).fetchone()
+        if att is None:
+            att = self._conn.execute(
+                """
+                SELECT attempt_id FROM review_attempts
+                WHERE unit_key = ? AND state = 'revise'
+                ORDER BY created_at DESC, round_index DESC LIMIT 1
+                """,
+                (unit_key,),
+            ).fetchone()
+        if att is None:
+            return []
+        rows = self._conn.execute(
+            "SELECT defects_json FROM review_receipts WHERE attempt_id = ? AND verdict = 'REVISE'",
+            (str(att["attempt_id"]),),
+        ).fetchall()
+        out: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for r in rows:
+            try:
+                items = json.loads(str(r["defects_json"] or "[]"))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                loc = str(it.get("location") or "").strip()
+                fc = str(it.get("failure_case") or "").strip()
+                mf = str(it.get("minimal_fix") or "").strip()
+                key = (loc.lower(), fc.lower())
+                if loc and fc and key not in seen:
+                    seen.add(key)
+                    out.append({"location": loc, "failure_case": fc, "minimal_fix": mf})
+        return out
+
+    def list_published_units_for_followup(self, project_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Readonly-safe list of open `published` units with a bound PR eligible for zero-token PR follow-up."""
+        if not self._table_has_column("work_units", "pr_followup_cycles"):
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT * FROM work_units
+            WHERE project_id = ?
+              AND status = 'published'
+              AND pr_id IS NOT NULL
+              AND COALESCE(terminal_state, '') = ''
+              AND veto_pending = 0
+              AND scope_quarantined = 0
+            ORDER BY COALESCE(published_at, updated_at) ASC
+            LIMIT ?
+            """,
+            (project_id, max(1, int(limit))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_queued_pr_followup_units(self, project_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Readonly-safe list of `queued` units that already have a bound PR (re-queued from CI/conflict/review follow-up)."""
+        if not self._table_has_column("work_units", "pr_feedback_text"):
+            return []
+        now_s = now_iso()
+        rows = self._conn.execute(
+            """
+            SELECT * FROM work_units
+            WHERE project_id = ?
+              AND status = 'queued'
+              AND pr_id IS NOT NULL
+              AND COALESCE(terminal_state, '') = ''
+              AND veto_pending = 0
+              AND scope_quarantined = 0
+              AND (waiting_until IS NULL OR waiting_until <= ?)
+            ORDER BY updated_at ASC
+            LIMIT ?
+            """,
+            (project_id, now_s, max(1, int(limit))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_unit_merged(
+        self,
+        unit_key: str,
+        *,
+        merged_at: str | None = None,
+        merged_head_oid: str | None = None,
+    ) -> bool:
+        """Conditionally transition a non-vetoed unit to terminal `done` once its PR is verified MERGED on GitHub."""
+        ts = now_iso()
+        eff_merged_at = str(merged_at or "").strip() or ts
+        with self.immediate_tx():
+            cur = self._conn.execute(
+                """
+                UPDATE work_units
+                SET status = 'done',
+                    terminal_state = 'done',
+                    pr_feedback_text = NULL,
+                    merged_at = COALESCE(merged_at, ?),
+                    merged_head_oid = COALESCE(?, merged_head_oid),
+                    updated_at = ?
+                WHERE unit_key = ?
+                  AND veto_pending = 0
+                  AND scope_quarantined = 0
+                  AND status IN ('published', 'queued')
+                  AND COALESCE(terminal_state, '') = ''
+                """,
+                (eff_merged_at, merged_head_oid, ts, unit_key),
+            )
+            return cur.rowcount == 1
+
+    def requeue_unit_for_pr_followup(
+        self,
+        unit_key: str,
+        *,
+        expected_candidate_sha: str,
+        feedback_text: str,
+        watermark: str,
+        max_cycles: int = 3,
+    ) -> str:
+        """Conditionally re-queue a published unit for PR follow-up (`requeued` | `exhausted` | `stale`)."""
+        ts = now_iso()
+        clean_fb = str(feedback_text or "")[:4000]
+        clean_wm = str(watermark or "")[:240]
+        with self.immediate_tx():
+            urow = self._conn.execute("SELECT * FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            if (
+                urow is None
+                or urow["status"] != "published"
+                or int(urow["veto_pending"]) != 0
+                or int(urow["scope_quarantined"]) != 0
+                or str(urow["terminal_state"] or "") != ""
+                or str(urow["current_candidate_sha"] or "") != expected_candidate_sha
+            ):
+                return "stale"
+            if clean_wm and str(urow["pr_feedback_watermark"] or "") == clean_wm:
+                return "duplicate_watermark"
+            cycles = int(urow["pr_followup_cycles"] or 0)
+            if cycles >= max(1, int(max_cycles)):
+                self._conn.execute(
+                    """
+                    UPDATE work_units
+                    SET status = 'paused',
+                        terminal_state = 'needs-human',
+                        pause_reason_kind = 'non_veto_escalation',
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE unit_key = ?
+                      AND status = 'published'
+                      AND veto_pending = 0
+                      AND current_candidate_sha = ?
+                    """,
+                    (f"PR follow-up exhausted after {cycles} cycles: {clean_fb[:200]}", ts, unit_key, expected_candidate_sha),
+                )
+                return "exhausted"
+            cur = self._conn.execute(
+                """
+                UPDATE work_units
+                SET status = 'queued',
+                    pr_followup_cycles = pr_followup_cycles + 1,
+                    pr_feedback_text = ?,
+                    pr_feedback_watermark = ?,
+                    review_rounds_used = 0,
+                    current_approved_attempt_id = NULL,
+                    waiting_until = NULL,
+                    failure_streak = 0,
+                    updated_at = ?
+                WHERE unit_key = ?
+                  AND status = 'published'
+                  AND veto_pending = 0
+                  AND scope_quarantined = 0
+                  AND current_candidate_sha = ?
+                """,
+                (clean_fb, clean_wm, ts, unit_key, expected_candidate_sha),
+            )
+            return "requeued" if cur.rowcount == 1 else "stale"
+
+    def mark_published_unit_needs_human_if_unchanged(
+        self,
+        unit_key: str,
+        *,
+        expected_candidate_sha: str,
+        reason: str,
+    ) -> bool:
+        """Conditionally escalate a published unit without clobbering a concurrent veto or new candidate."""
+        ts = now_iso()
+        with self.immediate_tx():
+            cur = self._conn.execute(
+                """
+                UPDATE work_units
+                SET status = 'paused',
+                    terminal_state = 'needs-human',
+                    pause_reason_kind = 'non_veto_escalation',
+                    last_error = ?,
+                    updated_at = ?
+                WHERE unit_key = ?
+                  AND status = 'published'
+                  AND veto_pending = 0
+                  AND scope_quarantined = 0
+                  AND COALESCE(terminal_state, '') = ''
+                  AND current_candidate_sha = ?
+                """,
+                (str(reason)[:500], ts, unit_key, expected_candidate_sha),
+            )
+            return cur.rowcount == 1
+
+    def _verify_supervisor_merge_receipts_in_tx(
+        self,
+        *,
+        unit_key: str,
+        eff_pr_id: str | None,
+        candidate_sha: str,
+        expected_attempt_id: str | None,
+        live_cfg_tier: str,
+        live_merge_paths: tuple[str, ...],
+        live_base_ref: str,
+        live_merge_method: str,
+        max_changed_files: int | None = None,
+        max_diff_lines: int | None = None,
+    ) -> str:
+        """Claim-independent transactional verification before supervised auto-merge.
+
+        Enforces:
+        - unit is published, un-vetoed, un-quarantined, non-terminal
+        - current_candidate_sha == last_confirmed_head_oid == candidate_sha
+        - approved review_attempt & passing verify_receipt bound to the same publish claim
+        - zero approved protected paths (migrations NEVER auto-merge)
+        - effective tier = min(publish_claim_tier, live_cfg_tier) in ('T3', 'T4')
+        - publish claim base_ref and merge_method match live config
+        - non-null PR size metrics within limits
+        - succeeded_verified mark_pr_ready for (unit_key, eff_pr_id, candidate_sha)
+        - T3: touched paths match BOTH frozen and live merge_paths
+        """
+        tier_rank = {"T1": 1, "T2": 2, "T3": 3, "T4": 4}
+        if not eff_pr_id or not candidate_sha:
+            raise AutopilotError("supervisor_merge requires non-empty eff_pr_id and candidate_sha")
+        urow = self._conn.execute("SELECT * FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+        if (
+            urow is None
+            or urow["status"] != "published"
+            or int(urow["veto_pending"]) != 0
+            or int(urow["scope_quarantined"]) != 0
+            or str(urow["terminal_state"] or "") != ""
+        ):
+            raise AutopilotError(f"Unit {unit_key} is not eligible for supervisor_merge")
+        if str(urow["current_candidate_sha"] or "") != candidate_sha:
+            raise AutopilotError("candidate_sha does not match work_units.current_candidate_sha")
+        if str(urow["last_confirmed_head_oid"] or "") != candidate_sha:
+            raise AutopilotError("last_confirmed_head_oid does not match candidate_sha")
+
+        target_att_id = str(expected_attempt_id or urow["current_approved_attempt_id"] or "")
+        if not target_att_id or str(urow["current_approved_attempt_id"] or "") != target_att_id:
+            raise AutopilotError(f"Missing approved review_attempt for supervisor_merge ({unit_key})")
+        att = self._conn.execute("SELECT * FROM review_attempts WHERE attempt_id = ?", (target_att_id,)).fetchone()
+        if (
+            att is None
+            or att["state"] != "approved"
+            or str(att["unit_key"]) != unit_key
+            or str(att["candidate_sha"]) != candidate_sha
+        ):
+            raise AutopilotError(f"Approved review_attempt {target_att_id!r} invalid for supervisor_merge")
+        att_claim_epoch = int(att["claim_epoch"])
+        pub_claim = self._conn.execute(
+            "SELECT * FROM run_claims WHERE claim_epoch = ? AND unit_key = ?",
+            (att_claim_epoch, unit_key),
+        ).fetchone()
+        if pub_claim is None:
+            raise AutopilotError(f"Publish claim_epoch={att_claim_epoch} missing for {unit_key}")
+        frozen_prot = json.loads(str(pub_claim["frozen_approved_protected_paths_json"] or "[]"))
+        if frozen_prot:
+            raise AutopilotError("Units with approved protected paths (e.g. migrations) NEVER auto-merge")
+        if str(pub_claim["authorized_base_ref"] or "") != str(live_base_ref or ""):
+            raise AutopilotError(
+                f"authorized_base_ref drift: claim={pub_claim['authorized_base_ref']!r} != live={live_base_ref!r}"
+            )
+        if str(pub_claim["merge_method"] or "").upper() != str(live_merge_method or "").upper():
+            raise AutopilotError(
+                f"merge_method drift: claim={pub_claim['merge_method']!r} != live={live_merge_method!r}"
+            )
+        frozen_tier = str(pub_claim["effective_tier"] or "T1")
+        min_rank = min(tier_rank.get(frozen_tier, 1), tier_rank.get(str(live_cfg_tier or "T1"), 1))
+        eff_tier = {1: "T1", 2: "T2", 3: "T3", 4: "T4"}[min_rank]
+        if eff_tier not in ("T3", "T4"):
+            raise AutopilotError(
+                f"Effective tier min(frozen={frozen_tier}, live={live_cfg_tier})={eff_tier} does not allow auto-merge"
+            )
+
+        att_writer = str(att["writer_family"])
+        att_req_refs = tuple(json.loads(str(att["required_referees_json"] or "[]")))
+        if not att_req_refs or att_writer not in VALID_MODEL_FAMILIES or att_writer in att_req_refs:
+            raise AutopilotError(f"Invalid review_attempt {target_att_id!r} family binding")
+        rrows = self._conn.execute(
+            """
+            SELECT referee_family, verdict, defect_count FROM review_receipts
+            WHERE attempt_id = ? AND unit_key = ? AND candidate_sha = ?
+            """,
+            (target_att_id, unit_key, candidate_sha),
+        ).fetchall()
+        approvers = {
+            str(r["referee_family"])
+            for r in rrows
+            if str(r["verdict"]) == "APPROVE" and int(r["defect_count"]) == 0
+        }
+        if not set(att_req_refs).issubset(approvers):
+            raise AutopilotError(f"Unanimous referee approval missing for attempt {target_att_id!r}")
+
+        vrow = self._conn.execute(
+            "SELECT * FROM verify_receipts WHERE unit_key = ? AND candidate_sha = ?",
+            (unit_key, candidate_sha),
+        ).fetchone()
+        if vrow is None or int(vrow["exit_code"]) != 0 or vrow["claim_epoch"] is None or int(vrow["claim_epoch"]) != att_claim_epoch:
+            raise AutopilotError(f"Passing verify_receipt bound to publish claim missing for ({unit_key}, {candidate_sha})")
+
+        cf_cnt = vrow["changed_files_count"] if "changed_files_count" in vrow.keys() else None
+        dl_cnt = vrow["diff_lines_count"] if "diff_lines_count" in vrow.keys() else None
+        if cf_cnt is None or dl_cnt is None:
+            raise AutopilotError("Legacy verify_receipt missing PR size metrics; refusing auto-merge")
+        lim_files = int(max_changed_files) if max_changed_files is not None else 25
+        lim_lines = int(max_diff_lines) if max_diff_lines is not None else 1200
+        if int(cf_cnt) > lim_files or int(dl_cnt) > lim_lines:
+            raise AutopilotError(
+                f"PR exceeds auto-merge size limit: files={cf_cnt}/{lim_files}, lines={dl_cnt}/{lim_lines}"
+            )
+
+        self._check_t3_and_ready_prereqs_in_tx(
+            unit_key=unit_key,
+            eff_pr_id=eff_pr_id,
+            candidate_sha=candidate_sha,
+            effective_tier=eff_tier,
+            frozen_merge_paths_json=str(pub_claim["frozen_merge_paths_json"] or "[]"),
+        )
+        if eff_tier == "T3":
+            if not live_merge_paths:
+                raise AutopilotError("T3 supervisor_merge requires non-empty live merge_paths")
+            touched = json.loads(str(vrow["touched_paths_json"] or "[]"))
+            ok_m, viol_m = _cd.check_scope(list(touched), list(live_merge_paths), [])
+            if not ok_m:
+                raise AutopilotError(f"T3 live merge_paths gate rejected files: {viol_m}")
+        return target_att_id
+
+    def prepare_supervisor_merge_op(
+        self,
+        *,
+        unit_key: str,
+        dispatcher_epoch: int,
+        dispatcher_lock_held: bool,
+        candidate_sha: str,
+        live_cfg_tier: str,
+        live_merge_paths: tuple[str, ...],
+        live_base_ref: str,
+        live_merge_method: str,
+        use_merge_token: bool = True,
+        merge_login: str = "",
+        allow_merge_without_ci: bool = False,
+        max_changed_files: int | None = None,
+        max_diff_lines: int | None = None,
+    ) -> str:
+        """Prepare a non-replayable, epoch-bound `supervisor_merge` `merge_pr` op inside `immediate_tx`."""
+        if not dispatcher_lock_held:
+            raise AutopilotError("prepare_supervisor_merge_op requires holding dispatcher.lock")
+        with self.immediate_tx():
+            cur_disp = self.get_dispatcher_epoch()
+            if dispatcher_epoch != cur_disp:
+                raise AutopilotError(f"dispatcher_epoch={dispatcher_epoch} != current={cur_disp}")
+            ok_int, _, int_reason = self._inspect_scope_integrity_in_tx(unit_key)
+            if not ok_int:
+                raise ScopeConflictError(int_reason)
+            scope = self.resolve_unit_scope_and_pending(unit_key, statuses=PENDING_OP_STATUSES)
+            if scope.any_veto != 0:
+                raise AutopilotError(f"Cannot prepare supervisor_merge: veto_pending=1 on {unit_key}")
+            if scope.pending_cnt != 0:
+                raise AutopilotError(f"Cannot prepare supervisor_merge: {scope.pending_cnt} pending ops on {unit_key}")
+            if not scope.eff_pr_id:
+                raise AutopilotError(f"Cannot prepare supervisor_merge: no bound pr_id on {unit_key}")
+            u_marks = ",".join("?" for _ in scope.scope_units)
+            unreleased = self._conn.execute(
+                f"SELECT COUNT(*) AS c FROM run_claims WHERE unit_key IN ({u_marks}) AND state IN ('active', 'reclaiming')",
+                (*scope.scope_units,),
+            ).fetchone()["c"]
+            if int(unreleased) != 0:
+                raise AutopilotError(f"Cannot prepare supervisor_merge: {unreleased} active/reclaiming claims in scope")
+            urow = self._conn.execute("SELECT * FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            assert urow is not None
+            att_id = self._verify_supervisor_merge_receipts_in_tx(
+                unit_key=unit_key,
+                eff_pr_id=scope.eff_pr_id,
+                candidate_sha=candidate_sha,
+                expected_attempt_id=urow["current_approved_attempt_id"],
+                live_cfg_tier=live_cfg_tier,
+                live_merge_paths=live_merge_paths,
+                live_base_ref=live_base_ref,
+                live_merge_method=live_merge_method,
+                max_changed_files=max_changed_files,
+                max_diff_lines=max_diff_lines,
+            )
+            op_id = f"op-smrg-{uuid.uuid4().hex[:14]}"
+            seq = self._next_counter_in_tx("op_seq")
+            ts = now_iso()
+            pl = {
+                "pullRequestId": scope.eff_pr_id,
+                "expectedHeadOid": candidate_sha,
+                "mergeMethod": str(live_merge_method or "SQUASH").upper(),
+                "use_merge_token": bool(use_merge_token),
+                "merge_login": str(merge_login or ""),
+                "allow_merge_without_ci": bool(allow_merge_without_ci),
+                "live_cfg_tier": str(live_cfg_tier),
+                "live_merge_paths": list(live_merge_paths),
+                "max_pr_changed_files": max_changed_files,
+                "max_pr_diff_lines": max_diff_lines,
+            }
+            self._conn.execute(
+                """
+                INSERT INTO external_ops(
+                    op_id, op_seq, unit_key, project_id, pr_id, op_type, owner_kind, owner_epoch, claim_epoch,
+                    candidate_sha, authorized_base_ref, authorized_head_ref, payload_json, status,
+                    send_consumed, authorized_attempt_id, prepared_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'merge_pr', 'supervisor_merge', ?, NULL, ?, ?, NULL, ?, 'prepared_local', 0, ?, ?, ?)
+                """,
+                (
+                    op_id,
+                    seq,
+                    unit_key,
+                    str(urow["project_id"] or ""),
+                    scope.eff_pr_id,
+                    dispatcher_epoch,
+                    candidate_sha,
+                    live_base_ref,
+                    json.dumps(pl, ensure_ascii=False),
+                    att_id,
+                    ts,
+                    ts,
+                ),
+            )
+            return op_id
+
+    def abort_stale_supervisor_merge_ops(self, current_dispatcher_epoch: int) -> int:
+        """Never replay stale-epoch `supervisor_merge` prepared_local ops; abort them cleanly."""
+        ts = now_iso()
+        with self.immediate_tx():
+            seq = self._next_counter_in_tx("op_seq")
+            cur = self._conn.execute(
+                """
+                UPDATE external_ops
+                SET status = 'aborted_pre_send', op_seq = ?, updated_at = ?
+                WHERE owner_kind = 'supervisor_merge'
+                  AND status = 'prepared_local'
+                  AND owner_epoch < ?
+                """,
+                (seq, ts, int(current_dispatcher_epoch)),
+            )
+            return int(cur.rowcount)

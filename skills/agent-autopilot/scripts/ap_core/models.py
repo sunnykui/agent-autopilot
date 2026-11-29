@@ -845,6 +845,15 @@ class PrSnapshot:
     snapshot_seq: int = 0
     number: int | None = None
     body: str = ""
+    mergeable: str = ""  # MERGEABLE | CONFLICTING | UNKNOWN
+    merge_state_status: str = ""  # CLEAN | DIRTY | BLOCKED | BEHIND | UNSTABLE | HAS_HOOKS | UNKNOWN
+    review_decision: str = ""  # APPROVED | CHANGES_REQUESTED | REVIEW_REQUIRED | ""
+    checks_state: str = ""  # SUCCESS | PENDING | FAILURE | NONE
+    failed_checks: tuple[str, ...] = ()
+    review_comments_excerpt: str = ""
+    latest_change_request_at: str | None = None
+    latest_change_request_oid: str | None = None
+    merged_at: str | None = None
 
 
 @dataclass(frozen=True)
