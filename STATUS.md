@@ -1,6 +1,6 @@
 # `agent-autopilot` 交接状态与通用运维手册（`STATUS.md`）
 
-更新时间：2026-11-27（`America/Los_Angeles`）
+更新时间：2026-11-29（`America/Los_Angeles`）
 仓库：`sunnykui/agent-autopilot`
 
 ---
@@ -34,6 +34,13 @@
    - **防篡改验证 CLI 优先发现**：`onboard` 优先识别仓库专用验证脚本 `scripts/ap-verify.sh` / `scripts/verify.sh` 且自动将 `scripts/**` 移出默认写入白名单，同时在 `policy_manifest.json` 的 `global_hard_stop_anchored` 中硬保护 `scripts/ap-verify.sh`、`scripts/verify.sh`、`scripts/check.sh`，杜绝写手篡改验收脚本。
    - **零新表观察缓冲清单（`OBSERVATIONS.md`）**：`dream` 汇总 `hits >= 2` 重复坑点与近 14 天人工介入/升级记录（`veto` / `needs-human`）写入 `advisory/<project>/OBSERVATIONS.md`（严禁传入 Referee），过期清空后自动删除旧文件。
    - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **67/67 全绿** + `claude-opus-5-5` 两轮对抗性审查 **APPROVE**。
+7. **方法论对抗审计 5 项高杠杆修复与加固（2026-11-29）**：
+   - **根治反向写反的 `PITFALLS.md` 投毒**：`ScopeViolationError` 区分密钥扫描命中（`is_secret=True`）、硬停/锁文件（先转人工不污染项目级 `PITFALLS.md`）与普通越界路径（精确记录越界路径而非允许白名单 `frozen_scope`），并向写手反馈准确的 `<secret_violation>` 或 `<scope_violation>`。
+   - **验证失败尾部真实报错反馈 + 纯主机侧去重**：`_format_verify_failure_excerpt` 按原始时间顺序提取最后 16 条失败行与输出尾部（杜绝截取前 2000 字符或按字母序误选 `0 errors`），同时 `PITFALLS.md` 仅写入主机侧字段（`v_rc`、`dod_cmd`、`touched_area`），防止测试输出耗时破坏去重或跨任务提示注入。
+   - **向裁判递交验证回执 Proof-of-Work（防提示注入隔离）**：`verify_ring` 通过后自动写入 `verify_receipt.txt`（主机元数据 `exit_code: 0`、`ui_verified`、`candidate_sha`、`dod_cmd`、`touched_files` + 转义闭合标签的 `<untrusted_test_output>` 尾部），要求裁判按不可信程序输出对待。
+   - **防裁判“移动球门”与跨重试缺陷保留**：明确仅报 `HIGH/MED` 缺陷（`LOW`/nit 放 `uncertainties` 并 `APPROVE`），第 2+ 轮传入 `<previous_round_defects>` 并在中间空候选/越界/密钥/验收失败重试中保留未闭环缺陷；同步落库每轮最多前 3 条唯一缺陷（路径级目录聚类 `_area_from_paths`）。
+   - **`PITFALLS.md` 30 天 TTL 自然衰退与跨项目签名隔离**：`record_pitfall` 签名纳入 `project_id` 防跨项目主键撞车，`sync_project_pitfalls_markdown` 与 `dream` 统一过滤超 30 天未再触发条目（全部过期时覆写清空旧文件）。
+   - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **68/68 全绿** + `claude-opus-5-5` 三轮对抗性审查 **APPROVE**。
 
 ---
 

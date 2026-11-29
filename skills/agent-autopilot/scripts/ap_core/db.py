@@ -3471,7 +3471,7 @@ class AutopilotDB:
         max_len = int(POLICY_MANIFEST["chef_pipeline"]["max_pitfall_rule_chars"])
         clean_rule = " ".join(rule_text.split())[:max_len]
         clean_symptom = " ".join(symptom.split())[:max_len]
-        sig = _hl.sha256(f"{target_area}|{clean_rule}".encode("utf-8")).hexdigest()[:16]
+        sig = _hl.sha256(f"{project_id}|{target_area}|{clean_rule}".encode("utf-8")).hexdigest()[:16]
         with self.immediate_tx():
             ts = now_iso()
             row = self._conn.execute("SELECT hits FROM pitfalls WHERE sig = ?", (sig,)).fetchone()

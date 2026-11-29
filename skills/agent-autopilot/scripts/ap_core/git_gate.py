@@ -620,6 +620,7 @@ def _scan_blob_for_secrets(
         raise ScopeViolationError(
             f"Secret material detected in {raw_path} ({label})",
             violations=[f"{raw_path} (contains {label})"],
+            is_secret=True,
         )
 
 

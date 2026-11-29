@@ -31,6 +31,7 @@ _SEVERITY_ORDER = {"high": 0, "med": 1, "low": 2}
 _DEFAULT_EXPERIMENT_TTL_DAYS = 7
 _DEFAULT_REVIEW_HOURS = 24
 _STALE_CACHE_AGE_DAYS = 7
+_PITFALL_TTL_DAYS = 30
 
 
 def _parse_iso_utc(raw: Any) -> dt.datetime | None:
@@ -170,13 +171,24 @@ def sync_project_pitfalls_markdown(
     *,
     state_root: Path | None = None,
     advisory_dir: Path | None = None,
+    now: dt.datetime | None = None,
 ) -> Path:
-    """Immediately refresh `PITFALLS.md` from SQLite so the very next issue run inherits newly learned code pitfalls."""
+    """Immediately refresh `PITFALLS.md` from SQLite (30-day TTL so obsolete rules decay cleanly)."""
     max_chars = int(POLICY_MANIFEST["chef_pipeline"]["max_pitfall_rule_chars"])
+    ref_now = now or now_utc()
+    pit_cutoff = ref_now - dt.timedelta(days=_PITFALL_TTL_DAYS)
     rows = db._conn.execute(
-        "SELECT * FROM pitfalls WHERE project_id = ? ORDER BY hits DESC, updated_at DESC LIMIT 50",
+        "SELECT * FROM pitfalls WHERE project_id = ? ORDER BY hits DESC, updated_at DESC",
         (project_id,),
     ).fetchall()
+    fresh_rows = []
+    for r in rows:
+        ts_p = _parse_iso_utc(r["updated_at"])
+        if ts_p is not None and ts_p < pit_cutoff:
+            continue
+        fresh_rows.append(r)
+        if len(fresh_rows) >= 50:
+            break
     adv_dir = ensure_secure_dir(
         advisory_dir if advisory_dir is not None else ((state_root or default_state_root()) / "advisory" / project_id),
         0o700,
@@ -186,7 +198,7 @@ def sync_project_pitfalls_markdown(
         f"# {project_id} Pitfall Rules (Advisory — Excluded from Referee & Visual)",
         "",
     ]
-    for r in rows:
+    for r in fresh_rows:
         sym = sanitize_terminal_text(r["symptom"], max_chars)
         rul = sanitize_terminal_text(r["rule_text"], max_chars)
         lines.append(f"- [{r['target_area']}] {sym} -> {rul} (hits={r['hits']})")
@@ -1150,19 +1162,26 @@ def run_dream_consolidation(
             )
             matured_count += 1
 
-    # 2. Route code pitfalls per Principle 03 (strictly code pitfalls only — systemic experiments live in evolution_experiments)
+    # 2. Route fresh code pitfalls (30-day TTL) per Principle 03 (strictly code pitfalls only)
+    pit_cutoff = ref_now - dt.timedelta(days=_PITFALL_TTL_DAYS)
     pit_rows = db._conn.execute("SELECT * FROM pitfalls ORDER BY hits DESC, updated_at DESC").fetchall()
     by_project: dict[str, list[dict[str, Any]]] = {}
     by_rule_projects: dict[str, set[str]] = {}
+    all_pit_projects: set[str] = set()
     gate_proposals: list[str] = []
     lesson_proposals: list[str] = []
 
     for prow in pit_rows:
         p = dict(prow)
+        all_pit_projects.add(str(p["project_id"]))
+        ts_p = _parse_iso_utc(p.get("updated_at"))
+        if ts_p is not None and ts_p < pit_cutoff:
+            continue
         by_project.setdefault(p["project_id"], []).append(p)
         by_rule_projects.setdefault(p["rule_text"], set()).add(p["project_id"])
 
-    for pid, items in by_project.items():
+    for pid in sorted(all_pit_projects):
+        items = by_project.get(pid, [])
         adv_dir = ensure_secure_dir(sroot / "advisory" / pid, 0o700)
         pit_md = adv_dir / "PITFALLS.md"
         lines = [

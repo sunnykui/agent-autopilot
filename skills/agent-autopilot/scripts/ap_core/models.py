@@ -46,10 +46,11 @@ class SandboxError(AutopilotError):
 class ScopeViolationError(AutopilotError):
     """Raised when candidate git tree violates raw path, hard-stop, allowlist, or secret gates."""
 
-    def __init__(self, message: str, *, violations: list[str], is_lockfile: bool = False) -> None:
+    def __init__(self, message: str, *, violations: list[str], is_lockfile: bool = False, is_secret: bool = False) -> None:
         super().__init__(message)
         self.violations = violations
         self.is_lockfile = is_lockfile
+        self.is_secret = is_secret
 
 
 class EmptyCandidateError(AutopilotError):
