@@ -4,7 +4,7 @@
 
 本仓库同时提供两套 100% 兼容、零第三方 Python 依赖的自治技能：
 1. **[`skills/codex-dispatch`](skills/codex-dispatch/SKILL.md)**：交互式会话中按需桥接本机 Codex（`explore` / `critique` / `implement` / `review`），省 Claude 额度并执行文件白名单与单测门禁。
-2. **[`skills/agent-autopilot`](skills/agent-autopilot/SKILL.md)**（架构规范见 [`docs/AUTOPILOT_PLAN.md`](docs/AUTOPILOT_PLAN.md)）：面向任何代码库与定时例行任务的 24×7 无人值守自治引擎——融合「看它做的、5 秒地图、写进规矩、跨家族 AI 裁判循环清零、黄金样板填空捷径、专职分工阶梯提并发」六大方法论，内置零 Token 预检、四环 `bwrap` + Landlock 沙箱与单变异事务对账状态机。
+2. **[`skills/agent-autopilot`](skills/agent-autopilot/SKILL.md)**（架构规范见 [`docs/AUTOPILOT_PLAN.md`](docs/AUTOPILOT_PLAN.md)，跨项目最佳实践与优化方法论见 [`docs/BEST_PRACTICES.md`](docs/BEST_PRACTICES.md)）：面向任何代码库与定时例行任务的 24×7 无人值守自治引擎——融合「看它做的、5 秒地图、写进规矩、跨家族 AI 裁判循环清零、黄金样板填空捷径、专职分工阶梯提并发」六大方法论，内置零 Token 预检、四环 `bwrap` + Landlock 沙箱与单变异事务对账状态机。
 
 专为 **Claude + OpenAI Codex CLI** 用户打造：当你在 Claude Code 中像平时一样提业务或开发需求时，可按需调度 Codex 协作，也可将仓库或定时巡检一键接入 `agent-autopilot` 24 小时后台自进化运转。
 
