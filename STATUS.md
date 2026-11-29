@@ -27,6 +27,13 @@
    - 新增 `agent-autopilot approve-paths <unit_key> --allow <glob>`：仅允许对 `policy_manifest.json` 的 `approvable_hard_stop_anchored` 子集（`prisma/**`、`migrations/**`、`**/migrations/**`）按单任务授权并自动恢复非否决 `needs-human` 暂停；认领时冻结到 `run_claims.frozen_approved_protected_paths_json`，密钥、控制文件、CI 与锁文件仍无条件阻断。
 5. **跨项目通用执行与吞吐准则沉淀（2026-11-27）**：
    - 将多仓库实战沉淀的 6 条通用准则写入 [`skills/agent-autopilot/SKILL.md`](skills/agent-autopilot/SKILL.md) 与 [`skills/codex-dispatch/SKILL.md`](skills/codex-dispatch/SKILL.md)（严格脱敏、零业务硬编码），并修正既有 `resolve-op` 文档示例为有效状态名（`succeeded_verified` / `not_executed`）：在已批准两级并发上限内将可并发阶段与独占物理资源解耦及批量合测列车、推分支建 PR 后即释槽（原生 `issue` 发布后结束，已实现续做预检的 `delegated` 项目在 CI 完且冷却期与调度条件满足后恢复）、独立快审前置到 DoD 之外的昂贵外部/真机 E2E 之前、平台/外部行为先探针证实、安全进程等待（同 shell 用 `wait "$pid"`，跨 shell 读任务回执，禁 `pgrep -f` 自匹配并按主管超时与身份核验回收僵死进程）、合前审 diff 区分阶段性 PR 及远端 5xx 按原 `op_id` 事务对账。
+6. **第一性原理“薄认知编排 + 硬物理底座”改造（2026-11-29）**：
+   - 沉淀跨项目通用方法论手册 [`docs/BEST_PRACTICES.md`](docs/BEST_PRACTICES.md) 并同步至 [`skills/agent-autopilot/SKILL.md`](skills/agent-autopilot/SKILL.md)（零业务硬编码）。
+   - **可选直连薄模式（默认关闭，需 `extra.direct_writer: true` 显式开启）**：当项目已配置确定性 `verify_cmd` 时跳过冗余的冷启动 `Scout` 轮次与僵硬 6 字段填表，`Writer` 在单会话内自主探索、修改并跑本地验证，同时容错非死板 JSON 的纯文本总结（一切真实改动范围、硬停路径、密钥扫描、离线 `verify_ring`、跨家族只读 `Referee` 与 `SendGrant` 发布闸门完全不变）。
+   - **风险分层审查轮次上限**：支持 `extra.max_review_rounds`（硬钳制在 `1..POLICY_MANIFEST` 上限内，默认关闭沿用 3 轮）。
+   - **防篡改验证 CLI 优先发现**：`onboard` 优先识别仓库专用验证脚本 `scripts/ap-verify.sh` / `scripts/verify.sh` 且自动将 `scripts/**` 移出默认写入白名单，同时在 `policy_manifest.json` 的 `global_hard_stop_anchored` 中硬保护 `scripts/ap-verify.sh`、`scripts/verify.sh`、`scripts/check.sh`，杜绝写手篡改验收脚本。
+   - **零新表观察缓冲清单（`OBSERVATIONS.md`）**：`dream` 汇总 `hits >= 2` 重复坑点与近 14 天人工介入/升级记录（`veto` / `needs-human`）写入 `advisory/<project>/OBSERVATIONS.md`（严禁传入 Referee），过期清空后自动删除旧文件。
+   - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **67/67 全绿** + `claude-opus-5-5` 两轮对抗性审查 **APPROVE**。
 
 ---
 

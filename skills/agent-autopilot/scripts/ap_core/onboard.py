@@ -53,8 +53,14 @@ def _discover_exemplar_files(repo_dir: Path, max_files: int = 8) -> dict[str, li
 
 
 def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
-    """Infer (verify_cmd, write_scope, repo_notes) from actual repo manifests and AGENTS.md."""
+    """Infer (verify_cmd, write_scope, repo_notes) from explicit verify CLIs first, then repo manifests and AGENTS.md."""
     agents_txt = (repo_dir / "AGENTS.md").read_text(encoding="utf-8", errors="replace") if (repo_dir / "AGENTS.md").is_file() else ""
+    for cli_rel in ("scripts/ap-verify.sh", "scripts/verify.sh"):
+        if (repo_dir / cli_rel).is_file():
+            # Never auto-include `scripts/**` in write_scope when a repo verify CLI lives under scripts/
+            # (and policy_manifest.json hard-stops tampering with scripts/{ap-verify,verify,check}.sh).
+            scopes = [d + "/**" for d in ("apps", "packages", "services", "crates", "src", "skills", "tests", "docs") if (repo_dir / d).is_dir()]
+            return (f"bash {cli_rel}", scopes or ["src/**", "tests/**"], f"Project-dedicated verify CLI ({cli_rel}).")
     pkg_json = repo_dir / "package.json"
     if pkg_json.is_file():
         pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
@@ -93,8 +99,8 @@ def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
             f"Nested Rust workspace ({first_rel.as_posix()}).",
         )
     if (repo_dir / "scripts" / "check.sh").is_file():
-        scopes = [d + "/**" for d in ("apps", "clusters", "scripts", "tests", "docs") if (repo_dir / d).is_dir()]
-        return ("bash scripts/check.sh", scopes or ["scripts/**", "tests/**"], "Repo gate via scripts/check.sh.")
+        scopes = [d + "/**" for d in ("apps", "clusters", "src", "tests", "docs") if (repo_dir / d).is_dir()]
+        return ("bash scripts/check.sh", scopes or ["src/**", "tests/**"], "Repo gate via scripts/check.sh.")
     return ("python3 -B -m unittest discover -s tests -p 'test_*.py'", ["src/**", "skills/**", "tests/**"], "Python workspace.")
 
 

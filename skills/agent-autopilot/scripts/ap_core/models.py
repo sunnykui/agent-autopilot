@@ -1030,6 +1030,17 @@ def parse_workflow_file(path: Path) -> WorkflowConfig:
     if max_in_progress < 1 or max_in_progress > max(POLICY_MANIFEST["chef_pipeline"]["staircase_concurrency_steps"]):
         raise PolicyFreezeError(f"max_in_progress={max_in_progress} out of bounds [1..3]")
 
+    if "direct_writer" in extra_dict and extra_dict["direct_writer"] is not None:
+        if not isinstance(extra_dict["direct_writer"], bool):
+            raise PolicyFreezeError(f"extra.direct_writer in {path} must be boolean")
+    if "max_review_rounds" in extra_dict and extra_dict["max_review_rounds"] is not None:
+        raw_mr = extra_dict["max_review_rounds"]
+        manifest_max_mr = int(POLICY_MANIFEST["chef_pipeline"]["max_review_rounds"])
+        if isinstance(raw_mr, bool) or not isinstance(raw_mr, int) or raw_mr < 1 or raw_mr > manifest_max_mr:
+            raise PolicyFreezeError(
+                f"extra.max_review_rounds={raw_mr!r} in {path} out of bounds [1..{manifest_max_mr}]"
+            )
+
     raw_req_src = fm["require_labels"] if "require_labels" in fm else (fm.get("extra") or {}).get("require_labels")
     req_labels = _coerce_label_tuple(raw_req_src, "require_labels")
     skip_labels = _coerce_label_tuple(
@@ -1167,6 +1178,36 @@ def validate_writer_output(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(data["changed_files"], list) or not isinstance(data["executed_checks"], list) or not isinstance(data["uncertainties"], list):
         raise AutopilotError("Writer changed_files, executed_checks, and uncertainties must be lists")
     return data
+
+
+def parse_writer_output_relaxed(raw_text: str, *, fallback_summary: str) -> dict[str, Any]:
+    """Thin-harness writer parser: accept strict JSON when valid, or synthesize a clean summary from prose.
+
+    Actual touched files, scope/hard-stop/secret gates, and offline verify_ring execution are enforced
+    deterministically from the git worktree — prose formatting must never discard a verified code fix.
+    """
+    try:
+        return validate_writer_output(extract_json_object(raw_text))
+    except (AutopilotError, json.JSONDecodeError, ValueError):
+        pass
+    cleaned = sanitize_terminal_text(raw_text or "", 1000)
+    picked = ""
+    for line in cleaned.splitlines():
+        s = line.strip().lstrip("#-*•> ").strip()
+        if not s or s.startswith("```") or s in ("{", "}", "[", "]"):
+            continue
+        picked = s
+        break
+    if not picked:
+        picked = sanitize_terminal_text(fallback_summary or "", 280) or "Automated fix"
+    if len(picked) > 280:
+        picked = picked[:277] + "..."
+    return {
+        "summary_le_300_chars": picked,
+        "changed_files": [],
+        "executed_checks": [],
+        "uncertainties": [],
+    }
 
 
 def validate_referee_output(data: dict[str, Any], *, expected_round: int | None = None) -> dict[str, Any]:

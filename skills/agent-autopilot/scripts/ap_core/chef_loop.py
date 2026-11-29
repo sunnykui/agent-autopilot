@@ -31,6 +31,7 @@ from .models import (
     POLICY_MANIFEST,
     AutopilotError,
     EmptyCandidateError,
+    PolicyFreezeError,
     QuotaExhaustedError,
     ScopeViolationError,
     WorkflowConfig,
@@ -38,6 +39,7 @@ from .models import (
     ensure_secure_dir,
     extract_json_object,
     parse_quota_reset,
+    parse_writer_output_relaxed,
     resolve_cross_family_referee,
     resolve_cross_family_referees,
     sanitize_terminal_text,
@@ -711,7 +713,17 @@ def _execute_chef_issue_pipeline_body(
 ) -> dict[str, Any]:
     if turn_tracker is None:
         turn_tracker = {"expected_turns": 0, "pending_records": []}
-    max_rounds = int(POLICY_MANIFEST["chef_pipeline"]["max_review_rounds"])
+    manifest_max_rounds = int(POLICY_MANIFEST["chef_pipeline"]["max_review_rounds"])
+    raw_max_rounds = cfg.extra.get("max_review_rounds")
+    if raw_max_rounds is None:
+        max_rounds = manifest_max_rounds
+    elif isinstance(raw_max_rounds, bool) or not isinstance(raw_max_rounds, int) or raw_max_rounds < 1 or raw_max_rounds > manifest_max_rounds:
+        raise PolicyFreezeError(f"extra.max_review_rounds={raw_max_rounds!r} out of bounds [1..{manifest_max_rounds}]")
+    else:
+        max_rounds = raw_max_rounds
+    raw_direct = cfg.extra.get("direct_writer")
+    if raw_direct is not None and not isinstance(raw_direct, bool):
+        raise PolicyFreezeError(f"extra.direct_writer must be boolean, got {type(raw_direct).__name__}")
     urow_init = db.get_unit(unit_key)
     if urow_init and int(urow_init["review_rounds_used"]) >= max_rounds:
         db.mark_unit_needs_human(unit_key, f"Persistent review_rounds_used already reached {max_rounds}", non_veto=True)
@@ -794,55 +806,64 @@ def _execute_chef_issue_pipeline_body(
         if frozen_approved_paths
         else ""
     )
-    scout_prompt = (
-        f"{advisory_ctx}\n{approved_paths_note}\n<issue>\n{issue_summary}\n</issue>\n"
-        "Output JSON matching required_fill_in_schemas.scout: "
-        '{"root_cause":"...","target_area":"...","exemplar_files":[...],"dod_check":"...","ui_verify_needed":false,"uncertainties":[...]}'
-    )
     cleanup_rel_mounts = (*ro_ws_deps, ".agents", ".agent", "_agent", "_agents")
-    try:
-        scout_turn = model_runner.run_scout(
-            family=writer_family,
-            model=scout_model,
-            worktree=wt,
-            prompt=scout_prompt,
-            run_dir=run_dir,
-            managed_gitdir=managed_gitdir,
-            repo_main_objects=main_obj,
-            trusted_base_cache=trusted_base_cache,
+    use_direct_writer = bool(raw_direct) and bool(cfg.verify_cmd.strip())
+    scout_data: dict[str, Any] | None = None
+    if use_direct_writer:
+        # Thin-harness direct mode: skip redundant cold Scout turn when authoritative verify_cmd is configured.
+        dod_cmd = cfg.verify_cmd.strip()
+        target_area = str(cfg.extra.get("default_target_area") or "general").strip() or "general"
+        ui_verify_needed = bool(cfg.enable_ui_verify)
+    else:
+        scout_prompt = (
+            f"{advisory_ctx}\n{approved_paths_note}\n<issue>\n{issue_summary}\n</issue>\n"
+            "Output JSON matching required_fill_in_schemas.scout: "
+            '{"root_cause":"...","target_area":"...","exemplar_files":[...],"dod_check":"...","ui_verify_needed":false,"uncertainties":[...]}'
         )
-    finally:
-        cleanup_workspace_node_modules_mountpoints(trusted_base_cache, wt, extra_rel_mounts=cleanup_rel_mounts)
-    scout_norm = _normalize_turn(scout_turn, family=writer_family)
-    turn_tracker["expected_turns"] = int(turn_tracker["expected_turns"]) + 1
-    scout_rec_kw = {
-        "turn_id": f"c{claim_epoch}:scout:{writer_family}",
-        "claim_epoch": claim_epoch,
-        "unit_key": unit_key,
-        "project_id": cfg.project_id,
-        "role": "scout",
-        "family": writer_family,
-        "model_requested": scout_model,
-        "turn": scout_turn,
-        "norm": scout_norm,
-    }
-    try:
-        _record_turn_telemetry(db, **scout_rec_kw)
-    except Exception:
-        turn_tracker["pending_records"].append(scout_rec_kw)
-        raise
-    if scout_turn.exit_code != 0 or not scout_norm["ok"]:
-        combined = "\n".join(
-            p for p in (scout_norm.get("error_detail") or "", scout_turn.raw_stdout or "", scout_turn.raw_stderr or "") if p
-        )
-        wake = parse_quota_reset(combined)
-        if wake:
-            db.mark_unit_waiting_quota(unit_key, wake, "scout_quota_window")
-            raise QuotaExhaustedError("Scout hit quota window", wake_at_iso=wake, family=writer_family)
-        raise AutopilotError(f"Scout failed: {sanitize_terminal_text(combined[-1200:], 800)}")
-    scout_data = validate_scout_output(extract_json_object(str(scout_norm["text"])))
-    dod_cmd = cfg.verify_cmd or str(scout_data["dod_check"])
-    target_area = str(scout_data["target_area"] or "general")
+        try:
+            scout_turn = model_runner.run_scout(
+                family=writer_family,
+                model=scout_model,
+                worktree=wt,
+                prompt=scout_prompt,
+                run_dir=run_dir,
+                managed_gitdir=managed_gitdir,
+                repo_main_objects=main_obj,
+                trusted_base_cache=trusted_base_cache,
+            )
+        finally:
+            cleanup_workspace_node_modules_mountpoints(trusted_base_cache, wt, extra_rel_mounts=cleanup_rel_mounts)
+        scout_norm = _normalize_turn(scout_turn, family=writer_family)
+        turn_tracker["expected_turns"] = int(turn_tracker["expected_turns"]) + 1
+        scout_rec_kw = {
+            "turn_id": f"c{claim_epoch}:scout:{writer_family}",
+            "claim_epoch": claim_epoch,
+            "unit_key": unit_key,
+            "project_id": cfg.project_id,
+            "role": "scout",
+            "family": writer_family,
+            "model_requested": scout_model,
+            "turn": scout_turn,
+            "norm": scout_norm,
+        }
+        try:
+            _record_turn_telemetry(db, **scout_rec_kw)
+        except Exception:
+            turn_tracker["pending_records"].append(scout_rec_kw)
+            raise
+        if scout_turn.exit_code != 0 or not scout_norm["ok"]:
+            combined = "\n".join(
+                p for p in (scout_norm.get("error_detail") or "", scout_turn.raw_stdout or "", scout_turn.raw_stderr or "") if p
+            )
+            wake = parse_quota_reset(combined)
+            if wake:
+                db.mark_unit_waiting_quota(unit_key, wake, "scout_quota_window")
+                raise QuotaExhaustedError("Scout hit quota window", wake_at_iso=wake, family=writer_family)
+            raise AutopilotError(f"Scout failed: {sanitize_terminal_text(combined[-1200:], 800)}")
+        scout_data = validate_scout_output(extract_json_object(str(scout_norm["text"])))
+        dod_cmd = cfg.verify_cmd or str(scout_data["dod_check"])
+        target_area = str(scout_data["target_area"] or "general")
+        ui_verify_needed = bool(scout_data["ui_verify_needed"])
 
     defect_feedback = ""
     defect_trajectory: list[int] = []
@@ -856,13 +877,23 @@ def _execute_chef_issue_pipeline_body(
                 break
             attempt_num = used_so_far + 1
 
-            writer_prompt = (
-                f"{advisory_ctx}\n{approved_paths_note}\n<scout_plan>\n{json.dumps(scout_data, ensure_ascii=False)}\n</scout_plan>\n"
-                f"<issue>\n{issue_summary}\n</issue>\n{defect_feedback}\n"
-                "Implement the fix directly in the repository worktree, run fast targeted verification commands, "
-                "and output JSON matching required_fill_in_schemas.writer: "
-                '{"summary_le_300_chars":"...","changed_files":["..."],"executed_checks":["..."],"uncertainties":[]}'
-            )
+            if use_direct_writer:
+                writer_prompt = (
+                    f"{advisory_ctx}\n{approved_paths_note}\n"
+                    f"<issue>\n{issue_summary}\n</issue>\n{defect_feedback}\n"
+                    f"Authoritative offline verification gate (`verify_ring`): `{dod_cmd}`\n"
+                    "Explore the repository directly, implement the minimal verified fix in this worktree, "
+                    "run fast targeted checks, and conclude with a brief summary (<=300 chars) or JSON: "
+                    '{"summary_le_300_chars":"...","changed_files":["..."],"executed_checks":["..."],"uncertainties":[]}'
+                )
+            else:
+                writer_prompt = (
+                    f"{advisory_ctx}\n{approved_paths_note}\n<scout_plan>\n{json.dumps(scout_data, ensure_ascii=False)}\n</scout_plan>\n"
+                    f"<issue>\n{issue_summary}\n</issue>\n{defect_feedback}\n"
+                    "Implement the fix directly in the repository worktree, run fast targeted verification commands, "
+                    "and output JSON matching required_fill_in_schemas.writer: "
+                    '{"summary_le_300_chars":"...","changed_files":["..."],"executed_checks":["..."],"uncertainties":[]}'
+                )
             try:
                 w_turn = model_runner.run_writer(
                     family=writer_family,
@@ -903,7 +934,13 @@ def _execute_chef_issue_pipeline_body(
                     db.mark_unit_waiting_quota(unit_key, wake, "writer_quota_window")
                     raise QuotaExhaustedError("Writer hit quota window", wake_at_iso=wake, family=writer_family)
                 raise AutopilotError(f"Writer failed: {sanitize_terminal_text(combined[-1200:], 800)}")
-            writer_data = validate_writer_output(extract_json_object(str(w_norm["text"])))
+            if use_direct_writer:
+                writer_data = parse_writer_output_relaxed(
+                    str(w_norm["text"]),
+                    fallback_summary=f"fix({cfg.project_id}): {unit_key}",
+                )
+            else:
+                writer_data = validate_writer_output(extract_json_object(str(w_norm["text"])))
 
             try:
                 gate = sample_and_gate_worktree(
@@ -986,7 +1023,7 @@ def _execute_chef_issue_pipeline_body(
                 clean_tree_dir=gate.clean_tree_dir,
                 verify_out_dir=verify_out_dir,
                 dod_cmd=dod_cmd,
-                enable_ui_verify=bool(cfg.enable_ui_verify and scout_data["ui_verify_needed"]),
+                enable_ui_verify=bool(cfg.enable_ui_verify and ui_verify_needed),
                 ui_verify_url=cfg.ui_verify_url,
                 use_bwrap=use_bwrap_verify,
                 trusted_base_cache=trusted_base_cache,
@@ -1294,8 +1331,10 @@ def _execute_chef_issue_pipeline_body(
         ref_hmac = compute_ref_id_hmac(hmac_secret, unit_key, "create_draft_pr", approved_gate.candidate_sha)
         repo_node_id = cfg.extra.get("repository_id") or gh_transport.get_repository_node_id(repo)
         ref_label = ", ".join(referee_families)
+        mode_line = "- Mode: `direct_writer` (thin harness; scout skipped)\n" if use_direct_writer else ""
         pr_body = (
             f"Automated fix for `{unit_key}`.\n\n"
+            f"{mode_line}"
             f"- Verified DoD: `{dod_cmd}`\n"
             f"- Cross-family Referee (`{ref_label}`): `APPROVE` (defect trajectory `{defect_trajectory}`)\n"
             f"- Ref-ID: {ref_hmac}\n"

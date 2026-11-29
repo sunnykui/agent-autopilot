@@ -1199,6 +1199,80 @@ def run_dream_consolidation(
 
         pit_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+    # 2b. Zero-schema Observation Buffer & Human Intervention Digest (OBSERVATIONS.md — strictly excluded from Referee!)
+    obs_cutoff = ref_now - dt.timedelta(days=14)
+    interventions_by_project: dict[str, list[dict[str, Any]]] = {}
+    for urow in db._conn.execute(
+        """
+        SELECT project_id, unit_key, status, terminal_state, veto_pending, pause_reason_kind, last_error, updated_at
+        FROM work_units
+        WHERE veto_pending = 1 OR COALESCE(terminal_state, '') = 'needs-human'
+        ORDER BY updated_at DESC
+        """
+    ).fetchall():
+        ts_u = _parse_iso_utc(urow["updated_at"])
+        if ts_u is not None and ts_u < obs_cutoff:
+            continue
+        interventions_by_project.setdefault(str(urow["project_id"]), []).append(dict(urow))
+
+    obs_projects = sorted(
+        {pid for pid, items in by_project.items() if any(int(it["hits"]) >= 2 for it in items)}
+        | set(interventions_by_project.keys())
+    )
+    for pid in obs_projects:
+        adv_dir = ensure_secure_dir(sroot / "advisory" / pid, 0o700)
+        obs_md = adv_dir / "OBSERVATIONS.md"
+        repeated = [it for it in by_project.get(pid, []) if int(it["hits"]) >= 2]
+        intervs = interventions_by_project.get(pid, [])
+        obs_lines = [
+            f"# {pid} Observation Buffer & Human Interventions (Advisory — Excluded from Referee & Visual)",
+            "",
+            f"_Updated: {ref_now.replace(microsecond=0).isoformat()} — Accumulate patterns before launching piecemeal fixes._",
+            "",
+            "## Repeated Patterns Ready for Hard Constraints (`hits >= 2`)",
+            "",
+        ]
+        if repeated:
+            for it in repeated[:30]:
+                sym = sanitize_terminal_text(it["symptom"], max_chars)
+                rul = sanitize_terminal_text(it["rule_text"], max_chars)
+                obs_lines.append(f"- [{it['target_area']}] (hits={it['hits']}) {sym} -> upgrade to lint/type/fixture: {rul}")
+        else:
+            obs_lines.append("- (none)")
+        obs_lines.extend(["", "## Recent Human Interventions & Escalations (14d)", ""])
+        if intervs:
+            for iv in intervs[:30]:
+                tag = "veto" if int(iv.get("veto_pending") or 0) else str(iv.get("terminal_state") or "needs-human")
+                err_txt = sanitize_terminal_text(str(iv.get("last_error") or iv.get("pause_reason_kind") or ""), 240)
+                obs_lines.append(f"- [{tag}] `{iv['unit_key']}` ({iv.get('updated_at', '')}): {err_txt or '(no detail)'}")
+        else:
+            obs_lines.append("- (none)")
+        tmp_obs = adv_dir / f".OBSERVATIONS.md.{os.getpid()}.tmp"
+        try:
+            tmp_obs.write_text("\n".join(obs_lines) + "\n", encoding="utf-8")
+            os.chmod(tmp_obs, 0o600)
+            os.replace(tmp_obs, obs_md)
+        finally:
+            try:
+                if tmp_obs.exists():
+                    tmp_obs.unlink()
+            except OSError:
+                pass
+
+    # Prune stale OBSERVATIONS.md for projects whose repeated pitfalls and 14d interventions have cleared.
+    adv_root = sroot / "advisory"
+    obs_set = set(obs_projects)
+    if adv_root.is_dir() and not adv_root.is_symlink():
+        for pdir in adv_root.iterdir():
+            if not pdir.is_dir() or pdir.is_symlink() or pdir.name in obs_set:
+                continue
+            stale_obs = pdir / "OBSERVATIONS.md"
+            try:
+                if stale_obs.is_file() and not stale_obs.is_symlink():
+                    stale_obs.unlink()
+            except OSError:
+                pass
+
     # 3. Check staircase promotion eligibility
     min_clean = int(POLICY_MANIFEST["chef_pipeline"]["staircase_min_clean_runs"])
     steps = POLICY_MANIFEST["chef_pipeline"]["staircase_concurrency_steps"]
@@ -1228,6 +1302,7 @@ def run_dream_consolidation(
     return {
         "matured_runs": matured_count,
         "projects_updated": sorted(by_project.keys()),
+        "observations_updated": obs_projects,
         "gate_proposals": gate_proposals,
         "lesson_proposals": lesson_proposals,
         "eligible_promotions": eligible_promotions,

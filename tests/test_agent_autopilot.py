@@ -103,7 +103,7 @@ class TestPolicyManifestAndGitGates(unittest.TestCase):
         m = POLICY_MANIFEST
         self.assertEqual(m["schema_version"], 18)
         self.assertTrue(m["one_mutation_per_op_id"])
-        self.assertEqual(len(m["global_hard_stop_anchored"]), 79)
+        self.assertEqual(len(m["global_hard_stop_anchored"]), 82)
         self.assertEqual(len(m["global_hard_stop_basenames"]), 36)
         self.assertEqual(len(m["action_transport_map"]), 10)
         self.assertEqual(len(m["external_op_statuses"]), 11)
@@ -8485,6 +8485,187 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
             self.assertNotIn(("p-ok", "throughput_burn_stall"), pairs)
         finally:
             db.close()
+
+    def test_thin_harness_direct_writer_verify_cli_and_observations(self) -> None:
+        """First-principles thin-harness upgrade: direct_writer skips Scout + accepts prose summary while keeping all hard gates,
+        respects clamped max_review_rounds, auto-discovers scripts/ap-verify.sh on onboard, and writes zero-schema OBSERVATIONS.md."""
+        from ap_core.models import PolicyFreezeError, parse_workflow_file, render_workflow_markdown
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo_main = base / "repo"
+            base_sha = _init_git_repo(repo_main)
+            # 1. onboard_project prioritizes project-dedicated scripts/ap-verify.sh while keeping thin knobs opt-in
+            (repo_main / "scripts").mkdir(exist_ok=True)
+            (repo_main / "scripts" / "ap-verify.sh").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "scripts/ap-verify.sh"], cwd=repo_main, check=True)
+            subprocess.run(["git", "commit", "-m", "add verify cli"], cwd=repo_main, check=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_main, check=True, capture_output=True, text=True).stdout.strip()
+
+            croot = base / "cfg"
+            sroot = base / "state"
+            ob = onboard_project(
+                project_id="thin-demo",
+                kind="issue",
+                workspace_path=repo_main,
+                repos=["org/thin"],
+                trust_tier="T1",
+                writer_family="codex",
+                config_root=croot,
+                state_root=sroot,
+            )
+            wf = parse_workflow_file(Path(ob["workflow_path"]))
+            self.assertEqual(wf.verify_cmd, "bash scripts/ap-verify.sh")
+            # New opt-in thin-harness knobs default OFF on onboard, and scripts/** is excluded from auto-scope.
+            self.assertNotIn("direct_writer", wf.extra)
+            self.assertNotIn("max_review_rounds", wf.extra)
+            self.assertNotIn("scripts/**", wf.write_scope)
+
+            # Even if scripts/** IS explicitly in write_scope, global_hard_stop_anchored blocks tampering with verify CLIs!
+            for protected_cli in ("scripts/ap-verify.sh", "scripts/verify.sh", "scripts/check.sh"):
+                with self.assertRaises(ScopeViolationError):
+                    check_autopilot_scope([protected_cli], ("scripts/**", "src/**"))
+
+            # 2. parse_workflow_file rejects invalid max_review_rounds (0, >3, bool) and non-bool direct_writer
+            for bad_extra in ({"max_review_rounds": 0}, {"max_review_rounds": 4}, {"max_review_rounds": True}, {"direct_writer": "yes"}):
+                bad_wf = WorkflowConfig(
+                    project_id="bad-thin",
+                    kind="issue",
+                    enabled=True,
+                    repos=("org/thin",),
+                    workspace_path=str(repo_main),
+                    write_scope=("src/**",),
+                    verify_cmd="true",
+                    extra=bad_extra,
+                )
+                bad_p = base / f"bad-{abs(hash(str(bad_extra)))}.md"
+                bad_p.write_text(render_workflow_markdown(bad_wf), encoding="utf-8")
+                with self.assertRaises(PolicyFreezeError):
+                    parse_workflow_file(bad_p)
+
+            # 3. Direct writer skips Scout completely, accepts prose (non-JSON) summary, still enforces verify_ring & Referee!
+            class _DirectProseRunner:
+                def __init__(self, ref_defects_seq: list[int]) -> None:
+                    self.scout_calls = 0
+                    self.writer_calls = 0
+                    self.ref_calls = 0
+                    self.ref_defects_seq = list(ref_defects_seq)
+
+                def run_scout(self, **kw: Any) -> ModelTurnResult:
+                    self.scout_calls += 1
+                    raise AssertionError("run_scout MUST NOT be called in direct_writer mode when verify_cmd is set")
+
+                def run_writer(self, **kw: Any) -> ModelTurnResult:
+                    self.writer_calls += 1
+                    wt = Path(kw["worktree"])
+                    (wt / "src" / "calc.py").write_text(f"def add(a, b):\n    return a + b  # r{self.writer_calls}\n", encoding="utf-8")
+                    # Plain prose output (NO JSON object!) — thin harness must accept it and gate via git diff + verify_ring
+                    return ModelTurnResult(raw_stdout=f"Fixed calc.add cleanly in round {self.writer_calls}.\nVerified locally.")
+
+                def run_referee(self, **kw: Any) -> ModelTurnResult:
+                    self.ref_calls += 1
+                    rnd = self.ref_calls
+                    n_def = self.ref_defects_seq[min(rnd - 1, len(self.ref_defects_seq) - 1)]
+                    defects = [
+                        {"location": "src/calc.py:1", "failure_case": f"edge {i}", "minimal_fix": f"handle {i}"}
+                        for i in range(n_def)
+                    ]
+                    payload = {
+                        "round_index": rnd,
+                        "verdict": "APPROVE" if n_def == 0 else "REVISE",
+                        "defect_count": n_def,
+                        "three_col_defects": defects,
+                        "uncertainties": [],
+                    }
+                    return ModelTurnResult(raw_stdout=json.dumps(payload))
+
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                cfg_thin = WorkflowConfig(
+                    project_id="thin-demo",
+                    kind="issue",
+                    enabled=True,
+                    repos=("org/thin",),
+                    workspace_path=str(repo_main),
+                    trust_tier="T1",
+                    writer_family="codex",
+                    write_scope=("src/**",),
+                    verify_cmd="python3 -c 'import sys; sys.path.insert(0, \"src\"); import calc; assert calc.add(2, 3) == 5'",
+                    extra={"direct_writer": True, "max_review_rounds": 2},
+                )
+                db.upsert_project(cfg_thin)
+                db.ensure_lease_slots("thin-demo", ["s1"], sroot / "locks")
+                mg = ensure_managed_bare_repo(repo_main, base / "mg.git")
+
+                # 3a. Publishes in 1 writer turn + 1 referee turn (0 scout turns!)
+                db.ensure_work_unit(unit_key="org/thin#1", project_id="thin-demo", repo="org/thin", issue_number=1)
+                ce1 = db.claim_and_reserve(
+                    unit_key="org/thin#1", cfg=cfg_thin, slot_keys=["s1"],
+                    worker_unit_name="w1.service", expected_cgroup_dir="/cg/1",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-1",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-thin.tok",
+                )
+                r_ok = _DirectProseRunner([0])
+                gh1 = FakeGitHubTransport()
+                res1 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg_thin, unit_key="org/thin#1", repo="org/thin",
+                    issue_summary="#1 Fix add", claim_epoch=ce1, managed_gitdir=mg,
+                    worktree_dir=base / "wt1", repo_main=repo_main, run_dir=base / "run1",
+                    advisory_dir=sroot / "advisory" / "thin-demo", model_runner=r_ok,
+                    gh_transport=gh1, hmac_secret=b"sec-thin-1",
+                )
+                self.assertEqual(res1["status"], "published")
+                self.assertEqual(r_ok.scout_calls, 0)
+                self.assertEqual(r_ok.writer_calls, 1)
+                self.assertEqual(r_ok.ref_calls, 1)
+                db.record_claim_outcome(ce1, "succeeded")
+                db.finish_reclaim_leases_free(ce1, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # 3b. max_review_rounds=2 halts after exactly 2 rounds (does not burn a 3rd round!)
+                db.ensure_work_unit(unit_key="org/thin#2", project_id="thin-demo", repo="org/thin", issue_number=2)
+                ce2 = db.claim_and_reserve(
+                    unit_key="org/thin#2", cfg=cfg_thin, slot_keys=["s1"],
+                    worker_unit_name="w2.service", expected_cgroup_dir="/cg/2",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-2",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-thin2.tok",
+                )
+                r_cap = _DirectProseRunner([1, 1, 0])
+                res2 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg_thin, unit_key="org/thin#2", repo="org/thin",
+                    issue_summary="#2 Unresolved", claim_epoch=ce2, managed_gitdir=mg,
+                    worktree_dir=base / "wt2", repo_main=repo_main, run_dir=base / "run2",
+                    advisory_dir=sroot / "advisory" / "thin-demo", model_runner=r_cap,
+                    gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-thin-2",
+                )
+                self.assertEqual(res2["status"], "needs-human")
+                self.assertEqual(res2["reason"], "review_rounds_exhausted")
+                self.assertEqual(r_cap.scout_calls, 0)
+                self.assertEqual(r_cap.ref_calls, 2)
+                db.record_claim_outcome(ce2, "needs_human")
+                db.finish_reclaim_leases_free(ce2, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # 4. Zero-schema OBSERVATIONS.md consolidates hits>=2 pitfalls + recent human escalations,
+                # and is pruned cleanly once those items clear out of the active window!
+                db.record_pitfall(project_id="thin-demo", target_area="calc", symptom="edge 0", rule_text="handle 0")
+                db.record_pitfall(project_id="thin-demo", target_area="calc", symptom="edge 0", rule_text="handle 0")
+                dream_res = run_dream_consolidation(db, state_root=sroot, workflows=[cfg_thin])
+                self.assertIn("thin-demo", dream_res["observations_updated"])
+                obs_path = sroot / "advisory" / "thin-demo" / "OBSERVATIONS.md"
+                obs_text = obs_path.read_text(encoding="utf-8")
+                self.assertIn("Repeated Patterns Ready for Hard Constraints", obs_text)
+                self.assertIn("hits=2", obs_text)
+                self.assertIn("org/thin#2", obs_text)
+                self.assertIn("[needs-human]", obs_text)
+
+                # Clear pitfalls and advance clock past 14d -> stale OBSERVATIONS.md must be pruned!
+                with db.immediate_tx():
+                    db._conn.execute("DELETE FROM pitfalls WHERE project_id = 'thin-demo'")
+                future_now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=20)
+                dream_res2 = run_dream_consolidation(db, state_root=sroot, workflows=[cfg_thin], now=future_now)
+                self.assertNotIn("thin-demo", dream_res2["observations_updated"])
+                self.assertFalse(obs_path.exists())
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":
