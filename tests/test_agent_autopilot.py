@@ -14100,6 +14100,20 @@ class TestHostExecutionAndWriterSelection(unittest.TestCase):
         self.assertEqual(plan["extra_flagship_families"], ())
         self.assertIn("claude", plan["degraded_families"])
 
+    def test_max_followup_review_rounds_caps_pr_followup_to_one_pass(self) -> None:
+        from ap_core.chef_loop import effective_max_review_rounds
+
+        self.assertEqual(effective_max_review_rounds(3, {}, {"pr_id": "PR_1", "pr_feedback_text": "CI failed"}), 3)
+        self.assertEqual(
+            effective_max_review_rounds(3, {"max_followup_review_rounds": 1}, {"pr_id": "PR_1", "pr_feedback_text": "CI failed"}),
+            1,
+        )
+        self.assertEqual(
+            effective_max_review_rounds(3, {"max_followup_review_rounds": 1}, {"pr_id": None, "pr_feedback_text": None}),
+            3,
+            "fresh un-published units still get all configured review rounds",
+        )
+
 
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
