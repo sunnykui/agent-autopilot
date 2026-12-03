@@ -64,7 +64,7 @@ _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
      "等占用方结束后自动重试"),
     ("timeout", re.compile(r"timed out after|TimeoutExpired|\bexit(?:ed)?(?: code)? 124\b|deadline exceeded", re.I),
      "稍后自动重试；反复超时说明这一步的时间预算不够"),
-    ("ci_failed", re.compile(r"CI check failed|required check .{0,40}failed|checks? (?:have )?failed", re.I),
+    ("ci_failed", re.compile(r"\bCI (?:check|run|job)s? failed|required (?:status )?checks? .{0,40}failed|status checks? (?:have )?failed", re.I),
      "需要看那个 PR 的 CI 日志，重试不会改变结果"),
     ("config", re.compile(r"No such file or directory|command not found|ModuleNotFoundError|ImportError|permission denied|misconfigured", re.I),
      "重试不会改变结果，需要补上缺的东西"),

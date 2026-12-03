@@ -1959,6 +1959,14 @@ def _execute_chef_issue_pipeline_body(
                     )
                     attempt_settled = True
                     q_note = f" (also hit quota: {[q.family for q in quota_hits]})" if quota_hits else ""
+                    # An EXTRA referee family that still errors after its retry is a property of this host right now, not of the
+                    # change: remember it, so the next attempt is planned without it (Draft-only) instead of dying here again.
+                    for _err in hard_errors:
+                        _fam = str(_err).split(" ", 1)[0].rstrip(":")
+                        if _fam in ("claude", "codex", "agy") and _fam not in referee_families and _fam != writer_family:
+                            with contextlib.suppress(Exception):
+                                preflight.mark_family_broken(default_state_root(), _fam, str(_err))
+                                db.record_event("referee_family_broken", unit_key, f"{_fam}: {sanitize_terminal_text(str(_err), 200)}")
                     _grant_reuse(db, unit_key, gate.candidate_sha, issue_summary, writer_data)
                     raise AutopilotError(f"Referee consensus failed on attempt {attempt_id}: {'; '.join(hard_errors)}{q_note}")
 

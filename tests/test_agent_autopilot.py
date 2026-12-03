@@ -13007,6 +13007,34 @@ class TestPreflight(unittest.TestCase):
         src = (AP_SCRIPTS / "agent_autopilot.py").read_text(encoding="utf-8")
         self.assertIn('agy_p = find_family_binary("agy")', src, "the sandbox launcher uses the same lookup")
 
+    def test_a_family_that_failed_at_run_time_is_left_out_of_the_next_plan_until_the_ttl_passes(self) -> None:
+        from ap_core import preflight as pf
+
+        home, sroot = self._dir(), self._dir()
+        self._agy(home, 60)
+        b = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        b.parent.mkdir(parents=True)
+        b.write_text("#!/bin/sh\n")
+        b.chmod(0o755)
+        self.assertEqual(pf.unavailable_referee_families(("agy",), home, state_root=sroot, now=1000.0), frozenset())
+        pf.mark_family_broken(sroot, "agy", 'agy (after retry): Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": Forbidden', now=1000.0)
+        self.assertEqual(pf.unavailable_referee_families(("agy",), home, state_root=sroot, now=1001.0), frozenset({"agy"}))
+        self.assertIn("Forbidden", pf.broken_families(sroot, now=1001.0)["agy"])
+        after = 1000.0 + pf.BROKEN_FAMILY_TTL_SEC + 1
+        self.assertEqual(pf.unavailable_referee_families(("agy",), home, state_root=sroot, now=after), frozenset(), "it is tried again later")
+        import inspect
+
+        from ap_core import chef_loop
+
+        src = inspect.getsource(chef_loop)
+        self.assertIn("_fam not in referee_families and _fam != writer_family", src, "only EXTRA families are ever marked broken")
+
+    def test_a_cli_message_that_merely_says_check_failed_is_not_a_ci_failure(self) -> None:
+        from ap_core.diagnosis import classify
+
+        self.assertEqual(classify('error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": Forbidden').cls, "unknown")
+        self.assertEqual(classify("kyrios PR #176 CI check failed: [...]").cls, "ci_failed")
+
     def test_every_referee_family_has_a_host_refresh_when_its_cli_exists(self) -> None:
         from ap_core.preflight import refresh_cmd_for_family
 
