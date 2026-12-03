@@ -571,6 +571,21 @@ def is_hard_unit(extra: Any, issue_summary: str, unit_row: Any) -> bool:
     return any(int(get(k) or 0) >= 1 for k in ("auto_recovery_cycles", "failure_streak", "review_rounds_used"))
 
 
+def effective_max_review_rounds(base_max_rounds: int, extra: Any, unit_row: Any) -> int:
+    """Cap review rounds on PR follow-up (e.g. fixing a CI check on an already-reviewed PR) when `extra.max_followup_review_rounds` is set."""
+    raw_cap = (extra or {}).get("max_followup_review_rounds") if isinstance(extra, dict) else None
+    if raw_cap is None:
+        return base_max_rounds
+    if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
+        raise PolicyFreezeError(f"extra.max_followup_review_rounds={raw_cap!r} must be an integer >= 1")
+    if not unit_row:
+        return base_max_rounds
+    get = unit_row.get if hasattr(unit_row, "get") else (lambda k, d=None: unit_row[k] if k in unit_row.keys() else d)
+    if str(get("pr_id") or "").strip() and str(get("pr_feedback_text") or "").strip():
+        return min(base_max_rounds, raw_cap)
+    return base_max_rounds
+
+
 def _issue_hash(issue_summary: str) -> str:
     import hashlib
 
@@ -1066,6 +1081,7 @@ def _execute_chef_issue_pipeline_body(
     if raw_direct is not None and not isinstance(raw_direct, bool):
         raise PolicyFreezeError(f"extra.direct_writer must be boolean, got {type(raw_direct).__name__}")
     urow_init = db.get_unit(unit_key)
+    max_rounds = effective_max_review_rounds(max_rounds, cfg.extra, urow_init)
     if urow_init and int(urow_init["review_rounds_used"]) >= max_rounds:
         return _park_unit(db, cfg, unit_key, f"Persistent review_rounds_used already reached {max_rounds}",
                           result_reason="review_rounds_exhausted", defect_trajectory=[])
