@@ -36,6 +36,7 @@ from .models import sanitize_terminal_text
 EVIDENCE_TAIL_BYTES = 8000
 EVIDENCE_KEEP = 10
 LLM_MAX_PER_DAY = 6
+MODEL_TIMEOUT_SEC = 90  # well under the 120s margin a routine has after its own timeout
 LLM_MIN_REPEAT = 2  # ask a model only when the same unexplained failure came back
 INDEX_NAME = "index.json"
 
@@ -54,10 +55,11 @@ CLASS_LABELS_ZH = {
 _RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ("rate_limit", re.compile(r"rate limit|too many requests|\bHTTP(?: error)? 429\b|secondary rate|quota (?:exceeded|exhausted)|usage limit", re.I),
      "稍后会自动重试，间隔逐次拉长"),
-    ("login", re.compile(r"oauth|access_token|not logged in|login (?:required|expired)|gh auth|authentication (?:failed|required)|"
-                         r"\bHTTP(?: error)? 401\b|bad credentials|token (?:expired|unavailable)|credentials? (?:absent|expired|invalid)", re.I),
+    ("login", re.compile(r"oauth token (?:file )?(?:unavailable|expired)|access_token expired|not logged in|login (?:required|expired)|"
+                         r"gh auth login|authentication (?:failed|required)|\bHTTP(?: error)? 401\b|bad credentials|"
+                         r"token (?:has )?expired|credentials? (?:absent|expired|invalid)", re.I),
      "已尝试在宿主机刷新登录；刷新成功后会自动重试，刷新不了才需要你重新登录"),
-    ("resource_busy", re.compile(r"index\.lock|is already checked out|already (?:exists|locked)|worktree .{0,80}(?:locked|exists)|"
+    ("resource_busy", re.compile(r"index\.lock|is already checked out|is already locked|worktree .{0,80}(?:is locked|already exists)|"
                                  r"could not (?:obtain|acquire) lock|another .{0,40}(?:process|run) .{0,20}(?:running|in progress)", re.I),
      "等占用方结束后自动重试"),
     ("timeout", re.compile(r"timed out after|TimeoutExpired|\bexit(?:ed)?(?: code)? 124\b|deadline exceeded", re.I),
@@ -88,11 +90,53 @@ class Diagnosis:
         return self.cls in WAITABLE_FAILURE_CLASSES
 
 
+_FRAME_RE = re.compile(r'^\s*(?:File ".*", line \d+|Traceback \(most recent call last\)|\^+\s*$|~+\^*~*\s*$|at .+\(.+:\d+:\d+\)$)')
+
+# Text from a failure can leave the machine (last_error -> GitHub comment / digest / mail, and the model prompt): mask anything that
+# looks like a credential first.
+_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
+    re.compile(r"\bsk-(?:ant|proj|live)-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bwhsec_[A-Za-z0-9]{16,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b"),  # JWT
+    re.compile(r"(?i)\b(bearer|token|password|passwd|secret|api[_-]?key|authorization)(\s*[=:]\s*|\s+)[^\s'\"&,;]{8,}"),
+    re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),  # user:password@ in a URL
+)
+
+
+def redact_secrets(text: str) -> str:
+    out = str(text or "")
+    for pattern in _SECRET_RES:
+        out = pattern.sub(lambda m: (m.group(1) + m.group(2) + "<redacted>") if m.lastindex and m.lastindex >= 2 else "<redacted>", out)
+    return out
+
+
+def error_lines(text: str, limit: int = 3) -> str:
+    """The last few lines a human would call "the error": no traceback frames, no source lines, no caret markers. Classification
+    looks ONLY here: a source line that merely mentions `access_token` or `timeout` must never make an ordinary bug look waitable."""
+    picked: list[str] = []
+    lines = str(text or "").splitlines()
+    for idx in range(len(lines) - 1, -1, -1):
+        line = lines[idx]
+        s = line.strip()
+        if not s or _FRAME_RE.match(line) or s.startswith(("raise ", "sys.exit(")):
+            continue
+        # the indented source line that follows a `File "...", line N` frame header
+        if idx > 0 and re.match(r'^\s*File ".*", line \d+', lines[idx - 1]) and line.startswith((" ", "\t")):
+            continue
+        picked.append(s)
+        if len(picked) >= limit:
+            break
+    return "\n".join(reversed(picked))
+
+
 def _safe_unit(unit_key: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", str(unit_key))[:120] or "unit"
 
 
-_FRAME_RE = re.compile(r'^\s*(?:File ".*", line \d+|Traceback \(most recent call last\)|\^+\s*$|~+\^*~*\s*$|at .+\(.+:\d+:\d+\)$)')
 
 
 def last_meaningful_line(text: str) -> str:
@@ -100,7 +144,7 @@ def last_meaningful_line(text: str) -> str:
     for line in reversed(str(text or "").splitlines()):
         s = line.strip()
         if s and not _FRAME_RE.match(line) and not s.startswith(("raise ", "sys.exit(")):
-            return sanitize_terminal_text(s, 200)
+            return sanitize_terminal_text(redact_secrets(s), 200)
     return ""
 
 
@@ -168,7 +212,7 @@ def record_failure(state_root: Path, unit_key: str, kind: str, text: str, *, now
         fdir.mkdir(parents=True, exist_ok=True)
         os.chmod(fdir, 0o700)
         path = fdir / f"{now.strftime('%Y%m%dT%H%M%S%fZ')}.log"
-        tail = str(text or "")[-EVIDENCE_TAIL_BYTES:]
+        tail = redact_secrets(str(text or "")[-EVIDENCE_TAIL_BYTES:])
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
             fh.write(f"# unit: {unit_key}\n# kind: {kind}\n# at: {now.isoformat()}\n# signature: {sig}\n\n{tail}\n")
@@ -201,14 +245,17 @@ def clear_failure(state_root: Path, unit_key: str) -> None:
             _write_json(idx_path, idx)
 
 
+_NETWORK_MARKERS = tuple(m for m in _TRANSIENT_MARKERS if m not in ("timeout", "timed out", "rate limit", "too many requests", "temporarily"))
+
+
 def classify(text: str) -> Diagnosis:
-    """Zero-token classification of the evidence tail."""
-    tail = str(text or "")[-EVIDENCE_TAIL_BYTES:]
+    """Zero-token classification. Only the error lines are examined (never frames, source lines or the transcript above them)."""
+    err = error_lines(text, limit=1)  # the error itself: earlier lines are log output, however alarming their words
     for cls, pattern, meaning in _RULES:
-        if pattern.search(tail):
+        if pattern.search(err):
             return Diagnosis(cls=cls, explanation=meaning, source="rule")
-    low = tail.lower()
-    if any(marker in low for marker in _TRANSIENT_MARKERS):
+    low = err.lower()
+    if any(marker in low for marker in _NETWORK_MARKERS):
         return Diagnosis(cls="network", explanation="稍后会自动重试，间隔逐次拉长", source="rule")
     return Diagnosis(cls="unknown", explanation="", source="none")
 
@@ -261,15 +308,15 @@ def model_diagnose(
     try:
         cwd.mkdir(parents=True, exist_ok=True)
         os.chmod(cwd, 0o700)
-        evidence = sanitize_terminal_text(str(text or "")[-4000:], 4000).replace("</evidence>", "")
+        evidence = sanitize_terminal_text(redact_secrets(str(text or "")[-4000:]), 4000).replace("</evidence>", "")
         fd = os.open(str(prompt_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(_PROMPT.format(unit=_safe_unit(unit_key), kind=_safe_unit(kind), evidence=evidence))
         cmd = (
-            f"cd '{cwd}' && '{exe}' -p --model claude-sonnet-5-5 --tools '' --strict-mcp-config --no-session-persistence "
+            f"cd '{cwd}' && '{exe}' -p --model claude-sonnet-5-5 --tools '' --strict-mcp-config --no-session-persistence --setting-sources '' "
             f"--output-format text < '{prompt_path}'"
         )
-        rc, out = runner(cmd, 150)
+        rc, out = runner(cmd, MODEL_TIMEOUT_SEC)
     except OSError:
         return None
     finally:
@@ -321,4 +368,4 @@ def explain(d: Diagnosis, rec: FailureRecord) -> str:
         parts.append(f"最后一行：{rec.label[:160]}")
     if rec.evidence_path:
         parts.append(f"证据：{rec.evidence_path}")
-    return sanitize_terminal_text("；".join(parts), 480)
+    return sanitize_terminal_text(redact_secrets("；".join(parts)), 480)
