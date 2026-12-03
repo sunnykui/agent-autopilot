@@ -370,6 +370,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_units", "risk_classes_json", "TEXT"),
     ("work_units", "intake_retries", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "failure_class", "TEXT"),
+    ("work_units", "environment_waits", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_units", "reusable_candidate_json", "TEXT"),
     ("work_units", "last_confirmed_head_oid", "TEXT"),
     ("work_units", "veto_remote_sync_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "scope_quarantined", "INTEGER NOT NULL DEFAULT 0"),
@@ -515,6 +517,18 @@ class AutopilotDB:
                         UPDATE work_units
                         SET paused_at = strftime('%Y-%m-%dT%H:%M:%f', 'now') || printf('%03d', abs(random()) % 1000) || '+00:00'
                         WHERE unit_key = NEW.unit_key;
+                    END
+                    """
+                )
+                # A candidate may be carried into the next attempt only straight after an infrastructure failure of its review. Any pause
+                # in between (a veto, a park, an ask) means somebody or something judged the unit: the permission is withdrawn.
+                self._conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_work_units_drop_reusable_candidate
+                    AFTER UPDATE OF status ON work_units
+                    WHEN NEW.status = 'paused' AND NEW.reusable_candidate_json IS NOT NULL
+                    BEGIN
+                        UPDATE work_units SET reusable_candidate_json = NULL WHERE unit_key = NEW.unit_key;
                     END
                     """
                 )
@@ -2308,6 +2322,7 @@ class AutopilotDB:
                     review_rounds_used = 0,
                     auto_recovery_cycles = 0,
                     intake_retries = 0,
+                    environment_waits = 0,
                     pr_followup_cycles = 0,
                     current_review_attempt_id = NULL,
                     current_approved_attempt_id = NULL,
@@ -3046,7 +3061,7 @@ class AutopilotDB:
                     eff_cost_known = 1
             ts = now_iso()
             self._conn.execute(
-                "UPDATE work_units SET status = 'published', failure_streak = 0, intake_retries = 0, pr_feedback_text = NULL, published_at = ?, updated_at = ? WHERE unit_key = ?",
+                "UPDATE work_units SET status = 'published', failure_streak = 0, intake_retries = 0, environment_waits = 0, pr_feedback_text = NULL, published_at = ?, updated_at = ? WHERE unit_key = ?",
                 (ts, ts, unit_key),
             )
             if claim_epoch is not None:
@@ -3691,13 +3706,78 @@ class AutopilotDB:
             )
             return round_idx
 
-    def has_passing_verify_receipt(self, unit_key: str, candidate_sha: str) -> bool:
-        """Did this exact candidate pass the verify gate on ANY claim? (Publishing still needs a receipt on the current claim.)"""
-        with self._lock:
-            row = self._conn.execute(
+    def grant_candidate_reuse(self, unit_key: str, candidate_sha: str, *, issue_hash: str, summary: str, uncertainties: list[Any]) -> None:
+        """The review of THIS candidate could not complete for an infrastructure reason (a referee login, a quota window). Remember that
+        the next attempt may pick it up instead of rewriting it, together with what the writer said about it. Needs a passing verify
+        receipt and no approved review of that candidate (an approved candidate is published, never re-run)."""
+        with self.immediate_tx():
+            vrow = self._conn.execute(
                 "SELECT exit_code FROM verify_receipts WHERE unit_key = ? AND candidate_sha = ?", (unit_key, candidate_sha)
             ).fetchone()
-        return row is not None and int(row["exit_code"]) == 0
+            approved = self._conn.execute(
+                "SELECT 1 FROM review_attempts WHERE unit_key = ? AND candidate_sha = ? AND state = 'approved' LIMIT 1", (unit_key, candidate_sha)
+            ).fetchone()
+            if vrow is None or int(vrow["exit_code"]) != 0 or approved is not None:
+                return
+            doc = {"sha": candidate_sha, "issue_hash": str(issue_hash), "summary": str(summary)[:300],
+                   "uncertainties": [str(u)[:300] for u in list(uncertainties or [])[:10]]}
+            self._conn.execute(
+                "UPDATE work_units SET reusable_candidate_json = ?, updated_at = ? WHERE unit_key = ?",
+                (json.dumps(doc, ensure_ascii=False), now_iso(), unit_key),
+            )
+
+    def consume_candidate_reuse(self, unit_key: str, *, issue_hash: str) -> dict[str, Any] | None:
+        """Take (and clear) the reuse permission. Returned only when it is for the unit's current candidate, the issue text is unchanged
+        and nothing approved that candidate since; one grant is good for exactly one attempt."""
+        with self.immediate_tx():
+            row = self._conn.execute(
+                "SELECT reusable_candidate_json, current_candidate_sha FROM work_units WHERE unit_key = ?", (unit_key,)
+            ).fetchone()
+            if row is None or not row["reusable_candidate_json"]:
+                return None
+            self._conn.execute("UPDATE work_units SET reusable_candidate_json = NULL WHERE unit_key = ?", (unit_key,))
+            try:
+                doc = json.loads(str(row["reusable_candidate_json"]))
+            except ValueError:
+                return None
+            if not isinstance(doc, dict) or doc.get("sha") != row["current_candidate_sha"] or doc.get("issue_hash") != str(issue_hash):
+                return None
+            approved = self._conn.execute(
+                "SELECT 1 FROM review_attempts WHERE unit_key = ? AND candidate_sha = ? AND state = 'approved' LIMIT 1", (unit_key, doc["sha"])
+            ).fetchone()
+            return None if approved is not None else doc
+
+    def wait_for_environment(self, unit_key: str, reason: str, *, max_waits: int, backoff_sec_for_wait: Any) -> dict[str, Any]:
+        """The unit was stopped by its environment, not by its own work: re-queue with a growing back-off on a counter of its OWN
+        (`environment_waits`; unlike `intake_retries` nothing resets it on a successful intake), ask the owner when it persists."""
+        with self.immediate_tx():
+            urow = self._conn.execute(
+                "SELECT environment_waits, veto_pending, scope_quarantined FROM work_units WHERE unit_key = ?", (unit_key,)
+            ).fetchone()
+            if not urow:
+                raise AutopilotError(f"Unknown unit_key: {unit_key}")
+            if urow["veto_pending"] or urow["scope_quarantined"]:
+                return {"action": "skipped", "wait": int(urow["environment_waits"])}
+            wait = int(urow["environment_waits"]) + 1
+            ts = now_iso()
+            if wait >= int(max_waits):
+                why = f"{reason} (the environment problem persisted through {wait} waits)"
+                self._conn.execute(
+                    "UPDATE work_units SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = 'non_veto_escalation', "
+                    "environment_waits = ?, last_error = ?, updated_at = ? WHERE unit_key = ?",
+                    (wait, why[:500], ts, unit_key),
+                )
+                self._conn.execute(
+                    "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, 'needs_human', ?, ?)",
+                    (ts, unit_key, f"non_veto_escalation|{why}"[:400]),
+                )
+                return {"action": "escalated", "wait": wait}
+            wake = (now_utc() + dt.timedelta(seconds=int(backoff_sec_for_wait(wait)))).replace(microsecond=0).isoformat()
+            self._conn.execute(
+                "UPDATE work_units SET status = 'queued', environment_waits = ?, waiting_until = ?, last_error = ?, updated_at = ? WHERE unit_key = ?",
+                (wait, wake, reason[:400], ts, unit_key),
+            )
+            return {"action": "retry", "wait": wait, "wake_at": wake}
 
     def record_review_waiver(self, unit_key: str, candidate_sha: str, *, claim_epoch: int, defect_count: int, reason: str) -> None:
         """Allow publishing THIS candidate as a Draft although the referees did not approve it. Needs an active claim, the unit's

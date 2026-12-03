@@ -12988,6 +12988,25 @@ class TestPreflight(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(why)
 
+    def test_agy_is_found_outside_the_service_path_and_a_family_without_a_cli_is_not_usable(self) -> None:
+        from ap_core import preflight as pf
+
+        home = self._dir()
+        self._agy(home, 60)
+        with unittest.mock.patch("ap_core.preflight.shutil.which", return_value=None):  # the dispatcher service PATH has no agy
+            self.assertEqual(pf.find_family_binary("agy", home), "")
+            self.assertFalse(pf.family_usable("agy", home)[0], "a valid login without a CLI cannot do a turn")
+            self.assertIn("CLI not found", pf.family_usable("agy", home)[1])
+            b = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+            b.parent.mkdir(parents=True)
+            b.write_text("#!/bin/sh\n")
+            b.chmod(0o755)
+            self.assertEqual(pf.find_family_binary("agy", home), str(b))
+            self.assertTrue(pf.family_usable("agy", home)[0])
+            self.assertEqual(pf.unavailable_referee_families(("agy",), home), frozenset())
+        src = (AP_SCRIPTS / "agent_autopilot.py").read_text(encoding="utf-8")
+        self.assertIn('agy_p = find_family_binary("agy")', src, "the sandbox launcher uses the same lookup")
+
     def test_every_referee_family_has_a_host_refresh_when_its_cli_exists(self) -> None:
         from ap_core.preflight import refresh_cmd_for_family
 
@@ -13486,8 +13505,15 @@ class TestEnvironmentFailuresDoNotSpendTheAgentBudget(unittest.TestCase):
 
         self.assertTrue(env("The videoclaw-delivery intake gate blocked implementation. GitHub CLI lacked authentication, the connector returned 404"))
         self.assertTrue(env("could not reach the linked dev route from the sandbox"))
-        self.assertFalse(env("The issue needs a vendor contract before anything can be implemented"))
-        self.assertFalse(env("No change needed: the behaviour already matches the issue"))
+        for task_note in (
+            "The issue needs a vendor contract before anything can be implemented",
+            "No change needed: the behaviour already matches the issue",
+            "No change: endpoint already returned 404 as the issue requires",
+            "Nothing to do: permission denied error is already handled",
+            "could not read the spec; ambiguous requirement",
+            "unreachable code branch already removed",
+        ):
+            self.assertFalse(env(task_note), task_note)
 
     def test_an_environment_stop_waits_on_its_own_budget_and_leaves_the_recovery_cycles_untouched(self) -> None:
         from ap_core import chef_loop
@@ -13507,8 +13533,23 @@ class TestEnvironmentFailuresDoNotSpendTheAgentBudget(unittest.TestCase):
                                    result_reason="empty_candidate", defect_trajectory=[], environment=True)
         self.assertEqual(res["status"], "needs-human", "a persisting environment problem is the owner's to fix, with the cause")
         unit = db.get_unit("o/r#1")
-        self.assertIn("environment:", unit["last_error"])
+        self.assertIn("environment problem persisted", unit["last_error"])
         self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM autopilot_events WHERE kind='needs_human'").fetchone()[0], 1)
+
+    def test_a_successful_intake_does_not_refill_the_environment_budget(self) -> None:
+        from ap_core import chef_loop
+
+        db = self._db()
+        cfg = WorkflowConfig(project_id="p", kind="issue", enabled=True, repos=("o/r",), workspace_path="/tmp", trust_tier="T1",
+                             writer_family="codex", write_scope=("src/**",), verify_cmd="true", extra={"human_gate": "high_risk_only"})
+        waits = []
+        for _ in range(3):
+            chef_loop._park_unit(db, cfg, "o/r#1", "baseline_red persisted for 4 checks: tsc", result_reason="baseline_red_persisted",
+                                 defect_trajectory=[], environment=True)
+            db.reset_intake_retries("o/r#1")  # what every successful intake does on the next claim
+            waits.append(int(db.get_unit("o/r#1")["environment_waits"]))
+        self.assertEqual(waits, [1, 2, 3], "the wait count must survive intake, otherwise it would never escalate")
+        self.assertTrue(db.get_unit("o/r#1")["last_error"].startswith("baseline_red persisted"), "the baseline prefix stays parseable")
 
     def test_the_agents_own_failures_still_use_the_recovery_cycles(self) -> None:
         from ap_core import chef_loop, human_gate
@@ -13591,7 +13632,7 @@ class TestVerifiedCandidateIsNotRewrittenAfterAReviewOutage(unittest.TestCase):
             run(broken, ce1, 1)
         self.assertEqual(broken.writer_calls, 1)
         first_candidate = db.get_unit("org/u#1")["current_candidate_sha"]
-        self.assertTrue(first_candidate and db.has_passing_verify_receipt("org/u#1", first_candidate))
+        self.assertTrue(first_candidate and db.get_unit("org/u#1")["reusable_candidate_json"])
         db.record_claim_outcome(ce1, "failed:AutopilotError")
         db.finish_reclaim_leases_free(ce1, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
 
@@ -13603,6 +13644,41 @@ class TestVerifiedCandidateIsNotRewrittenAfterAReviewOutage(unittest.TestCase):
         self.assertEqual(healthy.ref_calls, 1)
         kinds = [r["kind"] for r in db._conn.execute("SELECT kind FROM autopilot_events").fetchall()]
         self.assertIn("candidate_reused", kinds)
+
+    def _db_with_candidate(self) -> AutopilotDB:
+        td = tempfile.mkdtemp(prefix="ap-grant-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        db = AutopilotDB(Path(td) / "autopilot.db")
+        self.addCleanup(db.close)
+        db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+        db._conn.execute("UPDATE work_units SET current_candidate_sha = 'c1', status = 'running' WHERE unit_key = 'o/r#1'")
+        db._conn.execute(
+            "INSERT INTO verify_receipts(unit_key, candidate_sha, dod_cmd, exit_code, ui_verified, artifact_dir, created_at) "
+            "VALUES ('o/r#1', 'c1', 'true', 0, 0, '', ?)", (dt.datetime.now(dt.timezone.utc).isoformat(),))
+        return db
+
+    def test_a_reuse_grant_is_single_use_and_void_when_the_issue_changed_or_the_unit_was_paused(self) -> None:
+        db = self._db_with_candidate()
+        grant = lambda: db.grant_candidate_reuse("o/r#1", "c1", issue_hash="h1", summary="fix: add", uncertainties=["ESCALATE_MULTI_REFEREE: auth"])  # noqa: E731
+        grant()
+        doc = db.consume_candidate_reuse("o/r#1", issue_hash="h1")
+        self.assertEqual((doc["sha"], doc["summary"], doc["uncertainties"]), ("c1", "fix: add", ["ESCALATE_MULTI_REFEREE: auth"]))
+        self.assertIsNone(db.consume_candidate_reuse("o/r#1", issue_hash="h1"), "one grant, one attempt")
+        grant()
+        self.assertIsNone(db.consume_candidate_reuse("o/r#1", issue_hash="h2"), "the owner edited the issue: start over")
+        grant()
+        db.mark_unit_needs_human("o/r#1", "vetoed by the owner", non_veto=False)  # any pause withdraws the permission
+        db._conn.execute("UPDATE work_units SET status = 'queued', terminal_state = NULL WHERE unit_key = 'o/r#1'")
+        self.assertIsNone(db.consume_candidate_reuse("o/r#1", issue_hash="h1"))
+        grant()
+        db._conn.execute("UPDATE work_units SET current_candidate_sha = 'c2' WHERE unit_key = 'o/r#1'")
+        self.assertIsNone(db.consume_candidate_reuse("o/r#1", issue_hash="h1"), "only the current candidate")
+
+    def test_an_unverified_candidate_gets_no_grant(self) -> None:
+        db = self._db_with_candidate()
+        db._conn.execute("UPDATE verify_receipts SET exit_code = 1 WHERE unit_key = 'o/r#1'")
+        db.grant_candidate_reuse("o/r#1", "c1", issue_hash="h1", summary="s", uncertainties=[])
+        self.assertIsNone(db.consume_candidate_reuse("o/r#1", issue_hash="h1"))
 
 
 class TestSuiteIsHermetic(unittest.TestCase):

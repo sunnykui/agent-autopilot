@@ -76,12 +76,29 @@ def _shell(cmd: str, timeout: int) -> tuple[int, str]:
 
 
 # ---- referee credentials: can the SANDBOX actually use this family's login right now? ----
+def find_family_binary(family: str, home: Path | None = None) -> str:
+    """Where the family's CLI lives on this host ('' when it is not installed). The single lookup shared by the sandbox launcher
+    (host binary slots), the availability check and the refresh command, so they can never disagree."""
+    if family == "agy":
+        return shutil.which("agy") or _find_agy_binary(home)
+    if family in ("claude", "codex"):
+        return shutil.which(family) or ""
+    return ""
+
+
 def referee_family_available(
     family: str, home: Path | None = None, env: Mapping[str, str] | None = None, *, min_valid_sec: int = 0
 ) -> bool:
     """True when the sandbox would accept a working login for `family` (it ignores env vars, and it refuses an expired token).
     `env` is accepted for backwards compatibility and deliberately ignored: the sandbox never passes env credentials."""
-    return family_credentials_usable(family, home, min_valid_sec=min_valid_sec)[0]
+    return family_usable(family, home, min_valid_sec=min_valid_sec)[0]
+
+
+def family_usable(family: str, home: Path | None = None, *, min_valid_sec: int = 0) -> tuple[bool, str]:
+    """A family can do a turn only if its CLI is installed AND the sandbox would accept its login."""
+    if family in ("agy", "claude", "codex") and not find_family_binary(family, home):
+        return False, f"{family} CLI not found on this host"
+    return family_credentials_usable(family, home, min_valid_sec=min_valid_sec)
 
 
 def _find_agy_binary(home: Path | None = None) -> str:
@@ -184,7 +201,7 @@ def refresh_family_login(
     if a refresh leaves the login still valid but under the margin (the CLI refuses to renew early), further attempts wait until that
     login has actually expired instead of burning the hourly budget while it is still ticking down."""
     def usable() -> tuple[bool, str]:
-        return family_credentials_usable(family, home, min_valid_sec=min_valid_sec)
+        return family_usable(family, home, min_valid_sec=min_valid_sec)
 
     ok, why = usable()
     if ok:
@@ -231,7 +248,7 @@ def unavailable_referee_families(
     now = time.time() if now is None else now
     bad: set[str] = set()
     for fam in families:
-        if family_credentials_usable(fam, home, min_valid_sec=min_valid_sec)[0]:
+        if family_usable(fam, home, min_valid_sec=min_valid_sec)[0]:
             continue
         if state_root is not None and refresh_family_login(fam, home, state_root, runner, now, min_valid_sec=min_valid_sec)[0]:
             continue
@@ -384,7 +401,7 @@ def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, ref
         timeout = _int(chk.get("timeout_sec"), DEFAULT_TIMEOUT_SEC)
         fam = str(chk.get("family") or "")
         if fam:  # in-process credential check, with a host-side refresh (single-flight, one budget per family for the whole host)
-            ok0, _ = family_credentials_usable(fam, home, min_valid_sec=REFEREE_MIN_VALID_SEC)
+            ok0, _ = family_usable(fam, home, min_valid_sec=REFEREE_MIN_VALID_SEC)
             ok, why = (True, "") if ok0 else refresh_family_login(fam, home, state_root, runner, now, deadline=deadline)
             results.append(CheckResult(name=name, ok=ok, fixed=ok and not ok0, detail="" if ok else why))
             if not ok:
