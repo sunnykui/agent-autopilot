@@ -36,6 +36,7 @@ DEFAULT_TIMEOUT_SEC = 30
 MAX_TIMEOUT_SEC = 300
 REFEREE_MIN_VALID_SEC = 900  # a review turn can run for many minutes: do not start one on a login that is about to expire
 STATE_NAME = "preflight.json"
+EARLY_REFRESH_WINDOW_SEC = 270
 SINGLE_FLIGHT_WAIT_SEC = 150.0  # how long a caller waits for another refresh of the same family before just re-checking
 
 Runner = Callable[[str, int], tuple[int, str]]
@@ -149,19 +150,26 @@ def _family_single_flight(state_root: Path, family: str, timeout_sec: float | No
                 os.close(fd)
 
 
-def _deferred_until(state_root: Path, family: str) -> float:
+def _deferred_until(state_root: Path, family: str, expiry: float | None) -> float:
+    """When the next refresh attempt is worth making for THIS login (identified by its expiry); 0 when nothing is deferred. A deferral
+    recorded for an older login never applies to a newer one."""
     d = _load_state(state_root).get("_hostrefresh")
     v = (d.get("defer") if isinstance(d, dict) else None) or {}
     raw = v.get(family) if isinstance(v, dict) else None
-    return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0.0
+    if not isinstance(raw, dict) or expiry is None:
+        return 0.0
+    exp, until = raw.get("expiry"), raw.get("until")
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (exp, until)) or abs(float(exp) - float(expiry)) > 1.0:
+        return 0.0
+    return float(until)
 
 
-def _set_deferred(state_root: Path, family: str, until: float) -> None:
+def _set_deferred(state_root: Path, family: str, expiry: float, until: float) -> None:
     with _state_lock(state_root):
         state = _load_state(state_root)
         proj = _proj(state, "_hostrefresh")
         defer = proj.get("defer") if isinstance(proj.get("defer"), dict) else {}
-        defer[family] = until
+        defer[family] = {"expiry": expiry, "until": until}
         proj["defer"] = defer
         _save_state(state_root, state)
 
@@ -194,7 +202,7 @@ def refresh_family_login(
         if not got:
             return False, why or "another refresh is running or the refresh lock is unavailable"
         exp = login_expiry_ts(family, home)
-        if exp is not None and time.time() < _deferred_until(state_root, family) and time.time() < exp:
+        if exp is not None and time.time() < _deferred_until(state_root, family, exp):
             return False, why or "login about to expire; waiting for it to lapse before refreshing"
         if not _spend_fix_attempt(state_root, "_hostrefresh", f"refresh_{family}", now):
             return False, why or "refresh budget used up"
@@ -203,7 +211,9 @@ def refresh_family_login(
         if not ok:
             exp2 = login_expiry_ts(family, home)
             if exp2 is not None and exp2 > time.time():
-                _set_deferred(state_root, family, exp2)  # valid but under the margin: retry only once it has lapsed
+                # Valid but under the margin and the CLI would not renew it yet. Measured 2026-12-03: agy renews only within ~5 minutes of
+                # expiry, so the next attempt is worth making from EARLY_REFRESH_WINDOW_SEC before expiry, not only after it has lapsed.
+                _set_deferred(state_root, family, exp2, exp2 - EARLY_REFRESH_WINDOW_SEC)
         return ok, why
 
 
