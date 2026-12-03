@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import human_gate, risk_scan
 from .db import AutopilotDB
 from .dream import sync_project_pitfalls_markdown
 from .git_gate import (
@@ -594,11 +595,44 @@ def _park_unit_for_baseline_red(
     )
     sync_project_pitfalls_markdown(db, cfg.project_id, advisory_dir=advisory_dir)
     if count >= BASELINE_RED_MAX_WAITS:
-        db.mark_unit_needs_human(unit_key, f"baseline_red persisted for {count} checks: {summary}", non_veto=True)
-        return {"status": "needs-human", "reason": "baseline_red_persisted", "defect_trajectory": []}
+        return _park_unit(db, cfg, unit_key, f"baseline_red persisted for {count} checks: {summary}",
+                          result_reason="baseline_red_persisted", defect_trajectory=[])
     wake = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=BASELINE_RED_RETRY_SEC)).replace(microsecond=0).isoformat()
     db.mark_unit_waiting_quota(unit_key, wake, f"baseline_red[{count}]:{summary}")
     raise QuotaExhaustedError("Authorized base fails verify in this environment", wake_at_iso=wake, family="environment")
+
+
+def _park_unit(
+    db: AutopilotDB,
+    cfg: Any,
+    unit_key: str,
+    reason: str,
+    *,
+    result_reason: str,
+    defect_trajectory: list[int],
+    category: str = "convergence",
+) -> dict[str, Any]:
+    """The ONE way the pipeline stops a unit it could not finish.
+
+    A human is asked only when `human_gate` says this category (or the whole policy) requires it. Otherwise the agent decides
+    for itself: start a fresh recovery cycle with back-off (the failure is already a pitfall, so the next cycle is better
+    informed) and, only after the budget is spent, stop on its own with a factual report - no human review requested.
+    """
+    if human_gate.needs_human(cfg.extra, category):
+        db.mark_unit_needs_human(unit_key, reason, non_veto=True)
+        return {"status": "needs-human", "reason": result_reason, "defect_trajectory": defect_trajectory}
+    res = db.auto_recover_or_exhaust(
+        unit_key,
+        reason,
+        max_cycles=human_gate.AUTO_RECOVERY_MAX_CYCLES,
+        backoff_sec_for_cycle=human_gate.auto_recovery_backoff_sec,
+    )
+    return {
+        "status": "auto-retry" if res["action"] == "recover" else "auto-stopped",
+        "reason": result_reason,
+        "recovery": res,
+        "defect_trajectory": defect_trajectory,
+    }
 
 
 def _paths_present_in_tree(tree_dir: Path, paths: tuple[str, ...]) -> tuple[str, ...]:
@@ -905,8 +939,8 @@ def _execute_chef_issue_pipeline_body(
         raise PolicyFreezeError(f"extra.direct_writer must be boolean, got {type(raw_direct).__name__}")
     urow_init = db.get_unit(unit_key)
     if urow_init and int(urow_init["review_rounds_used"]) >= max_rounds:
-        db.mark_unit_needs_human(unit_key, f"Persistent review_rounds_used already reached {max_rounds}", non_veto=True)
-        return {"status": "needs-human", "reason": "review_rounds_exhausted", "defect_trajectory": []}
+        return _park_unit(db, cfg, unit_key, f"Persistent review_rounds_used already reached {max_rounds}",
+                          result_reason="review_rounds_exhausted", defect_trajectory=[])
 
     base_sha = str(claim["base_sha"])
     frozen_scope = json.loads(claim["frozen_write_scope_json"])
@@ -1093,6 +1127,7 @@ def _execute_chef_issue_pipeline_body(
     defect_feedback = initial_defect_feedback
     prev_round_defects: list[dict[str, str]] = list(initial_prev_defects)
     defect_trajectory: list[int] = []
+    dropped_hard_paths: list[str] = []  # hard-stop paths the writer may not edit; listed in the PR instead of vanishing
     approved_gate: CandidateGateResult | None = None
     open_gates: list[CandidateGateResult] = []
     verify_retries = 0
@@ -1200,7 +1235,7 @@ def _execute_chef_issue_pipeline_body(
                 writer_data = validate_writer_output(extract_json_object(str(w_norm["text"])))
 
             human_decision_needed = extract_human_decision_escalation(writer_data.get("uncertainties") or [])
-            if human_decision_needed:
+            if human_decision_needed and human_gate.needs_human(cfg.extra, "decision"):
                 db.mark_unit_needs_human(
                     unit_key,
                     f"Needs human decision: {human_decision_needed}",
@@ -1212,6 +1247,22 @@ def _execute_chef_issue_pipeline_body(
                     "detail": human_decision_needed,
                     "defect_trajectory": defect_trajectory,
                 }
+            if human_decision_needed:
+                # Nobody will answer: the agent decides. Re-run with an explicit mandate to take its own recommended choice.
+                reserved_decision_round = db.reserve_review_round(unit_key)
+                if reserved_decision_round is None or reserved_decision_round >= max_rounds:
+                    return _park_unit(db, cfg, unit_key, f"Decision loop did not converge: {human_decision_needed}",
+                                      result_reason="decision_unresolved", defect_trajectory=defect_trajectory)
+                defect_feedback = _append_open_defects(
+                    f"<decision_delegated round='{reserved_decision_round}'>\n"
+                    f"You flagged an open decision: {human_decision_needed}\n"
+                    "No human will answer. Decide yourself now: take your own recommended choice (the most conservative, "
+                    "backward-compatible, default-off option), implement it, and record the assumption in summary_le_300_chars. "
+                    "Do NOT emit NEEDS_HUMAN_DECISION again unless the choice itself is a database migration, destructive "
+                    "data deletion or a secret/credential change.\n</decision_delegated>",
+                    prev_round_defects,
+                )
+                continue
 
             try:
                 gate = sample_and_gate_worktree(
@@ -1239,8 +1290,8 @@ def _execute_chef_issue_pipeline_body(
                     f"{writer_data.get('summary_le_300_chars', '')} | uncertainties: {writer_data.get('uncertainties', [])}", 600
                 )
                 if reserved_empty_round is None or reserved_empty_round >= max_rounds:
-                    db.mark_unit_needs_human(unit_key, f"Writer produced no code change: {writer_note}", non_veto=True)
-                    return {"status": "needs-human", "reason": "empty_candidate", "defect_trajectory": defect_trajectory}
+                    return _park_unit(db, cfg, unit_key, f"Writer produced no code change: {writer_note}",
+                                      result_reason="empty_candidate", defect_trajectory=defect_trajectory)
                 defect_feedback = _append_open_defects(
                     f"<empty_candidate round='{reserved_empty_round}'>\n"
                     "Your previous turn left the worktree unchanged, so nothing can be verified or reviewed. "
@@ -1251,12 +1302,14 @@ def _execute_chef_issue_pipeline_body(
                 )
                 continue
             except ScopeViolationError as exc:
-                if exc.is_lockfile:
+                if exc.is_lockfile and human_gate.needs_human(cfg.extra, "lockfile"):
                     db.mark_unit_needs_human(unit_key, f"Lockfile change requires human approval: {exc.violations}", non_veto=True)
                     return {"status": "needs-human", "reason": "lockfile_escalation", "defect_trajectory": defect_trajectory}
                 hard_suffixes = ("(matches global_hard_stop_anchored)", "(matches case-insensitive global_hard_stop_basenames)")
                 hard_hits = [v for v in exc.violations if str(v).endswith(hard_suffixes)]
-                if hard_hits:
+                # Only migrations / secrets wait for a human; CI, agent-config, verifier and prod-deploy paths are simply not
+                # writable: the edit is dropped via the normal scope-violation feedback below, never escalated.
+                if hard_hits and human_gate.hard_stop_requires_human(cfg.extra, [str(v) for v in hard_hits]):
                     # Protected paths (migrations, secrets, CI, ...) need a human; do not pollute project-wide PITFALLS.md
                     # because approved paths may be authorized per-unit via `approve-paths`.
                     anchored_suffix = " (matches global_hard_stop_anchored)"
@@ -1272,6 +1325,8 @@ def _execute_chef_issue_pipeline_body(
                         blocked_protected_paths=blocked_raw,
                     )
                     return {"status": "needs-human", "reason": "hard_stop_paths", "defect_trajectory": defect_trajectory}
+                for v_hard in hard_hits:  # dropped (not escalated): surface them in the PR so the missing part is never silent
+                    dropped_hard_paths.append(str(v_hard).split(" (", 1)[0].strip())
                 bad_paths = [str(v).split(" (", 1)[0].strip() for v in exc.violations[:3] if str(v).strip()]
                 err_area = _area_from_paths(bad_paths, fallback=target_area)
                 if exc.is_secret:
@@ -1293,8 +1348,9 @@ def _execute_chef_issue_pipeline_body(
                 reserved_scope_round = db.reserve_review_round(unit_key)
                 if reserved_scope_round is None or reserved_scope_round >= max_rounds:
                     reason_lbl = "Secret scan violations" if exc.is_secret else "Out-of-scope edits"
-                    db.mark_unit_needs_human(unit_key, f"{reason_lbl} after {max_rounds} rounds: {exc.violations[:5]}", non_veto=True)
-                    return {"status": "needs-human", "reason": "scope_exhausted", "defect_trajectory": defect_trajectory}
+                    return _park_unit(db, cfg, unit_key, f"{reason_lbl} after {max_rounds} rounds: {exc.violations[:5]}",
+                                      result_reason="scope_exhausted", defect_trajectory=defect_trajectory,
+                                      category="secret_change" if exc.is_secret else "convergence")
                 if exc.is_secret:
                     raw_fb = (
                         f"<secret_violation round='{reserved_scope_round}'>\n"
@@ -1385,12 +1441,8 @@ def _execute_chef_issue_pipeline_body(
                 sync_project_pitfalls_markdown(db, cfg.project_id, advisory_dir=advisory_dir)
                 verify_retries += 1
                 if verify_retries >= max_verify_retries:
-                    db.mark_unit_needs_human(
-                        unit_key,
-                        f"DoD failed after {verify_retries} local verify attempts: {primary_sig[:240]}",
-                        non_veto=True,
-                    )
-                    return {"status": "needs-human", "reason": "verify_exhausted", "defect_trajectory": defect_trajectory}
+                    return _park_unit(db, cfg, unit_key, f"DoD failed after {verify_retries} local verify attempts: {primary_sig[:240]}",
+                                      result_reason="verify_exhausted", defect_trajectory=defect_trajectory)
                 defect_feedback = _append_open_defects(
                     f"<verify_failure attempt='{verify_retries}'>\n{v_excerpt}\n</verify_failure>",
                     prev_round_defects,
@@ -1797,16 +1849,11 @@ def _execute_chef_issue_pipeline_body(
             _g.close_fds()
 
     if approved_gate is None:
-        db.mark_unit_needs_human(
-            unit_key,
+        return _park_unit(
+            db, cfg, unit_key,
             f"Exhausted max_review_rounds={max_rounds} without reaching 0 defects (trajectory={defect_trajectory})",
-            non_veto=True,
+            result_reason="review_rounds_exhausted", defect_trajectory=defect_trajectory,
         )
-        return {
-            "status": "needs-human",
-            "reason": "review_rounds_exhausted",
-            "defect_trajectory": defect_trajectory,
-        }
 
     # 6. PUBLISH via single-mutation SendGrant, checking status & veto after EVERY step!
     urow_pre_pub = db.get_unit(unit_key)
@@ -1839,6 +1886,14 @@ def _execute_chef_issue_pipeline_body(
         }
 
     pr_id_out = urow_after_push["pr_id"] if urow_after_push else None
+    # High-risk net (money / access control / privacy / prod / supply chain / destructive data / irreversible outward actions):
+    # such a PR is published as a Draft with an explicit section and is never auto-merged. Fail closed: an uninspectable diff counts.
+    risk_scan_on = risk_scan.scan_enabled(cfg.extra)
+    risk_classes: dict[str, list[str]] = (
+        risk_scan.scan_candidate(worktree_dir, base_sha, approved_gate.candidate_sha, cfg.extra) if risk_scan_on else {}
+    )
+    if risk_scan_on:  # when the net is off the record stays NULL ("never scanned"), not "{}" ("scanned clean")
+        db.set_unit_risk_classes(unit_key, risk_classes)
     if not pr_id_out:
         ref_hmac = compute_ref_id_hmac(hmac_secret, unit_key, "create_draft_pr", approved_gate.candidate_sha)
         repo_node_id = cfg.extra.get("repository_id") or gh_transport.get_repository_node_id(repo)
@@ -1850,6 +1905,7 @@ def _execute_chef_issue_pipeline_body(
             f"- Verified DoD: `{dod_cmd}`\n"
             f"- Cross-family Referee (`{ref_label}`): `APPROVE` (defect trajectory `{defect_trajectory}`)\n"
             f"- Ref-ID: {ref_hmac}\n"
+            f"{risk_scan.build_risk_section(risk_classes, list(dict.fromkeys(dropped_hard_paths)))}"
         )
         pr_op = db.prepare_op(
             unit_key=unit_key,
@@ -1887,7 +1943,10 @@ def _execute_chef_issue_pipeline_body(
                 and (approved_gate.diff_lines_count is None or approved_gate.diff_lines_count > lim_lines)
             )
         )
-        if size_exceeded:
+        skip_ready = bool(risk_classes)  # a risky PR stays Draft: a human marks it ready and merges
+        if size_exceeded and not human_gate.needs_human(cfg.extra, "pr_size"):
+            skip_ready = True  # agent decision: keep it a Draft (never marked ready); the PR itself is the review gate
+        elif size_exceeded:
             db.mark_unit_needs_human(
                 unit_key,
                 f"PR exceeds size limit (files={approved_gate.changed_files_count}/{lim_files}, lines={approved_gate.diff_lines_count}/{lim_lines}); kept as Draft for human review",
@@ -1900,22 +1959,23 @@ def _execute_chef_issue_pipeline_body(
                 "pr_id": pr_id_out,
                 "defect_trajectory": defect_trajectory,
             }
-        ready_op = db.prepare_op(
-            unit_key=unit_key,
-            op_type="mark_pr_ready",
-            claim_epoch=claim_epoch,
-            candidate_sha=approved_gate.candidate_sha,
-        )
-        ready_grant = db.promote_op_to_in_flight(ready_op, caller_owner_kind="worker", caller_epoch=claim_epoch)
-        ready_res = execute_granted_op(grant=ready_grant, db=db, transport=gh_transport, repo=repo)
-        urow_after_ready = db.get_unit(unit_key)
-        if ready_res.get("status") != "succeeded_verified" or (urow_after_ready and int(urow_after_ready["veto_pending"])):
-            return {
-                "status": ready_res.get("status", "paused"),
-                "candidate_sha": approved_gate.candidate_sha,
-                "pr_id": pr_id_out,
-                "defect_trajectory": defect_trajectory,
-            }
+        if not skip_ready:
+            ready_op = db.prepare_op(
+                unit_key=unit_key,
+                op_type="mark_pr_ready",
+                claim_epoch=claim_epoch,
+                candidate_sha=approved_gate.candidate_sha,
+            )
+            ready_grant = db.promote_op_to_in_flight(ready_op, caller_owner_kind="worker", caller_epoch=claim_epoch)
+            ready_res = execute_granted_op(grant=ready_grant, db=db, transport=gh_transport, repo=repo)
+            urow_after_ready = db.get_unit(unit_key)
+            if ready_res.get("status") != "succeeded_verified" or (urow_after_ready and int(urow_after_ready["veto_pending"])):
+                return {
+                    "status": ready_res.get("status", "paused"),
+                    "candidate_sha": approved_gate.candidate_sha,
+                    "pr_id": pr_id_out,
+                    "defect_trajectory": defect_trajectory,
+                }
 
     dur_ms = int((time.monotonic() - t_start) * 1000)
     db.mark_unit_published(unit_key, duration_ms=dur_ms, claim_epoch=claim_epoch)

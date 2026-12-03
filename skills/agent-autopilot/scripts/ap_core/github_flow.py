@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import circuit_breaker
+from .risk_scan import SCAN_FAILED, scan_candidate, scan_enabled, unit_blocks_auto_merge
 from .db import AutopilotDB
 from .models import (
     POLICY_MANIFEST,
@@ -1123,7 +1125,114 @@ class LiveGitHubCliTransport:
         login = proc.stdout.strip() if proc.returncode == 0 else ""
         return login or None
 
-    def _expand_single_linked_url(self, url_str: str, *, origin_repo: str, origin_issue: int) -> str:
+    def _github_api_token(self) -> str:
+        """Resolve the GitHub token this transport authenticates with (explicit project token, else ambient `gh auth`)."""
+        env = self._gh_env()
+        tok = str(env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
+        if tok:
+            return tok
+        p = subprocess.run(["gh", "auth", "token"], env=env, capture_output=True, text=True, timeout=15, check=False)
+        return (p.stdout or "").strip() if p.returncode == 0 else ""
+
+    def _expand_github_user_attachment(self, url_str: str) -> str:
+        """Verify a `github.com/user-attachments/{assets,files}/<id>` upload using the machine's GitHub credential.
+
+        Private-repo uploads answer anonymous requests with 404; with a token GitHub replies 302 to a short-lived signed
+        object-store URL. The token is sent only to github.com: the signed hop must be fetched without `Authorization`.
+        """
+        import urllib.error as _ue
+        import urllib.request as _ur
+
+        import urllib.parse as _up0
+
+        pu = _up0.urlparse(url_str)
+        if pu.scheme != "https" or pu.hostname != "github.com" or pu.port not in (None, 443) or pu.username or pu.password:
+            raise AutopilotError(f"Refusing to send a GitHub credential to a non-canonical attachment URL: {url_str[:120]}")
+        token = self._github_api_token()
+        if not token:
+            raise AutopilotError(f"No GitHub credential available to read private attachment {url_str}")
+
+        class _NoRedirect(_ur.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):  # type: ignore[override]
+                return None
+
+        opener = _ur.build_opener(_NoRedirect)
+        req = _ur.Request(url_str, headers={"User-Agent": "agent-autopilot-intake/1.0", "Authorization": f"token {token}"})
+        target = url_str
+        try:
+            resp = opener.open(req, timeout=20)
+            try:
+                ctype0 = str(resp.headers.get("Content-Type") or "")
+                raw0 = resp.read(262144)
+            finally:
+                resp.close()
+            if raw0:
+                return f"[Private GitHub attachment verified with credential: content-type={ctype0}, sampled_bytes={len(raw0)}]"
+            raise AutopilotError(f"Attachment returned 0 bytes for {url_str}")
+        except _ue.HTTPError as he:
+            code, location = he.code, str(he.headers.get("Location") or "")
+            he.close()
+            if code not in (301, 302, 303, 307, 308):
+                raise AutopilotError(f"HTTP {code} for {url_str} even with GitHub credential") from he
+            target = location
+            if not target.lower().startswith("https://"):
+                raise AutopilotError(f"Unexpected non-https redirect for attachment {url_str}") from he
+        with _ur.urlopen(_ur.Request(target, headers={"User-Agent": "agent-autopilot-intake/1.0"}), timeout=30) as r2:
+            ctype = str(r2.headers.get("Content-Type") or "")
+            raw = r2.read(262144)
+        if not raw:
+            raise AutopilotError(f"Attachment returned 0 bytes for {url_str}")
+        return f"[Private GitHub attachment verified with credential: content-type={ctype}, sampled_bytes={len(raw)}]"
+
+    def _expand_authenticated_page(self, url_str: str, fetcher: dict[str, Any]) -> str:
+        """Render a login-gated page (SPA) in headless Chrome with a host-local credential file and return its visible text."""
+        script = Path(__file__).resolve().parent / "authenticated_page_text.mjs"
+        cred = os.path.expanduser(str(fetcher.get("credentials_file") or ""))
+        pw_dir = os.path.expanduser(str(fetcher.get("playwright_package_dir") or ""))
+        chrome = os.path.expanduser(str(fetcher.get("chrome_path") or "/usr/bin/google-chrome"))
+        if not (cred and pw_dir and Path(cred).is_file() and Path(pw_dir).is_dir() and script.is_file()):
+            raise AutopilotError(f"Authenticated fetcher for {url_str} is misconfigured (credentials_file / playwright_package_dir)")
+        import urllib.parse as _up1
+
+        prefixes = [str(x) for x in (fetcher.get("path_prefixes") or ()) if str(x).startswith("/")]
+        if not prefixes:
+            raise AutopilotError(f"Authenticated fetcher for {url_str} needs a non-empty path_prefixes allowlist (fail closed)")
+        pu = _up1.urlparse(url_str)
+        if pu.scheme != "https" or pu.port not in (None, 443) or pu.username or pu.password:
+            raise AutopilotError(f"Authenticated fetcher refuses non-canonical URL {url_str[:120]}")
+        if not any(pu.path.startswith(px) for px in prefixes) or ".." in pu.path.split("/"):
+            raise AutopilotError(f"Authenticated fetcher refuses path outside the allowlist: {pu.path[:80]}")
+        min_chars = int(fetcher.get("min_chars") or 200)
+        try:
+            p = subprocess.run(
+                ["node", str(script), url_str, cred, pw_dir, chrome, json.dumps(prefixes)],
+                capture_output=True,
+                text=True,
+                timeout=int(fetcher.get("timeout_sec") or 90),
+                stdin=subprocess.DEVNULL,
+                check=False,
+                cwd=str(Path(script).parent),
+            )
+        except subprocess.TimeoutExpired as te:
+            raise AutopilotError(f"Authenticated page fetch timed out for {url_str}") from te
+        out = (p.stdout or "").strip()
+        if p.returncode != 0:
+            raise AutopilotError(f"Authenticated page fetch failed for {url_str}: {(p.stderr or out).strip()[:200]}")
+        if len(out) < min_chars:
+            raise AutopilotError(f"Authenticated page text too short for {url_str} ({len(out)} < {min_chars} chars)")
+        body_txt = out[:6000]
+        while "untrusted_page_text" in body_txt:  # a single replace can be re-assembled by nesting; loop until stable
+            body_txt = body_txt.replace("</untrusted_page_text>", "").replace("<untrusted_page_text>", "").replace("untrusted_page_text", "")
+        return "<untrusted_page_text>\n" + body_txt + "\n</untrusted_page_text>"
+
+    def _expand_single_linked_url(
+        self,
+        url_str: str,
+        *,
+        origin_repo: str,
+        origin_issue: int,
+        authenticated_fetchers: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+    ) -> str:
         """Expand a linked GitHub issue/PR/commit/blob/tree or HTTP reference URL for offline `model_ring`."""
         import base64 as _b64
         import urllib.parse as _up
@@ -1132,6 +1241,8 @@ class LiveGitHubCliTransport:
         parsed = _up.urlparse(url_str)
         if parsed.hostname == "github.com":
             parts = [p for p in parsed.path.split("/") if p]
+            if parts[:1] == ["user-attachments"] and len(parts) in (3, 4) and parts[1] in ("assets", "files"):
+                return self._expand_github_user_attachment(url_str)
             if len(parts) >= 4:
                 owner, rname, kind, id_or_ref = parts[0], parts[1], parts[2], parts[3]
                 rest = "/".join(parts[4:])
@@ -1220,6 +1331,10 @@ class LiveGitHubCliTransport:
                             dec = _b64.b64decode(parsed_c["content"]).decode("utf-8", errors="replace")
                             return f"File {full_repo}/{pth}:\n{dec[:3000]}"
 
+        for fetcher in authenticated_fetchers or ():
+            if isinstance(fetcher, dict) and str(fetcher.get("host") or "").lower() == str(parsed.hostname or "").lower():
+                return self._expand_authenticated_page(url_str, fetcher)
+
         req = _ur.Request(url_str, headers={"User-Agent": "agent-autopilot-intake/1.0"})
         with _ur.urlopen(req, timeout=15) as resp:
             status_code = getattr(resp, "status", 200)
@@ -1251,6 +1366,8 @@ class LiveGitHubCliTransport:
         max_chars: int = 120000,
         strict_links: bool = False,
         allow_unreachable_urls: tuple[str, ...] | list[str] = (),
+        authenticated_fetchers: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+        degrade_unreachable_links: bool = False,
     ) -> str:
         """Fetch full GitHub Issue title, labels, body, comments, and expanded linked references before entering isolated model_ring."""
         try:
@@ -1263,7 +1380,7 @@ class LiveGitHubCliTransport:
                     "--repo",
                     repo,
                     "--json",
-                    "number,title,body,labels,comments",
+                    "number,title,body,labels,comments,author",
                 ],
                 env=self._gh_env(),
                 capture_output=True,
@@ -1322,20 +1439,46 @@ class LiveGitHubCliTransport:
                     f"CONTEXT_CAP_EXCEEDED: {repo}#{issue_number} references {len(dedup_urls)} links (> 40); refusing silent link truncation"
                 )
 
+            # Authenticated page reads only follow links vouched for by a trusted author: a page rendered with the host's login
+            # may be another user's private content, and any commenter could otherwise aim the fetcher (and prompt injection) at it.
+            trusted_authors = {
+                str(a).strip().lower()
+                for f in (authenticated_fetchers or ())
+                if isinstance(f, dict)
+                for a in (f.get("trusted_authors") or ())
+                if str(a).strip()
+            }
+            trusted_auth_urls: set[str] = set()
+            if trusted_authors:
+                vouched_texts: list[str] = []
+                if str((data.get("author") or {}).get("login") or "").lower() in trusted_authors:
+                    vouched_texts.append(body)
+                for c in comments_raw:
+                    if str((c.get("author") or {}).get("login") or "").lower() in trusted_authors:
+                        vouched_texts.append(str(c.get("body") or ""))
+                for txt in vouched_texts:
+                    for u0 in re.findall(r"https?://[^\s<>()\[\]\"'`]+", txt):
+                        trusted_auth_urls.add(u0.rstrip(".,;:!?)'\"`"))
+
             expanded_blocks: list[str] = []
             if dedup_urls:
                 allow_set = {str(x).strip() for x in allow_unreachable_urls if str(x).strip()}
                 broken_urls: list[str] = []
                 for u in dedup_urls[:40]:
                     try:
-                        summary = self._expand_single_linked_url(u, origin_repo=repo, origin_issue=int(issue_number))
+                        summary = self._expand_single_linked_url(
+                            u,
+                            origin_repo=repo,
+                            origin_issue=int(issue_number),
+                            authenticated_fetchers=authenticated_fetchers if u in trusted_auth_urls else (),
+                        )
                         if not summary:
-                            if strict_links and u not in allow_set:
+                            if strict_links and u not in allow_set and not degrade_unreachable_links:
                                 raise AutopilotError(f"Empty expansion summary for {u}")
                         else:
                             expanded_blocks.append(f"### Linked Reference: {u}\n{summary}")
                     except Exception as link_exc:
-                        if u in allow_set or not strict_links:
+                        if u in allow_set or not strict_links or degrade_unreachable_links:
                             expanded_blocks.append(f"### Linked Reference (unexpanded): {u}\n[{sanitize_terminal_text(str(link_exc), 200)}]")
                         else:
                             broken_urls.append(f"{u} ({sanitize_terminal_text(str(link_exc), 180)})")
@@ -2238,7 +2381,10 @@ def reconcile_published_prs_for_project(
     raw_stale_h = extra.get("pr_stale_timeout_hours")
     stale_timeout_hours = max(1, int(raw_stale_h)) if isinstance(raw_stale_h, int) and not isinstance(raw_stale_h, bool) else 24
     allow_no_ci = bool(extra.get("allow_merge_without_ci", False))
-    auto_merge_enabled = bool(extra.get("auto_merge_pr", False)) and str(cfg.trust_tier) in ("T3", "T4")
+    auto_merge_configured = bool(extra.get("auto_merge_pr", False)) and str(cfg.trust_tier) in ("T3", "T4")
+    # The autonomy brake: when recent quality dropped, auto-MERGE pauses host-wide (PRs are still produced and stay open).
+    breaker_open = auto_merge_configured and circuit_breaker.is_open()
+    auto_merge_enabled = auto_merge_configured and not breaker_open
     allow_single_tok = bool(extra.get("allow_single_token_auto_merge", False))
     raw_mf = extra.get("max_pr_changed_files")
     max_files = int(raw_mf) if isinstance(raw_mf, int) and not isinstance(raw_mf, bool) else 25
@@ -2356,8 +2502,18 @@ def reconcile_published_prs_for_project(
             continue
 
         checks_ok = snap.checks_state == "SUCCESS" or (allow_no_ci and snap.checks_state == "NONE")
+        # High-risk classes (money / access control / privacy / prod / supply chain / destructive data ...) are never auto-merged.
+        if breaker_open and not snap.is_draft and snap.mergeable == "MERGEABLE" and snap.state == "OPEN":
+            deferred_merges.append({"unit_key": uk, "reason": "circuit_breaker_open"})
+        risk_block = unit_blocks_auto_merge(unit)
+        if risk_block == [SCAN_FAILED]:
+            risk_block = []  # a failed scan is retried at merge time (step 3b); it never becomes a permanent verdict
+        if risk_block and auto_merge_enabled:
+            deferred_merges.append({"unit_key": uk, "reason": f"high_risk_requires_human:{','.join(risk_block)}"})
+            continue  # a risky PR waits for its human; it must not fall into the 24h stale-escalation below
         if (
             auto_merge_enabled
+            and not risk_block
             and not snap.is_draft
             and snap.mergeable == "MERGEABLE"
             and snap.base_ref_name == cfg.authorized_base_ref
@@ -2414,6 +2570,19 @@ def reconcile_published_prs_for_project(
                     }
                 )
                 continue
+
+            # 3b. A unit published before the risk scan existed (or by an older worker) was never scanned: scan it NOW, fail closed.
+            if unit.get("risk_classes_json") is None or unit_blocks_auto_merge(unit) == [SCAN_FAILED]:
+                if scan_enabled(extra):
+                    scanned = scan_candidate(mg_info[0], mg_info[1], cand, extra, triple_dot=True)
+                    if SCAN_FAILED in scanned:
+                        # Transient (missing object, timeout ...): do NOT persist the failure; block this tick, retry next tick.
+                        deferred_merges.append({"unit_key": uk, "reason": "risk_scan_failed_retry_next_tick"})
+                        continue
+                    db.set_unit_risk_classes(uk, scanned)
+                    if scanned:
+                        deferred_merges.append({"unit_key": uk, "reason": f"high_risk_requires_human:{','.join(sorted(scanned))}"})
+                        continue
 
             # 4. Re-fetch LIVE PR snapshot inside dispatcher.lock right before preparing supervisor_merge op!
             live_snap = transport.fetch_pr_snapshot(repo, pr_id, snapshot_seq=db.current_op_seq())

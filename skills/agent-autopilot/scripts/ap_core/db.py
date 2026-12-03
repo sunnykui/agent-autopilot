@@ -342,6 +342,9 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("projects", "token_file", "TEXT NOT NULL DEFAULT ''"),
     ("projects", "token_mode", "TEXT"),
     ("work_units", "pause_reason_kind", "TEXT"),
+    ("work_units", "paused_at", "TEXT"),
+    ("work_units", "auto_recovery_cycles", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_units", "risk_classes_json", "TEXT"),
     ("work_units", "last_confirmed_head_oid", "TEXT"),
     ("work_units", "veto_remote_sync_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "scope_quarantined", "INTEGER NOT NULL DEFAULT 0"),
@@ -476,6 +479,20 @@ class AutopilotDB:
                             self._conn.execute(
                                 "UPDATE turn_usage_ledger SET cost_known = 1 WHERE cost_usd IS NOT NULL AND family != 'codex'"
                             )
+                # `paused_at` must be refreshed by EVERY transition into needs-human (there are many direct writers): a stale value
+                # would let an old 'label removed' event resume a brand-new pause.
+                self._conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS trg_work_units_paused_at
+                    AFTER UPDATE OF terminal_state ON work_units
+                    WHEN NEW.terminal_state = 'needs-human' AND COALESCE(OLD.terminal_state, '') <> 'needs-human'
+                    BEGIN
+                        UPDATE work_units
+                        SET paused_at = strftime('%Y-%m-%dT%H:%M:%f', 'now') || printf('%03d', abs(random()) % 1000) || '+00:00'
+                        WHERE unit_key = NEW.unit_key;
+                    END
+                    """
+                )
                 # Migrate legacy 3-column PK review_receipts to attempt+referee-scoped PK preserving every row!
                 rr_info = self._conn.execute("PRAGMA table_info(review_receipts)").fetchall()
                 rr_cols = {str(r["name"]) for r in rr_info}
@@ -2167,7 +2184,7 @@ class AutopilotDB:
                     veto_remote_sync_pending = 0,
                     status = CASE
                         WHEN terminal_state = 'done' THEN status
-                        WHEN pause_reason_kind = 'non_veto_escalation' THEN 'paused'
+                        WHEN COALESCE(pause_reason_kind, 'veto') <> 'veto' THEN 'paused'
                         ELSE 'queued'
                     END,
                     terminal_state = CASE
@@ -2184,6 +2201,87 @@ class AutopilotDB:
                 (ts, *scope.scope_units),
             )
             return scope.scope_units
+
+    def _resume_blockers_in_tx(self, unit_key: str, urow: Any, expected_pause_at: str | None) -> None:
+        """Raise unless a non-veto needs-human pause may be safely re-queued (same guards as clear-veto / approve-paths)."""
+        if not (
+            urow["status"] == "paused"
+            and urow["terminal_state"] == "needs-human"
+            and urow["pause_reason_kind"] in ("non_veto_escalation", "context_unreachable", "auto_exhausted")
+        ):
+            raise AutopilotError(
+                f"{unit_key} is not a non-veto needs-human pause (status={urow['status']!r}, "
+                f"terminal_state={urow['terminal_state']!r}, pause_reason_kind={urow['pause_reason_kind']!r})"
+            )
+        if urow["veto_pending"] or urow["veto_remote_sync_pending"] or urow["scope_quarantined"]:
+            raise AutopilotError(f"{unit_key} has a pending veto or quarantined scope; use clear-veto instead")
+        ok_int, _, int_reason = self._inspect_scope_integrity_in_tx(unit_key)
+        if not ok_int:
+            raise ScopeConflictError(int_reason)
+        scope = self.resolve_unit_scope_and_pending(unit_key, pr_id=None, statuses=PENDING_OP_STATUSES)
+        if scope.any_veto != 0:
+            raise AutopilotError(f"Cannot resume {unit_key}: veto_pending=1 in scope {scope.scope_units}")
+        if scope.pending_cnt != 0:
+            raise AutopilotError(
+                f"Cannot resume {unit_key}: {scope.pending_cnt} pending external_ops in scope {scope.scope_units}"
+            )
+        u_marks = ",".join("?" for _ in scope.scope_units)
+        busy = self._conn.execute(
+            f"SELECT unit_key, claim_epoch, state FROM run_claims WHERE unit_key IN ({u_marks}) AND state IN ('active', 'reclaiming') LIMIT 1",
+            scope.scope_units,
+        ).fetchone()
+        if busy:
+            raise AutopilotError(f"Cannot resume {unit_key} while {busy['unit_key']} claim_epoch={busy['claim_epoch']} is {busy['state']}")
+        blocked_raw = str(urow["blocked_protected_paths_json"] or "[]").strip()
+        if blocked_raw not in ("", "[]") or str(urow["last_error"] or "").startswith("Change needs protected paths"):
+            raise AutopilotError(f"{unit_key} is parked on protected paths awaiting approval; use approve-paths instead")
+        if expected_pause_at is not None and str(urow["paused_at"] or urow["updated_at"] or "") != str(expected_pause_at):
+            raise AutopilotError(f"{unit_key} pause changed since it was inspected (stale resume signal ignored)")
+
+    def check_resumable(self, unit_key: str, *, expected_pause_at: str | None = None) -> None:
+        """Read-only pre-flight for `resume`: raises exactly what the commit would raise, without changing anything."""
+        with self._lock:
+            urow = self._conn.execute("SELECT * FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            if not urow:
+                raise AutopilotError(f"Unknown unit_key: {unit_key}")
+            self._resume_blockers_in_tx(unit_key, urow, expected_pause_at)
+
+    def resume_non_veto_unit(self, unit_key: str, *, expected_pause_at: str | None = None) -> dict[str, Any]:
+        """Operator/auto resume of a human-resolvable `needs-human` pause (never a veto, never a protected-path block)."""
+        with self.immediate_tx():
+            urow = self._conn.execute("SELECT * FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            if not urow:
+                raise AutopilotError(f"Unknown unit_key: {unit_key}")
+            self._resume_blockers_in_tx(unit_key, urow, expected_pause_at)
+            # A unit whose PR already merged was parked by a failed post-merge Dev acceptance: it must go back to
+            # `awaiting_dev_acceptance`, never to `queued` (that would make autopilot implement the issue a second time).
+            merged = bool(urow["merged_at"])
+            self._conn.execute(
+                """
+                UPDATE work_units
+                SET status = ?,
+                    terminal_state = ?,
+                    pause_reason_kind = NULL,
+                    waiting_until = NULL,
+                    failure_streak = 0,
+                    review_rounds_used = 0,
+                    auto_recovery_cycles = 0,
+                    pr_followup_cycles = 0,
+                    current_review_attempt_id = NULL,
+                    current_approved_attempt_id = NULL,
+                    blocked_protected_paths_json = '[]',
+                    last_error = NULL,
+                    updated_at = ?
+                WHERE unit_key = ?
+                """,
+                ("awaiting_dev_acceptance" if merged else "queued", "" if merged else None, now_iso(), unit_key),
+            )
+            return {
+                "unit_key": unit_key,
+                "resumed": True,
+                "resumed_to": "awaiting_dev_acceptance" if merged else "queued",
+                "previous_error": str(urow["last_error"] or "")[:300],
+            }
 
     def approve_unit_protected_paths(
         self,
@@ -2502,9 +2600,10 @@ class AutopilotDB:
         *,
         non_veto: bool = True,
         blocked_protected_paths: list[str] | tuple[str, ...] = (),
+        kind: str | None = None,
     ) -> None:
         with self.immediate_tx():
-            kind = "non_veto_escalation" if non_veto else "veto"
+            kind = kind or ("non_veto_escalation" if non_veto else "veto")
             self._conn.execute(
                 """
                 UPDATE work_units
@@ -2513,11 +2612,101 @@ class AutopilotDB:
                     pause_reason_kind = ?,
                     last_error = ?,
                     blocked_protected_paths_json = ?,
+                    paused_at = ?,
                     updated_at = ?
                 WHERE unit_key = ?
                 """,
-                (kind, reason, json.dumps(list(blocked_protected_paths)), now_iso(), unit_key),
+                (kind, reason, json.dumps(list(blocked_protected_paths)), now_iso(), now_iso(), unit_key),
             )
+
+    def set_unit_risk_classes(self, unit_key: str, classes: dict[str, list[str]]) -> None:
+        """Record the high-risk classes of the candidate; a non-empty record forbids auto-merge of the unit's PR."""
+        with self.immediate_tx():
+            self._conn.execute(
+                "UPDATE work_units SET risk_classes_json = ?, updated_at = ? WHERE unit_key = ?",
+                (json.dumps(classes or {}, ensure_ascii=False), now_iso(), unit_key),  # "{}" = scanned clean; NULL = never scanned
+            )
+
+    def auto_recover_or_exhaust(
+        self,
+        unit_key: str,
+        reason: str,
+        *,
+        max_cycles: int,
+        backoff_sec_for_cycle: Any,
+    ) -> dict[str, Any]:
+        """The agent's own decision when a unit cannot converge: another fresh cycle, or stop with a report - never ask a human.
+
+        A cycle resets review/retry counters and re-queues after a growing back-off. When the cycle budget is spent the unit is
+        stopped as `auto_exhausted` (resumable with `agent-autopilot resume`), which is reported as a factual comment only.
+        """
+        with self.immediate_tx():
+            urow = self._conn.execute("SELECT auto_recovery_cycles FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            if not urow:
+                raise AutopilotError(f"Unknown unit_key: {unit_key}")
+            cycles = int(urow["auto_recovery_cycles"] or 0)
+            ts = now_iso()
+            if cycles >= int(max_cycles):
+                self._conn.execute(
+                    """
+                    UPDATE work_units
+                    SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = 'auto_exhausted',
+                        last_error = ?, paused_at = ?, updated_at = ?
+                    WHERE unit_key = ?
+                    """,
+                    (f"{reason} (autopilot made {cycles + 1} attempts and stopped on its own)"[:480], ts, ts, unit_key),
+                )
+                return {"action": "exhausted", "cycles": cycles}
+            wake = (now_utc() + dt.timedelta(seconds=int(backoff_sec_for_cycle(cycles + 1)))).replace(microsecond=0).isoformat()
+            self._conn.execute(
+                """
+                UPDATE work_units
+                SET status = 'queued', terminal_state = NULL, pause_reason_kind = NULL, auto_recovery_cycles = ?,
+                    review_rounds_used = 0, failure_streak = 0, waiting_until = ?,
+                    current_review_attempt_id = NULL, current_approved_attempt_id = NULL,
+                    last_error = ?, updated_at = ?
+                WHERE unit_key = ?
+                """,
+                (cycles + 1, wake, f"auto-recovery cycle {cycles + 1}: {reason}"[:480], ts, unit_key),
+            )
+            return {"action": "recover", "cycle": cycles + 1, "wake_at": wake}
+
+    def retry_or_escalate_transient(
+        self,
+        unit_key: str,
+        reason: str,
+        *,
+        max_attempts: int,
+        backoff_sec_for_attempt: Any,
+        escalate_kind: str = "context_unreachable",
+    ) -> dict[str, Any]:
+        """A transient EXTERNAL failure: re-queue with bounded exponential back-off, escalate to needs-human only when exhausted.
+
+        Uses `failure_streak` (reset on publish/done/resume) as the attempt counter, like the crash-reclaim path does.
+        """
+        with self.immediate_tx():
+            urow = self._conn.execute("SELECT failure_streak FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            if not urow:
+                raise AutopilotError(f"Unknown unit_key: {unit_key}")
+            attempt = int(urow["failure_streak"]) + 1
+            ts = now_iso()
+            if attempt >= int(max_attempts):
+                self._conn.execute(
+                    """
+                    UPDATE work_units
+                    SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = ?, failure_streak = ?,
+                        last_error = ?, paused_at = ?, updated_at = ?
+                    WHERE unit_key = ?
+                    """,
+                    (escalate_kind, attempt, f"{reason} (transient failure persisted after {attempt} attempts)", ts, ts, unit_key),
+                )
+                return {"action": "escalated", "attempt": attempt}
+            wake = (now_utc() + dt.timedelta(seconds=int(backoff_sec_for_attempt(attempt)))).replace(microsecond=0).isoformat()
+            self._conn.execute(
+                "UPDATE work_units SET status = 'queued', failure_streak = ?, waiting_until = ?, last_error = ?, updated_at = ? WHERE unit_key = ?",
+                (attempt, wake, reason[:400], ts, unit_key),
+            )
+            return {"action": "retry", "attempt": attempt, "wake_at": wake}
 
     def mark_unit_waiting_quota(
         self,
@@ -4031,8 +4220,15 @@ class AutopilotDB:
         """Readonly-safe list of open `published` units with a bound PR eligible for zero-token PR follow-up."""
         if not self._table_has_column("work_units", "pr_followup_cycles"):
             return []
+        # Draft PRs parked for a human (recorded high-risk classes) can pile up for days: they sort AFTER every other unit so
+        # they can never fill the whole window and starve CI-failure requeues / auto-merges / MERGED detection of newer units.
+        risk_last = (
+            "CASE WHEN COALESCE(risk_classes_json, '{}') NOT IN ('{}', '') THEN 1 ELSE 0 END ASC, "
+            if self._table_has_column("work_units", "risk_classes_json")
+            else ""
+        )
         rows = self._conn.execute(
-            """
+            f"""
             SELECT * FROM work_units
             WHERE project_id = ?
               AND status = 'published'
@@ -4040,7 +4236,7 @@ class AutopilotDB:
               AND COALESCE(terminal_state, '') = ''
               AND veto_pending = 0
               AND scope_quarantined = 0
-            ORDER BY COALESCE(published_at, updated_at) ASC
+            ORDER BY {risk_last}COALESCE(published_at, updated_at) ASC
             LIMIT ?
             """,
             (project_id, max(1, int(limit))),
@@ -4157,6 +4353,38 @@ class AutopilotDB:
                     (f"Dev live acceptance failed: {clean_note or 'verify-dev exited non-zero'}", ts, unit_key),
                 )
             return cur.rowcount == 1
+
+    def settle_dev_acceptance_autonomously(self, unit_key: str, *, note: str, max_attempts: int = 3) -> dict[str, Any]:
+        """Failed post-merge Dev acceptance without a human gate: retry, then record the failure and move on.
+
+        The failure receipt is already posted on the issue by the acceptance gate and the issue stays open; the unit is closed
+        as `done` so nothing is parked on a person. Attempts are counted in `failure_streak` (reset on publish/done/resume).
+        """
+        from .models import sanitize_terminal_text
+
+        clean = sanitize_terminal_text(note, 400)
+        with self.immediate_tx():
+            row = self._conn.execute(
+                "SELECT failure_streak FROM work_units WHERE unit_key = ? AND status = 'awaiting_dev_acceptance'", (unit_key,)
+            ).fetchone()
+            if not row:
+                return {"action": "noop"}
+            attempt = int(row["failure_streak"]) + 1
+            ts = now_iso()
+            if attempt < int(max_attempts):
+                self._conn.execute(
+                    "UPDATE work_units SET failure_streak = ?, last_error = ?, updated_at = ? WHERE unit_key = ?",
+                    (attempt, f"Dev acceptance attempt {attempt} failed: {clean}", ts, unit_key),
+                )
+                return {"action": "retry", "attempt": attempt}
+            self._conn.execute(
+                """
+                UPDATE work_units SET status = 'done', terminal_state = 'done', failure_streak = 0,
+                    last_error = ?, updated_at = ? WHERE unit_key = ?
+                """,
+                (f"Dev acceptance failed after {attempt} attempts (recorded, issue left open): {clean}", ts, unit_key),
+            )
+            return {"action": "recorded", "attempt": attempt}
 
     def requeue_unit_for_pr_followup(
         self,

@@ -1968,6 +1968,9 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
         secret = load_or_create_hmac_secret(sroot)
         urow_w = db.get_unit(args.unit_key)
         issue_num_w = int(urow_w["issue_number"]) if (urow_w and urow_w.get("issue_number")) else 0
+        from ap_core import human_gate as _hg
+
+        policy_strict = _hg.policy_of(cfg.extra) == "strict"
         strict_links_cfg = bool(cfg.extra.get("strict_issue_links", True))
         allow_unreach = list(cfg.extra.get("allow_unreachable_urls") or [])
         try:
@@ -1978,16 +1981,31 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
                     fallback_title=args.issue_title,
                     strict_links=strict_links_cfg,
                     allow_unreachable_urls=allow_unreach,
+                    authenticated_fetchers=list(cfg.extra.get("authenticated_fetchers") or []),
+                    # Agent decides: an unreadable LINK is noted as unexpanded and the issue text carries on; the issue itself
+                    # still has to be readable (transient failures back off and retry as before).
+                    degrade_unreachable_links=not policy_strict,
                 )
                 if issue_num_w > 0
                 else f"{args.unit_key}: {args.issue_title}"
             )
         except AutopilotError as ctx_exc:
-            db.mark_unit_needs_human(
-                args.unit_key,
-                f"Context intake failed (refusing blind implementation): {sanitize_terminal_text(str(ctx_exc), 400)}",
-                non_veto=True,
-            )
+            from ap_core import failure_policy as _fp
+
+            ctx_msg = f"Context intake failed (refusing blind implementation): {sanitize_terminal_text(str(ctx_exc), 400)}"
+            if _fp.is_transient_intake_failure(str(ctx_exc)):
+                # The other side was unavailable, not the content wrong: back off and retry instead of parking on a human.
+                tr_res = db.retry_or_escalate_transient(
+                    args.unit_key,
+                    ctx_msg,
+                    max_attempts=_fp.INTAKE_MAX_TRANSIENT_ATTEMPTS,
+                    backoff_sec_for_attempt=_fp.intake_backoff_sec,
+                )
+                db.record_claim_outcome(ce, "failed:transient-context")
+                outcome_recorded = True
+                print(json.dumps({"status": "retry" if tr_res["action"] == "retry" else "needs-human", "reason": "transient_context", **tr_res}, ensure_ascii=False))
+                return 0 if tr_res["action"] == "retry" else 1
+            db.mark_unit_needs_human(args.unit_key, ctx_msg, non_veto=True, kind="context_unreachable")
             db.record_claim_outcome(ce, "failed:needs-context")
             outcome_recorded = True
             print(json.dumps({"status": "needs-human", "reason": "needs_context", "detail": str(ctx_exc)}, ensure_ascii=False))
@@ -2640,6 +2658,11 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         finally:
             db.close()
 
+    # Phase 1b: A human removing `agent:needs-human` from a human-resolvable pause re-queues it before this tick's probe.
+    auto_resumed: list[dict[str, str]] = []
+    with contextlib.suppress(Exception):
+        auto_resumed = _auto_resume_labeled_pauses(sroot, wfs)
+
     # Phase 2: Probe, resolve immutable GitHub identity, & prefetch OUTSIDE dispatcher.lock so `veto` preempts in <50ms!
     plan: list[dict[str, Any]] = []
     probed_map: dict[str, dict[str, Any]] = {}
@@ -2944,6 +2967,20 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         except Exception as exc:
             executed.append({"project_id": pid, "accept_dev_error": sanitize_terminal_text(str(exc), 200)})
 
+    housekeeping: list[dict[str, Any]] = []  # zero-token chores; kept apart from `executed` (= what was actually dispatched)
+    if auto_resumed:
+        housekeeping.append({"auto_resumed_pauses": auto_resumed})
+
+    # Phase 7: autonomy brake + daily digest (zero token, fully isolated: a failure here never affects dispatch).
+    with contextlib.suppress(Exception):
+        brk = _maybe_evaluate_breaker(sroot, wfs)
+        if brk:
+            housekeeping.append({"circuit_breaker": brk})
+    with contextlib.suppress(Exception):
+        dg = _maybe_daily_digest(sroot, wfs)
+        if dg:
+            housekeeping.append({"daily_digest": dg})
+
     # Phase 6: Proactive one-shot notification for newly parked `needs-human` units (zero babysitting required).
     with contextlib.suppress(Exception):
         notif_res = _dispatch_needs_human_notifications(sroot, wfs)
@@ -2960,12 +2997,347 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 "probe_plan": plan,
                 "pr_followup": pr_followup_results,
                 "executed": executed,
+                "housekeeping": housekeeping,
             },
             ensure_ascii=False,
             indent=2,
         )
     )
     return 0
+
+
+# Every `pause_reason_kind` the code can write MUST have an entry here (enforced by a contract test): the operator
+# hint posted to GitHub is generated from it, so it can never name a command or a resume path that does not exist.
+PAUSE_RESUME_HINTS: dict[str, str] = {
+    "veto": "Run `agent-autopilot clear-veto {uk}` after the PR is quiescent (a veto is never auto-released).",
+    "non_veto_escalation": (
+        "Fix the cause, then REMOVE the `agent:needs-human` label on GitHub: the next dispatch tick re-queues it automatically "
+        "(or run `agent-autopilot resume {uk}`). For a protected-path block use `agent-autopilot approve-paths {uk} --allow <glob>`."
+    ),
+    "auto_exhausted": (
+        "Nothing is waiting on you: autopilot made several fresh attempts and stopped on its own. If you want another round, "
+        "run `agent-autopilot resume {uk}`."
+    ),
+    "context_unreachable": (
+        "Fix the cause (link/credential/evidence), then REMOVE the `agent:needs-human` label on GitHub: the next dispatch "
+        "tick re-queues it automatically (or run `agent-autopilot resume {uk}`)."
+    ),
+}
+
+
+def _resume_hint(kind: str | None, unit_key: str) -> str:
+    tmpl = PAUSE_RESUME_HINTS.get(str(kind or "veto")) or PAUSE_RESUME_HINTS["non_veto_escalation"]
+    return tmpl.format(uk=unit_key)
+
+
+def _github_unlabeled_after(tr: Any, repo: str, issue_number: int, label: str, after_iso: str) -> bool:
+    """True when the LAST event for `label` is a removal at/after `after_iso` (an explicit human 'resume' signal on GitHub).
+
+    GitHub event timestamps have one-second resolution while our pause time has microseconds, so the pause time is floored
+    to the second: a removal in the same second as the pause still counts.
+    """
+    p = subprocess.run(
+        [
+            "gh", "api", "--paginate", f"repos/{repo}/issues/{int(issue_number)}/events?per_page=100",
+            "--jq", f'.[] | select((.event=="unlabeled" or .event=="labeled") and .label.name=="{label}") | "\\(.event) \\(.created_at)"',
+        ],
+        env=tr._gh_env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if p.returncode != 0:
+        return False
+    try:
+        after = dt.datetime.fromisoformat(after_iso.replace("Z", "+00:00"))
+        if after.tzinfo is None:
+            after = after.replace(tzinfo=dt.timezone.utc)
+        after = after.replace(microsecond=0)
+        events = [ln.split() for ln in p.stdout.splitlines() if ln.strip()]
+        if not events or len(events[-1]) != 2 or events[-1][0] != "unlabeled":
+            return False  # the label is currently present (never removed, or removed and re-added = 'keep it parked')
+        return dt.datetime.fromisoformat(events[-1][1].replace("Z", "+00:00")) >= after
+    except ValueError:
+        return False
+
+
+@contextlib.contextmanager
+def _notify_ledger_lock(sroot: Path):
+    """Serialize read-modify-write of `notified_needs_human.json` between the notifier, `resume` and auto-resume."""
+    import fcntl
+
+    lock_path = sroot / "notified_needs_human.json.lock"
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _forget_needs_human_notification(sroot: Path, unit_key: str) -> None:
+    """Forget the one-shot notification so a repeat failure of the same cause is announced (and re-labelled) again."""
+    ledger = sroot / "notified_needs_human.json"
+    with contextlib.suppress(Exception), _notify_ledger_lock(sroot):
+        if not ledger.is_file():
+            return
+        led = json.loads(ledger.read_text(encoding="utf-8"))
+        if isinstance(led.get("units"), dict) and led["units"].pop(unit_key, None) is not None:
+            tmp = ledger.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(led, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, ledger)
+
+
+AUTO_RESUME_BUDGET_SEC = 25.0
+AUTO_RESUME_MAX_UNITS_PER_TICK = 5
+
+
+def _github_issue_snapshot(tr: Any, repo: str, issue_number: int) -> dict[str, Any] | None:
+    """One cheap call: `{"open": bool, "labels": set[str]}`, or None when GitHub could not be asked (retry next tick)."""
+    p = subprocess.run(
+        ["gh", "issue", "view", str(int(issue_number)), "--repo", repo, "--json", "state,labels"],
+        env=tr._gh_env(),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if p.returncode != 0:
+        return None
+    try:
+        d = json.loads(p.stdout or "{}")
+    except ValueError:
+        return None
+    return {"open": str(d.get("state") or "").upper() == "OPEN", "labels": {str(x.get("name") or "") for x in (d.get("labels") or [])}}
+
+
+AUTO_RESUME_CLOSED_ISSUE_BACKOFF_SEC = 6 * 3600
+
+
+def _load_global_cfg() -> dict[str, Any]:
+    from ap_core.models import default_config_root
+
+    try:
+        data = json.loads((default_config_root() / "global.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _run_digest_hook(gcfg: dict[str, Any], digest_file: Path, kind: str) -> None:
+    cmd = str(gcfg.get("digest_notify_cmd") or "").strip()
+    if not cmd:
+        return
+    env = dict(os.environ)
+    env["AP_DIGEST_FILE"] = str(digest_file)
+    env["AP_DIGEST_KIND"] = kind
+    subprocess.run(["/bin/bash", "-lc", cmd], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+
+
+def _write_digest(sroot: Path, wfs: dict[str, WorkflowConfig], *, hours: int = 24, name: str | None = None) -> tuple[Path, str]:
+    from ap_core import circuit_breaker as cb
+    from ap_core.digest import build_digest
+
+    gcfg = _load_global_cfg()
+    bcfg = cb.config_from(gcfg)
+    me_cache: dict[str, str] = {}
+    gh_env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
+
+    def keep_parked(u: dict[str, Any]) -> bool:
+        """Only parked units whose issue is still OPEN and assigned to the project's owner belong in 'needs you'."""
+        try:
+            wf = wfs.get(str(u.get("project_id") or ""))
+            repo, num = str(u.get("repo") or ""), int(u.get("issue_number") or 0)
+            if not repo or not num:
+                return True
+            p = subprocess.run(["gh", "issue", "view", str(num), "--repo", repo, "--json", "state,assignees"], env=gh_env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False)
+            if p.returncode != 0:
+                return True  # cannot tell: show it rather than hide it
+            d = json.loads(p.stdout or "{}")
+            if str(d.get("state") or "").upper() != "OPEN":
+                return False
+            owner = str(getattr(wf, "assignee", "") or "")
+            if owner in ("", "*"):
+                return True
+            if owner == "@me":
+                if "me" not in me_cache:
+                    q = subprocess.run(["gh", "api", "user", "--jq", ".login"], env=gh_env, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=15, check=False)
+                    me_cache["me"] = (q.stdout or "").strip()
+                owner = me_cache["me"] or owner
+            return owner in {str(a.get("login") or "") for a in (d.get("assignees") or [])}
+        except Exception:
+            return True
+
+    db_ro = AutopilotDB(sroot / "autopilot.db", readonly=True)
+    try:
+        text = build_digest(db_ro._conn, dt.datetime.now(dt.timezone.utc), cb.read_state(sroot), bcfg, hours=hours, keep_parked=keep_parked)
+    finally:
+        db_ro.close()
+    ddir = sroot / "digests"
+    ddir.mkdir(parents=True, exist_ok=True)
+    path = ddir / (name or f"{dt.datetime.now().astimezone():%Y-%m-%d}.md")
+    path.write_text(text, encoding="utf-8")
+    return path, text
+
+
+def _maybe_evaluate_breaker(sroot: Path, wfs: dict[str, WorkflowConfig]) -> dict[str, Any] | None:
+    """Zero-token: re-evaluate the autonomy brake at most every `eval_interval_sec`; announce transitions."""
+    from ap_core import circuit_breaker as cb
+
+    gcfg = _load_global_cfg()
+    bcfg = cb.config_from(gcfg)
+    if not bcfg["enabled"] or not (sroot / "autopilot.db").is_file() or not cb.is_due(sroot, bcfg):
+        return None
+    now = dt.datetime.now(dt.timezone.utc)
+    since = cb.window_start(now, int(bcfg["window_days"]), cb.read_state(sroot).get("armed_at"))
+    db_ro = AutopilotDB(sroot / "autopilot.db", readonly=True)
+    try:
+        merged_units = [dict(r) for r in db_ro._conn.execute(
+            "SELECT repo, pr_number FROM work_units WHERE merged_at >= ? AND pr_number IS NOT NULL", (since,)).fetchall()]
+        merge_commit, revert_msgs = cb.gh_helpers()
+        reverts = cb.count_recent_reverts(merged_units, merge_commit, revert_msgs, since)
+        res = cb.evaluate_and_update(sroot, db_ro._conn, bcfg, reverts=reverts, now=now, force=True)
+    finally:
+        db_ro.close()
+    if res["transition"]:
+        path, _ = _write_digest(sroot, wfs, name=f"{dt.datetime.now().astimezone():%Y-%m-%d}-breaker-{res['transition']}.md")
+        _run_digest_hook(gcfg, path, f"breaker_{res['transition']}")
+    return {"transition": res["transition"], "open": bool(res["state"].get("open")), "reasons": res["state"].get("reasons")}
+
+
+def _maybe_daily_digest(sroot: Path, wfs: dict[str, WorkflowConfig]) -> dict[str, Any] | None:
+    """Zero-token: one digest per local day, written after 08:00 local time; delivered only through `digest_notify_cmd` if configured."""
+    now_local = dt.datetime.now().astimezone()
+    if now_local.hour < 8 or not (sroot / "autopilot.db").is_file():
+        return None
+    path = sroot / "digests" / f"{now_local:%Y-%m-%d}.md"
+    if path.exists():
+        return None
+    path, _ = _write_digest(sroot, wfs)
+    _run_digest_hook(_load_global_cfg(), path, "daily")
+    return {"digest": str(path)}
+
+
+def cmd_digest(args: argparse.Namespace) -> int:
+    sroot = default_state_root()
+    path, text = _write_digest(sroot, {w.project_id: w for w in load_all_workflows()}, hours=int(args.hours))
+    print(text)
+    print(f"(saved: {path})")
+    return 0
+
+
+def cmd_breaker(args: argparse.Namespace) -> int:
+    from ap_core import circuit_breaker as cb
+
+    sroot = default_state_root()
+    if args.action == "reset":
+        st = cb.manual_reset(sroot)
+    elif args.action == "hold":
+        st = cb.manual_hold(args.reason or "manual hold", sroot)
+    else:
+        st = cb.read_state(sroot)
+    print(json.dumps(st, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _auto_resume_labeled_pauses(sroot: Path, wfs: dict[str, WorkflowConfig]) -> list[dict[str, str]]:
+    """Zero-token: re-queue human-resolvable `needs-human` pauses once a human removes the `agent:needs-human` label.
+
+    GitHub-visible state is the control plane: removing the label is the universal 'I fixed it, try again' signal for EVERY
+    pause a human can legitimately clear (context intake, failed acceptance, exhausted retries ...). Never auto-released:
+    vetoes (explicit safety stop -> `clear-veto`) and protected-path blocks (explicit grant -> `approve-paths`).
+    Per project it can be switched off with `extra.auto_resume_on_label_removal: false`.
+    The pause itself is created once per failure, so a still-broken unit re-pauses (and re-notifies) instead of looping, and each
+    resume needs a NEW human removal after the new pause. The whole phase is time-boxed and round-robin (oldest-probed first),
+    so a slow GitHub can never eat the dispatch tick.
+    """
+    if not (sroot / "autopilot.db").is_file():
+        return []
+    db_ro = AutopilotDB(sroot / "autopilot.db", readonly=True)
+    try:
+        rows = [
+            dict(r)
+            for r in db_ro._conn.execute(
+                "SELECT unit_key, project_id, repo, issue_number, COALESCE(paused_at, updated_at) AS pause_at FROM work_units "
+                "WHERE status = 'paused' AND terminal_state = 'needs-human' "
+                "AND pause_reason_kind IN ('context_unreachable', 'non_veto_escalation') "
+                "AND COALESCE(last_error, '') NOT LIKE 'Change needs protected paths%' "
+                "AND COALESCE(blocked_protected_paths_json, '[]') IN ('[]', '') "
+                "AND veto_pending = 0 AND scope_quarantined = 0 AND issue_number IS NOT NULL"
+            ).fetchall()
+        ]
+    finally:
+        db_ro.close()
+    rows = [
+        r for r in rows
+        if (wfs.get(str(r["project_id"])) is not None
+            and wfs[str(r["project_id"])].enabled
+            and wfs[str(r["project_id"])].extra.get("auto_resume_on_label_removal", True) is not False)
+    ]
+    if not rows:
+        return []
+
+    probe_path = sroot / "label_resume_probe.json"
+    probed: dict[str, float] = {}
+    with contextlib.suppress(Exception):
+        loaded = json.loads(probe_path.read_text(encoding="utf-8"))
+        probed = {str(k): float(v) for k, v in loaded.items()}
+    now_wall = time.time()
+    live = {str(r["unit_key"]) for r in rows}
+    probed = {k: v for k, v in probed.items() if k in live}  # forget units that are no longer parked
+    # A closed issue is parked for hours (its value is a FUTURE time): it must not keep stealing the per-tick probe budget.
+    rows = [r for r in rows if probed.get(str(r["unit_key"]), 0.0) <= now_wall]
+    rows.sort(key=lambda r: probed.get(str(r["unit_key"]), 0.0))
+    deadline = time.monotonic() + AUTO_RESUME_BUDGET_SEC
+
+    resumed: list[dict[str, str]] = []
+    for r in rows[:AUTO_RESUME_MAX_UNITS_PER_TICK]:
+        if time.monotonic() > deadline:
+            break
+        uk = str(r["unit_key"])
+        try:
+            wf_map = wfs.get(str(r["project_id"]))
+            if wf_map is None or not wf_map.enabled:
+                continue
+            db_tr = AutopilotDB(sroot / "autopilot.db", readonly=True)
+            try:
+                tr = _resolve_strict_project_gh_transport(db_tr, r["project_id"], wfs)
+            finally:
+                db_tr.close()
+            probed[uk] = time.time()
+            snap = _github_issue_snapshot(tr, str(r["repo"]), int(r["issue_number"]))
+            if snap is None:
+                continue  # GitHub unavailable: ask again next tick
+            if not snap["open"]:
+                probed[uk] = time.time() + AUTO_RESUME_CLOSED_ISSUE_BACKOFF_SEC
+                continue
+            if "agent:needs-human" in snap["labels"]:
+                continue  # still flagged for a human; one cheap call per round-robin turn
+            if not _github_unlabeled_after(tr, str(r["repo"]), int(r["issue_number"]), "agent:needs-human", str(r["pause_at"])):
+                continue
+            with acquire_dispatcher_lock(sroot):
+                db = AutopilotDB(sroot / "autopilot.db")
+                try:
+                    db.bump_dispatcher_epoch()
+                    # Version-checked: a newer pause of the same unit (resumed and re-paused meanwhile) is NOT released by an old signal.
+                    db.resume_non_veto_unit(uk, expected_pause_at=str(r["pause_at"]))
+                finally:
+                    db.close()
+            _forget_needs_human_notification(sroot, uk)
+            resumed.append({"unit_key": uk, "via": "needs-human label removed"})
+        except Exception as exc:  # one unit must never break the dispatch tick
+            resumed.append({"unit_key": uk, "error": sanitize_terminal_text(str(exc), 160)})
+    with contextlib.suppress(Exception):
+        tmp = probe_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(probed), encoding="utf-8")
+        os.replace(tmp, probe_path)
+    return resumed
 
 
 def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConfig]) -> list[dict[str, str]]:
@@ -2987,7 +3359,7 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
     try:
         marks = ",".join("?" for _ in enabled_pids)
         rows = db_ro._conn.execute(
-            f"SELECT unit_key, project_id, repo, issue_number, last_error FROM work_units "
+            f"SELECT unit_key, project_id, repo, issue_number, last_error, pause_reason_kind FROM work_units "
             f"WHERE terminal_state = 'needs-human' AND project_id IN ({marks})",
             tuple(enabled_pids),
         ).fetchall()
@@ -3022,6 +3394,7 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
         seeded_projects.update(newly_enabled_pids)
         changed = True
 
+    initial_units = dict(seen_units)
     sent: list[dict[str, str]] = []
     for r in rows:
         uk = str(r["unit_key"])
@@ -3040,22 +3413,28 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
         repo_s = str(r["repo"] or "")
         ino = int(r["issue_number"] or 0)
         if bool(wf.extra.get("notify_needs_human_github")) and repo_s and ino > 0:
+            is_auto_stop = str(r["pause_reason_kind"] or "") == "auto_exhausted"
             card_md = (
+                "### 🤖 Autopilot stopped on its own decision\n"
+                f"- **Why**: `{reason}`\n"
+                f"- **Next Step**: {_resume_hint(r['pause_reason_kind'], uk)}\n"
+            ) if is_auto_stop else (
                 "### 🎯 Autopilot Decision Gate (`needs-human`)\n"
                 f"- **Action Needed**: Clarify requirement or approve protected/architectural change for `{uk}`.\n"
                 f"- **Reason**: `{reason}`\n"
-                f"- **Next Step**: Update the Issue description (or run `agent-autopilot approve-paths {uk} --allow <glob>` / `agent-autopilot clear-veto {uk}`) to resume.\n"
+                f"- **Next Step**: {_resume_hint(r['pause_reason_kind'], uk)}\n"
             )
             env_gh = dict(os.environ)
             env_gh["GH_PROMPT_DISABLED"] = "1"
-            subprocess.run(
-                ["gh", "issue", "edit", str(ino), "--repo", repo_s, "--add-label", "agent:needs-human"],
-                env=env_gh,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15,
-                check=False,
-            )
+            if not is_auto_stop:  # an agent-made stop is reported as a comment only: nothing is waiting on a human
+                subprocess.run(
+                    ["gh", "issue", "edit", str(ino), "--repo", repo_s, "--add-label", "agent:needs-human"],
+                    env=env_gh,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
             subprocess.run(
                 ["gh", "issue", "comment", str(ino), "--repo", repo_s, "--body", card_md],
                 env=env_gh,
@@ -3081,8 +3460,22 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
         sent.append({"unit_key": uk, "reason": reason})
 
     if changed:
-        payload = {"seeded_projects": sorted(seeded_projects), "units": seen_units}
-        ledger_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Merge only what THIS run changed into the on-disk ledger (under the ledger lock): `resume` / auto-resume may have
+        # forgotten a unit meanwhile, and a blind overwrite from our stale snapshot would resurrect it.
+        touched = {k: v for k, v in seen_units.items() if initial_units.get(k) != v}
+        with _notify_ledger_lock(sroot):
+            base_units: dict[str, str] = dict(initial_units)
+            disk_seeded: set[str] = set()
+            with contextlib.suppress(Exception):
+                disk = json.loads(ledger_path.read_text(encoding="utf-8"))
+                if isinstance(disk, dict) and isinstance(disk.get("units"), dict):
+                    base_units = {str(k): str(v) for k, v in disk["units"].items()}
+                    disk_seeded = {str(x) for x in (disk.get("seeded_projects") or [])}
+            base_units.update(touched)
+            payload = {"seeded_projects": sorted(seeded_projects | disk_seeded), "units": base_units}
+            tmp_l = ledger_path.with_suffix(".json.tmp")
+            tmp_l.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_l, ledger_path)
     return sent
 
 
@@ -3424,6 +3817,65 @@ def cmd_approve_promotion(args: argparse.Namespace) -> int:
             db.close()
 
 
+def cmd_resume(args: argparse.Namespace) -> int:
+    sroot = default_state_root()
+    # 1) Inspect read-only, 2) talk to GitHub OUTSIDE the dispatcher lock, 3) only then take the lock and commit.
+    db_ro = AutopilotDB(sroot / "autopilot.db", readonly=True)
+    try:
+        urow = db_ro.get_unit(args.unit_key)
+        if not urow:
+            raise AutopilotError(f"Unknown unit_key: {args.unit_key}")
+        # Pre-flight BEFORE touching GitHub: an ineligible unit (veto, protected paths, pending ops, live claim) must keep its label.
+        db_ro.check_resumable(args.unit_key, expected_pause_at=str(urow.get("paused_at") or urow.get("updated_at") or ""))
+        wfs = {w.project_id: w for w in load_all_workflows()}
+        tr = _resolve_strict_project_gh_transport(db_ro, urow["project_id"], wfs) if not args.keep_label else None
+    finally:
+        db_ro.close()
+    repo_s = str(urow.get("repo") or "")
+    ino = int(urow.get("issue_number") or 0)
+    pause_at = str(urow.get("paused_at") or urow.get("updated_at") or "")
+    label_removed: bool | None = None
+    if tr is not None and repo_s and ino > 0:
+        # `agent:needs-human` is in skip_labels: leaving it on would make the next tick skip the issue again, so a failure
+        # here must abort BEFORE any state change (and stays retryable by simply re-running this command).
+        p = subprocess.run(
+            ["gh", "issue", "edit", str(ino), "--repo", repo_s, "--remove-label", "agent:needs-human"],
+            env=tr._gh_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        label_absent = "not found" in (p.stderr or p.stdout or "").lower() or "could not resolve" in (p.stderr or "").lower()
+        if p.returncode != 0 and not label_absent:
+            raise AutopilotError(
+                f"Could not remove the agent:needs-human label on {repo_s}#{ino}; nothing was changed "
+                f"(retry, or pass --keep-label). {sanitize_terminal_text(p.stderr or p.stdout, 200)}"
+            )
+        label_removed = True
+    try:
+        with acquire_dispatcher_lock(sroot):
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                db.bump_dispatcher_epoch()
+                res = db.resume_non_veto_unit(args.unit_key, expected_pause_at=pause_at)
+            finally:
+                db.close()
+    except AutopilotError:
+        if label_removed and tr is not None:  # the commit was refused after we removed the label: put the signal back
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ["gh", "issue", "edit", str(ino), "--repo", repo_s, "--add-label", "agent:needs-human"],
+                    env=tr._gh_env(), stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False,
+                )
+        raise
+    _forget_needs_human_notification(sroot, args.unit_key)
+    res["needs_human_label_removed"] = label_removed
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_approve_paths(args: argparse.Namespace) -> int:
     sroot = default_state_root()
     with acquire_dispatcher_lock(sroot):
@@ -3434,6 +3886,19 @@ def cmd_approve_paths(args: argparse.Namespace) -> int:
             return 0
         finally:
             db.close()
+
+
+def _human_gate_needs(cfg: WorkflowConfig, category: str) -> bool:
+    from ap_core import human_gate as _hg
+
+    return _hg.needs_human(cfg.extra, category)
+
+
+def _accept_failure_is_transient(err: str, merged_at_iso: str | None, now: dt.datetime | None = None) -> bool:
+    """Post-merge acceptance failure that is just an external lookup lagging behind the merge (shared policy: retry, don't park)."""
+    from ap_core import failure_policy as _fp
+
+    return _fp.is_lookup_lag(err, merged_at_iso, now)
 
 
 def _execute_accept_dev_batch(
@@ -3472,9 +3937,11 @@ def _execute_accept_dev_batch(
     issue_to_unit: dict[int, str] = {}
     issue_nums: list[str] = []
     unit_keys: list[str] = []
+    merged_at_by_unit: dict[str, str | None] = {}
     for u in pending:
         uk = str(u["unit_key"])
         unit_keys.append(uk)
+        merged_at_by_unit[uk] = u.get("merged_at")
         if u.get("issue_number"):
             ino = int(u["issue_number"])
             issue_to_unit[ino] = uk
@@ -3533,6 +4000,23 @@ def _execute_accept_dev_batch(
                 for ino, err_detail in failed_issues.items():
                     uk = issue_to_unit.get(ino)
                     clean_err = sanitize_terminal_text(err_detail or tail_note or "Dev E2E failed", 400)
+                    if uk and _accept_failure_is_transient(clean_err, merged_at_by_unit.get(uk)):
+                        deferred_units.append(uk)  # stays awaiting_dev_acceptance; the next acceptance tick retries
+                        continue
+                    if uk and not _human_gate_needs(cfg, "acceptance"):
+                        auto = db.settle_dev_acceptance_autonomously(uk, note=clean_err)
+                        if auto["action"] == "retry":
+                            deferred_units.append(uk)
+                            continue
+                        if auto["action"] == "recorded":
+                            settled_failed[uk] = clean_err
+                            db.record_pitfall(
+                                project_id=cfg.project_id,
+                                target_area="e2e/dev-acceptance",
+                                symptom=f"{uk} failed post-merge live Dev E2E: {clean_err[:200]}",
+                                rule_text="Ensure real browser user-entry flow and deployed cluster runtime sync pass before closing issues.",
+                            )
+                        continue
                     if uk and db.settle_dev_acceptance(uk, passed=False, note=clean_err):
                         settled_failed[uk] = clean_err
                         db.record_pitfall(
@@ -3728,6 +4212,19 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("unit_key")
     app.add_argument("--allow", action="append", required=True, help="Protected schema/migration path glob to approve (repeatable).")
 
+    dgp = sub.add_parser("digest", help="Write and print the one-page daily digest (what needs you, what happened, efficiency, brake).")
+    dgp.add_argument("--hours", type=int, default=24)
+    brp = sub.add_parser("breaker", help="Autonomy brake: `status`, `reset` (release now), `hold --reason ...` (pause auto-merge until reset).")
+    brp.add_argument("action", choices=["status", "reset", "hold"])
+    brp.add_argument("--reason", default="")
+
+    rsm = sub.add_parser(
+        "resume",
+        help="Re-queue a non-veto needs-human pause (e.g. context intake failure) after the cause is fixed; also removes the agent:needs-human label.",
+    )
+    rsm.add_argument("unit_key")
+    rsm.add_argument("--keep-label", action="store_true", help="Do not remove the agent:needs-human label on GitHub.")
+
     acd = sub.add_parser(
         "accept-dev",
         help="Execute host-side batch Dev E2E acceptance (`extra.dev_verify_cmd`) for merged `awaiting_dev_acceptance` units.",
@@ -3788,6 +4285,9 @@ def main(argv: list[str] | None = None) -> int:
         "resolve-op": cmd_resolve_op,
         "approve-promotion": cmd_approve_promotion,
         "approve-paths": cmd_approve_paths,
+        "resume": cmd_resume,
+        "digest": cmd_digest,
+        "breaker": cmd_breaker,
         "accept-dev": cmd_accept_dev,
         "import-legacy": cmd_import_legacy,
         "worker-exec": cmd_worker_exec,
