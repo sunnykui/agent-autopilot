@@ -13964,7 +13964,9 @@ class TestHostExecutionAndWriterSelection(unittest.TestCase):
             pf.record_writer_quota(sroot, "p", "claude", "2999-01-01T00:00:00+00:00", "claude out of quota")
             eff = ap_cli._cfg_with_writer_fallback(cfg)
             self.assertEqual((eff.writer_family, eff.referee_families), ("agy", ("codex",)))
-            self.assertEqual(ap_cli._cfg_with_writer_fallback(dataclasses_replace(cfg, project_id="other")).writer_family, "claude")
+            # A project without writer_fallback_families keeps its primary writer; another project with fallback also benefits from host-wide quota state
+            self.assertEqual(ap_cli._cfg_with_writer_fallback(dataclasses_replace(cfg, project_id="no_fb", extra={})).writer_family, "claude")
+            self.assertEqual(ap_cli._cfg_with_writer_fallback(dataclasses_replace(cfg, project_id="other")).writer_family, "agy")
             # When BOTH primary and fallback are out of quota, choose_writer_family returns ('', earliest_until) so chef_loop sleeps instead of ping-ponging
             pf.record_writer_quota(sroot, "p", "agy", "2888-01-01T00:00:00+00:00", "agy out of quota")
             self.assertEqual(pf.choose_writer_family(sroot, "p", "claude", ["agy"], now), ("", "2888-01-01T00:00:00+00:00"))
@@ -14071,6 +14073,32 @@ class TestHostExecutionAndWriterSelection(unittest.TestCase):
         self.assertIn("--add-dir", agy_cmd)
         self.assertIn(str(rb.resolve()), agy_cmd)
         self.assertNotIn("--dangerously-skip-permissions", agy_cmd)
+
+    def test_host_wide_family_quota_switches_writer_to_agy_and_skips_exhausted_extra_referee(self) -> None:
+        from ap_core import preflight as pf
+        from ap_core.chef_loop import select_dynamic_review_plan
+
+        sroot = Path(tempfile.mkdtemp(prefix="ap-hq-"))
+        self.addCleanup(shutil.rmtree, sroot, ignore_errors=True)
+        # Quota hit on project 'p1' (or a referee) makes 'claude' unavailable host-wide for 'p2' writer AND for high-risk extra review
+        pf.record_writer_quota(sroot, "p1", "claude", "2999-01-01T00:00:00+00:00", "5-hour limit")
+        self.assertEqual(pf.choose_writer_family(sroot, "p2", "claude", ["agy"], "2026-12-03T12:00:00+00:00"), ("agy", ""))
+        unavail = pf.unavailable_referee_families(("claude", "codex", "agy"), state_root=sroot, self_refreshing=True)
+        self.assertIn("claude", unavail)
+
+        # Even when writer_family was 'claude' (e.g. reused candidate), select_dynamic_review_plan must drop 'claude' from extra_flagship
+        plan = select_dynamic_review_plan(
+            writer_family="claude",
+            base_referees=("codex",),
+            models_cfg={},
+            touched_paths=("apps/api/src/modules/auth/auth.service.ts",),
+            changed_files_count=2,
+            diff_lines_count=40,
+            dynamic_enabled=True,
+            unavailable_families={"claude"},
+        )
+        self.assertEqual(plan["extra_flagship_families"], ())
+        self.assertIn("claude", plan["degraded_families"])
 
 
 class TestSuiteIsHermetic(unittest.TestCase):

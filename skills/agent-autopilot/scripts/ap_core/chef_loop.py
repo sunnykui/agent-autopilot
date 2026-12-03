@@ -989,7 +989,15 @@ def select_dynamic_review_plan(
         if usable:
             degraded_families = tuple(f for f in all_cross if f not in usable)
             all_cross = usable
-        extra_flagship = (writer_family,) if writer_family in ("claude", "codex", "agy") else ()
+        if writer_family in ("claude", "codex", "agy"):
+            if writer_family in unavailable_families:
+                if writer_family not in degraded_families:
+                    degraded_families = (*degraded_families, writer_family)
+                extra_flagship: tuple[str, ...] = ()
+            else:
+                extra_flagship = (writer_family,)
+        else:
+            extra_flagship = ()
         high_models = dict(base_models)
         high_models["claude"] = str(models_cfg.get("claude_high_risk_referee") or models_cfg.get("claude_referee") or "claude-fable-5-2")
         high_models["codex"] = str(models_cfg.get("codex_referee") or "gpt-6.2-astra")
@@ -1992,6 +2000,15 @@ def _execute_chef_issue_pipeline_body(
                     valid_outcomes[0]["defect_count"] = len(dedup_extra)
                     valid_outcomes[0]["defects"] = dedup_extra
 
+                if quota_hits:
+                    sroot_q = default_state_root()
+                    for q_hit in quota_hits:
+                        if q_hit.family in ("claude", "codex", "agy") and q_hit.wake_at_iso:
+                            with contextlib.suppress(Exception):
+                                preflight.record_writer_quota(
+                                    sroot_q, cfg.project_id, q_hit.family, q_hit.wake_at_iso, f"{q_hit.family} referee out of quota"
+                                )
+
                 if hard_errors:
                     db.settle_review_attempt(
                         attempt_id=attempt_id,
@@ -2014,16 +2031,22 @@ def _execute_chef_issue_pipeline_body(
 
                 if quota_hits:
                     latest_q = max(quota_hits, key=lambda q: q.wake_at_iso)
+                    only_extra_hit_quota = bool(valid_outcomes) and all(q.family not in referee_families for q in quota_hits)
+                    eff_q_wake = (
+                        (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)).replace(microsecond=0).isoformat()
+                        if only_extra_hit_quota
+                        else latest_q.wake_at_iso
+                    )
                     db.settle_review_attempt(
                         attempt_id=attempt_id,
                         outcomes=valid_outcomes,
                         refund_on_quota=True,
-                        quota_wake_at=latest_q.wake_at_iso,
-                        quota_reason="referee_quota_window",
+                        quota_wake_at=eff_q_wake,
+                        quota_reason="referee_quota_degrade" if only_extra_hit_quota else "referee_quota_window",
                     )
                     attempt_settled = True
                     _grant_reuse(db, unit_key, gate.candidate_sha, issue_summary, writer_data)
-                    raise latest_q
+                    raise QuotaExhaustedError("Referee hit quota window", wake_at_iso=eff_q_wake, family=latest_q.family)
 
                 settled = db.settle_review_attempt(attempt_id=attempt_id, outcomes=valid_outcomes)
                 attempt_settled = True
