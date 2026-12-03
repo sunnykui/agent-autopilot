@@ -1,0 +1,105 @@
+"""Daily digest: one page instead of checking every ticket. Pure read of the state DB + breaker state (zero tokens)."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+import statistics
+from typing import Any, Callable, Mapping
+
+
+def _pr_link(repo: str, num: Any) -> str:
+    return f"https://github.com/{repo}/pull/{num}" if repo and num else "-"
+
+
+def _short(text: Any, n: int = 110) -> str:
+    return " ".join(str(text or "").split())[:n]
+
+
+def build_digest(
+    conn: sqlite3.Connection,
+    now: dt.datetime,
+    breaker_state: Mapping[str, Any],
+    breaker_cfg: Mapping[str, Any],
+    *,
+    hours: int = 24,
+    keep_parked: Callable[[dict[str, Any]], bool] | None = None,
+) -> str:
+    since = (now - dt.timedelta(hours=hours)).isoformat()
+    local = now.astimezone()
+    out: list[str] = [f"# Autopilot 日报 · {local:%Y-%m-%d %H:%M %Z}", ""]
+
+    # ---- needs the owner ----
+    risky = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT unit_key, repo, pr_number, risk_classes_json FROM work_units WHERE status = 'published' "
+            "AND COALESCE(risk_classes_json, '{}') NOT IN ('{}', '') ORDER BY published_at"
+        ).fetchall()
+    ]
+    parked = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT unit_key, project_id, repo, issue_number, pause_reason_kind, last_error FROM work_units "
+            "WHERE status = 'paused' AND terminal_state = 'needs-human' AND COALESCE(pause_reason_kind, 'x') <> 'auto_exhausted' "
+            "AND issue_number IS NOT NULL ORDER BY updated_at DESC LIMIT 15"
+        ).fetchall()
+    ]
+    if keep_parked is not None:  # e.g. drop issues that are closed or belong to someone else: they are not the owner's to handle
+        parked = [u for u in parked if keep_parked(u)]
+    needs: list[str] = []
+    if breaker_state.get("open"):
+        needs.append(f"- 🛑 **自动合并已暂停**：{'；'.join(breaker_state.get('reasons') or ['原因未知'])}。"
+                     "窗口恢复干净后会自动解除；想立刻恢复运行 `agent-autopilot breaker reset`。")
+    for u in risky:
+        try:
+            classes = ", ".join(json.loads(u["risk_classes_json"]).keys())
+        except (ValueError, AttributeError):
+            classes = "scan_failed"
+        needs.append(f"- ⚠️ 高危 PR 等你合并：{_pr_link(u['repo'], u['pr_number'])} （{u['unit_key']}；{classes}）")
+    for u in parked:
+        needs.append(f"- ⏸ 停下等你：{u['unit_key']} — {_short(u['last_error'])}")
+    out.append(f"## 需要你（{len(needs)}）")
+    out.extend(needs or ["没有需要你处理的事。"])
+    out.append("")
+
+    # ---- what happened ----
+    published = [dict(r) for r in conn.execute(
+        "SELECT unit_key, repo, pr_number FROM work_units WHERE published_at >= ? ORDER BY published_at", (since,)).fetchall()]
+    merged = [dict(r) for r in conn.execute(
+        "SELECT unit_key, repo, pr_number FROM work_units WHERE merged_at >= ? ORDER BY merged_at", (since,)).fetchall()]
+    accept_fail = conn.execute(
+        "SELECT COUNT(*) AS c FROM work_units WHERE last_error LIKE 'Dev acceptance failed after%' AND updated_at >= ?", (since,)).fetchone()["c"]
+    self_stopped = [dict(r) for r in conn.execute(
+        "SELECT unit_key, last_error FROM work_units WHERE pause_reason_kind = 'auto_exhausted' AND status = 'paused' AND updated_at >= ?",
+        (since,)).fetchall()]
+    out.append(f"## 过去 {hours} 小时")
+    out.append(f"- 新发布 PR：{len(published)}" + ("".join(f"\n  - {_pr_link(u['repo'], u['pr_number'])} ({u['unit_key']})" for u in published[:10])))
+    out.append(f"- 已合并：{len(merged)}" + ("".join(f"\n  - {_pr_link(u['repo'], u['pr_number'])} ({u['unit_key']})" for u in merged[:10])))
+    out.append(f"- Dev 验收最终失败（已记录、issue 保持打开）：{accept_fail}")
+    out.append(f"- agent 自己判断停下：{len(self_stopped)}" + ("".join(f"\n  - {u['unit_key']} — {_short(u['last_error'], 90)}" for u in self_stopped[:5])))
+    out.append("")
+
+    # ---- efficiency ----
+    runs = [dict(r) for r in conn.execute(
+        "SELECT status, duration_ms, cost_usd, cost_known FROM run_history WHERE completed_at >= ?", (since,)).fetchall()]
+    ok = sum(1 for r in runs if str(r["status"]) in ("succeeded", "published"))
+    durs = [int(r["duration_ms"]) for r in runs if r["duration_ms"]]
+    known = [float(r["cost_usd"]) for r in runs if r["cost_known"] and r["cost_usd"] is not None]
+    out.append("## 效率")
+    out.append(f"- 运行 {len(runs)} 次，成功 {ok} 次" + (f"，耗时中位 {statistics.median(durs) / 60000:.1f} 分钟" if durs else ""))
+    out.append(f"- 已知费用 ${sum(known):.2f}（只含有成本记录的模型；Codex 写手的费用目前没有记录）")
+    out.append("")
+
+    # ---- breaker ----
+    m = breaker_state.get("metrics") or {}
+    out.append("## 熔断器")
+    out.append(f"- 状态：{'🛑 已打开（自动合并暂停）' if breaker_state.get('open') else '🟢 正常'}")
+    if m:
+        out.append(
+            f"- 最近 {m.get('window_days', breaker_cfg.get('window_days'))} 天：回滚 {breaker_state.get('reverts', '未知')}"
+            f"（上限 {breaker_cfg.get('max_reverts')}）；验收最终失败 {m.get('acceptance_failures', 0)}（上限 {breaker_cfg.get('max_acceptance_failures')}）；"
+            f"无结果运行 {m.get('no_result_claims', 0)}/{m.get('heavy_claims', 0)}（比例上限 {float(breaker_cfg.get('max_no_result_rate', 0)):.0%}，"
+            f"样本不足 {breaker_cfg.get('min_claims')} 次时不判定）"
+        )
+    return "\n".join(out) + "\n"
