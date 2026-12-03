@@ -3635,3 +3635,104 @@ def run_optional_ui_verify(
         for _fd in retain_fds:
             with contextlib.suppress(OSError):
                 os.close(_fd)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Thin guardrail (`extra.execution_isolation: "thin"`)
+#
+# The full model ring gives the CLI a second, synthetic environment (projected logins without refresh tokens, an egress allowlist, a
+# tool server, its own PATH). Keeping that copy in step with the real host was the cause of most stalled units: a login file that moved,
+# a CLI that is not on the service PATH, an endpoint the allowlist forgot, a token nobody refreshes. On a single-owner host the owner
+# chose the opposite trade: the model CLI runs in the REAL environment (real HOME, logins, network, PATH) and only what must never be
+# reachable from an agent turn is taken away:
+#   * the whole filesystem is read-only, except the unit's worktree, its outbox, /tmp and the CLIs' own state directories;
+#   * everything that leads to production or to other machines is masked: the Mac CLI bridge (aws/kubectl/helm/... forwarders and
+#     their token), ~/.ssh, ~/.aws, ~/.kube, acceptance passwords, autopilot's sealed tokens;
+#   * GitHub credentials are masked: every GitHub mutation stays with the dispatcher's receipt-gated operations.
+# Scope checks, protected paths, per-unit worktrees, verify and review receipts are unchanged: none of them depended on the sandbox.
+THIN_RW_HOME_ENTRIES: tuple[str, ...] = (".codex", ".claude", ".claude.json", ".gemini", ".cache", ".npm", ".config", ".local/share/pnpm")
+THIN_MASKED_HOME_DIRS: tuple[str, ...] = (
+    ".config/mac-cli-bridge",  # token of the Mac CLI bridge: aws / kubectl / helm / aliyun / lark-cli run there with the owner's rights
+    ".ssh", ".aws", ".kube", ".gnupg",
+    ".config/gh", ".config/git",  # GitHub login and credential helpers
+    ".cache/agent-work/jp-prod-e2e",  # acceptance passwords
+    ".local/state/agent-autopilot/sealed_tokens",
+)
+THIN_MASKED_FILES: tuple[str, ...] = (
+    "/usr/local/libexec/mac-cli-shim.py",
+    "~/.git-credentials", "~/.netrc", "~/.pypirc", "~/.npmrc",
+)
+THIN_SCRUBBED_ENV: tuple[str, ...] = (
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN", "KUBECONFIG", "MAC_CLI_PORT", "MAC_CLI_TAILSCALE_IP", "SSH_AUTH_SOCK",
+)
+
+
+def build_thin_guard_bwrap(
+    *,
+    inner_cmd: list[str],
+    outbox_dir: Path,
+    worktree: Path | None = None,
+    review_bundle_dir: Path | None = None,
+    extra_masked_files: tuple[str, ...] = (),
+    home: Path | None = None,
+    path_env: str | None = None,
+) -> list[str]:
+    """bwrap argv for one model turn under the thin guardrail. `inner_cmd` must use real host paths."""
+    hhome = (home or Path.home()).resolve()
+    # The root is a fresh tmpfs holding read-only binds of every real top-level entry: the real `/` cannot take the extra mount points
+    # (/ap-outbox, /ap-review-bundle) that prompts and CLIs refer to, a tmpfs root can.
+    argv: list[str] = ["bwrap", "--die-with-parent", "--new-session", "--tmpfs", "/"]
+    for name in sorted(os.listdir("/")):
+        if name in ("dev", "proc", "tmp", "ap-outbox", "ap-review-bundle", "lost+found"):
+            continue
+        src = Path("/") / name
+        if src.is_symlink():
+            argv.extend(["--symlink", os.readlink(src), f"/{name}"])
+        elif src.is_dir():
+            argv.extend(["--ro-bind", f"/{name}", f"/{name}"])
+    argv.extend(["--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp"])
+    for rel in THIN_RW_HOME_ENTRIES:
+        p = hhome / rel
+        if p.exists() and not p.is_symlink():
+            argv.extend(["--bind", str(p), str(p)])
+    # Masks come AFTER the writable binds so nothing above can re-expose them (e.g. ~/.config is writable, ~/.config/gh is not there).
+    for rel in THIN_MASKED_HOME_DIRS:
+        p = hhome / rel
+        if p.is_dir() and not p.is_symlink():
+            argv.extend(["--tmpfs", str(p)])
+    for raw in (*THIN_MASKED_FILES, *extra_masked_files):
+        p = (hhome / raw[2:]) if raw.startswith("~/") else Path(raw)
+        if p.is_file() and not p.is_symlink():
+            argv.extend(["--ro-bind", "/dev/null", str(p)])
+    argv.extend(["--bind", str(outbox_dir.resolve()), "/ap-outbox"])
+    if review_bundle_dir is not None:
+        argv.extend(["--ro-bind", str(review_bundle_dir.resolve()), "/ap-review-bundle"])
+    if worktree is not None:
+        wt_real = str(worktree.resolve())
+        argv.extend(["--bind", wt_real, wt_real, "--chdir", wt_real])
+    elif review_bundle_dir is not None:
+        argv.extend(["--chdir", "/ap-review-bundle"])
+    else:
+        argv.extend(["--chdir", "/ap-outbox"])
+    for var in THIN_SCRUBBED_ENV:
+        argv.extend(["--unsetenv", var])
+    argv.extend(["--setenv", "AP_OUTBOX_DIR", "/ap-outbox"])
+    if path_env:
+        argv.extend(["--setenv", "PATH", path_env])
+    argv.append("--")
+    argv.extend(inner_cmd)
+    return argv
+
+
+def thin_path_env(home: Path | None = None, base: str | None = None) -> str:
+    """The real PATH plus the user's Node toolchains (the dispatcher service PATH is minimal; writers run the project's own tools)."""
+    hhome = home or Path.home()
+    parts: list[str] = []
+    for nb in sorted((hhome / ".local").glob("node*/bin")):
+        if nb.is_dir():
+            parts.append(str(nb))
+    parts.append(str(hhome / ".local" / "bin"))
+    parts.extend(p for p in (base if base is not None else os.environ.get("PATH", "")).split(":") if p)
+    parts.extend(["/usr/local/bin", "/usr/bin", "/bin"])
+    return ":".join(dict.fromkeys(parts))

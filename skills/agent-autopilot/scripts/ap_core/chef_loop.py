@@ -1616,7 +1616,9 @@ def _execute_chef_issue_pipeline_body(
             # Only a review that could pull in EXTRA families needs to know which ones are unusable (and may refresh them on the host):
             # a static review never uses them, so it must not block on, or spend model calls for, logins it will not use.
             unavail_fams: frozenset[str] = (
-                preflight.unavailable_referee_families(state_root=default_state_root())
+                preflight.unavailable_referee_families(
+                    state_root=default_state_root(), self_refreshing=str(cfg.extra.get("execution_isolation") or "") == "thin"
+                )
                 if (dynamic_ref_enabled or has_model_multi_referee_signal(writer_data.get("uncertainties") or []))
                 else frozenset()
             )

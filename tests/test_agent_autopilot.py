@@ -13709,6 +13709,134 @@ class TestVerifiedCandidateIsNotRewrittenAfterAReviewOutage(unittest.TestCase):
         self.assertIsNone(db.consume_candidate_reuse("o/r#1", issue_hash="h1"))
 
 
+class TestThinGuardrail(unittest.TestCase):
+    """`execution_isolation: thin`: the model CLI runs in the real environment; only the roads to production, to other machines and to
+    GitHub mutations are taken away, and nothing outside the unit's worktree / outbox / tmp / the CLIs' own state is writable."""
+
+    def _home(self) -> Path:
+        # not under /tmp: the guard binds /tmp writable, which would make a fake home there writable too
+        base = Path.home() / ".cache" / "agent-work"
+        base.mkdir(parents=True, exist_ok=True)
+        td = tempfile.mkdtemp(prefix="ap-thin-test-", dir=str(base))
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        h = Path(td) / "home"
+        for d in (".codex", ".claude", ".gemini", ".cache/agent-work/jp-prod-e2e", ".config/mac-cli-bridge", ".config/gh", ".ssh", ".aws",
+                  ".local/state/agent-autopilot/sealed_tokens"):
+            (h / d).mkdir(parents=True)
+        (h / ".git-credentials").write_text("x")
+        return h
+
+    def _argv(self, **kw: Any) -> list[str]:
+        from ap_core.sandbox import build_thin_guard_bwrap
+
+        h = self._home()
+        out = h.parent / "out"
+        out.mkdir()
+        return build_thin_guard_bwrap(inner_cmd=["/bin/true"], outbox_dir=out, home=h, **kw), h
+
+    @staticmethod
+    def _pairs(argv: list[str], flag: str) -> list[tuple[str, ...]]:
+        n = {"--bind": 2, "--ro-bind": 2, "--tmpfs": 1, "--unsetenv": 1, "--symlink": 2, "--chdir": 1}[flag]
+        return [tuple(argv[i + 1:i + 1 + n]) for i, a in enumerate(argv) if a == flag]
+
+    def test_the_root_is_read_only_and_only_named_places_are_writable(self) -> None:
+        wt = Path(tempfile.mkdtemp(prefix="ap-thin-wt-"))
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        argv, h = self._argv(worktree=wt)
+        self.assertEqual(argv[:5], ["bwrap", "--die-with-parent", "--new-session", "--tmpfs", "/"])
+        rw = {dst for _src, dst in self._pairs(argv, "--bind")}
+        self.assertEqual(
+            rw - {"/tmp", "/ap-outbox", str(wt.resolve())},
+            {str(h / d) for d in (".codex", ".claude", ".gemini", ".cache", ".config")},
+            "nothing else may be writable",
+        )
+        ro_dsts = {dst for _src, dst in self._pairs(argv, "--ro-bind")}
+        self.assertIn("/usr", ro_dsts)
+        self.assertIn("/home", ro_dsts)
+        self.assertNotIn(("/", "/"), self._pairs(argv, "--bind"))
+        self.assertIn((str(wt.resolve()),), self._pairs(argv, "--chdir"))
+
+    def test_roads_to_production_other_machines_and_github_are_masked_after_the_writable_binds(self) -> None:
+        argv, h = self._argv()
+        masked = {p for (p,) in self._pairs(argv, "--tmpfs") if p != "/"}
+        for d in (".config/mac-cli-bridge", ".ssh", ".aws", ".config/gh", ".cache/agent-work/jp-prod-e2e", ".local/state/agent-autopilot/sealed_tokens"):
+            self.assertIn(str(h / d), masked, d)
+        self.assertIn(("/dev/null", str(h / ".git-credentials")), self._pairs(argv, "--ro-bind"))
+        # a mask must come after the writable bind of its parent, otherwise the parent bind would uncover it again
+        idx = lambda *needle: next(i for i in range(len(argv)) if tuple(argv[i:i + len(needle)]) == needle)  # noqa: E731
+        self.assertLess(idx("--bind", str(h / ".config"), str(h / ".config")), idx("--tmpfs", str(h / ".config/gh")))
+        self.assertLess(idx("--bind", str(h / ".cache"), str(h / ".cache")), idx("--tmpfs", str(h / ".cache/agent-work/jp-prod-e2e")))
+        for var in ("GH_TOKEN", "GITHUB_TOKEN", "AWS_PROFILE", "KUBECONFIG", "SSH_AUTH_SOCK"):
+            self.assertIn((var,), self._pairs(argv, "--unsetenv"))
+
+    def test_a_reviewer_gets_no_worktree_and_reads_the_bundle_where_prompts_expect_it(self) -> None:
+        rb = Path(tempfile.mkdtemp(prefix="ap-thin-rb-"))
+        self.addCleanup(shutil.rmtree, rb, ignore_errors=True)
+        argv, _h = self._argv(review_bundle_dir=rb)
+        self.assertIn((str(rb.resolve()), "/ap-review-bundle"), self._pairs(argv, "--ro-bind"))
+        self.assertIn(("/ap-review-bundle",), self._pairs(argv, "--chdir"))
+
+    def test_the_cli_command_is_the_real_binary_with_the_role_flags_the_sandbox_enforces(self) -> None:
+        import agent_autopilot as ap_cli
+
+        bins = {"codex_cli": Path("/x/codex"), "claude_cli": Path("/x/claude"), "agy_cli": Path("/x/agy")}
+        self.assertEqual(ap_cli._thin_inner_cmd("codex", "codex:issue_model", ["/usr/local/bin/codex", "exec", "-"], bins), ["/x/codex", "exec", "-"])
+        ro = ap_cli._thin_inner_cmd("claude", "claude:readonly_model", ["/usr/local/bin/claude", "-p"], bins)
+        self.assertEqual(ro[0], "/x/claude")
+        self.assertEqual(ro[ro.index("--tools") + 1], "Read,Glob,Grep", "a reviewer gets read-only tools")
+        self.assertNotIn("bypassPermissions", ro)
+        rw = ap_cli._thin_inner_cmd("claude", "claude:issue_model", ["/usr/local/bin/claude", "-p"], bins)
+        self.assertIn("bypassPermissions", rw)
+        self.assertIn("Edit", rw[rw.index("--tools") + 1])
+        agy = ap_cli._thin_inner_cmd("agy", "agy:readonly_model", ["/usr/local/bin/agy", "--print="], bins)
+        self.assertEqual(agy[:3], ["/x/agy", "--mode", "plan"])
+        with self.assertRaises(AutopilotError):
+            ap_cli._thin_inner_cmd("agy", "agy:readonly_model", ["/usr/local/bin/agy"], {})
+
+    def test_isolation_defaults_to_the_full_sandbox_and_thin_needs_only_a_login_not_an_unexpired_token(self) -> None:
+        import agent_autopilot as ap_cli
+        from ap_core import preflight as pf
+
+        self.assertEqual(ap_cli.LiveSandboxedModelRunner({}, Path("/tmp")).isolation, "sandbox")
+        self.assertEqual(ap_cli.LiveSandboxedModelRunner({}, Path("/tmp"), isolation="anything-else").isolation, "sandbox")
+        self.assertEqual(ap_cli.LiveSandboxedModelRunner({}, Path("/tmp"), isolation="thin").isolation, "thin")
+        home = self._home()
+        (home / ".gemini" / "jetski-standalone-oauth-token").write_text(json.dumps({"token": {"access_token": "a" * 20, "expiry": "2020-01-01T00:00:00+00:00"}}))
+        b = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        b.parent.mkdir(parents=True)
+        b.write_text("#!/bin/sh\n")
+        b.chmod(0o755)
+        with unittest.mock.patch("ap_core.preflight.shutil.which", return_value=None):
+            self.assertFalse(pf.family_usable("agy", home)[0], "the sandbox cannot use an expired projected token")
+            self.assertTrue(pf.family_usable("agy", home, self_refreshing=True)[0], "the real CLI renews it itself")
+            self.assertEqual(pf.unavailable_referee_families(("agy",), home, self_refreshing=True), frozenset())
+            self.assertFalse(pf.family_usable("codex", home, self_refreshing=True)[0], "no CLI installed")
+
+    def test_the_guard_really_blocks_and_really_allows(self) -> None:
+        if not shutil.which("bwrap"):
+            self.skipTest("bwrap not installed")
+        from ap_core.sandbox import build_thin_guard_bwrap
+
+        h = self._home()
+        (h / ".config" / "gh" / "hosts.yml").write_text("token")
+        (h / ".ssh" / "id").write_text("key")
+        wt, out = h.parent / "wt", h.parent / "out"
+        wt.mkdir()
+        out.mkdir()
+        script = (
+            f"touch ./ok && touch /ap-outbox/ok && "
+            f"! touch {h}/blocked 2>/dev/null && ! touch /usr/blocked 2>/dev/null && "
+            f"[ -z \"$(ls -A {h}/.config/gh)\" ] && [ -z \"$(ls -A {h}/.ssh)\" ] && [ ! -s {h}/.git-credentials ] && "
+            f"[ -z \"${{GH_TOKEN:-}}\" ] && touch {h}/.codex/state && echo GUARD_OK"
+        )
+        argv = build_thin_guard_bwrap(inner_cmd=["/bin/bash", "-c", script], outbox_dir=out, worktree=wt, home=h)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=dict(os.environ, GH_TOKEN="secret"))
+        if p.returncode != 0 and "Operation not permitted" in p.stderr:
+            self.skipTest("user namespaces unavailable here")
+        self.assertIn("GUARD_OK", p.stdout, p.stderr[-400:])
+        self.assertTrue((wt / "ok").exists() and (out / "ok").exists())
+
+
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
         from ap_core.models import default_state_root
