@@ -13470,6 +13470,141 @@ class TestDiagnoseBeforeRetry(unittest.TestCase):
         self.assertTrue(list((base / "state" / "failures" / "rt_routine").glob("*.log")))
 
 
+class TestEnvironmentFailuresDoNotSpendTheAgentBudget(unittest.TestCase):
+    """Two infrastructure faults used to exhaust the agent's two recovery cycles before it ever got a fair attempt."""
+
+    def _db(self) -> AutopilotDB:
+        td = tempfile.mkdtemp(prefix="ap-env-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        db = AutopilotDB(Path(td) / "autopilot.db")
+        self.addCleanup(db.close)
+        db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+        return db
+
+    def test_writer_notes_about_where_it_ran_are_environment_and_task_problems_are_not(self) -> None:
+        from ap_core.chef_loop import is_environment_note as env
+
+        self.assertTrue(env("The videoclaw-delivery intake gate blocked implementation. GitHub CLI lacked authentication, the connector returned 404"))
+        self.assertTrue(env("could not reach the linked dev route from the sandbox"))
+        self.assertFalse(env("The issue needs a vendor contract before anything can be implemented"))
+        self.assertFalse(env("No change needed: the behaviour already matches the issue"))
+
+    def test_an_environment_stop_waits_on_its_own_budget_and_leaves_the_recovery_cycles_untouched(self) -> None:
+        from ap_core import chef_loop
+
+        db = self._db()
+        cfg = WorkflowConfig(project_id="p", kind="issue", enabled=True, repos=("o/r",), workspace_path="/tmp", trust_tier="T1",
+                             writer_family="codex", write_scope=("src/**",), verify_cmd="true", extra={"human_gate": "high_risk_only"})
+        for attempt in range(1, chef_loop.ENVIRONMENT_MAX_WAITS):
+            res = chef_loop._park_unit(db, cfg, "o/r#1", "Writer produced no code change: GitHub CLI lacked authentication",
+                                       result_reason="empty_candidate", defect_trajectory=[], environment=True)
+            self.assertEqual(res["status"], "auto-retry", attempt)
+            unit = db.get_unit("o/r#1")
+            self.assertEqual(int(unit["auto_recovery_cycles"]), 0, "the agent's own budget is not spent")
+            self.assertEqual(unit["status"], "queued")
+        self.assertGreaterEqual(chef_loop.environment_backoff_sec(1), 600)
+        res = chef_loop._park_unit(db, cfg, "o/r#1", "Writer produced no code change: GitHub CLI lacked authentication",
+                                   result_reason="empty_candidate", defect_trajectory=[], environment=True)
+        self.assertEqual(res["status"], "needs-human", "a persisting environment problem is the owner's to fix, with the cause")
+        unit = db.get_unit("o/r#1")
+        self.assertIn("environment:", unit["last_error"])
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM autopilot_events WHERE kind='needs_human'").fetchone()[0], 1)
+
+    def test_the_agents_own_failures_still_use_the_recovery_cycles(self) -> None:
+        from ap_core import chef_loop, human_gate
+
+        db = self._db()
+        cfg = WorkflowConfig(project_id="p", kind="issue", enabled=True, repos=("o/r",), workspace_path="/tmp", trust_tier="T1",
+                             writer_family="codex", write_scope=("src/**",), verify_cmd="true", extra={"human_gate": "high_risk_only"})
+        chef_loop._park_unit(db, cfg, "o/r#1", "Writer produced no code change: nothing to do", result_reason="empty_candidate", defect_trajectory=[])
+        self.assertEqual(int(db.get_unit("o/r#1")["auto_recovery_cycles"]), 1)
+        self.assertLessEqual(human_gate.AUTO_RECOVERY_MAX_CYCLES, 2)
+
+    def test_four_parallel_units_is_an_allowed_concurrency_step(self) -> None:
+        from ap_core.models import POLICY_MANIFEST
+
+        self.assertIn(4, POLICY_MANIFEST["chef_pipeline"]["staircase_concurrency_steps"])
+
+
+class TestVerifiedCandidateIsNotRewrittenAfterAReviewOutage(unittest.TestCase):
+    """The writer produced a candidate that passed verify, then the review step died for an infrastructure reason. The next attempt
+    must pick that candidate up and go to review, not spend another writer turn rewriting it."""
+
+    class _Runner:
+        def __init__(self, referee_breaks: bool) -> None:
+            self.writer_calls = 0
+            self.ref_calls = 0
+            self.referee_breaks = referee_breaks
+
+        def run_scout(self, **kw: Any) -> ModelTurnResult:
+            raise AssertionError("direct writer: no scout")
+
+        def run_writer(self, **kw: Any) -> ModelTurnResult:
+            self.writer_calls += 1
+            (Path(kw["worktree"]) / "src" / "calc.py").write_text("def add(a, b):\n    return a + b  # fixed\n", encoding="utf-8")
+            return ModelTurnResult(raw_stdout="Fixed calc.add.")
+
+        def run_referee(self, **kw: Any) -> ModelTurnResult:
+            self.ref_calls += 1
+            if self.referee_breaks:
+                raise AutopilotError("AGY OAuth token file unavailable")
+            return ModelTurnResult(raw_stdout=json.dumps({
+                "round_index": 1, "verdict": "APPROVE", "defect_count": 0, "three_col_defects": [], "uncertainties": []}))
+
+    def test_second_attempt_reuses_the_candidate_and_only_reviews(self) -> None:
+        td = tempfile.mkdtemp(prefix="ap-reuse-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        base = Path(td)
+        repo_main = base / "repo"
+        base_sha = _init_git_repo(repo_main)
+        sroot = base / "state"
+        db = AutopilotDB(sroot / "autopilot.db")
+        self.addCleanup(db.close)
+        cfg = WorkflowConfig(
+            project_id="reuse", kind="issue", enabled=True, repos=("org/u",), workspace_path=str(repo_main), trust_tier="T1",
+            writer_family="codex", write_scope=("src/**",), max_per_day=20,
+            verify_cmd="python3 -c 'import sys; sys.path.insert(0, \"src\"); import calc; assert calc.add(2, 3) == 5'",
+            extra={"direct_writer": True, "max_review_rounds": 2, "human_gate": "high_risk_only"},
+        )
+        db.upsert_project(cfg)
+        db.ensure_lease_slots("reuse", ["s1"], sroot / "locks")
+        mg = ensure_managed_bare_repo(repo_main, base / "mg.git")
+        db.ensure_work_unit(unit_key="org/u#1", project_id="reuse", repo="org/u", issue_number=1)
+
+        def claim() -> int:
+            db._conn.execute("UPDATE work_units SET waiting_until = NULL WHERE unit_key = 'org/u#1'")
+            return db.claim_and_reserve(
+                unit_key="org/u#1", cfg=cfg, slot_keys=["s1"], worker_unit_name="w.service", expected_cgroup_dir="/cg/1",
+                base_sha=base_sha, authorized_head_ref="agent/issue-1", bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-reuse.tok",
+            )
+
+        def run(runner: Any, ce: int, n: int) -> dict[str, Any]:
+            return execute_chef_issue_pipeline(
+                db=db, cfg=cfg, unit_key="org/u#1", repo="org/u", issue_summary="#1 Fix add", claim_epoch=ce, managed_gitdir=mg,
+                worktree_dir=base / f"wt{n}", repo_main=repo_main, run_dir=base / f"run{n}", advisory_dir=sroot / "advisory" / "reuse",
+                model_runner=runner, gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-reuse",
+            )
+
+        ce1 = claim()
+        broken = self._Runner(referee_breaks=True)
+        with self.assertRaises(AutopilotError):
+            run(broken, ce1, 1)
+        self.assertEqual(broken.writer_calls, 1)
+        first_candidate = db.get_unit("org/u#1")["current_candidate_sha"]
+        self.assertTrue(first_candidate and db.has_passing_verify_receipt("org/u#1", first_candidate))
+        db.record_claim_outcome(ce1, "failed:AutopilotError")
+        db.finish_reclaim_leases_free(ce1, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+        ce2 = claim()
+        healthy = self._Runner(referee_breaks=False)
+        res = run(healthy, ce2, 2)
+        self.assertEqual(res["status"], "published", res)
+        self.assertEqual(healthy.writer_calls, 0, "the verified candidate is reused; no writer turn is spent")
+        self.assertEqual(healthy.ref_calls, 1)
+        kinds = [r["kind"] for r in db._conn.execute("SELECT kind FROM autopilot_events").fetchall()]
+        self.assertIn("candidate_reused", kinds)
+
+
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
         from ap_core.models import default_state_root

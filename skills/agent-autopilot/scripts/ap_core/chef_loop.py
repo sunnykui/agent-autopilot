@@ -615,6 +615,25 @@ def _baseline_red_count(last_error: str | None) -> int:
     return int(m.group(1)) if m else 0
 
 
+# A unit that was stopped by its ENVIRONMENT waits on this budget, not on the agent's recovery cycles: 10, 20, 40, 60, 60 ... minutes.
+ENVIRONMENT_MAX_WAITS = 8
+_ENVIRONMENT_NOTE_RE = re.compile(
+    r"lacked authentication|not authenticated|unauthenticated|unreachable|could not (?:access|reach|fetch|read|connect)|"
+    r"no (?:network|credentials)|returned (?:401|403|404)|permission denied|sandbox (?:blocked|denied|has no)|intake gate blocked|"
+    r"network (?:is )?(?:disabled|unavailable)|dns (?:failure|resolution)",
+    re.I,
+)
+
+
+def environment_backoff_sec(attempt: int) -> int:
+    return min(3600, 600 * (2 ** max(0, int(attempt) - 1)))
+
+
+def is_environment_note(text: str) -> bool:
+    """Did the writer stop because of where it ran (no login, no network, an unreadable link) rather than because of the task?"""
+    return bool(_ENVIRONMENT_NOTE_RE.search(str(text or "")))
+
+
 def _park_unit_for_baseline_red(
     *,
     db: AutopilotDB,
@@ -637,7 +656,7 @@ def _park_unit_for_baseline_red(
     sync_project_pitfalls_markdown(db, cfg.project_id, advisory_dir=advisory_dir)
     if count >= BASELINE_RED_MAX_WAITS:
         return _park_unit(db, cfg, unit_key, f"baseline_red persisted for {count} checks: {summary}",
-                          result_reason="baseline_red_persisted", defect_trajectory=[])
+                          result_reason="baseline_red_persisted", defect_trajectory=[], environment=True)
     wake = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=BASELINE_RED_RETRY_SEC)).replace(microsecond=0).isoformat()
     db.mark_unit_waiting_quota(unit_key, wake, f"baseline_red[{count}]:{summary}")
     raise QuotaExhaustedError("Authorized base fails verify in this environment", wake_at_iso=wake, family="environment")
@@ -652,8 +671,13 @@ def _park_unit(
     result_reason: str,
     defect_trajectory: list[int],
     category: str = "convergence",
+    environment: bool = False,
 ) -> dict[str, Any]:
     """The ONE way the pipeline stops a unit it could not finish.
+
+    `environment=True`: the unit did not fail on its own work, the environment did (the base is red, the sandbox could not reach
+    something). That must not spend the agent's recovery budget (two infrastructure faults used to exhaust it before the agent ever
+    got a fair attempt): it waits with its own, longer budget and only then asks, with the cause.
 
     A human is asked only when `human_gate` says this category (or the whole policy) requires it. Otherwise the agent decides
     for itself: start a fresh recovery cycle with back-off (the failure is already a pitfall, so the next cycle is better
@@ -662,6 +686,22 @@ def _park_unit(
     if human_gate.needs_human(cfg.extra, category):
         db.mark_unit_needs_human(unit_key, reason, non_veto=True)
         return {"status": "needs-human", "reason": result_reason, "defect_trajectory": defect_trajectory}
+    if environment:
+        env_res = db.retry_or_escalate_transient(
+            unit_key,
+            f"environment: {reason}",
+            max_attempts=ENVIRONMENT_MAX_WAITS,
+            backoff_sec_for_attempt=environment_backoff_sec,
+            escalate_kind="non_veto_escalation",
+        )
+        if env_res["action"] == "escalated":
+            db.record_event("needs_human", unit_key, f"non_veto_escalation|environment: {reason}")
+        return {
+            "status": "auto-retry" if env_res["action"] == "retry" else "needs-human",
+            "reason": result_reason,
+            "recovery": {"action": "environment_wait", **env_res},
+            "defect_trajectory": defect_trajectory,
+        }
     res = db.auto_recover_or_exhaust(
         unit_key,
         reason,
@@ -1109,6 +1149,21 @@ def _execute_chef_issue_pipeline_body(
                 f"{json.dumps(prior_review_defects, ensure_ascii=False, indent=2)}\n"
                 "</referee_defects>"
             )
+    # Do not redo finished work: the previous claim produced a candidate that PASSED verify but its review never completed (a referee
+    # login expired, a quota window, a crash). The writer has nothing to add: put that candidate back, re-verify it on this claim and go
+    # straight to review. Rewriting it from scratch cost ~20 minutes per attempt and reached the same broken review step again.
+    reuse_unreviewed_candidate = False
+    if prev_cand_sha and not pr_fb_raw and not prior_review_defects and db.has_passing_verify_receipt(unit_key, prev_cand_sha):
+        resumed_applied, resumed_old_tree_oid, _reuse_note = try_resume_candidate_into_worktree(
+            managed_gitdir=managed_gitdir,
+            wt_gitdir=wt_gitdir,
+            worktree=wt,
+            base_sha=base_sha,
+            previous_candidate_sha=prev_cand_sha,
+        )
+        reuse_unreviewed_candidate = bool(resumed_applied)
+        if reuse_unreviewed_candidate:
+            db.record_event("candidate_reused", unit_key, f"{prev_cand_sha[:12]}: verified earlier, review never completed")
     cleanup_rel_mounts = (*ro_ws_deps, ".agents", ".agent", "_agent", "_agents")
     wf_invariants_text = (cfg.prompt_body or "").strip()
     wf_contract_block = f"<workflow_invariants>\n{wf_invariants_text}\n</workflow_invariants>\n" if wf_invariants_text else ""
@@ -1242,19 +1297,30 @@ def _execute_chef_issue_pipeline_body(
                     "and output JSON matching required_fill_in_schemas.writer (use `Refs #<N>` not `Fixes/Closes #<N>`): "
                     '{"summary_le_300_chars":"...","changed_files":["..."],"executed_checks":["..."],"uncertainties":[]}'
                 )
-            try:
-                w_turn = model_runner.run_writer(
-                    family=writer_family,
-                    model=writer_model,
-                    worktree=wt,
-                    prompt=writer_prompt,
-                    run_dir=run_dir,
-                    managed_gitdir=managed_gitdir,
-                    repo_main_objects=main_obj,
-                    trusted_base_cache=trusted_base_cache,
+            if reuse_unreviewed_candidate and iter_seq == 1:
+                # No writer turn: the worktree already holds the candidate that passed verify. It is gated, verified and reviewed below
+                # exactly like a freshly written one.
+                w_turn = ModelTurnResult(
+                    raw_stdout=json.dumps({
+                        "summary_le_300_chars": f"fix({cfg.project_id}): {unit_key} (Refs {unit_key}; candidate carried over from the previous attempt)",
+                        "changed_files": [], "executed_checks": [], "uncertainties": [],
+                    }),
+                    model_used="reused-candidate",
                 )
-            finally:
-                cleanup_workspace_node_modules_mountpoints(trusted_base_cache, wt, extra_rel_mounts=cleanup_rel_mounts)
+            else:
+                try:
+                    w_turn = model_runner.run_writer(
+                        family=writer_family,
+                        model=writer_model,
+                        worktree=wt,
+                        prompt=writer_prompt,
+                        run_dir=run_dir,
+                        managed_gitdir=managed_gitdir,
+                        repo_main_objects=main_obj,
+                        trusted_base_cache=trusted_base_cache,
+                    )
+                finally:
+                    cleanup_workspace_node_modules_mountpoints(trusted_base_cache, wt, extra_rel_mounts=cleanup_rel_mounts)
             w_norm = _normalize_turn(w_turn, family=writer_family)
             turn_tracker["expected_turns"] = int(turn_tracker["expected_turns"]) + 1
             w_rec_kw = {
@@ -1334,7 +1400,8 @@ def _execute_chef_issue_pipeline_body(
                     issue_summary=issue_summary,
                     commit_message=writer_data["summary_le_300_chars"],
                 )
-                if resumed_applied and iter_seq == 1 and resumed_old_tree_oid and gate.tree_oid == resumed_old_tree_oid:
+                if (resumed_applied and iter_seq == 1 and resumed_old_tree_oid and gate.tree_oid == resumed_old_tree_oid
+                        and not reuse_unreviewed_candidate):
                     gate.close_fds()
                     raise EmptyCandidateError("Writer left resumed candidate tree unchanged")
                 open_gates.append(gate)
@@ -1347,7 +1414,8 @@ def _execute_chef_issue_pipeline_body(
                 )
                 if reserved_empty_round is None or reserved_empty_round >= max_rounds:
                     return _park_unit(db, cfg, unit_key, f"Writer produced no code change: {writer_note}",
-                                      result_reason="empty_candidate", defect_trajectory=defect_trajectory)
+                                      result_reason="empty_candidate", defect_trajectory=defect_trajectory,
+                                      environment=is_environment_note(writer_note))
                 defect_feedback = _append_open_defects(
                     f"<empty_candidate round='{reserved_empty_round}'>\n"
                     "Your previous turn left the worktree unchanged, so nothing can be verified or reviewed. "

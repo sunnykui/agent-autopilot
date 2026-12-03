@@ -3691,6 +3691,14 @@ class AutopilotDB:
             )
             return round_idx
 
+    def has_passing_verify_receipt(self, unit_key: str, candidate_sha: str) -> bool:
+        """Did this exact candidate pass the verify gate on ANY claim? (Publishing still needs a receipt on the current claim.)"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT exit_code FROM verify_receipts WHERE unit_key = ? AND candidate_sha = ?", (unit_key, candidate_sha)
+            ).fetchone()
+        return row is not None and int(row["exit_code"]) == 0
+
     def record_review_waiver(self, unit_key: str, candidate_sha: str, *, claim_epoch: int, defect_count: int, reason: str) -> None:
         """Allow publishing THIS candidate as a Draft although the referees did not approve it. Needs an active claim, the unit's
         current candidate, a passing verify receipt for it, and at least one open defect (otherwise a normal approval is the path)."""
