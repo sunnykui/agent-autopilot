@@ -39,7 +39,7 @@
     "exhausted_review_terminal": "needs-human",
     "publish_requires_current_candidate_verify_and_review_receipts": true,
     "initial_max_in_progress": 1,
-    "staircase_concurrency_steps": [1, 2, 3],
+    "staircase_concurrency_steps": [1, 2, 3, 4],
     "staircase_min_clean_runs": 10,
     "staircase_maturity_hours": 48,
     "staircase_requires_human_approval": true,
