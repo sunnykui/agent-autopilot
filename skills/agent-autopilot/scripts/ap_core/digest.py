@@ -15,7 +15,7 @@ _INTERVENTION_CLASSES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("运行反复失败（已诊断）", ("【诊断】", "max_retries_exceeded", "worker_exec_")),
     ("评审不收敛", ("Exhausted max_review_rounds", "Persistent review_rounds_used", "Decision loop did not converge")),
     ("读不到链接/凭据", ("Context intake failed", "UNREACHABLE_LINKED_CONTEXT")),
-    ("环境/基线", ("environment:", "baseline_red", "DoD failed", "Refusing to reclaim", "preflight", "waiting_resource")),
+    ("环境/基线", ("baseline_red", "DoD failed", "Refusing to reclaim", "preflight", "waiting_resource")),
     ("写手没产出/越界", ("Writer produced no code change", "Out-of-scope edits")),
     ("验收", ("Dev live acceptance", "Dev acceptance failed", "NO_MERGED_PR", "DEPLOYMENT_NOT_VERIFIED")),
     ("系统完整性异常", ("reconcile_op", "pre-network scope conflict", "pre_send_pr_conflict", "lease", "OID mismatch")),

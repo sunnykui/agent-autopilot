@@ -134,7 +134,11 @@ def resolve_host_binaries() -> dict[str, Path]:
     claude_p = shutil.which("claude")
     if claude_p:
         out["claude_cli"] = Path(claude_p).resolve()
-    agy_p = shutil.which("agy")
+    # agy is installed by the desktop app under ~/.orca/agent-runtimes/agy/<version>/agy, which is on an interactive shell's PATH but
+    # NOT on the dispatcher service's PATH: without the fallback every agy review died with "Missing host binary slot 'agy_cli'".
+    from ap_core.preflight import find_family_binary
+
+    agy_p = find_family_binary("agy")
     if agy_p:
         out["agy_cli"] = Path(agy_p).resolve()
     return out

@@ -556,6 +556,22 @@ def _format_verify_failure_excerpt(v_full: str, *, max_chars: int = 2400) -> tup
     return excerpt, primary_sig
 
 
+def _issue_hash(issue_summary: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(str(issue_summary or "").encode("utf-8")).hexdigest()
+
+
+def _grant_reuse(db: Any, unit_key: str, candidate_sha: str, issue_summary: str, writer_data: Any) -> None:
+    """The review of a verified candidate is about to fail for an infrastructure reason: let the next attempt pick the candidate up."""
+    with contextlib.suppress(Exception):
+        db.grant_candidate_reuse(
+            unit_key, candidate_sha, issue_hash=_issue_hash(issue_summary),
+            summary=str((writer_data or {}).get("summary_le_300_chars") or ""),
+            uncertainties=list((writer_data or {}).get("uncertainties") or []),
+        )
+
+
 def _note_review_degraded(db: Any, unit_key: str, seen: set[str], families: Any) -> None:
     """A high-risk review went without extra referee families. Recorded once per family per run; the unit is published as a Draft only."""
     new = {str(f) for f in families} - seen
@@ -617,10 +633,15 @@ def _baseline_red_count(last_error: str | None) -> int:
 
 # A unit that was stopped by its ENVIRONMENT waits on this budget, not on the agent's recovery cycles: 10, 20, 40, 60, 60 ... minutes.
 ENVIRONMENT_MAX_WAITS = 8
+# Only phrasing about WHERE the writer ran (its sandbox, logins, network, the intake gate). A note about the task itself ("the endpoint
+# already returns 404", "permission denied is already handled", "unreachable branch removed") must never look like an environment fault.
 _ENVIRONMENT_NOTE_RE = re.compile(
-    r"lacked authentication|not authenticated|unauthenticated|unreachable|could not (?:access|reach|fetch|read|connect)|"
-    r"no (?:network|credentials)|returned (?:401|403|404)|permission denied|sandbox (?:blocked|denied|has no)|intake gate blocked|"
-    r"network (?:is )?(?:disabled|unavailable)|dns (?:failure|resolution)",
+    r"intake gate blocked|"
+    r"(?:github cli|\bgh\b|connector|sandbox|credentials?|login|oauth)[^.\n]{0,60}"
+    r"(?:lacked authentication|not authenticated|unauthenticated|unavailable|not available|returned (?:401|403|404)|denied)|"
+    r"(?:no|without) (?:network|internet) access|network (?:is )?(?:disabled|unavailable) in (?:the |this )?sandbox|"
+    r"(?:linked|dev) (?:route|page|url|evidence)[^.\n]{0,30}(?:unreachable|not reachable|unavailable)|"
+    r"could not (?:reach|access|fetch|connect to)[^.\n]{0,60}(?:from|in|inside) (?:the |this )?sandbox",
     re.I,
 )
 
@@ -687,15 +708,7 @@ def _park_unit(
         db.mark_unit_needs_human(unit_key, reason, non_veto=True)
         return {"status": "needs-human", "reason": result_reason, "defect_trajectory": defect_trajectory}
     if environment:
-        env_res = db.retry_or_escalate_transient(
-            unit_key,
-            f"environment: {reason}",
-            max_attempts=ENVIRONMENT_MAX_WAITS,
-            backoff_sec_for_attempt=environment_backoff_sec,
-            escalate_kind="non_veto_escalation",
-        )
-        if env_res["action"] == "escalated":
-            db.record_event("needs_human", unit_key, f"non_veto_escalation|environment: {reason}")
+        env_res = db.wait_for_environment(unit_key, reason, max_waits=ENVIRONMENT_MAX_WAITS, backoff_sec_for_wait=environment_backoff_sec)
         return {
             "status": "auto-retry" if env_res["action"] == "retry" else "needs-human",
             "reason": result_reason,
@@ -1153,7 +1166,8 @@ def _execute_chef_issue_pipeline_body(
     # login expired, a quota window, a crash). The writer has nothing to add: put that candidate back, re-verify it on this claim and go
     # straight to review. Rewriting it from scratch cost ~20 minutes per attempt and reached the same broken review step again.
     reuse_unreviewed_candidate = False
-    if prev_cand_sha and not pr_fb_raw and not prior_review_defects and db.has_passing_verify_receipt(unit_key, prev_cand_sha):
+    reuse_doc = db.consume_candidate_reuse(unit_key, issue_hash=_issue_hash(issue_summary)) if (prev_cand_sha and not pr_fb_raw) else None
+    if reuse_doc is not None and not prior_review_defects:
         resumed_applied, resumed_old_tree_oid, _reuse_note = try_resume_candidate_into_worktree(
             managed_gitdir=managed_gitdir,
             wt_gitdir=wt_gitdir,
@@ -1300,10 +1314,13 @@ def _execute_chef_issue_pipeline_body(
             if reuse_unreviewed_candidate and iter_seq == 1:
                 # No writer turn: the worktree already holds the candidate that passed verify. It is gated, verified and reviewed below
                 # exactly like a freshly written one.
+                # The writer's own summary and its uncertainties (e.g. ESCALATE_MULTI_REFEREE) travel with the candidate: same commit
+                # message, same review tier as on the first attempt.
                 w_turn = ModelTurnResult(
                     raw_stdout=json.dumps({
-                        "summary_le_300_chars": f"fix({cfg.project_id}): {unit_key} (Refs {unit_key}; candidate carried over from the previous attempt)",
-                        "changed_files": [], "executed_checks": [], "uncertainties": [],
+                        "summary_le_300_chars": str((reuse_doc or {}).get("summary") or f"fix({cfg.project_id}): {unit_key}"),
+                        "changed_files": [], "executed_checks": [],
+                        "uncertainties": list((reuse_doc or {}).get("uncertainties") or []),
                     }),
                     model_used="reused-candidate",
                 )
@@ -1942,6 +1959,7 @@ def _execute_chef_issue_pipeline_body(
                     )
                     attempt_settled = True
                     q_note = f" (also hit quota: {[q.family for q in quota_hits]})" if quota_hits else ""
+                    _grant_reuse(db, unit_key, gate.candidate_sha, issue_summary, writer_data)
                     raise AutopilotError(f"Referee consensus failed on attempt {attempt_id}: {'; '.join(hard_errors)}{q_note}")
 
                 if quota_hits:
@@ -1954,6 +1972,7 @@ def _execute_chef_issue_pipeline_body(
                         quota_reason="referee_quota_window",
                     )
                     attempt_settled = True
+                    _grant_reuse(db, unit_key, gate.candidate_sha, issue_summary, writer_data)
                     raise latest_q
 
                 settled = db.settle_review_attempt(attempt_id=attempt_id, outcomes=valid_outcomes)
