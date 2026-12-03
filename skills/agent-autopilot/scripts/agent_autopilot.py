@@ -2072,6 +2072,11 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
         ok_pub = res.get("status") == "published"
         db.record_claim_outcome(ce, "succeeded" if ok_pub else f"failed:{res.get('status')}")
         outcome_recorded = True
+        if ok_pub:  # a success ends the "same error again" count for this unit
+            with contextlib.suppress(Exception):
+                from ap_core import diagnosis as _diag
+
+                _diag.clear_failure(default_state_root(), args.unit_key)
         print(json.dumps(res, ensure_ascii=False))
         return 0 if ok_pub else 1
     except Exception as exc_unhandled:

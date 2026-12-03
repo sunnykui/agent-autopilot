@@ -6,6 +6,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -13284,6 +13285,7 @@ class TestDiagnoseBeforeRetry(unittest.TestCase):
             "fatal: Unable to create '/repo/.git/index.lock': File exists.": ("resource_busy", True),
             "routine timed out after 1200s": ("timeout", True),
             "curl: (56) Recv failure: Connection reset by peer": ("network", True),
+            "worker_exec_AutopilotError: Referee consensus failed: agy (after retry): AGY OAuth token file unavailable or symlinked": ("login", True),
             "kyrios PR #176 CI check failed: [...]": ("ci_failed", False),
             "bash: line 1: kubectl: command not found": ("config", False),
             self.TRACEBACK: ("unknown", False),
@@ -13291,6 +13293,46 @@ class TestDiagnoseBeforeRetry(unittest.TestCase):
         for text, (cls, waitable) in cases.items():
             d = classify(text)
             self.assertEqual((d.cls, d.waitable), (cls, waitable), text[:60])
+
+    def test_an_ordinary_bug_whose_source_or_test_name_mentions_a_keyword_is_never_waitable(self) -> None:
+        from ap_core.diagnosis import classify
+
+        ordinary = [
+            'Traceback (most recent call last):\n  File "a.py", line 3, in f\n    "access_token": str(tok["access_token"])\nKeyError: \'access_token\'',
+            'Traceback (most recent call last):\n  File "a.py", line 9, in g\n    if "timeout" in s:\nAssertionError: expected 3 got 4',
+            "FAIL test_oauth_refresh\nAssertionError: 1 != 2",
+            "fatal: a branch named 'x' already exists",
+            "log line: connection reset handled fine\n" * 50 + "ValueError: bad input",
+        ]
+        for text in ordinary:
+            d = classify(text)
+            self.assertFalse(d.waitable, f"{d.cls}: {text[-60:]}")
+
+    def test_credentials_never_leave_in_the_label_the_explanation_the_evidence_or_the_prompt(self) -> None:
+        from ap_core import diagnosis as dg
+
+        sroot = self._dir()
+        leak = ("fatal: unable to access 'https://x-access-token:ghs_" + "A" * 36 + "@github.com/o/r.git/': The requested URL returned error: 403\n"
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk\n"
+                "STRIPE=sk_live_" + "b" * 30)
+        rec = dg.record_failure(sroot, "p:routine", "routine", leak)
+        text = dg.explain(dg.classify(leak), rec)
+        blob = text + rec.label + Path(rec.evidence_path).read_text()
+        for secret in ("ghs_" + "A" * 36, "sk_live_" + "b" * 30, "eyJhbGciOiJIUzI1NiJ9.eyJzdWIi"):
+            self.assertNotIn(secret, blob)
+        self.assertIn("<redacted>", blob)
+        prompts: list[str] = []
+
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
+            prompts.append(Path(re.search(r"< '([^']+)'", cmd).group(1)).read_text())
+            self.assertIn("--setting-sources ''", cmd)
+            return 0, '{"class": "unknown", "root_cause_zh": "x"}'
+
+        with unittest.mock.patch("ap_core.diagnosis.shutil.which", return_value="/bin/claude"):
+            rec2 = dg.record_failure(sroot, "p:routine", "routine", leak)
+            dg.model_diagnose(sroot, "p:routine", "routine", leak, rec2, runner)
+        self.assertEqual(len(prompts), 1)
+        self.assertNotIn("ghs_" + "A" * 36, prompts[0])
 
     def test_the_explanation_is_one_readable_paragraph_with_the_evidence_path(self) -> None:
         from ap_core.diagnosis import classify, explain, record_failure
