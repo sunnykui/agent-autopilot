@@ -280,18 +280,30 @@ def _project_agy_auth_for_sandbox(raw_auth: Any, *, now: dt.datetime | None = No
     }
 
 
-def _read_host_agy_oauth_nofollow(host_home: Path) -> dict[str, Any]:
-    """Open `~/.gemini/antigravity-cli/antigravity-oauth-token` via O_NOFOLLOW with type/size checks."""
+# agy 1.5.x stores its login in ~/.gemini/jetski-standalone-oauth-token; older builds used ~/.gemini/antigravity-cli/antigravity-oauth-token.
+# The host is checked for both (newest first); the sandbox is given the projected token at both names so either agy version finds it.
+AGY_TOKEN_LOCATIONS: tuple[tuple[tuple[str, ...], str], ...] = (
+    ((".gemini",), "jetski-standalone-oauth-token"),
+    ((".gemini", "antigravity-cli"), "antigravity-oauth-token"),
+)
+AGY_SANDBOX_TOKEN_DSTS: tuple[str, ...] = (
+    "/home/sandbox/.gemini/antigravity-cli/antigravity-oauth-token",
+    "/home/sandbox/.gemini/jetski-standalone-oauth-token",
+)
+
+
+def _read_agy_token_file_nofollow(host_home: Path, dir_parts: tuple[str, ...], name: str) -> dict[str, Any]:
+    """Open one agy token file via O_NOFOLLOW with type/size checks. Raises SandboxError when it is missing or unsafe."""
     from .models import AutopilotError, open_dir_nofollow
 
-    tok_dir = host_home / ".gemini" / "antigravity-cli"
+    tok_dir = host_home.joinpath(*dir_parts)
     try:
         dfd = open_dir_nofollow(tok_dir, create=False)
     except (AutopilotError, OSError) as exc:
         raise SandboxError(f"AGY OAuth directory unavailable or unsafe ({tok_dir}): {exc}") from exc
     try:
         try:
-            ffd = os.open("antigravity-oauth-token", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
         except OSError as exc:
             raise SandboxError(f"AGY OAuth token file unavailable or symlinked in {tok_dir}: {exc}") from exc
         try:
@@ -314,6 +326,22 @@ def _read_host_agy_oauth_nofollow(host_home: Path) -> dict[str, Any]:
             os.close(ffd)
     finally:
         os.close(dfd)
+
+
+def _read_host_agy_oauth_nofollow(host_home: Path) -> dict[str, Any]:
+    """Read the host's agy login from the newest known location (`~/.gemini/jetski-standalone-oauth-token`), falling back to the
+    older `~/.gemini/antigravity-cli/antigravity-oauth-token`. A file that exists but is unsafe/corrupt is NOT skipped silently:
+    the first location that is present decides, so a bad file is reported instead of masked by an older one."""
+    errors: list[str] = []
+    for dir_parts, name in AGY_TOKEN_LOCATIONS:
+        try:
+            return _read_agy_token_file_nofollow(host_home, dir_parts, name)
+        except SandboxError as exc:
+            if not (host_home.joinpath(*dir_parts, name).exists() or host_home.joinpath(*dir_parts, name).is_symlink()):
+                errors.append(f"{'/'.join(dir_parts)}/{name}: absent")
+                continue
+            raise
+    raise SandboxError("AGY OAuth token file unavailable: " + "; ".join(errors))
 
 
 def resolve_family_proxy_allowlist(family: str) -> set[str]:
@@ -1057,7 +1085,7 @@ def build_model_ring_bwrap(
             role_is_claude = role_key.startswith("claude:")
             if role_is_agy:
                 agy_allowed_dsts = {
-                    "/home/sandbox/.gemini/antigravity-cli/antigravity-oauth-token",
+                    *AGY_SANDBOX_TOKEN_DSTS,
                     "/home/sandbox/.gemini/antigravity-cli/settings.json",
                     "/home/sandbox/.gemini/config/mcp_config.json",
                     "/home/sandbox/.gemini/config/hooks.json",
@@ -1107,10 +1135,12 @@ def build_model_ring_bwrap(
                 canon_settings = {"permissions": {"allow": allow_rules, "deny": deny_rules}}
                 synth_files: list[tuple[str, str, bytes]] = [
                     (
-                        "/home/sandbox/.gemini/antigravity-cli/antigravity-oauth-token",
+                        dst_tok,
                         "ap_agy_oauth_canon",
                         (json.dumps(canon_oauth, indent=2) + "\n").encode("utf-8"),
-                    ),
+                    )
+                    for dst_tok in AGY_SANDBOX_TOKEN_DSTS
+                ] + [
                     (
                         "/home/sandbox/.gemini/antigravity-cli/settings.json",
                         "ap_agy_settings_canon",

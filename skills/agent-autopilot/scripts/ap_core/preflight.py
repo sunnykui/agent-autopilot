@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .sandbox import AGY_TOKEN_LOCATIONS
+
 MAX_FIX_ATTEMPTS = 3
 FIX_WINDOW_SEC = 3600
 PASS_TTL_SEC = 120
@@ -52,7 +54,8 @@ def referee_family_available(family: str, home: Path | None = None, env: Mapping
     home = home or Path.home()
     env = os.environ if env is None else env
     if family == "agy":
-        return _regular_file(home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+        # Same two locations the sandbox reader accepts (agy 1.5.x writes the first, older builds the second).
+        return any(_regular_file(home.joinpath(*parts, name)) for parts, name in AGY_TOKEN_LOCATIONS)
     if family == "codex":
         return _regular_file(home / ".codex" / "auth.json") or bool(env.get("OPENAI_API_KEY"))
     if family == "claude":

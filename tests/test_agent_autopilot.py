@@ -12702,6 +12702,50 @@ class TestPreflight(unittest.TestCase):
         self.assertTrue(ok("claude", home, {"ANTHROPIC_API_KEY": "k"}))
         self.assertEqual(unavailable_referee_families(home=home, env={}), frozenset({"claude", "codex"}))
 
+    def test_agy_login_is_found_at_the_new_agy_1_5_location_and_the_old_one(self) -> None:
+        from ap_core.preflight import referee_family_available as ok
+
+        new_home, old_home = self._state(), self._state()
+        (new_home / ".gemini").mkdir(parents=True)
+        (new_home / ".gemini" / "jetski-standalone-oauth-token").write_text("{}")
+        self.assertTrue(ok("agy", new_home, {}))
+        (old_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (old_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("{}")
+        self.assertTrue(ok("agy", old_home, {}))
+
+    def test_the_sandbox_reader_prefers_the_new_location_falls_back_to_the_old_and_never_masks_a_bad_file(self) -> None:
+        from ap_core.sandbox import SandboxError, _read_host_agy_oauth_nofollow as read
+
+        good = {"auth_method": "consumer", "token": {"access_token": "a" * 20}}
+        # new location only
+        h1 = self._state()
+        (h1 / ".gemini").mkdir(parents=True)
+        (h1 / ".gemini" / "jetski-standalone-oauth-token").write_text(json.dumps(good))
+        self.assertEqual(read(h1)["token"]["access_token"], "a" * 20)
+        # old location only
+        h2 = self._state()
+        (h2 / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (h2 / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(json.dumps(good))
+        self.assertEqual(read(h2)["token"]["access_token"], "a" * 20)
+        # both: the new one wins
+        h3 = self._state()
+        (h3 / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (h3 / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(json.dumps({"auth_method": "x", "token": {"access_token": "old"}}))
+        (h3 / ".gemini" / "jetski-standalone-oauth-token").write_text(json.dumps(good))
+        self.assertEqual(read(h3)["token"]["access_token"], "a" * 20)
+        # a present-but-corrupt new file is reported, not hidden behind an older valid one
+        h4 = self._state()
+        (h4 / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (h4 / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(json.dumps(good))
+        (h4 / ".gemini" / "jetski-standalone-oauth-token").write_text("not json")
+        with self.assertRaises(SandboxError):
+            read(h4)
+        # neither exists: one error naming both places
+        with self.assertRaises(SandboxError) as cm:
+            read(self._state())
+        self.assertIn("jetski-standalone-oauth-token", str(cm.exception))
+        self.assertIn("antigravity-oauth-token", str(cm.exception))
+
     def test_passing_checks_are_cached_and_empty_config_is_free(self) -> None:
         from ap_core.preflight import run_preflight
 
