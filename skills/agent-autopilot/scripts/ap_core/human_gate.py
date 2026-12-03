@@ -92,6 +92,7 @@ SCAN_TIERS: dict[str, str] = {
     "destructive_data": TIER_DRAFT_ONLY,
     "external_irreversible": TIER_DRAFT_ONLY,
     "review_unresolved": TIER_DRAFT_ONLY,
+    "review_degraded": TIER_DRAFT_ONLY,  # a high-risk review that went without an extra referee family
 }
 
 

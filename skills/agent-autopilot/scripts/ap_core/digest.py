@@ -50,6 +50,7 @@ def build_digest(
     *,
     hours: int = 24,
     keep_parked: Callable[[dict[str, Any]], bool] | None = None,
+    holds: list[dict[str, Any]] | None = None,
 ) -> str:
     since = (now - dt.timedelta(hours=hours)).isoformat()
     local = now.astimezone()
@@ -92,6 +93,14 @@ def build_digest(
         needs.append(f"- ⚠️ 高危 PR 等你合并：{_pr_link(u['repo'], u['pr_number'])} （{u['unit_key']}；{classes}）")
     for u in parked:
         needs.append(f"- ⏸ 停下等你：{u['unit_key']} — {_short(u['last_error'])}")
+    # A project the environment preflight is holding (no GitHub login, a referee login that cannot be refreshed ...) is idle, and nothing
+    # else would say so: show what, since when, and the last output. Short holds are normal (a refresh in progress) and stay hidden.
+    for h in holds or []:
+        if float(h.get("hours", 0)) >= 2.0:
+            needs.append(
+                f"- ⏳ 环境自检拦住了 {h.get('project_id')}：{h.get('reason')}，已 {float(h['hours']):.1f} 小时"
+                + (f"（最后输出：{_short(h.get('last_output'), 80)}）" if h.get("last_output") else "")
+            )
     out.append(f"## 需要你（{len(needs)}）")
     out.extend(needs or ["没有需要你处理的事。"])
     out.append("")

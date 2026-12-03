@@ -344,6 +344,41 @@ def _read_host_agy_oauth_nofollow(host_home: Path) -> dict[str, Any]:
     raise SandboxError("AGY OAuth token file unavailable: " + "; ".join(errors))
 
 
+def family_credentials_usable(
+    family: str, home: Path | None = None, *, now: dt.datetime | None = None, min_valid_sec: int = 0
+) -> tuple[bool, str]:
+    """Would the sandbox be able to hand this family a WORKING login right now? Uses the same readers/projectors as
+    `prepare_sandbox_home_memfds`, so "usable" can never disagree with what the sandbox will actually accept (a token file that exists but is
+    expired is NOT usable: the sandbox has no refresh token). `min_valid_sec` demands that much remaining lifetime.
+    Returns (usable, short reason without secrets)."""
+    home = home or Path.home()
+    now = now or dt.datetime.now(dt.timezone.utc)
+    horizon = now + dt.timedelta(seconds=max(0, int(min_valid_sec)))
+    try:
+        if family == "agy":
+            projected = _project_agy_auth_for_sandbox(_read_host_agy_oauth_nofollow(home), now=horizon)
+            return (True, "") if projected else (False, "agy login has no usable access_token")
+        if family == "codex":
+            auth = home / ".codex" / "auth.json"
+            if not auth.is_file():
+                return False, "codex auth.json absent"
+            return (True, "") if _project_codex_auth_for_sandbox(json.loads(auth.read_text(encoding="utf-8"))) else (False, "codex auth has no usable login")
+        if family == "claude":
+            cred = home / ".claude" / ".credentials.json"
+            if not cred.is_file():
+                return False, "claude credentials absent"
+            oauth = json.loads(cred.read_text(encoding="utf-8")).get("claudeAiOauth")
+            if not isinstance(oauth, dict) or not oauth.get("accessToken"):
+                return False, "claude credentials have no accessToken"
+            exp = oauth.get("expiresAt")
+            if isinstance(exp, (int, float)) and not isinstance(exp, bool) and exp / 1000.0 <= horizon.timestamp():
+                return False, "claude accessToken expired or about to expire"
+            return True, ""
+    except (SandboxError, OSError, ValueError, AttributeError) as exc:
+        return False, sanitize_terminal_text(str(exc), 200)
+    return True, ""  # unknown families are not judged here
+
+
 def resolve_family_proxy_allowlist(family: str) -> set[str]:
     """Return strict per-family CONNECT proxy allowlist from policy_manifest.json (fail closed if missing)."""
     fam_map = POLICY_MANIFEST.get("family_llm_proxy_allowlist_domains")

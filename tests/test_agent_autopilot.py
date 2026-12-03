@@ -6586,6 +6586,27 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
                     for fd in retain_bad:
                         os.close(fd)
 
+            # A caller may not smuggle an extra file under ~/.gemini: only the whitelisted destinations are accepted.
+            evil_mfd = os.memfd_create("evil")
+            try:
+                os.write(evil_mfd, b"{}")
+                os.lseek(evil_mfd, 0, os.SEEK_SET)
+                evil_memfds = dict(memfds)
+                evil_memfds["/home/sandbox/.gemini/evil.json"] = evil_mfd
+                retain_evil: list[int] = []
+                try:
+                    with self.assertRaises(SandboxError):
+                        build_model_ring_bwrap(
+                            role_key="agy:readonly_model", host_binaries=bins, sandbox_home=self.base / "sbh", outbox_dir=obox_dir,
+                            proxy_sock=None, inner_cmd=["/usr/local/bin/agy", "--print="], review_bundle_dir=rb_dir,
+                            sandbox_file_fds=evil_memfds, retain_fds=retain_evil,
+                        )
+                finally:
+                    for fd in retain_evil:
+                        os.close(fd)
+            finally:
+                os.close(evil_mfd)
+
             # Unprojected OAuth memfd containing refresh_token MUST be rejected at bwrap boundary!
             raw_bad_mfd = os.memfd_create("bad_oauth")
             try:
@@ -6625,6 +6646,31 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
                     review_bundle_dir=rb_dir,
                     sandbox_file_fds=memfds,
                     retain_fds=retain_ok,
+                )
+                # agy 1.5.x reads ~/.gemini/jetski-standalone-oauth-token, older builds the antigravity-cli name: BOTH are bound, with the
+                # same canonical projected bytes (no refresh_token / email / writer_id), and nothing else is bound under ~/.gemini.
+                tok_bytes: dict[str, bytes] = {}
+                for dst in ("/home/sandbox/.gemini/antigravity-cli/antigravity-oauth-token", "/home/sandbox/.gemini/jetski-standalone-oauth-token"):
+                    self.assertIn(dst, argv)
+                    at = argv.index(dst)
+                    self.assertEqual(argv[at - 2], "--ro-bind-data")
+                    tok_bytes[dst] = os.pread(int(argv[at - 1]), 65536, 0)
+                self.assertEqual(len(set(tok_bytes.values())), 1)
+                canon_txt = next(iter(tok_bytes.values())).decode("utf-8")
+                for secret in ("refresh_token", "id_token_email", "writer_id", "redacted@example.invalid"):
+                    self.assertNotIn(secret, canon_txt)
+                bound_under_gemini = {a for a in argv if a.startswith("/home/sandbox/.gemini/")}
+                self.assertEqual(
+                    bound_under_gemini,
+                    {
+                        "/home/sandbox/.gemini/antigravity-cli",  # --dir
+                        "/home/sandbox/.gemini/config",  # --dir
+                        "/home/sandbox/.gemini/antigravity-cli/antigravity-oauth-token",
+                        "/home/sandbox/.gemini/jetski-standalone-oauth-token",
+                        "/home/sandbox/.gemini/antigravity-cli/settings.json",
+                        "/home/sandbox/.gemini/config/mcp_config.json",
+                        "/home/sandbox/.gemini/config/hooks.json",
+                    },
                 )
             finally:
                 for fd in retain_ok:
@@ -12679,101 +12725,128 @@ class TestTrustTiersAndHumanTouchMetric(unittest.TestCase):
 class TestPreflight(unittest.TestCase):
     """Broken environment becomes an ordinary wait with a bounded repair, not a unit that burns a cycle and parks."""
 
-    def _state(self) -> Path:
+    def _dir(self) -> Path:
         td = tempfile.mkdtemp(prefix="ap-preflight-")
         self.addCleanup(shutil.rmtree, td, ignore_errors=True)
         return Path(td)
 
-    def test_referee_credentials_are_judged_from_files_and_env(self) -> None:
-        from ap_core.preflight import referee_family_available as ok, unavailable_referee_families
+    @staticmethod
+    def _agy(home: Path, minutes: float, *, new: bool = True) -> Path:
+        exp = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=minutes)).isoformat()
+        doc = {"auth_method": "consumer", "id_token_email": "e@example.invalid", "writer_id": "w",
+               "token": {"access_token": "a" * 24, "refresh_token": "r" * 12, "expiry": exp, "expires_in": 3599, "token_type": "Bearer"}}
+        path = home / ".gemini" / ("jetski-standalone-oauth-token" if new else "antigravity-cli/antigravity-oauth-token")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc))
+        return path
 
-        home = self._state()
-        self.assertFalse(ok("agy", home, {}))
-        (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
-        real = home / "tok"
-        real.write_text("x")
-        (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").symlink_to(real)
-        self.assertFalse(ok("agy", home, {}), "a symlinked token is refused, exactly like the sandbox does")
-        (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").unlink()
-        (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("x")
-        self.assertTrue(ok("agy", home, {}))
-        self.assertFalse(ok("codex", home, {}))
-        self.assertTrue(ok("codex", home, {"OPENAI_API_KEY": "k"}))
-        self.assertTrue(ok("claude", home, {"ANTHROPIC_API_KEY": "k"}))
-        self.assertEqual(unavailable_referee_families(home=home, env={}), frozenset({"claude", "codex"}))
-
-    def test_agy_login_is_found_at_the_new_agy_1_5_location_and_the_old_one(self) -> None:
+    def test_usable_means_the_sandbox_would_accept_it_not_that_a_file_exists(self) -> None:
         from ap_core.preflight import referee_family_available as ok
 
-        new_home, old_home = self._state(), self._state()
-        (new_home / ".gemini").mkdir(parents=True)
-        (new_home / ".gemini" / "jetski-standalone-oauth-token").write_text("{}")
-        self.assertTrue(ok("agy", new_home, {}))
-        (old_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
-        (old_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("{}")
-        self.assertTrue(ok("agy", old_home, {}))
+        home = self._dir()
+        self.assertFalse(ok("agy", home))
+        self._agy(home, 60)
+        self.assertTrue(ok("agy", home))
+        self.assertFalse(ok("agy", home, min_valid_sec=3 * 3600), "not enough lifetime left")
+        self._agy(home, -5)  # the file is there but the token expired: the sandbox has no refresh token
+        self.assertFalse(ok("agy", home))
+        # old location only still counts
+        old = self._dir()
+        self._agy(old, 60, new=False)
+        self.assertTrue(ok("agy", old))
+        # a symlinked token is refused, exactly like the sandbox does
+        sym = self._dir()
+        real = self._agy(self._dir(), 60)
+        (sym / ".gemini").mkdir()
+        (sym / ".gemini" / "jetski-standalone-oauth-token").symlink_to(real)
+        self.assertFalse(ok("agy", sym))
+        # claude: expiry is honoured, env vars are NOT credentials (the sandbox never passes env)
+        ch = self._dir()
+        (ch / ".claude").mkdir()
+        cred = ch / ".claude" / ".credentials.json"
+        cred.write_text(json.dumps({"claudeAiOauth": {"accessToken": "t", "expiresAt": int((time.time() + 7200) * 1000)}}))
+        self.assertTrue(ok("claude", ch))
+        cred.write_text(json.dumps({"claudeAiOauth": {"accessToken": "t", "expiresAt": int((time.time() - 60) * 1000)}}))
+        self.assertFalse(ok("claude", ch))
+        with unittest.mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k", "OPENAI_API_KEY": "k"}):
+            self.assertFalse(ok("claude", self._dir()))
+            self.assertFalse(ok("codex", self._dir()))
+        cx = self._dir()
+        (cx / ".codex").mkdir()
+        (cx / ".codex" / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "sk-test-1234567890"}))
+        self.assertTrue(ok("codex", cx))
 
-    def test_the_sandbox_reader_prefers_the_new_location_falls_back_to_the_old_and_never_masks_a_bad_file(self) -> None:
-        from ap_core.sandbox import SandboxError, _read_host_agy_oauth_nofollow as read
+    def test_an_expired_login_is_refreshed_on_the_host_with_a_bounded_budget(self) -> None:
+        from ap_core.preflight import MAX_FIX_ATTEMPTS, unavailable_referee_families
 
-        good = {"auth_method": "consumer", "token": {"access_token": "a" * 20}}
-        # new location only
-        h1 = self._state()
-        (h1 / ".gemini").mkdir(parents=True)
-        (h1 / ".gemini" / "jetski-standalone-oauth-token").write_text(json.dumps(good))
-        self.assertEqual(read(h1)["token"]["access_token"], "a" * 20)
-        # old location only
-        h2 = self._state()
-        (h2 / ".gemini" / "antigravity-cli").mkdir(parents=True)
-        (h2 / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(json.dumps(good))
-        self.assertEqual(read(h2)["token"]["access_token"], "a" * 20)
-        # both: the new one wins
-        h3 = self._state()
-        (h3 / ".gemini" / "antigravity-cli").mkdir(parents=True)
-        (h3 / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(json.dumps({"auth_method": "x", "token": {"access_token": "old"}}))
-        (h3 / ".gemini" / "jetski-standalone-oauth-token").write_text(json.dumps(good))
-        self.assertEqual(read(h3)["token"]["access_token"], "a" * 20)
-        # a present-but-corrupt new file is reported, not hidden behind an older valid one
-        h4 = self._state()
-        (h4 / ".gemini" / "antigravity-cli").mkdir(parents=True)
-        (h4 / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(json.dumps(good))
-        (h4 / ".gemini" / "jetski-standalone-oauth-token").write_text("not json")
-        with self.assertRaises(SandboxError):
-            read(h4)
-        # neither exists: one error naming both places
-        with self.assertRaises(SandboxError) as cm:
-            read(self._state())
-        self.assertIn("jetski-standalone-oauth-token", str(cm.exception))
-        self.assertIn("antigravity-oauth-token", str(cm.exception))
+        home, sroot, calls = self._dir(), self._dir(), []
+        binary = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        self._agy(home, -5)
+
+        def refreshing(cmd: str, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            self._agy(home, 60)  # the host CLI rewrote a fresh login file
+            return 0, ""
+
+        self.assertEqual(unavailable_referee_families(("agy",), home, state_root=sroot, runner=refreshing, now=100.0), frozenset())
+        self.assertEqual(len(calls), 1)
+        self.assertIn("--print", calls[0])
+        # a refresh that does not help: the family stays unavailable and the hourly budget stops further attempts
+        self._agy(home, -5)
+        stuck: list[str] = []
+
+        def failing(cmd: str, timeout: int) -> tuple[int, str]:
+            stuck.append(cmd)
+            return 1, "no"
+
+        for i in range(MAX_FIX_ATTEMPTS + 3):
+            self.assertEqual(unavailable_referee_families(("agy",), home, state_root=sroot, runner=failing, now=200.0 + i), frozenset({"agy"}))
+        self.assertLessEqual(len(stuck), MAX_FIX_ATTEMPTS - 1, "attempts spent earlier in the same hour count")
+
+    def test_every_referee_family_has_a_host_refresh_when_its_cli_exists(self) -> None:
+        from ap_core.preflight import refresh_cmd_for_family
+
+        with unittest.mock.patch("ap_core.preflight.shutil.which", side_effect=lambda n: f"/bin/{n}" if n in ("claude", "codex") else None):
+            self.assertIn("/bin/claude' -p", refresh_cmd_for_family("claude"))
+            self.assertIn("/bin/codex' exec", refresh_cmd_for_family("codex"))
+            self.assertTrue(refresh_cmd_for_family("codex").endswith("</dev/null"), "codex exec must never wait on stdin")
+        with unittest.mock.patch("ap_core.preflight.shutil.which", return_value=None):
+            self.assertEqual(refresh_cmd_for_family("claude"), "")
+        self.assertEqual(refresh_cmd_for_family("unknown"), "")
 
     def test_passing_checks_are_cached_and_empty_config_is_free(self) -> None:
         from ap_core.preflight import run_preflight
 
-        sroot, calls = self._state(), []
+        sroot, calls = self._dir(), []
 
-        def runner(cmd: str, timeout: int) -> int:
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
             calls.append(cmd)
-            return 0
+            return 0, ""
 
         extra = {"preflight_gh_auth": False, "preflight": [{"name": "acct", "check_cmd": "check-acct"}]}
         self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=1000.0, runner=runner).ok)
         self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=1060.0, runner=runner).ok)
         self.assertEqual(calls, ["check-acct"], "second call inside the TTL must not run the check again")
-        self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=1300.0, runner=runner).ok)
-        self.assertEqual(len(calls), 2)
+        extra2 = {"preflight_gh_auth": False, "preflight": [{"name": "acct", "check_cmd": "check-acct-v2"}]}
+        self.assertTrue(run_preflight(extra2, project_id="p", state_root=sroot, now=1070.0, runner=runner).ok)
+        self.assertEqual(calls, ["check-acct", "check-acct-v2"], "a changed check command invalidates the cached pass")
         self.assertTrue(run_preflight({"preflight_gh_auth": False}, project_id="q", state_root=sroot, runner=runner).ok)
 
-    def test_a_known_repair_runs_then_the_check_is_rechecked(self) -> None:
-        from ap_core.preflight import run_preflight
+    def test_a_known_repair_is_recorded_first_then_runs_and_the_check_is_rechecked(self) -> None:
+        from ap_core.preflight import _load_state, run_preflight
 
-        sroot, healthy, log = self._state(), {"v": False}, []
+        sroot, healthy, log = self._dir(), {"v": False}, []
 
-        def runner(cmd: str, timeout: int) -> int:
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
             log.append(cmd)
             if cmd == "fix":
+                self.assertEqual(len(_load_state(sroot)["p"]["fix_attempts"]["credits"]), 1, "the attempt is recorded BEFORE the repair runs")
                 healthy["v"] = True
-                return 0
-            return 0 if healthy["v"] else 1
+                return 0, ""
+            return (0, "") if healthy["v"] else (1, "low")
 
         extra = {"preflight_gh_auth": False, "preflight": [{"name": "credits", "check_cmd": "check", "fix_cmd": "fix"}]}
         v = run_preflight(extra, project_id="p", state_root=sroot, now=1.0, runner=runner)
@@ -12781,14 +12854,14 @@ class TestPreflight(unittest.TestCase):
         self.assertTrue(v.results[0].fixed)
         self.assertEqual(log, ["check", "fix", "check"])
 
-    def test_an_unrepairable_resource_is_a_wait_not_a_block_and_repairs_are_bounded(self) -> None:
-        from ap_core.preflight import MAX_FIX_ATTEMPTS, run_preflight
+    def test_an_unrepairable_resource_is_a_visible_wait_and_repairs_are_bounded(self) -> None:
+        from ap_core.preflight import MAX_FIX_ATTEMPTS, active_holds, run_preflight
 
-        sroot, log = self._state(), []
+        sroot, log = self._dir(), []
 
-        def runner(cmd: str, timeout: int) -> int:
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
             log.append(cmd)
-            return 1
+            return 1, "token expired"
 
         extra = {"preflight_gh_auth": False, "preflight": [{"name": "agy_token", "check_cmd": "check", "fix_cmd": "fix"}]}
         for i in range(MAX_FIX_ATTEMPTS + 2):
@@ -12796,11 +12869,78 @@ class TestPreflight(unittest.TestCase):
             self.assertFalse(v.ok)
             self.assertEqual(v.hold_reason, "waiting_resource:agy_token")
         self.assertEqual(log.count("fix"), MAX_FIX_ATTEMPTS, "the repair must stop after the hourly budget")
-        later = run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 4000, runner=runner)
+        holds = active_holds(sroot, now=10.0 + 3 * 3600)
+        self.assertEqual(len(holds), 1)
+        self.assertEqual(holds[0]["project_id"], "p")
+        self.assertEqual(holds[0]["since"], 10.0, "'since' keeps the first moment, not the last check")
+        self.assertIn("token expired", holds[0]["last_output"])
+        run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 4000, runner=runner)
         self.assertEqual(log.count("fix"), MAX_FIX_ATTEMPTS + 1, "the budget refills after an hour")
-        self.assertFalse(later.ok)
+        ok_runner = lambda cmd, timeout: (0, "")  # noqa: E731
+        self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=20000.0, runner=ok_runner).ok)
+        self.assertEqual(active_holds(sroot, now=20000.0), [], "a recovered project is no longer held")
 
-    def test_escalated_review_drops_a_family_without_credentials_but_never_the_base_referee(self) -> None:
+    def test_bad_owner_config_or_state_can_never_stop_the_dispatch_tick(self) -> None:
+        from ap_core.preflight import STATE_NAME, run_preflight
+
+        sroot = self._dir()
+        runner = lambda cmd, timeout: (0, "")  # noqa: E731
+        extra = {"preflight_gh_auth": False, "preflight": [{"name": "a", "check_cmd": "x", "timeout_sec": "30s", "fix_timeout_sec": None}]}
+        self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, runner=runner).ok)
+        for corrupt in ('{"p": null}', '{"p": {"all_ok_ts": "soon", "sig": 3, "fix_attempts": []}}', "[1,2]", "not json"):
+            (sroot / STATE_NAME).write_text(corrupt)
+            v = run_preflight(extra, project_id="p", state_root=sroot, now=5000.0, runner=runner)
+            self.assertTrue(v.ok, corrupt)
+
+        def exploding(cmd: str, timeout: int) -> tuple[int, str]:
+            raise RuntimeError("boom")
+
+        v = run_preflight(extra, project_id="p", state_root=self._dir(), runner=exploding)
+        self.assertFalse(v.ok)
+        self.assertEqual(v.hold_reason, "waiting_resource:preflight_error")
+
+    def test_the_tick_deadline_defers_instead_of_starving_the_dispatch(self) -> None:
+        from ap_core.preflight import run_preflight
+
+        calls: list[str] = []
+
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, ""
+
+        v = run_preflight({"preflight_gh_auth": False, "preflight": [{"name": "a", "check_cmd": "x"}]}, project_id="p",
+                          state_root=self._dir(), runner=runner, deadline=time.time() - 1)
+        self.assertFalse(v.ok)
+        self.assertEqual(v.hold_reason, "waiting_resource:preflight_deferred")
+        self.assertEqual(calls, [])
+
+    def test_gh_auth_is_skipped_when_the_project_has_its_own_token(self) -> None:
+        from ap_core.preflight import run_preflight
+
+        calls: list[str] = []
+
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 1, "no gh login"
+
+        sroot = self._dir()
+        self.assertTrue(run_preflight({}, project_id="p", state_root=sroot, runner=runner, skip_gh_auth=True).ok)
+        self.assertEqual(calls, [])
+        self.assertFalse(run_preflight({}, project_id="q", state_root=sroot, runner=runner).ok)
+        self.assertTrue(any("gh auth status" in c for c in calls))
+
+    def test_a_timed_out_check_kills_its_whole_process_group(self) -> None:
+        from ap_core.preflight import _shell
+
+        pidfile = self._dir() / "child.pid"
+        rc, _out = _shell(f"sleep 60 & echo $! > '{pidfile}'; sleep 60", 1)
+        self.assertEqual(rc, 124)
+        child = int(pidfile.read_text().strip())
+        time.sleep(0.3)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_escalated_review_drops_an_unusable_extra_family_records_it_and_never_swaps_the_base_referee(self) -> None:
         from ap_core.chef_loop import select_dynamic_review_plan
 
         common = dict(
@@ -12809,16 +12949,57 @@ class TestPreflight(unittest.TestCase):
         )
         full = select_dynamic_review_plan(base_referees=("claude",), **common)
         self.assertEqual(full["cross_referees"], ("claude", "agy"))
+        self.assertEqual(full["degraded_families"], ())
         degraded = select_dynamic_review_plan(base_referees=("claude",), unavailable_families={"agy"}, **common)
         self.assertEqual(degraded["cross_referees"], ("claude",))
-        # the project's own base referee is never swapped out, even if it looks unavailable
+        self.assertEqual(degraded["degraded_families"], ("agy",))
         keep = select_dynamic_review_plan(base_referees=("claude",), unavailable_families={"agy", "claude"}, **common)
         self.assertEqual(keep["cross_referees"], ("claude",))
 
+    def test_a_degraded_review_is_recorded_once_and_makes_the_unit_draft_only(self) -> None:
+        from ap_core import human_gate as hg
+        from ap_core.chef_loop import _note_review_degraded
+        from ap_core.risk_scan import unit_blocks_auto_merge
+
+        db = AutopilotDB(self._dir() / "autopilot.db")
+        self.addCleanup(db.close)
+        seen: set[str] = set()
+        _note_review_degraded(db, "o/r#1", seen, ("agy",))
+        _note_review_degraded(db, "o/r#1", seen, ("agy",))
+        rows = db._conn.execute("SELECT detail FROM autopilot_events WHERE kind = 'review_degraded'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("agy", rows[0]["detail"])
+        self.assertEqual(hg.SCAN_TIERS["review_degraded"], hg.TIER_DRAFT_ONLY)
+        self.assertEqual(unit_blocks_auto_merge({"risk_classes_json": json.dumps({"review_degraded": ["x"]})}), ["review_degraded"])
+        import inspect
+
+        from ap_core import chef_loop
+
+        src = inspect.getsource(chef_loop)
+        self.assertIn("add_fams = tuple(f for f in add_fams_all if f not in unavail_fams)", src, "the mid-round fan-out is filtered too")
+        self.assertIn('"review_degraded":', src)
+
+    def test_a_long_hold_shows_up_in_the_digest(self) -> None:
+        from ap_core import circuit_breaker as cb
+        from ap_core.digest import build_digest
+
+        db = AutopilotDB(self._dir() / "autopilot.db")
+        self.addCleanup(db.close)
+        now = dt.datetime.now(dt.timezone.utc)
+        holds = [{"project_id": "videoclaw", "reason": "waiting_resource:referee_agy", "hours": 5.0, "last_output": "token expired"},
+                 {"project_id": "other", "reason": "waiting_resource:gh_auth", "hours": 0.5, "last_output": ""}]
+        text = build_digest(db._conn, now, {"open": False}, cb.DEFAULTS, holds=holds)
+        self.assertIn("环境自检拦住了 videoclaw", text)
+        self.assertIn("已 5.0 小时", text)
+        self.assertNotIn("other", text.split("## 过去")[0], "a short hold is a normal refresh in progress, not news")
+
     def test_dispatch_runs_the_preflight_before_it_resolves_identity_and_claims(self) -> None:
+        import re
+
         src = (AP_SCRIPTS / "agent_autopilot.py").read_text(encoding="utf-8")
-        i, j = src.index("run_preflight(wf.extra"), src.index("_resolve_project_gh_identity_unlocked(wf)")
+        i, j = re.search(r"run_preflight\(\s*wf\.extra", src).start(), src.index("_resolve_project_gh_identity_unlocked(wf)")
         self.assertLess(i, j)
+        self.assertIn("preflight_deadline", src)
         self.assertIn("waiting_resource", (AP_SCRIPTS / "ap_core" / "preflight.py").read_text(encoding="utf-8"))
 
 

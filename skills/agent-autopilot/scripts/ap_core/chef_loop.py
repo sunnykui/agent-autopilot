@@ -38,6 +38,7 @@ from .models import (
     ScopeViolationError,
     WorkflowConfig,
     compute_ref_id_hmac,
+    default_state_root,
     ensure_secure_dir,
     extract_json_object,
     normalize_target_area,
@@ -555,6 +556,14 @@ def _format_verify_failure_excerpt(v_full: str, *, max_chars: int = 2400) -> tup
     return excerpt, primary_sig
 
 
+def _note_review_degraded(db: Any, unit_key: str, seen: set[str], families: Any) -> None:
+    """A high-risk review went without extra referee families. Recorded once per family per run; the unit is published as a Draft only."""
+    new = {str(f) for f in families} - seen
+    if new:
+        seen.update(new)
+        db.record_event("review_degraded", unit_key, f"high-risk review ran without {sorted(new)}: login unusable by the sandbox")
+
+
 UNCONVERGED_PUBLISH_MAX_DEFECTS = 3
 
 
@@ -908,7 +917,9 @@ def select_dynamic_review_plan(
     if is_high:
         all_cross = tuple(f for f in ("claude", "codex", "agy") if f != writer_family)
         usable = tuple(f for f in all_cross if f in base_referees or f not in unavailable_families)
+        degraded_families: tuple[str, ...] = ()
         if usable:
+            degraded_families = tuple(f for f in all_cross if f not in usable)
             all_cross = usable
         extra_flagship = (writer_family,) if writer_family in ("claude", "codex", "agy") else ()
         high_models = dict(base_models)
@@ -920,6 +931,7 @@ def select_dynamic_review_plan(
             "cross_referees": all_cross,
             "extra_flagship_families": extra_flagship,
             "models": high_models,
+            "degraded_families": degraded_families,
         }
 
     all_low_risk_files = bool(touched_paths) and all(_LOW_RISK_ONLY_PATH_RE.search(p) for p in touched_paths)
@@ -1166,6 +1178,7 @@ def _execute_chef_issue_pipeline_body(
 
     defect_feedback = initial_defect_feedback
     prev_round_defects: list[dict[str, str]] = list(initial_prev_defects)
+    review_degraded_fams: set[str] = set()  # extra referee families a high-risk review had to go without (credentials unusable)
     last_reviewed_gate: CandidateGateResult | None = None  # the candidate that `prev_round_defects` are the referees' defects for
     defect_trajectory: list[int] = []
     dropped_hard_paths: list[str] = []  # hard-stop paths the writer may not edit; listed in the PR instead of vanishing
@@ -1513,6 +1526,8 @@ def _execute_chef_issue_pipeline_body(
                 if wf_invariants_text:
                     (gate.review_bundle_dir / "workflow_invariants.md").write_text(wf_invariants_text + "\n", encoding="utf-8")
 
+            # Families whose login the sandbox cannot use right now (after a bounded host-side refresh attempt).
+            unavail_fams = preflight.unavailable_referee_families(state_root=default_state_root())
             dynamic_ref_enabled = bool(cfg.extra.get("dynamic_multi_referee", False))
             custom_hr = tuple(str(x).strip().strip("/") for x in (cfg.extra.get("high_risk_paths") or ()) if str(x).strip())
             dyn_plan = select_dynamic_review_plan(
@@ -1525,8 +1540,10 @@ def _execute_chef_issue_pipeline_body(
                 writer_uncertainties=writer_data.get("uncertainties") or [],
                 dynamic_enabled=dynamic_ref_enabled,
                 learned_high_risk_areas=(*_load_learned_high_risk_areas(advisory_dir), *custom_hr),
-                unavailable_families=preflight.unavailable_referee_families(),
+                unavailable_families=unavail_fams,
             )
+            if dyn_plan.get("degraded_families"):
+                _note_review_degraded(db, unit_key, review_degraded_fams, dyn_plan["degraded_families"])
             round_referee_models = dict(referee_models)
             round_referee_models.update(dyn_plan["models"])
 
@@ -1779,7 +1796,10 @@ def _execute_chef_issue_pipeline_body(
                     round_referee_models["claude"] = str(models_cfg.get("claude_high_risk_referee") or "claude-fable-5-2")
                     round_referee_models["codex"] = str(models_cfg.get("codex_referee") or "gpt-6.2-astra")
                     round_referee_models["agy"] = str(models_cfg.get("agy_referee") or "gemini-4-carbon-high")
-                    add_fams = tuple(f for f in ("claude", "codex", "agy") if f not in all_invoked_fams)
+                    add_fams_all = tuple(f for f in ("claude", "codex", "agy") if f not in all_invoked_fams)
+                    add_fams = tuple(f for f in add_fams_all if f not in unavail_fams)
+                    if len(add_fams) != len(add_fams_all):
+                        _note_review_degraded(db, unit_key, review_degraded_fams, tuple(f for f in add_fams_all if f in unavail_fams))
                     need_fable_upgrade = (
                         all_invoked_fams == ("claude",)
                         and valid_outcomes
@@ -1954,6 +1974,10 @@ def _execute_chef_issue_pipeline_body(
         risk_scan.scan_candidate(worktree_dir, base_sha, approved_gate.candidate_sha, cfg.extra) if risk_scan_on else {}
     )
     if risk_scan_on:  # when the net is off the record stays NULL ("never scanned"), not "{}" ("scanned clean")
+        db.set_unit_risk_classes(unit_key, risk_classes)
+    if review_degraded_fams:
+        # A high-risk change that was reviewed by fewer voters than the policy intended is never auto-merged: the owner decides.
+        risk_classes = {**risk_classes, "review_degraded": [f"high-risk review ran without: {', '.join(sorted(review_degraded_fams))}"]}
         db.set_unit_risk_classes(unit_key, risk_classes)
     if unresolved_defects:
         # Recorded as a class on the unit so it is never auto-merged, even if a human later marks the Draft ready: the open

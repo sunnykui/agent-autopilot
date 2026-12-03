@@ -79,7 +79,7 @@ from ap_core.host_guard import (  # noqa: E402
     load_global_limits,
     sample_host_pressure,
 )
-from ap_core.preflight import run_preflight  # noqa: E402
+from ap_core.preflight import active_holds, run_preflight  # noqa: E402
 from ap_core.onboard import import_legacy_autopilot_state, inspect_repo_prod_cd_risk, onboard_project  # noqa: E402
 from ap_core.routine_flow import delegated_precheck_cooldown_active, probe_project_zero_token  # noqa: E402
 from ap_core.sandbox import (  # noqa: E402
@@ -2673,6 +2673,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     prefetched_by_proj: dict[str, dict[str, tuple[Path, str]]] = {}
     resolved_gh_by_proj: dict[str, tuple[str, str]] = {}
     now_ts = time.time()
+    preflight_deadline = now_ts + 240.0  # shared by every project this tick: a slow repair can never starve the rest of the dispatch
     db_ro_p = AutopilotDB(sroot / "autopilot.db", readonly=True)
     try:
         host_gate = _host_admission_gate(db_ro_p, wfs)
@@ -2697,7 +2698,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             if prb.get("actionable") and wf.kind in ("issue", "delegated"):
                 # Environment preflight: broken host resources become an ordinary wait (with a bounded repair), never a unit that
                 # starts, burns a cycle and parks for the owner.
-                pf = run_preflight(wf.extra, project_id=pid, state_root=sroot)
+                pf = run_preflight(
+                    wf.extra, project_id=pid, state_root=sroot,
+                    skip_gh_auth=bool(getattr(wf, "token_file", "") or os.environ.get("GH_TOKEN")),
+                    referee_families=tuple(resolve_cross_family_referees(wf.writer_family, wf.referee_families or ())),
+                    deadline=preflight_deadline,
+                )
                 if not pf.ok:
                     plan.append({"project_id": pid, "actionable": False, "reason": pf.hold_reason})
                     continue
@@ -3192,7 +3198,8 @@ def _write_digest(sroot: Path, wfs: dict[str, WorkflowConfig], *, hours: int = 2
 
     db_ro = AutopilotDB(sroot / "autopilot.db", readonly=True)
     try:
-        text = build_digest(db_ro._conn, dt.datetime.now(dt.timezone.utc), cb.read_state(sroot), bcfg, hours=hours, keep_parked=keep_parked)
+        text = build_digest(db_ro._conn, dt.datetime.now(dt.timezone.utc), cb.read_state(sroot), bcfg, hours=hours, keep_parked=keep_parked,
+                            holds=active_holds(sroot))
     finally:
         db_ro.close()
     ddir = sroot / "digests"
