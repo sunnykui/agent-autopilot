@@ -14,8 +14,11 @@ must be USABLE BY THE SANDBOX (same readers as the sandbox, with remaining lifet
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -24,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .sandbox import AGY_TOKEN_LOCATIONS, family_credentials_usable  # noqa: F401  (AGY_TOKEN_LOCATIONS re-exported for tests)
+from .sandbox import AGY_TOKEN_LOCATIONS, family_credentials_usable, login_expiry_ts  # noqa: F401  (AGY_TOKEN_LOCATIONS re-exported for tests)
 
 MAX_FIX_ATTEMPTS = 3
 FIX_WINDOW_SEC = 3600
@@ -33,6 +36,7 @@ DEFAULT_TIMEOUT_SEC = 30
 MAX_TIMEOUT_SEC = 300
 REFEREE_MIN_VALID_SEC = 900  # a review turn can run for many minutes: do not start one on a login that is about to expire
 STATE_NAME = "preflight.json"
+SINGLE_FLIGHT_WAIT_SEC = 150.0  # how long a caller waits for another refresh of the same family before just re-checking
 
 Runner = Callable[[str, int], tuple[int, str]]
 
@@ -82,7 +86,7 @@ def referee_family_available(
 def _find_agy_binary(home: Path | None = None) -> str:
     base = (home or Path.home()) / ".orca" / "agent-runtimes" / "agy"
     try:
-        cands = sorted((p for p in base.glob("*/agy") if p.is_file() and os.access(p, os.X_OK)), key=lambda p: p.parent.name)
+        cands = sorted((p for p in base.glob("*/agy") if p.is_file() and os.access(p, os.X_OK)), key=lambda p: [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", p.parent.name)])
     except OSError:
         return ""
     return str(cands[-1]) if cands else ""
@@ -99,7 +103,88 @@ def refresh_cmd_for_family(family: str, home: Path | None = None) -> str:
         return ""
     if family == "claude":
         return f"'{exe}' -p 'Reply with exactly the word OK' </dev/null"
-    return f"'{exe}' exec 'Reply with exactly the word OK' </dev/null"
+    return f"cd /tmp && '{exe}' exec --skip-git-repo-check 'Reply with exactly the word OK' </dev/null"
+
+
+@contextlib.contextmanager
+def _family_single_flight(state_root: Path, family: str, timeout_sec: float | None = None):
+    """One refresh of a family at a time across the dispatcher and every worker (rotating refresh tokens must not be raced).
+    Yields True when the lock was obtained; False when another refresh outlasted the timeout (the caller then just re-checks)."""
+    fd, got = None, False
+    try:
+        fd = os.open(str(state_root / f".refresh-{family}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + (SINGLE_FLIGHT_WAIT_SEC if timeout_sec is None else timeout_sec)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                got = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+    except OSError:
+        pass
+    try:
+        yield got
+    finally:
+        if fd is not None:
+            if got:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _deferred_until(state_root: Path, family: str) -> float:
+    d = _load_state(state_root).get("_hostrefresh")
+    v = (d.get("defer") if isinstance(d, dict) else None) or {}
+    raw = v.get(family) if isinstance(v, dict) else None
+    return float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else 0.0
+
+
+def _set_deferred(state_root: Path, family: str, until: float) -> None:
+    state = _load_state(state_root)
+    proj = _proj(state, "_hostrefresh")
+    defer = proj.get("defer") if isinstance(proj.get("defer"), dict) else {}
+    defer[family] = until
+    proj["defer"] = defer
+    _save_state(state_root, state)
+
+
+def refresh_family_login(
+    family: str, home: Path | None, state_root: Path, runner: Runner, now: float, *, min_valid_sec: int = REFEREE_MIN_VALID_SEC
+) -> tuple[bool, str]:
+    """Make the host CLI renew a family's login so the sandbox can use it. Returns (usable now, reason).
+
+    One refresh per family at a time (lock), ONE budget per family for the whole host (not per project / per caller), and no wasted tries:
+    if a refresh leaves the login still valid but under the margin (the CLI refuses to renew early), further attempts wait until that
+    login has actually expired instead of burning the hourly budget while it is still ticking down."""
+    def usable() -> tuple[bool, str]:
+        return family_credentials_usable(family, home, min_valid_sec=min_valid_sec)
+
+    ok, why = usable()
+    if ok:
+        return True, ""
+    cmd = refresh_cmd_for_family(family, home)
+    if not cmd:
+        return False, why or "no host refresh command"
+    with _family_single_flight(state_root, family) as got:
+        ok, why = usable()  # someone else may have refreshed while we waited
+        if ok or not got:
+            return ok, why
+        exp = login_expiry_ts(family, home)
+        if exp is not None and time.time() < _deferred_until(state_root, family) and time.time() < exp:
+            return False, why or "login about to expire; waiting for it to lapse before refreshing"
+        if not _spend_fix_attempt(state_root, "_hostrefresh", f"refresh_{family}", now):
+            return False, why or "refresh budget used up"
+        runner(cmd, 120)
+        ok, why = usable()
+        if not ok:
+            exp2 = login_expiry_ts(family, home)
+            if exp2 is not None and exp2 > time.time():
+                _set_deferred(state_root, family, exp2)  # valid but under the margin: retry only once it has lapsed
+        return ok, why
 
 
 def unavailable_referee_families(
@@ -112,18 +197,14 @@ def unavailable_referee_families(
     runner: Runner = _shell,
     now: float | None = None,
 ) -> frozenset[str]:
-    """Families the sandbox cannot use right now. For an unusable family that has a host-side refresh command the refresh runs first
-    (bounded: MAX_FIX_ATTEMPTS per hour per family, attempt recorded before it runs) and the family is re-judged."""
+    """Families the sandbox cannot use right now, after a bounded host-side refresh attempt for each unusable one."""
     now = time.time() if now is None else now
     bad: set[str] = set()
     for fam in families:
         if family_credentials_usable(fam, home, min_valid_sec=min_valid_sec)[0]:
             continue
-        cmd = refresh_cmd_for_family(fam, home)
-        if cmd and state_root is not None and _spend_fix_attempt(state_root, "_referees", f"referee_{fam}", now):
-            runner(cmd, 120)
-            if family_credentials_usable(fam, home, min_valid_sec=min_valid_sec)[0]:
-                continue
+        if state_root is not None and refresh_family_login(fam, home, state_root, runner, now, min_valid_sec=min_valid_sec)[0]:
+            continue
         bad.add(fam)
     return frozenset(bad)
 
@@ -192,8 +273,8 @@ def _checks_from(extra: Mapping[str, Any], *, skip_gh_auth: bool, referee_famili
     checks: list[dict[str, Any]] = []
     if not skip_gh_auth and extra.get("preflight_gh_auth", True) is not False:
         checks.append({"name": "gh_auth", "check_cmd": "gh auth status >/dev/null 2>&1", "timeout_sec": 15})
-    for fam in referee_families:
-        checks.append({"name": f"referee_{fam}", "family": fam})
+    for fam in dict.fromkeys(referee_families):  # base referees AND the writer: a unit cannot finish without either login
+        checks.append({"name": f"login_{fam}", "family": fam})
     raw = extra.get("preflight") or []
     if isinstance(raw, list):
         for item in raw:
@@ -244,16 +325,10 @@ def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, ref
             break
         timeout = _int(chk.get("timeout_sec"), DEFAULT_TIMEOUT_SEC)
         fam = str(chk.get("family") or "")
-        if fam:  # in-process credential check, with a host-side refresh when the family has one
-            usable = lambda f=fam: family_credentials_usable(f, home, min_valid_sec=REFEREE_MIN_VALID_SEC)  # noqa: E731
-            ok, why = usable()
-            fixed = False
-            cmd = refresh_cmd_for_family(fam, home)
-            if not ok and cmd and _spend_fix_attempt(state_root, project_id, name, now):
-                runner(cmd, 120)
-                ok, why = usable()
-                fixed = ok
-            results.append(CheckResult(name=name, ok=ok, fixed=fixed, detail="" if ok else why))
+        if fam:  # in-process credential check, with a host-side refresh (single-flight, one budget per family for the whole host)
+            ok0, _ = family_credentials_usable(fam, home, min_valid_sec=REFEREE_MIN_VALID_SEC)
+            ok, why = (True, "") if ok0 else refresh_family_login(fam, home, state_root, runner, now)
+            results.append(CheckResult(name=name, ok=ok, fixed=ok and not ok0, detail="" if ok else why))
             if not ok:
                 hold, last_out = hold or f"waiting_resource:{name}", last_out or why
             continue
@@ -286,13 +361,23 @@ def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, ref
     return PreflightVerdict(ok=not hold, hold_reason=hold, results=results)
 
 
+HOLD_FRESH_SEC = 900  # the preflight re-runs on every actionable tick; a hold nobody re-confirmed lately is no longer news
+
+
 def active_holds(state_root: Path, now: float | None = None) -> list[dict[str, Any]]:
-    """Projects currently held by the preflight: [{project_id, reason, since, hours, last_output}], oldest first."""
+    """Projects the preflight is CURRENTLY holding: [{project_id, reason, since, hours, last_output}], oldest first. A hold that has not
+    been re-confirmed for HOLD_FRESH_SEC (nothing actionable, project disabled, issue closed) is ignored, never a false alarm."""
     now = time.time() if now is None else now
     out: list[dict[str, Any]] = []
     for pid, proj in _load_state(state_root).items():
         hold = proj.get("hold") if isinstance(proj, dict) else None
-        if isinstance(hold, dict) and isinstance(hold.get("since"), (int, float)):
-            out.append({"project_id": pid, "reason": str(hold.get("reason") or ""), "since": float(hold["since"]),
-                        "hours": max(0.0, (now - float(hold["since"])) / 3600.0), "last_output": str(hold.get("last_output") or "")})
+        if not (isinstance(hold, dict) and isinstance(hold.get("since"), (int, float))):
+            continue
+        checked = hold.get("checked_at")
+        if not isinstance(checked, (int, float)) or now - float(checked) > HOLD_FRESH_SEC:
+            continue
+        if str(hold.get("reason") or "") == "waiting_resource:preflight_deferred":
+            continue  # the tick budget ran out: nothing is actually wrong with the project
+        out.append({"project_id": pid, "reason": str(hold.get("reason") or ""), "since": float(hold["since"]),
+                    "hours": max(0.0, (now - float(hold["since"])) / 3600.0), "last_output": str(hold.get("last_output") or "")})
     return sorted(out, key=lambda h: h["since"])

@@ -2701,7 +2701,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 pf = run_preflight(
                     wf.extra, project_id=pid, state_root=sroot,
                     skip_gh_auth=bool(getattr(wf, "token_file", "") or os.environ.get("GH_TOKEN")),
-                    referee_families=tuple(resolve_cross_family_referees(wf.writer_family, wf.referee_families or ())),
+                    referee_families=(wf.writer_family, *resolve_cross_family_referees(wf.writer_family, wf.referee_families or ())),
                     deadline=preflight_deadline,
                 )
                 if not pf.ok:

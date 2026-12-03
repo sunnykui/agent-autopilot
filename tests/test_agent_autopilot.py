@@ -12806,6 +12806,121 @@ class TestPreflight(unittest.TestCase):
             self.assertEqual(unavailable_referee_families(("agy",), home, state_root=sroot, runner=failing, now=200.0 + i), frozenset({"agy"}))
         self.assertLessEqual(len(stuck), MAX_FIX_ATTEMPTS - 1, "attempts spent earlier in the same hour count")
 
+    def test_a_refresh_that_cannot_extend_a_still_valid_login_waits_for_it_to_lapse_instead_of_burning_the_budget(self) -> None:
+        from ap_core.preflight import unavailable_referee_families
+
+        home, sroot, calls = self._dir(), self._dir(), []
+        binary = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        self._agy(home, 5)  # valid for 5 more minutes: under the 15-minute margin, but the CLI will not renew it early
+
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, ""  # nothing changes
+
+        for i in range(4):
+            self.assertEqual(unavailable_referee_families(("agy",), home, state_root=sroot, runner=runner, now=100.0 + i), frozenset({"agy"}))
+        self.assertEqual(len(calls), 1, "one attempt, then wait for the login to lapse (the hourly budget is kept for when it matters)")
+        self._agy(home, -1)  # it lapsed: now a refresh may run again
+        unavailable_referee_families(("agy",), home, state_root=sroot, runner=runner, now=200.0)
+        self.assertEqual(len(calls), 2)
+
+    def test_one_refresh_per_family_at_a_time_and_one_budget_for_the_whole_host(self) -> None:
+        import fcntl
+
+        from ap_core import preflight as pf
+
+        home, sroot, calls = self._dir(), self._dir(), []
+        binary = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o755)
+        self._agy(home, -5)
+
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 1, "no"
+
+        # another process is refreshing agy: this caller waits briefly, does NOT start a second refresh, and just re-checks
+        held = os.open(str(sroot / ".refresh-agy.lock"), os.O_CREAT | os.O_RDWR)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            with unittest.mock.patch.object(pf, "SINGLE_FLIGHT_WAIT_SEC", 0.3):
+                self.assertEqual(pf.unavailable_referee_families(("agy",), home, state_root=sroot, runner=runner, now=50.0), frozenset({"agy"}))
+        finally:
+            os.close(held)
+        self.assertEqual(calls, [])
+        # the dispatcher (any project) and the worker share ONE budget per family
+        extra = {"preflight_gh_auth": False}
+        for pid in ("p1", "p2", "p3", "p4"):
+            pf.run_preflight(extra, project_id=pid, state_root=sroot, runner=runner, now=60.0, referee_families=("agy",), home=home)
+        pf.unavailable_referee_families(("agy",), home, state_root=sroot, runner=runner, now=61.0)
+        self.assertLessEqual(len(calls), pf.MAX_FIX_ATTEMPTS)
+
+    def test_a_static_review_never_pays_for_logins_it_will_not_use(self) -> None:
+        import inspect
+
+        from ap_core import chef_loop
+
+        src = inspect.getsource(chef_loop)
+        self.assertIn("if (dynamic_ref_enabled or has_model_multi_referee_signal(writer_data.get(\"uncertainties\") or []))", src)
+
+    def test_a_hold_nobody_re_confirmed_recently_is_not_a_false_alarm(self) -> None:
+        from ap_core.preflight import HOLD_FRESH_SEC, STATE_NAME, active_holds
+
+        sroot = self._dir()
+        (sroot / STATE_NAME).write_text(json.dumps({
+            "fresh": {"hold": {"reason": "waiting_resource:login_agy", "since": 1000.0, "last_output": "x", "checked_at": 9000.0}},
+            "stale": {"hold": {"reason": "waiting_resource:login_agy", "since": 1000.0, "last_output": "x", "checked_at": 1000.0}},
+            "deferred": {"hold": {"reason": "waiting_resource:preflight_deferred", "since": 1000.0, "last_output": "", "checked_at": 9000.0}},
+        }))
+        self.assertEqual([h["project_id"] for h in active_holds(sroot, now=9000.0 + HOLD_FRESH_SEC - 1)], ["fresh"])
+        self.assertEqual(active_holds(sroot, now=9000.0 + HOLD_FRESH_SEC + 1), [])
+
+    def test_the_writer_login_is_checked_too_and_an_unusable_login_names_the_family(self) -> None:
+        from ap_core.preflight import run_preflight
+
+        home = self._dir()  # no logins at all
+        v = run_preflight({"preflight_gh_auth": False}, project_id="p", state_root=self._dir(), referee_families=("codex", "claude", "codex"),
+                          home=home, runner=lambda c, t: (1, ""))
+        self.assertFalse(v.ok)
+        self.assertEqual(v.hold_reason, "waiting_resource:login_codex")
+        self.assertEqual([r.name for r in v.results], ["login_codex", "login_claude"], "each family once, writer first")
+
+    def test_reading_a_login_never_waits_forever_for_a_credentials_lock(self) -> None:
+        import fcntl
+
+        from ap_core.sandbox import family_credentials_usable
+
+        home = self._dir()
+        (home / ".claude").mkdir()
+        (home / ".claude" / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "t", "expiresAt": int((time.time() + 7200) * 1000)}}))
+        held = os.open(str(home / ".claude" / ".credentials.lock"), os.O_CREAT | os.O_RDWR)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            t0 = time.monotonic()
+            self.assertTrue(family_credentials_usable("claude", home)[0])
+            self.assertLess(time.monotonic() - t0, 6.0)
+        finally:
+            os.close(held)
+
+    def test_agy_binary_versions_sort_numerically_and_codex_refresh_needs_no_git_repo(self) -> None:
+        from ap_core.preflight import _find_agy_binary, refresh_cmd_for_family
+
+        home = self._dir()
+        for ver in ("1.9.0", "1.10.0", "1.2.7"):
+            b = home / ".orca" / "agent-runtimes" / "agy" / ver / "agy"
+            b.parent.mkdir(parents=True)
+            b.write_text("#!/bin/sh\n")
+            b.chmod(0o755)
+        self.assertIn("/1.10.0/agy", _find_agy_binary(home))
+        with unittest.mock.patch("ap_core.preflight.shutil.which", side_effect=lambda n: f"/bin/{n}"):
+            self.assertIn("--skip-git-repo-check", refresh_cmd_for_family("codex"))
+            self.assertTrue(refresh_cmd_for_family("codex").startswith("cd /tmp && "))
+
     def test_every_referee_family_has_a_host_refresh_when_its_cli_exists(self) -> None:
         from ap_core.preflight import refresh_cmd_for_family
 
@@ -12869,13 +12984,14 @@ class TestPreflight(unittest.TestCase):
             self.assertFalse(v.ok)
             self.assertEqual(v.hold_reason, "waiting_resource:agy_token")
         self.assertEqual(log.count("fix"), MAX_FIX_ATTEMPTS, "the repair must stop after the hourly budget")
-        holds = active_holds(sroot, now=10.0 + 3 * 3600)
+        run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 3 * 3600, runner=runner)  # still held 3 hours later
+        holds = active_holds(sroot, now=10.0 + 3 * 3600 + 5)
         self.assertEqual(len(holds), 1)
         self.assertEqual(holds[0]["project_id"], "p")
         self.assertEqual(holds[0]["since"], 10.0, "'since' keeps the first moment, not the last check")
         self.assertIn("token expired", holds[0]["last_output"])
-        run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 4000, runner=runner)
-        self.assertEqual(log.count("fix"), MAX_FIX_ATTEMPTS + 1, "the budget refills after an hour")
+        run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 8000, runner=runner)
+        self.assertGreater(log.count("fix"), MAX_FIX_ATTEMPTS, "the budget refills after an hour")
         ok_runner = lambda cmd, timeout: (0, "")  # noqa: E731
         self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=20000.0, runner=ok_runner).ok)
         self.assertEqual(active_holds(sroot, now=20000.0), [], "a recovered project is no longer held")

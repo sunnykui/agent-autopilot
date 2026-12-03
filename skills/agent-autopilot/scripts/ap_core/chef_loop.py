@@ -1527,8 +1527,14 @@ def _execute_chef_issue_pipeline_body(
                     (gate.review_bundle_dir / "workflow_invariants.md").write_text(wf_invariants_text + "\n", encoding="utf-8")
 
             # Families whose login the sandbox cannot use right now (after a bounded host-side refresh attempt).
-            unavail_fams = preflight.unavailable_referee_families(state_root=default_state_root())
             dynamic_ref_enabled = bool(cfg.extra.get("dynamic_multi_referee", False))
+            # Only a review that could pull in EXTRA families needs to know which ones are unusable (and may refresh them on the host):
+            # a static review never uses them, so it must not block on, or spend model calls for, logins it will not use.
+            unavail_fams: frozenset[str] = (
+                preflight.unavailable_referee_families(state_root=default_state_root())
+                if (dynamic_ref_enabled or has_model_multi_referee_signal(writer_data.get("uncertainties") or []))
+                else frozenset()
+            )
             custom_hr = tuple(str(x).strip().strip("/") for x in (cfg.extra.get("high_risk_paths") or ()) if str(x).strip())
             dyn_plan = select_dynamic_review_plan(
                 writer_family=writer_family,

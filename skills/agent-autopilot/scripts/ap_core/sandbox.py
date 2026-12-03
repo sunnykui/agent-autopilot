@@ -344,6 +344,51 @@ def _read_host_agy_oauth_nofollow(host_home: Path) -> dict[str, Any]:
     raise SandboxError("AGY OAuth token file unavailable: " + "; ".join(errors))
 
 
+@contextlib.contextmanager
+def _shared_credential_lock(lock_path: Path, *, timeout_sec: float = 2.0):
+    """The same shared lock the sandbox takes before reading a CLI's credentials, so a host CLI that is rewriting the file never shows us a
+    torn read. If the lock cannot be taken in time we read anyway (a transient false 'unusable' is handled by the callers)."""
+    fd = None
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        _flock_shared_with_deadline(fd, timeout_sec=timeout_sec, label="credentials lock")
+    except (OSError, SandboxError):
+        pass
+    try:
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_json_locked(path: Path, lock_path: Path) -> Any:
+    with _shared_credential_lock(lock_path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+
+def login_expiry_ts(family: str, home: Path | None = None) -> float | None:
+    """Epoch seconds when the family's host login expires (None when unknown/absent). Same readers as the sandbox."""
+    home = home or Path.home()
+    try:
+        if family == "agy":
+            exp = (_read_host_agy_oauth_nofollow(home).get("token") or {}).get("expiry")
+            if isinstance(exp, str) and exp.strip():
+                parsed = dt.datetime.fromisoformat(exp.strip().replace("Z", "+00:00"))
+                return parsed.timestamp() if parsed.tzinfo else None
+        elif family == "claude":
+            cred = home / ".claude" / ".credentials.json"
+            exp = (_read_json_locked(cred, home / ".claude" / ".credentials.lock").get("claudeAiOauth") or {}).get("expiresAt")
+            if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+                return float(exp) / 1000.0
+    except (SandboxError, OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
 def family_credentials_usable(
     family: str, home: Path | None = None, *, now: dt.datetime | None = None, min_valid_sec: int = 0
 ) -> tuple[bool, str]:
@@ -362,12 +407,13 @@ def family_credentials_usable(
             auth = home / ".codex" / "auth.json"
             if not auth.is_file():
                 return False, "codex auth.json absent"
-            return (True, "") if _project_codex_auth_for_sandbox(json.loads(auth.read_text(encoding="utf-8"))) else (False, "codex auth has no usable login")
+            doc = _read_json_locked(auth, home / ".codex" / ".auth.lock")
+            return (True, "") if _project_codex_auth_for_sandbox(doc) else (False, "codex auth has no usable login")
         if family == "claude":
             cred = home / ".claude" / ".credentials.json"
             if not cred.is_file():
                 return False, "claude credentials absent"
-            oauth = json.loads(cred.read_text(encoding="utf-8")).get("claudeAiOauth")
+            oauth = _read_json_locked(cred, home / ".claude" / ".credentials.lock").get("claudeAiOauth")
             if not isinstance(oauth, dict) or not oauth.get("accessToken"):
                 return False, "claude credentials have no accessToken"
             exp = oauth.get("expiresAt")
