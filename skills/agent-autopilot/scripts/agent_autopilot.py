@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import datetime as dt
 import fcntl
 import json
@@ -87,6 +88,8 @@ from ap_core.sandbox import (  # noqa: E402
     ToolExecServer,
     build_execution_ring_bwrap,
     build_model_ring_bwrap,
+    build_thin_guard_bwrap,
+    thin_path_env,
     check_linger_enabled,
     cleanup_sandbox_home,
     cleanup_sandbox_home_at_dirfd,
@@ -279,6 +282,66 @@ def _resolve_strict_project_gh_transport(
     return LiveGitHubCliTransport(token=None, cache_dir=cache_dir, require_explicit_token=False)
 
 
+def _thin_inner_cmd(
+    family: str,
+    role_key: str,
+    inner: list[str],
+    host_binaries: dict[str, Path],
+    *,
+    host_mode: bool = False,
+    review_bundle_real: str | None = None,
+) -> list[str]:
+    """The CLI command for the thin guardrail: the REAL binary, plus the same role flags the sandbox enforces (read-only roles get
+    read-only tools / plan mode; the writer may edit). Nothing is taken from the model: `inner` is built by the host."""
+    slot = {"codex": "codex_cli", "claude": "claude_cli", "agy": "agy_cli"}[family]
+    if slot not in host_binaries:
+        raise AutopilotError(f"{family} CLI is not installed on this host")
+    spec = POLICY_MANIFEST["role_matrix"].get(role_key, {})
+    rest = list(inner[1:])
+    if family == "claude":
+        tools = list(spec.get("claude_tools") or ["Read", "Glob", "Grep"])
+        rest = [*list(spec.get("claude_cli_flags") or []), "--tools", ",".join(tools), *rest]
+    elif family == "agy":
+        rest = [*list(spec.get("agy_cli_flags") or []), *rest]
+        if host_mode and role_key.endswith(":issue_model"):
+            # In the sandbox the writer's tool permissions come from a projected settings.json; on the host there is none, and
+            # without this every edit/command is auto-denied.
+            rest = ["--dangerously-skip-permissions", *rest]
+        elif host_mode and role_key.endswith(":readonly_model") and review_bundle_real:
+            # Grant read-only access to the review bundle directory while keeping write/command tools denied.
+            ro_settings = json.dumps(
+                {
+                    "permissions": {
+                        "allow": [f"read_file({review_bundle_real})", f"read_file({review_bundle_real}/**)"],
+                        "deny": ["write_file(*)", "command(*)"],
+                    }
+                },
+                ensure_ascii=False,
+            )
+            rest = ["--add-dir", review_bundle_real, "--settings", ro_settings, *rest]
+    return [str(host_binaries[slot]), *rest]
+
+
+def _cfg_with_writer_fallback(cfg: WorkflowConfig) -> WorkflowConfig:
+    """While the project's primary writer family is out of quota, the claim uses the first non-exhausted fallback family (its
+    referees are whatever configured referee is a different family; never the writer itself)."""
+    fb_list = tuple(str(x).strip() for x in (cfg.extra.get("writer_fallback_families") or ()) if str(x).strip())
+    if not fb_list:
+        return cfg
+    try:
+        from ap_core import preflight
+
+        fam, _earliest = preflight.choose_writer_family(default_state_root(), cfg.project_id, cfg.writer_family, fb_list, now_iso())
+    except Exception:  # noqa: BLE001
+        fam = ""
+    if not fam or fam == cfg.writer_family:
+        return cfg
+    refs = tuple(f for f in (cfg.referee_families or ()) if f != fam) or tuple(
+        f for f in ("claude", "codex", "agy") if f not in (fam, cfg.writer_family)
+    )[:1]
+    return dataclasses.replace(cfg, writer_family=fam, referee_families=refs)
+
+
 class LiveSandboxedModelRunner:
     """Runs Scout, Writer, and Referee inside bwrap + Landlock + CONNECT allowlist proxy + tool-exec rings."""
 
@@ -293,7 +356,12 @@ class LiveSandboxedModelRunner:
         trusted_base_cache_fd: int | None = None,
         repo_main_dir: Path | None = None,
         ro_workspace_deps: tuple[str, ...] = (),
+        isolation: str = "sandbox",
     ) -> None:
+        # "sandbox": the full model ring (synthetic home, projected logins, egress allowlist, tool server).
+        # "thin": the real environment behind the thin guardrail (see sandbox.build_thin_guard_bwrap).
+        # "host": no isolation at all (owner's decision for a single-owner host): the real binary, real HOME, logins, network and PATH.
+        self.isolation = isolation if isolation in ("thin", "host") else "sandbox"
         self.host_binaries = host_binaries
         self.cache_root = cache_root
         self.run_dir_fd = run_dir_fd
@@ -336,12 +404,18 @@ class LiveSandboxedModelRunner:
         proxy_sock = sock_dir / "p.sock"
         tool_sock = sock_dir / "t.sock"
 
-        proxy = AllowlistConnectProxyServer(proxy_sock, allowed_domains=resolve_family_proxy_allowlist(family))
-        proxy.start()
+        host_mode = self.isolation == "host"
+        thin = self.isolation == "thin" or host_mode  # both skip the synthetic environment (proxy, projected logins, tool server)
+        temp_dep_links: list[Path] = []
+        proxy: AllowlistConnectProxyServer | None = None
+        if not thin:
+            proxy = AllowlistConnectProxyServer(proxy_sock, allowed_domains=resolve_family_proxy_allowlist(family))
+            proxy.start()
         tool_srv: ToolExecServer | None = None
         try:
-            sb_memfds = prepare_sandbox_home_memfds(family, role_key=role_key)
-            if worktree is not None and role_key.endswith(":issue_model"):
+            if not thin:
+                sb_memfds = prepare_sandbox_home_memfds(family, role_key=role_key)
+            if not thin and worktree is not None and role_key.endswith(":issue_model"):
                 def _build_tool_cmd(cwd: Path, args: list[str]) -> tuple[list[str], list[int]]:
                     t_fds: list[int] = []
                     try:
@@ -376,7 +450,19 @@ class LiveSandboxedModelRunner:
                 )
                 tool_srv.start()
 
-            stdin_payload = prompt
+            eff_prompt = prompt
+            real_obox = str(obox.resolve()) if host_mode else str(obox)
+            real_rb = str(review_bundle_dir.resolve()) if (host_mode and review_bundle_dir is not None) else (str(review_bundle_dir) if review_bundle_dir is not None else None)
+            if host_mode:
+                # Prompts and CLI flags name the sandbox mount points; on the host they must be real resolved directories (never /proc/<pid>/fd/N,
+                # which fails with ENOTDIR inside child Rust/Go CLIs).
+                def _real(txt: str) -> str:
+                    out = txt.replace("/ap-outbox", real_obox)
+                    return out.replace("/ap-review-bundle", real_rb) if real_rb is not None else out
+
+                eff_prompt = _real(prompt)
+
+            stdin_payload = eff_prompt
             if family == "codex":
                 inner = [
                     "/usr/local/bin/codex",
@@ -386,6 +472,8 @@ class LiveSandboxedModelRunner:
                     model,
                     "--dangerously-bypass-approvals-and-sandbox",
                     "--skip-git-repo-check",
+                    "-c",
+                    'service_tier="fast"',
                     "-c",
                     "features.multi_agent=false",
                     "-c",
@@ -415,11 +503,47 @@ class LiveSandboxedModelRunner:
                     "stream-json",
                     "--print=",
                 ]
-                stdin_payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+                stdin_payload = json.dumps({"event": "user", "message": {"content": eff_prompt}}, ensure_ascii=False) + "\n"
             else:
                 raise AutopilotError(f"Unsupported model family: {family!r}")
 
-            argv = build_model_ring_bwrap(
+            run_cwd: str | None = None
+            run_env: dict[str, str] | None = None
+            if host_mode:
+                argv = [
+                    _real(a)
+                    for a in _thin_inner_cmd(family, role_key, inner, self.host_binaries, host_mode=True, review_bundle_real=real_rb)
+                ]
+                run_cwd = (
+                    str(worktree.resolve())
+                    if (worktree is not None and role_key.endswith(":issue_model"))
+                    else (real_rb or real_obox)
+                )
+                run_env = dict(os.environ, PATH=thin_path_env(), AP_OUTBOX_DIR=real_obox)
+                if worktree is not None and role_key.endswith(":issue_model") and self.repo_main_dir is not None:
+                    wt_root = worktree.resolve()
+                    main_root = self.repo_main_dir.resolve()
+                    for raw_rel in self.ro_workspace_deps:
+                        rel = Path(str(raw_rel).strip().strip("/"))
+                        if not str(rel) or str(rel) == "." or ".." in rel.parts:
+                            continue
+                        src_dep = main_root / rel
+                        dst_dep = wt_root / rel
+                        if src_dep.exists() and dst_dep.parent.is_dir() and not dst_dep.exists() and not dst_dep.is_symlink():
+                            with contextlib.suppress(OSError):
+                                dst_dep.symlink_to(src_dep)
+                                temp_dep_links.append(dst_dep)
+            elif thin:
+                argv = build_thin_guard_bwrap(
+                    inner_cmd=_thin_inner_cmd(family, role_key, inner, self.host_binaries),
+                    outbox_dir=obox,
+                    worktree=worktree if role_key.endswith(":issue_model") else None,
+                    review_bundle_dir=review_bundle_dir,
+                    managed_gitdir=managed_gitdir if role_key.endswith(":issue_model") else None,
+                    path_env=thin_path_env(),
+                )
+            else:
+              argv = build_model_ring_bwrap(
                 role_key=role_key,
                 host_binaries=self.host_binaries,
                 sandbox_home=eff_run_dir / "memfd_sandbox_home",
@@ -446,6 +570,8 @@ class LiveSandboxedModelRunner:
                     pass_fds=tuple(model_retain_fds),
                     timeout=2400,
                     check=False,
+                    cwd=run_cwd,
+                    env=run_env,
                 )
             except subprocess.TimeoutExpired as texc:
                 def _dec_full(v: Any) -> str:
@@ -523,6 +649,10 @@ class LiveSandboxedModelRunner:
                 protocol_decoded=True,
             )
         finally:
+            for _lnk in temp_dep_links:
+                with contextlib.suppress(OSError):
+                    if _lnk.is_symlink():
+                        _lnk.unlink()
             for _mfd in model_retain_fds:
                 with contextlib.suppress(OSError):
                     os.close(_mfd)
@@ -534,7 +664,8 @@ class LiveSandboxedModelRunner:
                     os.close(obox_fd)
             if tool_srv is not None:
                 tool_srv.close()
-            proxy.close()
+            if proxy is not None:
+                proxy.close()
             shutil.rmtree(sock_dir, ignore_errors=True)
 
     def run_scout(
@@ -1631,7 +1762,7 @@ def _submit_issue_worker_nonblocking(
             # Persist run_claim FIRST so rejected claims leave ZERO token files on disk, and accepted claims track cleanup!
             ce = db.claim_and_reserve(
                 unit_key=ukey,
-                cfg=cfg,
+                cfg=_cfg_with_writer_fallback(cfg),
                 slot_keys=[slot_key],
                 worker_unit_name=uname,
                 expected_cgroup_dir=str(exp_cg),
@@ -1946,6 +2077,7 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
             trusted_base_cache_fd=tbc_fd,
             repo_main_dir=ws,
             ro_workspace_deps=ro_ws_deps_w,
+            isolation=str(cfg.extra.get("execution_isolation") or "sandbox"),
         )
         if tbc_fd is not None and (pinned_proc_fd_path(tbc_fd) / "cargo_home").is_dir():
             # Pre-model toolchain smoke check: retain `ct_smoke_fd` and `vo_smoke_fd` open (`skip_clean_tree_copy=True`), empty via fd, and ONLY `os.rmdir` empty shells!
@@ -2750,6 +2882,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                     skip_gh_auth=bool(getattr(wf, "token_file", "") or os.environ.get("GH_TOKEN")),
                     referee_families=(wf.writer_family, *resolve_cross_family_referees(wf.writer_family, wf.referee_families or ())),
                     deadline=preflight_deadline,
+                    self_refreshing=str(wf.extra.get("execution_isolation") or "") in ("thin", "host"),
                 )
                 if not pf.ok:
                     plan.append({"project_id": pid, "actionable": False, "reason": pf.hold_reason})

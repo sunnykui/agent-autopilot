@@ -94,10 +94,36 @@ def referee_family_available(
     return family_usable(family, home, min_valid_sec=min_valid_sec)[0]
 
 
-def family_usable(family: str, home: Path | None = None, *, min_valid_sec: int = 0) -> tuple[bool, str]:
-    """A family can do a turn only if its CLI is installed AND the sandbox would accept its login."""
+def _regular_file(path: Path) -> bool:
+    try:
+        return path.is_file() and not path.is_symlink()
+    except OSError:
+        return False
+
+
+def _login_present(family: str, home: Path | None = None) -> bool:
+    h = home or Path.home()
+    if family == "agy":
+        return any(_regular_file(h.joinpath(*parts, name)) for parts, name in AGY_TOKEN_LOCATIONS)
+    if family == "codex":
+        return (h / ".codex" / "auth.json").is_file()
+    if family == "claude":
+        return (h / ".claude" / ".credentials.json").is_file()
+    return True
+
+
+def family_usable(
+    family: str, home: Path | None = None, *, min_valid_sec: int = 0, self_refreshing: bool = False
+) -> tuple[bool, str]:
+    """A family can do a turn only if its CLI is installed AND it has a login it can use.
+
+    Full sandbox: the login is a projected access token without a refresh token, so it must still be valid for `min_valid_sec`.
+    Thin guardrail (`self_refreshing=True`): the CLI runs with the real login and renews it itself, so a login that is merely expired
+    is fine; only a missing CLI or a missing login makes the family unusable."""
     if family in ("agy", "claude", "codex") and not find_family_binary(family, home):
         return False, f"{family} CLI not found on this host"
+    if self_refreshing:
+        return (True, "") if _login_present(family, home) else (False, f"{family} is not logged in on this host")
     return family_credentials_usable(family, home, min_valid_sec=min_valid_sec)
 
 
@@ -273,12 +299,17 @@ def unavailable_referee_families(
     state_root: Path | None = None,
     runner: Runner = _shell,
     now: float | None = None,
+    self_refreshing: bool = False,
 ) -> frozenset[str]:
-    """Families the sandbox cannot use right now, after a bounded host-side refresh attempt for each unusable one."""
+    """Families that cannot do a turn right now, after a bounded host-side refresh attempt for each unusable one."""
     now = time.time() if now is None else now
     bad: set[str] = set(f for f in (broken_families(state_root, now) if state_root is not None else {}) if f in families)
     for fam in families:
         if fam in bad:
+            continue
+        if self_refreshing:
+            if not family_usable(fam, home, self_refreshing=True)[0]:
+                bad.add(fam)
             continue
         if family_usable(fam, home, min_valid_sec=min_valid_sec)[0]:
             continue
@@ -401,18 +432,19 @@ def run_preflight(
     referee_families: tuple[str, ...] = (),
     deadline: float | None = None,
     home: Path | None = None,
+    self_refreshing: bool = False,
 ) -> PreflightVerdict:
     """Never raises: a broken config/state file turns into a recorded hold or is ignored, it cannot stop the dispatch tick."""
     now = time.time() if now is None else now
     try:
-        return _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, referee_families, deadline, home)
+        return _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, referee_families, deadline, home, self_refreshing)
     except Exception as exc:  # noqa: BLE001 - the dispatcher must survive any preflight bug
         return PreflightVerdict(ok=False, hold_reason="waiting_resource:preflight_error", results=[
             CheckResult(name="preflight_error", ok=False, detail=f"{type(exc).__name__}: {str(exc)[:160]}")
         ])
 
 
-def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, referee_families, deadline, home) -> PreflightVerdict:
+def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, referee_families, deadline, home, self_refreshing=False) -> PreflightVerdict:
     checks = _checks_from(extra or {}, skip_gh_auth=bool(skip_gh_auth), referee_families=tuple(referee_families or ()))
     if not checks:
         return PreflightVerdict(ok=True)
@@ -433,6 +465,12 @@ def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, ref
         timeout = _int(chk.get("timeout_sec"), DEFAULT_TIMEOUT_SEC)
         fam = str(chk.get("family") or "")
         if fam:  # in-process credential check, with a host-side refresh (single-flight, one budget per family for the whole host)
+            if self_refreshing:  # thin guardrail: the CLI renews its own login; only "not installed / not logged in" can hold
+                ok0, why0 = family_usable(fam, home, self_refreshing=True)
+                results.append(CheckResult(name=name, ok=ok0, detail="" if ok0 else why0))
+                if not ok0:
+                    hold, last_out = hold or f"waiting_resource:{name}", last_out or why0
+                continue
             ok0, _ = family_usable(fam, home, min_valid_sec=REFEREE_MIN_VALID_SEC)
             ok, why = (True, "") if ok0 else refresh_family_login(fam, home, state_root, runner, now, deadline=deadline)
             results.append(CheckResult(name=name, ok=ok, fixed=ok and not ok0, detail="" if ok else why))
@@ -498,3 +536,45 @@ def active_holds(state_root: Path, now: float | None = None) -> list[dict[str, A
         out.append({"project_id": pid, "reason": str(hold.get("reason") or ""), "since": float(hold["since"]),
                     "hours": max(0.0, (now - float(hold["since"])) / 3600.0), "last_output": str(hold.get("last_output") or "")})
     return sorted(out, key=lambda h: h["since"])
+
+
+
+# ---- writer quota & fallback: track per-family quota windows so primary -> fallback never ping-pongs when both are exhausted ----
+def record_writer_quota(state_root: Path, project_id: str, family: str, until_iso: str, reason: str = "") -> None:
+    with _state_lock(state_root):
+        state = _load_state(state_root)
+        wq = state.get("_writer_quota") if isinstance(state.get("_writer_quota"), dict) else {}
+        proj_q = wq.get(str(project_id)) if isinstance(wq.get(str(project_id)), dict) else {}
+        proj_q[str(family)] = {"until": str(until_iso), "reason": str(reason)[:200]}
+        wq[str(project_id)] = proj_q
+        state["_writer_quota"] = wq
+        _save_state(state_root, state)
+
+
+def choose_writer_family(
+    state_root: Path,
+    project_id: str,
+    primary_family: str,
+    fallback_families: tuple[str, ...] | list[str],
+    now_iso: str,
+) -> tuple[str, str]:
+    """Return `(usable_family, '')` for the first non-quota-exhausted writer in `[primary, *fallbacks]`, or `('', earliest_until)`
+    when every configured writer family is currently waiting on quota."""
+    state = _load_state(state_root)
+    wq = state.get("_writer_quota")
+    proj_q = wq.get(str(project_id)) if isinstance(wq, dict) else None
+    proj_q = proj_q if isinstance(proj_q, dict) else {}
+    candidates: list[str] = []
+    for raw_f in (primary_family, *(fallback_families or ())):
+        f = str(raw_f or "").strip()
+        if f in ("claude", "codex", "agy") and f not in candidates:
+            candidates.append(f)
+    active_untils: list[str] = []
+    for fam in candidates:
+        rec = proj_q.get(fam)
+        until = str(rec.get("until") or "") if isinstance(rec, dict) else ""
+        if until and str(now_iso) < until:
+            active_untils.append(until)
+            continue
+        return fam, ""
+    return "", (min(active_untils) if active_untils else "")

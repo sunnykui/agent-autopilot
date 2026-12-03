@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+from dataclasses import replace as dataclasses_replace
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,11 @@ import tempfile as _tempfile  # noqa: E402
 _TEST_STATE_ROOT = _tempfile.mkdtemp(prefix="ap-test-state-")
 os.environ["AGENT_AUTOPILOT_STATE_DIR"] = _TEST_STATE_ROOT
 _atexit.register(shutil.rmtree, _TEST_STATE_ROOT, ignore_errors=True)
+# The cache root too: it holds the run directories, worktrees and managed repos of LIVE units. Reclaim / orphan-sweep tests work on
+# temporary databases; pointed at the real cache they deleted a running unit's run directory (2026-12-03, a stuck reclaim).
+_TEST_CACHE_ROOT = _tempfile.mkdtemp(prefix="ap-test-cache-")
+os.environ["AGENT_AUTOPILOT_CACHE_DIR"] = _TEST_CACHE_ROOT
+_atexit.register(shutil.rmtree, _TEST_CACHE_ROOT, ignore_errors=True)
 AP_SCRIPTS = REPO_ROOT / "skills" / "agent-autopilot" / "scripts"
 if str(AP_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(AP_SCRIPTS))
@@ -13708,6 +13714,364 @@ class TestVerifiedCandidateIsNotRewrittenAfterAReviewOutage(unittest.TestCase):
         db.grant_candidate_reuse("o/r#1", "c1", issue_hash="h1", summary="s", uncertainties=[])
         self.assertIsNone(db.consume_candidate_reuse("o/r#1", issue_hash="h1"))
 
+    def test_a_verified_followup_candidate_does_not_inherit_stale_defects_from_an_older_candidate(self) -> None:
+        db = self._db_with_candidate()
+        ts = dt.datetime.now(dt.timezone.utc).isoformat()
+        db._conn.execute(
+            "INSERT INTO review_attempts(attempt_id, unit_key, claim_epoch, candidate_sha, round_index, writer_family, "
+            "required_referees_json, state, created_at, settled_at) VALUES ('att-1', 'o/r#1', 1, 'c1', 1, 'claude', '[\"codex\"]', 'revise', ?, ?)",
+            (ts, ts),
+        )
+        db._conn.execute(
+            "INSERT INTO review_receipts(unit_key, candidate_sha, round_index, attempt_id, claim_epoch, writer_family, referee_family, "
+            "referee_model, verdict, defect_count, defects_json, raw_path, created_at) "
+            "VALUES ('o/r#1', 'c1', 1, 'att-1', 1, 'claude', 'codex', 'gpt', 'REVISE', 1, ?, '', ?)",
+            (json.dumps([{"location": "a.py:1", "failure_case": "old bug", "minimal_fix": "fix"}]), ts),
+        )
+        # Round 2 candidate c2 fixed c1's defect and passed verify, then its review crashed before settling.
+        db._conn.execute(
+            "INSERT INTO verify_receipts(unit_key, candidate_sha, dod_cmd, exit_code, ui_verified, artifact_dir, created_at) "
+            "VALUES ('o/r#1', 'c2', 'true', 0, 0, '', ?)",
+            (ts,),
+        )
+        db._conn.execute(
+            "INSERT INTO review_attempts(attempt_id, unit_key, claim_epoch, candidate_sha, round_index, writer_family, "
+            "required_referees_json, state, created_at, settled_at) VALUES ('att-2', 'o/r#1', 1, 'c2', 2, 'claude', '[\"codex\"]', 'failed', ?, ?)",
+            (ts, ts),
+        )
+        self.assertEqual(db.get_latest_review_defects("o/r#1", "c2"), [], "verified c2 already addressed c1's defects")
+        # An unverified candidate c3 still falls back to the latest revise defects so mid-fix crashes keep context.
+        self.assertEqual(len(db.get_latest_review_defects("o/r#1", "c3")), 1)
+        self.assertEqual(len(db.get_latest_review_defects("o/r#1", "c1")), 1)
+
+
+class TestThinGuardrail(unittest.TestCase):
+    """`execution_isolation: thin`: the model CLI runs in the real environment; only the roads to production, to other machines and to
+    GitHub mutations are taken away, and nothing outside the unit's worktree / outbox / tmp / the CLIs' own state is writable."""
+
+    def _home(self) -> Path:
+        # not under /tmp: the guard binds /tmp writable, which would make a fake home there writable too
+        base = Path.home() / ".cache" / "agent-work"
+        base.mkdir(parents=True, exist_ok=True)
+        td = tempfile.mkdtemp(prefix="ap-thin-test-", dir=str(base))
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        h = Path(td) / "home"
+        for d in (".codex", ".claude", ".gemini", ".cache/agent-work/jp-prod-e2e", ".config/mac-cli-bridge", ".config/gh", ".ssh", ".aws",
+                  ".local/state/agent-autopilot/sealed_tokens"):
+            (h / d).mkdir(parents=True)
+        (h / ".git-credentials").write_text("x")
+        return h
+
+    def _argv(self, **kw: Any) -> list[str]:
+        from ap_core.sandbox import build_thin_guard_bwrap
+
+        h = self._home()
+        out = h.parent / "out"
+        out.mkdir()
+        return build_thin_guard_bwrap(inner_cmd=["/bin/true"], outbox_dir=out, home=h, **kw), h
+
+    @staticmethod
+    def _pairs(argv: list[str], flag: str) -> list[tuple[str, ...]]:
+        n = {"--bind": 2, "--ro-bind": 2, "--tmpfs": 1, "--unsetenv": 1, "--symlink": 2, "--chdir": 1}[flag]
+        return [tuple(argv[i + 1:i + 1 + n]) for i, a in enumerate(argv) if a == flag]
+
+    def test_the_root_is_read_only_and_only_named_places_are_writable(self) -> None:
+        wt = Path(tempfile.mkdtemp(prefix="ap-thin-wt-"))
+        self.addCleanup(shutil.rmtree, wt, ignore_errors=True)
+        argv, h = self._argv(worktree=wt)
+        self.assertEqual(argv[:7], ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--tmpfs", "/"])
+        rw = {dst for _src, dst in self._pairs(argv, "--bind")}
+        self.assertEqual(
+            rw - {"/ap-outbox", str(wt.resolve())},
+            {str(h / d) for d in (".codex", ".claude", ".gemini", ".cache")},
+            "nothing else may be writable: not ~/.config (systemd units, autopilot policy), not the real /tmp",
+        )
+        # /tmp, /run and /dev are private; the real /run (session bus, keyring, agent sockets) is never bound
+        for private in ("/tmp", "/run"):
+            self.assertIn((private,), self._pairs(argv, "--tmpfs"))
+        self.assertNotIn("/run", {dst for _src, dst in self._pairs(argv, "--ro-bind")})
+        self.assertNotIn("--dev-bind", argv)
+        ro_dsts = {dst for _src, dst in self._pairs(argv, "--ro-bind")}
+        self.assertIn("/usr", ro_dsts)
+        self.assertIn("/home", ro_dsts)
+        self.assertNotIn(("/", "/"), self._pairs(argv, "--bind"))
+        self.assertIn((str(wt.resolve()),), self._pairs(argv, "--chdir"))
+
+    def test_roads_to_production_other_machines_and_github_are_masked_after_the_writable_binds(self) -> None:
+        argv, h = self._argv()
+        masked = {p for (p,) in self._pairs(argv, "--tmpfs") if p != "/"}
+        for d in (".config/mac-cli-bridge", ".ssh", ".aws", ".config/gh", ".cache/agent-work", ".local/state/agent-autopilot"):
+            self.assertIn(str(h / d), masked, d)
+        self.assertIn(("/dev/null", str(h / ".git-credentials")), self._pairs(argv, "--ro-bind"))
+        # a mask must come after the writable bind of its parent, otherwise the parent bind would uncover it again
+        idx = lambda *needle: next(i for i in range(len(argv)) if tuple(argv[i:i + len(needle)]) == needle)  # noqa: E731
+        self.assertLess(idx("--bind", str(h / ".cache"), str(h / ".cache")), idx("--tmpfs", str(h / ".cache/agent-work")))
+        for var in ("GH_TOKEN", "GITHUB_TOKEN", "AWS_PROFILE", "KUBECONFIG", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"):
+            self.assertIn((var,), self._pairs(argv, "--unsetenv"))
+
+    def test_a_symlinked_secret_dir_is_masked_at_its_target(self) -> None:
+        from ap_core.sandbox import build_thin_guard_bwrap
+
+        h = self._home()
+        real = h.parent / "real-ssh"
+        real.mkdir()
+        shutil.rmtree(h / ".ssh")
+        (h / ".ssh").symlink_to(real)
+        out = h.parent / "out"
+        out.mkdir()
+        argv = build_thin_guard_bwrap(inner_cmd=["/bin/true"], outbox_dir=out, home=h)
+        self.assertIn((str(real.resolve()),), self._pairs(argv, "--tmpfs"))
+
+    def test_the_shared_repository_is_read_only_except_its_object_store_and_this_worktrees_git_dir(self) -> None:
+        from ap_core.sandbox import build_thin_guard_bwrap
+
+        h = self._home()
+        base = h.parent
+        src = base / "src"
+        _init_git_repo(src)
+        mg = base / "managed.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(src), str(mg)], check=True)
+        wt = base / "worktrees" / "u1"
+        subprocess.run(["git", "-C", str(mg), "worktree", "add", "-q", "--detach", str(wt)], check=True, capture_output=True)
+        out = base / "out"
+        out.mkdir()
+        argv = build_thin_guard_bwrap(inner_cmd=["/bin/true"], outbox_dir=out, worktree=wt, managed_gitdir=mg, home=h)
+        mgs = str(mg.resolve())
+        self.assertIn((mgs, mgs), self._pairs(argv, "--ro-bind"))
+        rw = {dst for _src, dst in self._pairs(argv, "--bind")}
+        self.assertIn(f"{mgs}/objects", rw)
+        self.assertIn(f"{mgs}/worktrees/u1", rw)
+        self.assertNotIn(mgs, rw)
+        self.assertFalse({p for p in rw if p.startswith(mgs) and ("hooks" in p or p.endswith("/config") or "/refs" in p)})
+        if shutil.which("bwrap"):
+            script = (f"echo x > n.txt && git add -A && git status --short | grep -q n.txt && "
+                      f"! touch {mgs}/hooks/p 2>/dev/null && ! sh -c 'echo >> {mgs}/config' 2>/dev/null && echo GIT_OK")
+            argv2 = build_thin_guard_bwrap(inner_cmd=["/bin/bash", "-c", script], outbox_dir=out, worktree=wt, managed_gitdir=mg, home=h)
+            p = subprocess.run(argv2, capture_output=True, text=True, timeout=60)
+            if not (p.returncode != 0 and "Operation not permitted" in p.stderr):
+                self.assertIn("GIT_OK", p.stdout, p.stderr[-300:])
+
+    def test_a_reviewer_gets_no_worktree_and_reads_the_bundle_where_prompts_expect_it(self) -> None:
+        rb = Path(tempfile.mkdtemp(prefix="ap-thin-rb-"))
+        self.addCleanup(shutil.rmtree, rb, ignore_errors=True)
+        argv, _h = self._argv(review_bundle_dir=rb)
+        self.assertIn((str(rb.resolve()), "/ap-review-bundle"), self._pairs(argv, "--ro-bind"))
+        self.assertIn(("/ap-review-bundle",), self._pairs(argv, "--chdir"))
+
+    def test_the_cli_command_is_the_real_binary_with_the_role_flags_the_sandbox_enforces(self) -> None:
+        import agent_autopilot as ap_cli
+
+        bins = {"codex_cli": Path("/x/codex"), "claude_cli": Path("/x/claude"), "agy_cli": Path("/x/agy")}
+        self.assertEqual(ap_cli._thin_inner_cmd("codex", "codex:issue_model", ["/usr/local/bin/codex", "exec", "-"], bins), ["/x/codex", "exec", "-"])
+        ro = ap_cli._thin_inner_cmd("claude", "claude:readonly_model", ["/usr/local/bin/claude", "-p"], bins)
+        self.assertEqual(ro[0], "/x/claude")
+        self.assertEqual(ro[ro.index("--tools") + 1], "Read,Glob,Grep", "a reviewer gets read-only tools")
+        self.assertNotIn("bypassPermissions", ro)
+        rw = ap_cli._thin_inner_cmd("claude", "claude:issue_model", ["/usr/local/bin/claude", "-p"], bins)
+        self.assertIn("bypassPermissions", rw)
+        self.assertIn("Edit", rw[rw.index("--tools") + 1])
+        agy = ap_cli._thin_inner_cmd("agy", "agy:readonly_model", ["/usr/local/bin/agy", "--print="], bins)
+        self.assertEqual(agy[:3], ["/x/agy", "--mode", "plan"])
+        with self.assertRaises(AutopilotError):
+            ap_cli._thin_inner_cmd("agy", "agy:readonly_model", ["/usr/local/bin/agy"], {})
+
+    def test_isolation_defaults_to_the_full_sandbox_and_thin_needs_only_a_login_not_an_unexpired_token(self) -> None:
+        import agent_autopilot as ap_cli
+        from ap_core import preflight as pf
+
+        self.assertEqual(ap_cli.LiveSandboxedModelRunner({}, Path("/tmp")).isolation, "sandbox")
+        self.assertEqual(ap_cli.LiveSandboxedModelRunner({}, Path("/tmp"), isolation="anything-else").isolation, "sandbox")
+        self.assertEqual(ap_cli.LiveSandboxedModelRunner({}, Path("/tmp"), isolation="thin").isolation, "thin")
+        home = self._home()
+        (home / ".gemini" / "jetski-standalone-oauth-token").write_text(json.dumps({"token": {"access_token": "a" * 20, "expiry": "2020-01-01T00:00:00+00:00"}}))
+        b = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        b.parent.mkdir(parents=True)
+        b.write_text("#!/bin/sh\n")
+        b.chmod(0o755)
+        with unittest.mock.patch("ap_core.preflight.shutil.which", return_value=None):
+            self.assertFalse(pf.family_usable("agy", home)[0], "the sandbox cannot use an expired projected token")
+            self.assertTrue(pf.family_usable("agy", home, self_refreshing=True)[0], "the real CLI renews it itself")
+            self.assertEqual(pf.unavailable_referee_families(("agy",), home, self_refreshing=True), frozenset())
+            self.assertFalse(pf.family_usable("codex", home, self_refreshing=True)[0], "no CLI installed")
+
+    def test_the_guard_really_blocks_and_really_allows(self) -> None:
+        if not shutil.which("bwrap"):
+            self.skipTest("bwrap not installed")
+        from ap_core.sandbox import build_thin_guard_bwrap
+
+        h = self._home()
+        (h / ".config" / "gh" / "hosts.yml").write_text("token")
+        (h / ".ssh" / "id").write_text("key")
+        wt, out = h.parent / "wt", h.parent / "out"
+        wt.mkdir()
+        out.mkdir()
+        script = (
+            f"touch ./ok && touch /ap-outbox/ok && "
+            f"! touch {h}/blocked 2>/dev/null && ! touch /usr/blocked 2>/dev/null && "
+            f"[ -z \"$(ls -A {h}/.config/gh)\" ] && [ -z \"$(ls -A {h}/.ssh)\" ] && [ ! -s {h}/.git-credentials ] && "
+            f"[ -z \"${{GH_TOKEN:-}}${{DBUS_SESSION_BUS_ADDRESS:-}}\" ] && touch {h}/.codex/state && "
+            f"[ ! -e /run/user/$(id -u)/bus ] && [ \"$(ls /proc | grep -cE '^[0-9]+$')\" -lt 12 ] && "
+            f"! touch {h}/.config/blocked 2>/dev/null && echo GUARD_OK"
+        )
+        argv = build_thin_guard_bwrap(inner_cmd=["/bin/bash", "-c", script], outbox_dir=out, worktree=wt, home=h)
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60, env=dict(os.environ, GH_TOKEN="secret"))
+        if p.returncode != 0 and "Operation not permitted" in p.stderr:
+            self.skipTest("user namespaces unavailable here")
+        self.assertIn("GUARD_OK", p.stdout, p.stderr[-400:])
+        self.assertTrue((wt / "ok").exists() and (out / "ok").exists())
+
+
+class TestHostExecutionAndWriterSelection(unittest.TestCase):
+    """Owner's decision 2026-12-03: `execution_isolation: host` runs the model CLIs straight on the host; the writer is Claude (opus by
+    default, the stronger model for hard units) and falls back to another family when Claude is out of quota."""
+
+    def test_host_mode_is_selectable_and_gives_the_agy_writer_its_tools(self) -> None:
+        import agent_autopilot as ap_cli
+
+        self.assertEqual(ap_cli.LiveSandboxedModelRunner({}, Path("/tmp"), isolation="host").isolation, "host")
+        bins = {"codex_cli": Path("/x/codex"), "claude_cli": Path("/x/claude"), "agy_cli": Path("/x/agy")}
+        w = ap_cli._thin_inner_cmd("agy", "agy:issue_model", ["/usr/local/bin/agy", "--print="], bins, host_mode=True)
+        self.assertEqual(w[:2], ["/x/agy", "--dangerously-skip-permissions"])
+        r = ap_cli._thin_inner_cmd("agy", "agy:readonly_model", ["/usr/local/bin/agy", "--print="], bins, host_mode=True)
+        self.assertNotIn("--dangerously-skip-permissions", r, "a reviewer never gets write tools")
+        c = ap_cli._thin_inner_cmd("claude", "claude:issue_model", ["/usr/local/bin/claude", "-p"], bins, host_mode=True)
+        self.assertIn("bypassPermissions", c)
+
+    def test_a_hard_unit_is_one_that_is_labelled_so_or_already_failed_once(self) -> None:
+        from ap_core.chef_loop import is_hard_unit
+
+        plain = {"auto_recovery_cycles": 0, "failure_streak": 0, "review_rounds_used": 0}
+        self.assertFalse(is_hard_unit({}, "# o/r#1: t\nLabels: bug, priority/p1\n", plain))
+        self.assertFalse(is_hard_unit({}, "# o/r#1: t\n\n## Issue Description\nLabels: p0\n", plain), "body lines cannot spoof header labels")
+        self.assertTrue(is_hard_unit({}, "# o/r#1: t\nLabels: bug, priority/p0\n", plain))
+        self.assertTrue(is_hard_unit({"hard_labels": ["enhancement"]}, "# o/r#1: t\nLabels: Enhancement\n", plain))
+        self.assertFalse(is_hard_unit({"hard_labels": ["enhancement"]}, "# o/r#1: t\nLabels: priority/p0\n", plain))
+        for k in ("auto_recovery_cycles", "failure_streak", "review_rounds_used"):
+            self.assertTrue(is_hard_unit({}, "no labels", {**plain, k: 1}), k)
+
+    def test_out_of_quota_switches_the_next_claim_to_the_fallback_writer_until_the_reset(self) -> None:
+        import agent_autopilot as ap_cli
+        from ap_core import preflight as pf
+
+        sroot = Path(tempfile.mkdtemp(prefix="ap-fb-"))
+        self.addCleanup(shutil.rmtree, sroot, ignore_errors=True)
+        cfg = WorkflowConfig(project_id="p", kind="issue", enabled=True, repos=("o/r",), workspace_path="/tmp", trust_tier="T1",
+                             writer_family="claude", referee_families=("codex",), write_scope=("src/**",), verify_cmd="true",
+                             extra={"writer_fallback_families": ["agy"]})
+        now = "2026-12-03T12:00:00+00:00"
+        with unittest.mock.patch.dict(os.environ, {"AGENT_AUTOPILOT_STATE_DIR": str(sroot)}):
+            self.assertIs(ap_cli._cfg_with_writer_fallback(cfg), cfg)
+            pf.record_writer_quota(sroot, "p", "claude", "2999-01-01T00:00:00+00:00", "claude out of quota")
+            eff = ap_cli._cfg_with_writer_fallback(cfg)
+            self.assertEqual((eff.writer_family, eff.referee_families), ("agy", ("codex",)))
+            self.assertEqual(ap_cli._cfg_with_writer_fallback(dataclasses_replace(cfg, project_id="other")).writer_family, "claude")
+            # When BOTH primary and fallback are out of quota, choose_writer_family returns ('', earliest_until) so chef_loop sleeps instead of ping-ponging
+            pf.record_writer_quota(sroot, "p", "agy", "2888-01-01T00:00:00+00:00", "agy out of quota")
+            self.assertEqual(pf.choose_writer_family(sroot, "p", "claude", ["agy"], now), ("", "2888-01-01T00:00:00+00:00"))
+            # After primary quota resets, primary writer is back automatically
+            pf.record_writer_quota(sroot, "p", "claude", "2000-01-01T00:00:00+00:00")
+            self.assertEqual(ap_cli._cfg_with_writer_fallback(cfg).writer_family, "claude", "after the reset the primary writer is back")
+            # the fallback family is never also a referee
+            pf.record_writer_quota(sroot, "p", "claude", "2999-01-01T00:00:00+00:00")
+            pf.record_writer_quota(sroot, "p", "agy", "2000-01-01T00:00:00+00:00")
+            cfg2 = dataclasses_replace(cfg, referee_families=("agy",))
+            eff2 = ap_cli._cfg_with_writer_fallback(cfg2)
+            self.assertEqual(eff2.writer_family, "agy")
+            self.assertNotIn("agy", eff2.referee_families)
+            self.assertTrue(eff2.referee_families)
+
+    def test_the_pipeline_source_wires_the_hard_model_and_the_quota_fallback(self) -> None:
+        import inspect
+
+        from ap_core import chef_loop
+
+        src = inspect.getsource(chef_loop)
+        self.assertIn('models_cfg.get(f"{writer_family}_writer_hard")', src)
+        self.assertIn("writer_quota_fallback:", src)
+        self.assertIn('cfg.extra.get("writer_fallback_families")', src)
+
+    def test_host_mode_links_ro_workspace_deps_during_writer_turn_and_cleans_up(self) -> None:
+        import agent_autopilot as ap_cli
+
+        td = Path(tempfile.mkdtemp(prefix="ap-host-deps-"))
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        repo_main = td / "main"
+        (repo_main / "apps" / "api" / "node_modules" / "pkg").mkdir(parents=True)
+        (repo_main / "apps" / "api" / "node_modules" / "pkg" / "index.js").write_text("ok")
+        wt = td / "wt"
+        (wt / "apps" / "api").mkdir(parents=True)
+        probe_bin = td / "fake-claude"
+        probe_bin.write_text(
+            "#!/usr/bin/env bash\n"
+            "test -L apps/api/node_modules && test -f apps/api/node_modules/pkg/index.js || exit 9\n"
+            'printf \'{"type":"result","subtype":"success","is_error":false,"result":"OK","usage":{"input_tokens":1,"output_tokens":1}}\\n\'\n'
+        )
+        probe_bin.chmod(0o755)
+        runner = ap_cli.LiveSandboxedModelRunner(
+            {"claude_cli": probe_bin},
+            td / "cache",
+            repo_main_dir=repo_main,
+            ro_workspace_deps=("apps/api/node_modules",),
+            isolation="host",
+        )
+        res = runner._exec_role(
+            role_key="claude:issue_model",
+            family="claude",
+            model="claude-opus-5-5",
+            run_dir=td / "run",
+            worktree=wt,
+            prompt="check /ap-outbox",
+        )
+        self.assertEqual(res.exit_code, 0, res.raw_stderr)
+        self.assertFalse((wt / "apps" / "api" / "node_modules").exists(), "temporary dep symlink must be removed after turn")
+        self.assertFalse((wt / "apps" / "api" / "node_modules").is_symlink())
+
+    def test_host_mode_resolves_proc_fd_paths_and_sets_codex_fast_tier_and_agy_ro_bundle(self) -> None:
+        import agent_autopilot as ap_cli
+        from ap_core.models import open_dir_nofollow, pinned_proc_fd_path
+
+        td = Path(tempfile.mkdtemp(prefix="ap-host-fd-"))
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        run_d = td / "run"
+        run_d.mkdir()
+        rfd = open_dir_nofollow(run_d, create=False)
+        self.addCleanup(lambda: os.close(rfd))
+        pinned_run = pinned_proc_fd_path(rfd)
+        rb = pinned_run / "rb"
+        rb.mkdir()
+        out_log = td / "codex_args.txt"
+        fake_codex = td / "fake-codex"
+        fake_codex.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s\\n" "$@" > "{out_log}"\n'
+            'while [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then OUT="$2"; shift 2; else shift; fi; done\n'
+            'case "$OUT" in /proc/*) exit 20;; esac\n'
+            'printf \'{"verdict":"APPROVE","round_index":1,"defect_count":0,"three_col_defects":[],"uncertainties":[]}\' > "$OUT"\n'
+            'printf \'{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}\\n\'\n'
+        )
+        fake_codex.chmod(0o755)
+        runner = ap_cli.LiveSandboxedModelRunner({"codex_cli": fake_codex}, td / "cache", run_dir_fd=rfd, isolation="host")
+        r = runner._exec_role(
+            role_key="codex:readonly_model",
+            family="codex",
+            model="gpt-6.2-astra",
+            run_dir=pinned_run,
+            review_bundle_dir=rb,
+            prompt="inspect /ap-review-bundle and write /ap-outbox/verdict.json",
+        )
+        self.assertEqual(r.exit_code, 0, r.raw_stderr)
+        args_txt = out_log.read_text()
+        self.assertIn('service_tier="fast"', args_txt)
+        self.assertNotIn("/proc/", args_txt)
+
+        agy_cmd = ap_cli._thin_inner_cmd(
+            "agy", "agy:readonly_model", ["/usr/local/bin/agy", "--print="], {"agy_cli": Path("/x/agy")},
+            host_mode=True, review_bundle_real=str(rb.resolve()),
+        )
+        self.assertIn("--add-dir", agy_cmd)
+        self.assertIn(str(rb.resolve()), agy_cmd)
+        self.assertNotIn("--dangerously-skip-permissions", agy_cmd)
+
 
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
@@ -13715,6 +14079,14 @@ class TestSuiteIsHermetic(unittest.TestCase):
 
         live = (Path.home() / ".local" / "state" / "agent-autopilot").resolve()
         self.assertNotEqual(default_state_root(), live)
+
+    def test_default_cache_root_is_never_the_live_host_cache(self):
+        from ap_core.models import default_cache_root
+
+        live = (Path.home() / ".cache" / "agent-work" / "autopilot").resolve()
+        got = default_cache_root()
+        self.assertNotEqual(got, live)
+        self.assertFalse(str(got).startswith(str(live)), "tests must never touch live run directories / worktrees")
 
 
 if __name__ == "__main__":
