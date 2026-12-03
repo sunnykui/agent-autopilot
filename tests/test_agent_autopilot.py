@@ -9859,6 +9859,7 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
             finally:
                 db_chk3.close()
 
+    @unittest.mock.patch("ap_core.preflight.unavailable_referee_families", new=lambda *a, **k: frozenset())  # not this host credentials
     def test_dynamic_tri_family_referee_plan_and_pipeline_execution(self) -> None:
         """Dynamic referee scaling: Sonnet 5.5 (low) -> Opus 5.5 (standard) -> Fable 5.2 + GPT-6.2-Astra + Gemini 4 Carbon High (high / model-judged + mid-round escalation)."""
         from ap_core.chef_loop import select_dynamic_review_plan
@@ -12673,6 +12674,108 @@ class TestTrustTiersAndHumanTouchMetric(unittest.TestCase):
         db = self._db()
         text = build_digest(db._conn, dt.datetime.now(dt.timezone.utc), {"open": False}, cb.DEFAULTS)
         self.assertIn("0 次叫你", text)
+
+
+class TestPreflight(unittest.TestCase):
+    """Broken environment becomes an ordinary wait with a bounded repair, not a unit that burns a cycle and parks."""
+
+    def _state(self) -> Path:
+        td = tempfile.mkdtemp(prefix="ap-preflight-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        return Path(td)
+
+    def test_referee_credentials_are_judged_from_files_and_env(self) -> None:
+        from ap_core.preflight import referee_family_available as ok, unavailable_referee_families
+
+        home = self._state()
+        self.assertFalse(ok("agy", home, {}))
+        (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        real = home / "tok"
+        real.write_text("x")
+        (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").symlink_to(real)
+        self.assertFalse(ok("agy", home, {}), "a symlinked token is refused, exactly like the sandbox does")
+        (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").unlink()
+        (home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text("x")
+        self.assertTrue(ok("agy", home, {}))
+        self.assertFalse(ok("codex", home, {}))
+        self.assertTrue(ok("codex", home, {"OPENAI_API_KEY": "k"}))
+        self.assertTrue(ok("claude", home, {"ANTHROPIC_API_KEY": "k"}))
+        self.assertEqual(unavailable_referee_families(home=home, env={}), frozenset({"claude", "codex"}))
+
+    def test_passing_checks_are_cached_and_empty_config_is_free(self) -> None:
+        from ap_core.preflight import run_preflight
+
+        sroot, calls = self._state(), []
+
+        def runner(cmd: str, timeout: int) -> int:
+            calls.append(cmd)
+            return 0
+
+        extra = {"preflight_gh_auth": False, "preflight": [{"name": "acct", "check_cmd": "check-acct"}]}
+        self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=1000.0, runner=runner).ok)
+        self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=1060.0, runner=runner).ok)
+        self.assertEqual(calls, ["check-acct"], "second call inside the TTL must not run the check again")
+        self.assertTrue(run_preflight(extra, project_id="p", state_root=sroot, now=1300.0, runner=runner).ok)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(run_preflight({"preflight_gh_auth": False}, project_id="q", state_root=sroot, runner=runner).ok)
+
+    def test_a_known_repair_runs_then_the_check_is_rechecked(self) -> None:
+        from ap_core.preflight import run_preflight
+
+        sroot, healthy, log = self._state(), {"v": False}, []
+
+        def runner(cmd: str, timeout: int) -> int:
+            log.append(cmd)
+            if cmd == "fix":
+                healthy["v"] = True
+                return 0
+            return 0 if healthy["v"] else 1
+
+        extra = {"preflight_gh_auth": False, "preflight": [{"name": "credits", "check_cmd": "check", "fix_cmd": "fix"}]}
+        v = run_preflight(extra, project_id="p", state_root=sroot, now=1.0, runner=runner)
+        self.assertTrue(v.ok)
+        self.assertTrue(v.results[0].fixed)
+        self.assertEqual(log, ["check", "fix", "check"])
+
+    def test_an_unrepairable_resource_is_a_wait_not_a_block_and_repairs_are_bounded(self) -> None:
+        from ap_core.preflight import MAX_FIX_ATTEMPTS, run_preflight
+
+        sroot, log = self._state(), []
+
+        def runner(cmd: str, timeout: int) -> int:
+            log.append(cmd)
+            return 1
+
+        extra = {"preflight_gh_auth": False, "preflight": [{"name": "agy_token", "check_cmd": "check", "fix_cmd": "fix"}]}
+        for i in range(MAX_FIX_ATTEMPTS + 2):
+            v = run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + i, runner=runner)
+            self.assertFalse(v.ok)
+            self.assertEqual(v.hold_reason, "waiting_resource:agy_token")
+        self.assertEqual(log.count("fix"), MAX_FIX_ATTEMPTS, "the repair must stop after the hourly budget")
+        later = run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 4000, runner=runner)
+        self.assertEqual(log.count("fix"), MAX_FIX_ATTEMPTS + 1, "the budget refills after an hour")
+        self.assertFalse(later.ok)
+
+    def test_escalated_review_drops_a_family_without_credentials_but_never_the_base_referee(self) -> None:
+        from ap_core.chef_loop import select_dynamic_review_plan
+
+        common = dict(
+            writer_family="codex", models_cfg={}, touched_paths=["apps/api/src/auth/x.ts"], changed_files_count=1,
+            diff_lines_count=5, writer_uncertainties=["ESCALATE_MULTI_REFEREE: auth"], dynamic_enabled=True,
+        )
+        full = select_dynamic_review_plan(base_referees=("claude",), **common)
+        self.assertEqual(full["cross_referees"], ("claude", "agy"))
+        degraded = select_dynamic_review_plan(base_referees=("claude",), unavailable_families={"agy"}, **common)
+        self.assertEqual(degraded["cross_referees"], ("claude",))
+        # the project's own base referee is never swapped out, even if it looks unavailable
+        keep = select_dynamic_review_plan(base_referees=("claude",), unavailable_families={"agy", "claude"}, **common)
+        self.assertEqual(keep["cross_referees"], ("claude",))
+
+    def test_dispatch_runs_the_preflight_before_it_resolves_identity_and_claims(self) -> None:
+        src = (AP_SCRIPTS / "agent_autopilot.py").read_text(encoding="utf-8")
+        i, j = src.index("run_preflight(wf.extra"), src.index("_resolve_project_gh_identity_unlocked(wf)")
+        self.assertLess(i, j)
+        self.assertIn("waiting_resource", (AP_SCRIPTS / "ap_core" / "preflight.py").read_text(encoding="utf-8"))
 
 
 class TestSuiteIsHermetic(unittest.TestCase):

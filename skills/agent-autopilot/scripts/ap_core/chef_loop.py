@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from . import human_gate, risk_scan
+from . import human_gate, preflight, risk_scan
 from .db import AutopilotDB
 from .dream import sync_project_pitfalls_markdown
 from .git_gate import (
@@ -875,8 +875,13 @@ def select_dynamic_review_plan(
     writer_uncertainties: list[Any] | tuple[Any, ...] = (),
     dynamic_enabled: bool = False,
     learned_high_risk_areas: tuple[str, ...] | list[str] = (),
+    unavailable_families: frozenset[str] | set[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Select review tier (`low` / `standard` / `high`), cross-family referees, per-family models, and extra flagship audits."""
+    """Select review tier (`low` / `standard` / `high`), cross-family referees, per-family models, and extra flagship audits.
+
+    `unavailable_families`: families with no credential on this host. Only the EXTRA referees of a high-risk escalation are dropped
+    (a missing token must not fail the whole review round), and only while at least one cross-family referee remains; the project's
+    own base referees are never silently swapped out."""
     base_models = {
         "claude": str(models_cfg.get("claude_referee") or "claude-opus-5-5"),
         "codex": str(models_cfg.get("codex_referee") or "gpt-6.2-astra"),
@@ -902,6 +907,9 @@ def select_dynamic_review_plan(
 
     if is_high:
         all_cross = tuple(f for f in ("claude", "codex", "agy") if f != writer_family)
+        usable = tuple(f for f in all_cross if f in base_referees or f not in unavailable_families)
+        if usable:
+            all_cross = usable
         extra_flagship = (writer_family,) if writer_family in ("claude", "codex", "agy") else ()
         high_models = dict(base_models)
         high_models["claude"] = str(models_cfg.get("claude_high_risk_referee") or models_cfg.get("claude_referee") or "claude-fable-5-2")
@@ -1517,6 +1525,7 @@ def _execute_chef_issue_pipeline_body(
                 writer_uncertainties=writer_data.get("uncertainties") or [],
                 dynamic_enabled=dynamic_ref_enabled,
                 learned_high_risk_areas=(*_load_learned_high_risk_areas(advisory_dir), *custom_hr),
+                unavailable_families=preflight.unavailable_referee_families(),
             )
             round_referee_models = dict(referee_models)
             round_referee_models.update(dyn_plan["models"])

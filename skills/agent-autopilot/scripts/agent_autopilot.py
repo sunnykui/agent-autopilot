@@ -79,6 +79,7 @@ from ap_core.host_guard import (  # noqa: E402
     load_global_limits,
     sample_host_pressure,
 )
+from ap_core.preflight import run_preflight  # noqa: E402
 from ap_core.onboard import import_legacy_autopilot_state, inspect_repo_prod_cd_risk, onboard_project  # noqa: E402
 from ap_core.routine_flow import delegated_precheck_cooldown_active, probe_project_zero_token  # noqa: E402
 from ap_core.sandbox import (  # noqa: E402
@@ -2694,6 +2695,12 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 plan.append({"project_id": pid, "actionable": False, "reason": f"probe_error:{exc}"})
                 continue
             if prb.get("actionable") and wf.kind in ("issue", "delegated"):
+                # Environment preflight: broken host resources become an ordinary wait (with a bounded repair), never a unit that
+                # starts, burns a cycle and parks for the owner.
+                pf = run_preflight(wf.extra, project_id=pid, state_root=sroot)
+                if not pf.ok:
+                    plan.append({"project_id": pid, "actionable": False, "reason": pf.hold_reason})
+                    continue
                 try:
                     resolved_gh_by_proj[pid] = _resolve_project_gh_identity_unlocked(wf)
                 except (AutopilotError, subprocess.SubprocessError, OSError) as exc:
