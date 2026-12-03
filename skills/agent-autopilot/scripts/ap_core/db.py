@@ -2257,8 +2257,20 @@ class AutopilotDB:
         ).fetchone()
         if busy:
             raise AutopilotError(f"Cannot resume {unit_key} while {busy['unit_key']} claim_epoch={busy['claim_epoch']} is {busy['state']}")
+        # A protected-path pause must always have an exit. Paths the owner CAN approve (schema/migrations) leave through approve-paths
+        # only. Paths nobody can approve (CI workflows, harness files) are not a decision at all: the unit may be resumed and the agent
+        # proceeds without editing them. An old pause that recorded no path list stays closed (we cannot tell which kind it was).
         blocked_raw = str(urow["blocked_protected_paths_json"] or "[]").strip()
-        if blocked_raw not in ("", "[]") or str(urow["last_error"] or "").startswith("Change needs protected paths"):
+        try:
+            blocked = [str(x) for x in json.loads(blocked_raw or "[]")] if blocked_raw else []
+        except ValueError:
+            blocked = ["<unparseable>"]
+        approvable_patterns = list(POLICY_MANIFEST.get("approvable_hard_stop_anchored", ()))
+        owner_approvable = [
+            p for p in blocked
+            if p == "<unparseable>" or not approvable_patterns or _cd.check_scope([p], approvable_patterns, [])[0]
+        ]
+        if owner_approvable or (not blocked and str(urow["last_error"] or "").startswith("Change needs protected paths")):
             raise AutopilotError(f"{unit_key} is parked on protected paths awaiting approval; use approve-paths instead")
         if expected_pause_at is not None and str(urow["paused_at"] or urow["updated_at"] or "") != str(expected_pause_at):
             raise AutopilotError(f"{unit_key} pause changed since it was inspected (stale resume signal ignored)")

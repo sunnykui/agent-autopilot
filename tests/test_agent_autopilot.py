@@ -13187,6 +13187,44 @@ class TestPreflight(unittest.TestCase):
         self.assertIn("waiting_resource", (AP_SCRIPTS / "ap_core" / "preflight.py").read_text(encoding="utf-8"))
 
 
+class TestProtectedPathPauseAlwaysHasAnExit(unittest.TestCase):
+    """A unit parked on a protected path must have a way out. Paths the owner can approve (schema/migrations) go through approve-paths.
+    Paths nobody can approve (CI workflows, harness files) used to be a dead end: `resume` said "use approve-paths" and approve-paths
+    said "not eligible". Such a unit can simply be resumed: the agent proceeds without editing those files (and says so in the PR)."""
+
+    def _parked(self, blocked: list[str], reason: str | None = None) -> AutopilotDB:
+        td = tempfile.mkdtemp(prefix="ap-exit-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        db = AutopilotDB(Path(td) / "autopilot.db")
+        self.addCleanup(db.close)
+        db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+        db.mark_unit_needs_human(
+            "o/r#1", reason or f"Change needs protected paths (human approval): {blocked}", non_veto=True, blocked_protected_paths=blocked
+        )
+        return db
+
+    def test_a_ci_workflow_block_can_be_resumed(self) -> None:
+        db = self._parked([".github/workflows/ci.yml"])
+        db.check_resumable("o/r#1")  # must not raise
+        db.resume_non_veto_unit("o/r#1")
+        unit = db.get_unit("o/r#1")
+        self.assertEqual(unit["status"], "queued")
+        self.assertEqual(unit["blocked_protected_paths_json"], "[]")
+
+    def test_a_migration_block_still_needs_approve_paths(self) -> None:
+        for blocked in (["apps/api/prisma/migrations/2026/migration.sql"], [".github/workflows/ci.yml", "prisma/schema.prisma"]):
+            db = self._parked(blocked)
+            with self.assertRaises(AutopilotError) as cm:
+                db.check_resumable("o/r#1")
+            self.assertIn("approve-paths", str(cm.exception))
+            self.assertEqual(db.get_unit("o/r#1")["status"], "paused")
+
+    def test_an_old_pause_without_a_recorded_path_list_stays_closed(self) -> None:
+        db = self._parked([], reason="Change needs protected paths (human approval): ['x']")
+        with self.assertRaises(AutopilotError):
+            db.check_resumable("o/r#1")
+
+
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
         from ap_core.models import default_state_root
