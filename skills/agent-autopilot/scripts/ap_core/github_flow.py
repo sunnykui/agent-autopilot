@@ -2584,6 +2584,11 @@ def reconcile_published_prs_for_project(
                         deferred_merges.append({"unit_key": uk, "reason": f"high_risk_requires_human:{','.join(sorted(scanned))}"})
                         continue
 
+            # 3c. Re-read the brake right before the merge: an owner `breaker hold` made after this tick started must still win.
+            if circuit_breaker.is_open():
+                deferred_merges.append({"unit_key": uk, "reason": "circuit_breaker_open"})
+                continue
+
             # 4. Re-fetch LIVE PR snapshot inside dispatcher.lock right before preparing supervisor_merge op!
             live_snap = transport.fetch_pr_snapshot(repo, pr_id, snapshot_seq=db.current_op_seq())
             live_checks_ok = bool(

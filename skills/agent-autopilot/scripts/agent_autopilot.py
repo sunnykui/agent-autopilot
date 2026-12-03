@@ -2010,6 +2010,8 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
             outcome_recorded = True
             print(json.dumps({"status": "needs-human", "reason": "needs_context", "detail": str(ctx_exc)}, ensure_ascii=False))
             return 1
+        with contextlib.suppress(Exception):
+            db.reset_intake_retries(args.unit_key)  # intake worked: the next transient failure starts a fresh back-off budget
         try:
             res = execute_chef_issue_pipeline(
                 db=db,
@@ -3128,14 +3130,19 @@ def _load_global_cfg() -> dict[str, Any]:
         return {}
 
 
-def _run_digest_hook(gcfg: dict[str, Any], digest_file: Path, kind: str) -> None:
+def _run_digest_hook(gcfg: dict[str, Any], digest_file: Path, kind: str) -> bool:
+    """Deliver through the optional `digest_notify_cmd`. True = delivered (or nothing to deliver); False = failed (retry later)."""
     cmd = str(gcfg.get("digest_notify_cmd") or "").strip()
     if not cmd:
-        return
+        return True
     env = dict(os.environ)
     env["AP_DIGEST_FILE"] = str(digest_file)
     env["AP_DIGEST_KIND"] = kind
-    subprocess.run(["/bin/bash", "-lc", cmd], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+    try:
+        p = subprocess.run(["/bin/bash", "-lc", cmd], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=False)
+        return p.returncode == 0
+    except (subprocess.SubprocessError, OSError):
+        return False
 
 
 def _write_digest(sroot: Path, wfs: dict[str, WorkflowConfig], *, hours: int = 24, name: str | None = None) -> tuple[Path, str]:
@@ -3162,14 +3169,16 @@ def _write_digest(sroot: Path, wfs: dict[str, WorkflowConfig], *, hours: int = 2
             if str(d.get("state") or "").upper() != "OPEN":
                 return False
             owner = str(getattr(wf, "assignee", "") or "")
-            if owner in ("", "*"):
+            if owner.lower() in ("", "*", "all"):
                 return True
             if owner == "@me":
                 if "me" not in me_cache:
                     q = subprocess.run(["gh", "api", "user", "--jq", ".login"], env=gh_env, stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, timeout=15, check=False)
-                    me_cache["me"] = (q.stdout or "").strip()
-                owner = me_cache["me"] or owner
+                    me_cache["me"] = (q.stdout or "").strip() if q.returncode == 0 else ""
+                if not me_cache["me"]:
+                    return True  # cannot tell who "me" is: show it rather than hide it
+                owner = me_cache["me"]
             return owner in {str(a.get("login") or "") for a in (d.get("assignees") or [])}
         except Exception:
             return True
@@ -3187,46 +3196,88 @@ def _write_digest(sroot: Path, wfs: dict[str, WorkflowConfig], *, hours: int = 2
 
 
 def _maybe_evaluate_breaker(sroot: Path, wfs: dict[str, WorkflowConfig]) -> dict[str, Any] | None:
-    """Zero-token: re-evaluate the autonomy brake at most every `eval_interval_sec`; announce transitions."""
+    """Zero-token: re-evaluate the autonomy brake at most every `eval_interval_sec`; announce transitions.
+
+    The network part (revert scan) is time-boxed, authenticated with each project's own credential, and happens AFTER the arming time
+    is persisted; an owner `hold`/`reset` during it wins (the revision check in `commit_evaluation` discards the stale verdict).
+    """
+    import time as _time
     from ap_core import circuit_breaker as cb
 
     gcfg = _load_global_cfg()
     bcfg = cb.config_from(gcfg)
-    if not bcfg["enabled"] or not (sroot / "autopilot.db").is_file() or not cb.is_due(sroot, bcfg):
+    if not (sroot / "autopilot.db").is_file():
+        return None
+    if not bcfg["enabled"]:
+        cb.disable_automatic_state(sroot)  # switching the brake off must also release an automatic open state
         return None
     now = dt.datetime.now(dt.timezone.utc)
-    since = cb.window_start(now, int(bcfg["window_days"]), cb.read_state(sroot).get("armed_at"))
+    ctx = cb.begin_evaluation(sroot, bcfg, now)
+    if ctx is None:
+        return None
+    since = cb.window_start(now, int(bcfg["window_days"]), ctx["armed_at"])
     db_ro = AutopilotDB(sroot / "autopilot.db", readonly=True)
     try:
-        merged_units = [dict(r) for r in db_ro._conn.execute(
-            "SELECT repo, pr_number FROM work_units WHERE merged_at >= ? AND pr_number IS NOT NULL", (since,)).fetchall()]
-        merge_commit, revert_msgs = cb.gh_helpers()
-        reverts = cb.count_recent_reverts(merged_units, merge_commit, revert_msgs, since)
-        res = cb.evaluate_and_update(sroot, db_ro._conn, bcfg, reverts=reverts, now=now, force=True)
+        repos: dict[str, dict[str, Any]] = {}
+        for r in db_ro._conn.execute(
+            "SELECT project_id, repo, pr_number FROM work_units WHERE pr_number IS NOT NULL AND COALESCE(repo, '') <> ''"
+        ).fetchall():
+            wf = wfs.get(str(r["project_id"]))
+            ent = repos.setdefault(str(r["repo"]), {"repo": str(r["repo"]), "base_ref": getattr(wf, "authorized_base_ref", "main") or "main",
+                                                   "pr_numbers": set(), "project_id": str(r["project_id"])})
+            ent["pr_numbers"].add(int(r["pr_number"]))
+
+        def env_for_repo(repo: str) -> dict[str, str]:
+            try:
+                db_tr = AutopilotDB(sroot / "autopilot.db", readonly=True)
+                try:
+                    return dict(_resolve_strict_project_gh_transport(db_tr, repos[repo]["project_id"], wfs)._gh_env())
+                finally:
+                    db_tr.close()
+            except Exception:
+                return dict(os.environ)
+
+        fetch_reverts, prs_for_commit = cb.gh_helpers(env_for_repo)
+        reverts = cb.count_recent_reverts(
+            list(repos.values()), fetch_reverts, prs_for_commit, since, deadline=_time.monotonic() + float(bcfg["eval_budget_sec"])
+        )
+        res = cb.commit_evaluation(sroot, db_ro._conn, bcfg, ctx, reverts=reverts, now=dt.datetime.now(dt.timezone.utc))
     finally:
         db_ro.close()
-    if res["transition"]:
+    if res.get("transition"):
         path, _ = _write_digest(sroot, wfs, name=f"{dt.datetime.now().astimezone():%Y-%m-%d}-breaker-{res['transition']}.md")
         _run_digest_hook(gcfg, path, f"breaker_{res['transition']}")
-    return {"transition": res["transition"], "open": bool(res["state"].get("open")), "reasons": res["state"].get("reasons")}
+    st = res["state"]
+    return {"transition": res.get("transition"), "open": bool(st.get("open")), "reasons": st.get("reasons"),
+            "discarded": bool(res.get("discarded")), "reverts": reverts}
 
 
-def _maybe_daily_digest(sroot: Path, wfs: dict[str, WorkflowConfig]) -> dict[str, Any] | None:
-    """Zero-token: one digest per local day, written after 08:00 local time; delivered only through `digest_notify_cmd` if configured."""
-    now_local = dt.datetime.now().astimezone()
+def _maybe_daily_digest(sroot: Path, wfs: dict[str, WorkflowConfig], now_local: dt.datetime | None = None) -> dict[str, Any] | None:
+    """Zero-token: ONE digest per local day (written after 08:00 local), delivered through `digest_notify_cmd` if configured.
+
+    The day is keyed once; a `.sent` marker is written only when delivery succeeded (or none is configured), so a failed delivery is
+    retried on the next tick instead of being lost. Manual `digest` runs use their own file and never occupy the daily slot.
+    """
+    now_local = now_local or dt.datetime.now().astimezone()
     if now_local.hour < 8 or not (sroot / "autopilot.db").is_file():
         return None
-    path = sroot / "digests" / f"{now_local:%Y-%m-%d}.md"
-    if path.exists():
+    day = f"{now_local:%Y-%m-%d}"
+    path = sroot / "digests" / f"{day}.md"
+    sent = sroot / "digests" / f"{day}.sent"
+    if sent.exists():
         return None
-    path, _ = _write_digest(sroot, wfs)
-    _run_digest_hook(_load_global_cfg(), path, "daily")
-    return {"digest": str(path)}
+    if not path.exists():
+        path, _ = _write_digest(sroot, wfs, name=f"{day}.md")
+    if _run_digest_hook(_load_global_cfg(), path, "daily"):
+        sent.write_text(now_local.isoformat() + "\n", encoding="utf-8")
+        return {"digest": str(path), "delivered": True}
+    return {"digest": str(path), "delivered": False}
 
 
 def cmd_digest(args: argparse.Namespace) -> int:
     sroot = default_state_root()
-    path, text = _write_digest(sroot, {w.project_id: w for w in load_all_workflows()}, hours=int(args.hours))
+    name = f"manual-{dt.datetime.now().astimezone():%Y%m%d-%H%M%S}.md"  # never the daily slot
+    path, text = _write_digest(sroot, {w.project_id: w for w in load_all_workflows()}, hours=int(args.hours), name=name)
     print(text)
     print(f"(saved: {path})")
     return 0

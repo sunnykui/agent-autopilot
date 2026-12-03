@@ -336,6 +336,15 @@ CREATE TABLE IF NOT EXISTS evolution_experiments (
     settled_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_evo_proj_state ON evolution_experiments(project_id, state, kind);
+
+CREATE TABLE IF NOT EXISTS autopilot_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    unit_key TEXT,
+    detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_autopilot_events_kind_ts ON autopilot_events(kind, ts);
 """
 
 _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
@@ -345,6 +354,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_units", "paused_at", "TEXT"),
     ("work_units", "auto_recovery_cycles", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "risk_classes_json", "TEXT"),
+    ("work_units", "intake_retries", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "last_confirmed_head_oid", "TEXT"),
     ("work_units", "veto_remote_sync_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "scope_quarantined", "INTEGER NOT NULL DEFAULT 0"),
@@ -2266,6 +2276,7 @@ class AutopilotDB:
                     failure_streak = 0,
                     review_rounds_used = 0,
                     auto_recovery_cycles = 0,
+                    intake_retries = 0,
                     pr_followup_cycles = 0,
                     current_review_attempt_id = NULL,
                     current_approved_attempt_id = NULL,
@@ -2627,6 +2638,14 @@ class AutopilotDB:
                 (json.dumps(classes or {}, ensure_ascii=False), now_iso(), unit_key),  # "{}" = scanned clean; NULL = never scanned
             )
 
+    def record_event(self, kind: str, unit_key: str | None = None, detail: str = "") -> None:
+        """Append an immutable operational event (counted by the autonomy brake and the digest; unlike `last_error` it survives resume)."""
+        with self.immediate_tx():
+            self._conn.execute(
+                "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, ?, ?, ?)",
+                (now_iso(), kind, unit_key, str(detail or "")[:400]),
+            )
+
     def auto_recover_or_exhaust(
         self,
         unit_key: str,
@@ -2637,13 +2656,19 @@ class AutopilotDB:
     ) -> dict[str, Any]:
         """The agent's own decision when a unit cannot converge: another fresh cycle, or stop with a report - never ask a human.
 
-        A cycle resets review/retry counters and re-queues after a growing back-off. When the cycle budget is spent the unit is
-        stopped as `auto_exhausted` (resumable with `agent-autopilot resume`), which is reported as a factual comment only.
+        A cycle resets review/retry counters and re-queues after a growing back-off (>= 30 min, which also outlasts the asynchronous
+        clean-up of the claim that is ending). It never touches a unit that was vetoed/quarantined/closed in the meantime. When the
+        cycle budget is spent the unit is stopped as `auto_exhausted` (resumable with `agent-autopilot resume`).
         """
         with self.immediate_tx():
-            urow = self._conn.execute("SELECT auto_recovery_cycles FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            urow = self._conn.execute(
+                "SELECT auto_recovery_cycles, veto_pending, veto_remote_sync_pending, scope_quarantined, terminal_state "
+                "FROM work_units WHERE unit_key = ?", (unit_key,)
+            ).fetchone()
             if not urow:
                 raise AutopilotError(f"Unknown unit_key: {unit_key}")
+            if urow["veto_pending"] or urow["veto_remote_sync_pending"] or urow["scope_quarantined"] or urow["terminal_state"] == "done":
+                return {"action": "skipped", "reason": "unit was vetoed, quarantined or closed meanwhile"}
             cycles = int(urow["auto_recovery_cycles"] or 0)
             ts = now_iso()
             if cycles >= int(max_cycles):
@@ -2671,6 +2696,10 @@ class AutopilotDB:
             )
             return {"action": "recover", "cycle": cycles + 1, "wake_at": wake}
 
+    def reset_intake_retries(self, unit_key: str) -> None:
+        with self.immediate_tx():
+            self._conn.execute("UPDATE work_units SET intake_retries = 0 WHERE unit_key = ? AND intake_retries <> 0", (unit_key,))
+
     def retry_or_escalate_transient(
         self,
         unit_key: str,
@@ -2682,19 +2711,24 @@ class AutopilotDB:
     ) -> dict[str, Any]:
         """A transient EXTERNAL failure: re-queue with bounded exponential back-off, escalate to needs-human only when exhausted.
 
-        Uses `failure_streak` (reset on publish/done/resume) as the attempt counter, like the crash-reclaim path does.
+        Uses its OWN counter (`intake_retries`, reset when intake succeeds / on publish / on resume) so it can never eat the crash-reclaim
+        budget (`failure_streak`) of the same unit.
         """
         with self.immediate_tx():
-            urow = self._conn.execute("SELECT failure_streak FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            urow = self._conn.execute(
+                "SELECT intake_retries, veto_pending, scope_quarantined FROM work_units WHERE unit_key = ?", (unit_key,)
+            ).fetchone()
             if not urow:
                 raise AutopilotError(f"Unknown unit_key: {unit_key}")
-            attempt = int(urow["failure_streak"]) + 1
+            if urow["veto_pending"] or urow["scope_quarantined"]:
+                return {"action": "skipped", "attempt": int(urow["intake_retries"])}
+            attempt = int(urow["intake_retries"]) + 1
             ts = now_iso()
             if attempt >= int(max_attempts):
                 self._conn.execute(
                     """
                     UPDATE work_units
-                    SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = ?, failure_streak = ?,
+                    SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = ?, intake_retries = ?,
                         last_error = ?, paused_at = ?, updated_at = ?
                     WHERE unit_key = ?
                     """,
@@ -2703,7 +2737,7 @@ class AutopilotDB:
                 return {"action": "escalated", "attempt": attempt}
             wake = (now_utc() + dt.timedelta(seconds=int(backoff_sec_for_attempt(attempt)))).replace(microsecond=0).isoformat()
             self._conn.execute(
-                "UPDATE work_units SET status = 'queued', failure_streak = ?, waiting_until = ?, last_error = ?, updated_at = ? WHERE unit_key = ?",
+                "UPDATE work_units SET status = 'queued', intake_retries = ?, waiting_until = ?, last_error = ?, updated_at = ? WHERE unit_key = ?",
                 (attempt, wake, reason[:400], ts, unit_key),
             )
             return {"action": "retry", "attempt": attempt, "wake_at": wake}
@@ -2964,7 +2998,7 @@ class AutopilotDB:
                     eff_cost_known = 1
             ts = now_iso()
             self._conn.execute(
-                "UPDATE work_units SET status = 'published', failure_streak = 0, pr_feedback_text = NULL, published_at = ?, updated_at = ? WHERE unit_key = ?",
+                "UPDATE work_units SET status = 'published', failure_streak = 0, intake_retries = 0, pr_feedback_text = NULL, published_at = ?, updated_at = ? WHERE unit_key = ?",
                 (ts, ts, unit_key),
             )
             if claim_epoch is not None:
@@ -4352,13 +4386,19 @@ class AutopilotDB:
                     """,
                     (f"Dev live acceptance failed: {clean_note or 'verify-dev exited non-zero'}", ts, unit_key),
                 )
+                if cur.rowcount == 1:
+                    self._conn.execute(
+                        "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, 'acceptance_failed', ?, ?)",
+                        (ts, unit_key, clean_note[:400]),
+                    )
             return cur.rowcount == 1
 
     def settle_dev_acceptance_autonomously(self, unit_key: str, *, note: str, max_attempts: int = 3) -> dict[str, Any]:
-        """Failed post-merge Dev acceptance without a human gate: retry, then record the failure and move on.
+        """Failed post-merge Dev acceptance without a human gate: retry, then record the failure and stop on the agent's own decision.
 
-        The failure receipt is already posted on the issue by the acceptance gate and the issue stays open; the unit is closed
-        as `done` so nothing is parked on a person. Attempts are counted in `failure_streak` (reset on publish/done/resume).
+        The final failure is an immutable EVENT (counted by the brake/digest even after a later resume) and the unit is parked as
+        `auto_exhausted` keeping `merged_at`, so `agent-autopilot resume` returns it to `awaiting_dev_acceptance`. Nothing waits on a
+        person: the failure receipt is already on the issue and the issue stays open. Attempts are counted in `failure_streak`.
         """
         from .models import sanitize_terminal_text
 
@@ -4379,10 +4419,13 @@ class AutopilotDB:
                 return {"action": "retry", "attempt": attempt}
             self._conn.execute(
                 """
-                UPDATE work_units SET status = 'done', terminal_state = 'done', failure_streak = 0,
-                    last_error = ?, updated_at = ? WHERE unit_key = ?
+                UPDATE work_units SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = 'auto_exhausted',
+                    failure_streak = 0, last_error = ?, paused_at = ?, updated_at = ? WHERE unit_key = ?
                 """,
-                (f"Dev acceptance failed after {attempt} attempts (recorded, issue left open): {clean}", ts, unit_key),
+                (f"Dev acceptance failed after {attempt} attempts (autopilot stopped on its own; issue left open): {clean}"[:480], ts, ts, unit_key),
+            )
+            self._conn.execute(
+                "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, 'acceptance_failed', ?, ?)", (ts, unit_key, clean[:400])
             )
             return {"action": "recorded", "attempt": attempt}
 
