@@ -12448,6 +12448,127 @@ class TestWriterIntakeContract(unittest.TestCase):
         self.assertNotIn("NEEDS_HUMAN_DECISION", note)
 
 
+class TestUnconvergedReviewPublishesDraft(unittest.TestCase):
+    """Review rounds ran out with a few defects left: under human_gate=high_risk_only the agent publishes its best candidate as
+    a Draft that lists them (the PR is the human gate) instead of parking the unit for the owner to chase."""
+
+    class _Runner:
+        def __init__(self, defects_seq: list[int], break_verify_on_call: int = 0) -> None:
+            self.writer_calls = 0
+            self.ref_calls = 0
+            self.defects_seq = list(defects_seq)
+            self.break_verify_on_call = break_verify_on_call
+
+        def run_scout(self, **kw: Any) -> ModelTurnResult:
+            raise AssertionError("direct writer: no scout")
+
+        def run_writer(self, **kw: Any) -> ModelTurnResult:
+            self.writer_calls += 1
+            wt = Path(kw["worktree"])
+            body = "return a - b" if self.writer_calls == self.break_verify_on_call else "return a + b"
+            (wt / "src" / "calc.py").write_text(f"def add(a, b):\n    {body}  # r{self.writer_calls}\n", encoding="utf-8")
+            return ModelTurnResult(raw_stdout=f"Fixed calc.add in round {self.writer_calls}.")
+
+        def run_referee(self, **kw: Any) -> ModelTurnResult:
+            self.ref_calls += 1
+            n = self.defects_seq[min(self.ref_calls - 1, len(self.defects_seq) - 1)]
+            defects = [{"location": f"src/calc.py:{i + 1}", "failure_case": f"edge {i}", "minimal_fix": f"handle {i}"} for i in range(n)]
+            return ModelTurnResult(raw_stdout=json.dumps({
+                "round_index": self.ref_calls, "verdict": "APPROVE" if n == 0 else "REVISE",
+                "defect_count": n, "three_col_defects": defects, "uncertainties": [],
+            }))
+
+    def _run(self, defects_seq: list[int], extra: dict[str, Any], break_verify_on_call: int = 0) -> tuple[dict[str, Any], Any, Any]:
+        td = tempfile.mkdtemp(prefix="ap-unconv-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        base = Path(td)
+        repo_main = base / "repo"
+        base_sha = _init_git_repo(repo_main)
+        sroot = base / "state"
+        db = AutopilotDB(sroot / "autopilot.db")
+        self.addCleanup(db.close)
+        cfg = WorkflowConfig(
+            project_id="unconv", kind="issue", enabled=True, repos=("org/u",), workspace_path=str(repo_main), trust_tier="T1",
+            writer_family="codex", write_scope=("src/**",),
+            verify_cmd="python3 -c 'import sys; sys.path.insert(0, \"src\"); import calc; assert calc.add(2, 3) == 5'",
+            extra={"direct_writer": True, "max_review_rounds": 2, **extra},
+        )
+        db.upsert_project(cfg)
+        db.ensure_lease_slots("unconv", ["s1"], sroot / "locks")
+        mg = ensure_managed_bare_repo(repo_main, base / "mg.git")
+        db.ensure_work_unit(unit_key="org/u#1", project_id="unconv", repo="org/u", issue_number=1)
+        ce = db.claim_and_reserve(
+            unit_key="org/u#1", cfg=cfg, slot_keys=["s1"], worker_unit_name="w1.service", expected_cgroup_dir="/cg/1",
+            base_sha=base_sha, authorized_head_ref="agent/issue-1", bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-unconv.tok",
+        )
+        gh = FakeGitHubTransport()
+        self.claim_epoch = ce
+        res = execute_chef_issue_pipeline(
+            db=db, cfg=cfg, unit_key="org/u#1", repo="org/u", issue_summary="#1 Fix add", claim_epoch=ce, managed_gitdir=mg,
+            worktree_dir=base / "wt", repo_main=repo_main, run_dir=base / "run", advisory_dir=sroot / "advisory" / "unconv",
+            model_runner=self._Runner(defects_seq, break_verify_on_call), gh_transport=gh, hmac_secret=b"sec-unconv",
+        )
+        return res, db, gh
+
+    def test_few_open_defects_publish_a_draft_that_lists_them_and_can_never_be_auto_merged(self):
+        from ap_core.risk_scan import unit_blocks_auto_merge
+
+        res, db, gh = self._run([2, 1], {"human_gate": "high_risk_only"})
+        self.assertEqual(res["status"], "published", res)
+        bodies = [p["body"] for op, p in gh.sent_ops_log if op == "create_draft_pr"]
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("NOT approved", bodies[0])
+        self.assertIn("src/calc.py:1", bodies[0])
+        self.assertNotIn("`APPROVE`", bodies[0])
+        unit = db.get_unit("org/u#1")
+        self.assertEqual(unit_blocks_auto_merge(unit), ["review_unresolved"])
+        self.assertEqual(unit["status"], "published")
+        ev = [r["kind"] for r in db._conn.execute("SELECT kind FROM autopilot_events").fetchall()]
+        self.assertIn("published_unconverged", ev)
+        self.assertNotIn("mark_pr_ready", [op for op, _ in gh.sent_ops_log])
+
+    def test_the_waiver_authorizes_a_draft_only_never_ready_enqueue_or_merge(self):
+        res, db, _gh = self._run([2, 1], {"human_gate": "high_risk_only"})
+        self.assertEqual(res["status"], "published", res)
+        sha = res["candidate_sha"]
+        with db.immediate_tx():
+            for ok_op in ("push_branch", "create_draft_pr"):
+                self.assertTrue(str(db._verify_publish_receipts_in_tx("org/u#1", sha, claim_epoch=self.claim_epoch, op_type=ok_op)).startswith("waiver:"))
+            for bad_op in ("mark_pr_ready", "enqueue_pr", "merge_pr", None):
+                with self.assertRaises(AutopilotError, msg=str(bad_op)):
+                    db._verify_publish_receipts_in_tx("org/u#1", sha, claim_epoch=self.claim_epoch, op_type=bad_op)
+
+    def test_a_waiver_needs_an_open_defect_a_current_candidate_and_a_passing_verify(self):
+        res, db, _gh = self._run([2, 1], {"human_gate": "high_risk_only"})
+        sha = res["candidate_sha"]
+        with self.assertRaises(AutopilotError):
+            db.record_review_waiver("org/u#1", sha, claim_epoch=self.claim_epoch, defect_count=0, reason="x")
+        with self.assertRaises(AutopilotError):
+            db.record_review_waiver("org/u#1", "0" * 40, claim_epoch=self.claim_epoch, defect_count=1, reason="x")
+
+    def test_a_bonus_round_candidate_that_failed_verify_is_never_published_and_parks_cleanly(self):
+        # [2, 1] earns a bonus round whose candidate breaks the verify command. The current candidate is then not the reviewed one,
+        # so the waiver is refused and the unit takes the normal auto-recovery exit. Nothing is published, nothing escapes as an exception.
+        res, _db, gh = self._run([2, 1], {"human_gate": "high_risk_only"}, break_verify_on_call=3)
+        self.assertEqual(res["status"], "auto-retry", res)
+        self.assertEqual(res["reason"], "review_rounds_exhausted")
+        self.assertFalse([1 for op, _ in gh.sent_ops_log if op in ("push_branch", "create_draft_pr")])
+
+    def test_too_many_open_defects_still_park_the_unit(self):
+        res, db, gh = self._run([6, 5], {"human_gate": "high_risk_only"})
+        self.assertNotEqual(res["status"], "published")
+        self.assertFalse([1 for op, _ in gh.sent_ops_log if op == "create_draft_pr"])
+
+    def test_strict_projects_keep_the_old_behaviour(self):
+        res, db, gh = self._run([2, 1], {})
+        self.assertNotEqual(res["status"], "published")
+        self.assertFalse([1 for op, _ in gh.sent_ops_log if op == "create_draft_pr"])
+
+    def test_the_defect_cap_is_configurable(self):
+        res, _db, _gh = self._run([2, 1], {"human_gate": "high_risk_only", "unconverged_publish_max_defects": 0})
+        self.assertNotEqual(res["status"], "published")
+
+
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
         from ap_core.models import default_state_root

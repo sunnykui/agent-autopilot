@@ -555,6 +555,25 @@ def _format_verify_failure_excerpt(v_full: str, *, max_chars: int = 2400) -> tup
     return excerpt, primary_sig
 
 
+UNCONVERGED_PUBLISH_MAX_DEFECTS = 3
+
+
+def _unconverged_candidate(cfg: Any, reviewed_gate: Any | None, final_defects: list[dict[str, str]]) -> Any | None:
+    """Review rounds ran out with a few defects left. Under `human_gate: high_risk_only` the agent decides instead of parking:
+    publish its latest candidate (it already passed scope + the verify gate) as a Draft that lists the open defects. The PR is
+    the human gate anyway; parking the unit just made the owner chase a unit that was one small defect away from reviewable.
+    `reviewed_gate` is the candidate the referees actually reviewed and whose defects `final_defects` are (NOT merely the last one
+    sampled: a bonus round can sample a later candidate that failed verify or was never reviewed).
+    Strict projects, a candidate that never got a review, or a long defect list keep the old behaviour (auto-recovery cycles)."""
+    if human_gate.needs_human(cfg.extra, "review_not_converged"):
+        return None
+    if reviewed_gate is None or not final_defects:
+        return None
+    raw_cap = cfg.extra.get("unconverged_publish_max_defects")
+    cap = raw_cap if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 0 else UNCONVERGED_PUBLISH_MAX_DEFECTS
+    return reviewed_gate if len(final_defects) <= cap else None
+
+
 def _append_open_defects(feedback: str, prev_defects: list[dict[str, str]]) -> str:
     """Preserve unresolved Referee defects across intermediate scope/verify/empty retries."""
     if not prev_defects:
@@ -1139,6 +1158,7 @@ def _execute_chef_issue_pipeline_body(
 
     defect_feedback = initial_defect_feedback
     prev_round_defects: list[dict[str, str]] = list(initial_prev_defects)
+    last_reviewed_gate: CandidateGateResult | None = None  # the candidate that `prev_round_defects` are the referees' defects for
     defect_trajectory: list[int] = []
     dropped_hard_paths: list[str] = []  # hard-stop paths the writer may not edit; listed in the PR instead of vanishing
     approved_gate: CandidateGateResult | None = None
@@ -1847,6 +1867,7 @@ def _execute_chef_issue_pipeline_body(
 
             defects = _dedupe_three_col_defects(merged_raw_defects)
             prev_round_defects = defects
+            last_reviewed_gate = gate
             defect_trajectory.append(len(defects))
             if defects:
                 for d_item in defects[:3]:
@@ -1863,12 +1884,28 @@ def _execute_chef_issue_pipeline_body(
         for _g in open_gates:
             _g.close_fds()
 
+    unresolved_defects: list[dict[str, str]] = []
     if approved_gate is None:
-        return _park_unit(
-            db, cfg, unit_key,
-            f"Exhausted max_review_rounds={max_rounds} without reaching 0 defects (trajectory={defect_trajectory})",
-            result_reason="review_rounds_exhausted", defect_trajectory=defect_trajectory,
-        )
+        fallback_gate = _unconverged_candidate(cfg, last_reviewed_gate, prev_round_defects)
+        waiver_ok = False
+        if fallback_gate is not None:
+            try:
+                db.record_review_waiver(
+                    unit_key, fallback_gate.candidate_sha, claim_epoch=claim_epoch, defect_count=len(prev_round_defects),
+                    reason=f"review rounds ran out (trajectory={defect_trajectory}); published as Draft only",
+                )
+                waiver_ok = True
+            except AutopilotError:
+                waiver_ok = False  # not publishable (e.g. the candidate is no longer current): fall back to the normal park
+        if fallback_gate is None or not waiver_ok:
+            return _park_unit(
+                db, cfg, unit_key,
+                f"Exhausted max_review_rounds={max_rounds} without reaching 0 defects (trajectory={defect_trajectory})",
+                result_reason="review_rounds_exhausted", defect_trajectory=defect_trajectory,
+            )
+        approved_gate = fallback_gate
+        unresolved_defects = [dict(d) for d in prev_round_defects]
+        db.record_event("published_unconverged", unit_key, f"{len(unresolved_defects)} open defect(s), trajectory={defect_trajectory}")
 
     # 6. PUBLISH via single-mutation SendGrant, checking status & veto after EVERY step!
     urow_pre_pub = db.get_unit(unit_key)
@@ -1909,16 +1946,32 @@ def _execute_chef_issue_pipeline_body(
     )
     if risk_scan_on:  # when the net is off the record stays NULL ("never scanned"), not "{}" ("scanned clean")
         db.set_unit_risk_classes(unit_key, risk_classes)
+    if unresolved_defects:
+        # Recorded as a class on the unit so it is never auto-merged, even if a human later marks the Draft ready: the open
+        # defects were never approved by the referee. Written whether or not the risk net is on.
+        risk_classes = {
+            **risk_classes,
+            "review_unresolved": [
+                f"{d.get('location', '?')}: {d.get('failure_case', '')} -> {d.get('minimal_fix', '')}"[:300] for d in unresolved_defects[:5]
+            ],
+        }
+        db.set_unit_risk_classes(unit_key, risk_classes)
     if not pr_id_out:
         ref_hmac = compute_ref_id_hmac(hmac_secret, unit_key, "create_draft_pr", approved_gate.candidate_sha)
         repo_node_id = cfg.extra.get("repository_id") or gh_transport.get_repository_node_id(repo)
         ref_label = ", ".join(referee_families)
         mode_line = "- Mode: `direct_writer` (thin harness; scout skipped)\n" if use_direct_writer else ""
+        referee_line = (
+            f"- Cross-family Referee (`{ref_label}`): **NOT approved** - review rounds ran out with {len(unresolved_defects)} open "
+            f"defect(s) (trajectory `{defect_trajectory}`). Listed below; a human decides.\n"
+            if unresolved_defects
+            else f"- Cross-family Referee (`{ref_label}`): `APPROVE` (defect trajectory `{defect_trajectory}`)\n"
+        )
         pr_body = (
             f"Automated candidate for `{unit_key}` (Refs {unit_key} — do not auto-close before live Dev acceptance receipt).\n\n"
             f"{mode_line}"
             f"- Verified DoD: `{dod_cmd}`\n"
-            f"- Cross-family Referee (`{ref_label}`): `APPROVE` (defect trajectory `{defect_trajectory}`)\n"
+            f"{referee_line}"
             f"- Ref-ID: {ref_hmac}\n"
             f"{risk_scan.build_risk_section(risk_classes, list(dict.fromkeys(dropped_hard_paths)))}"
         )

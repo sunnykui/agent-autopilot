@@ -216,6 +216,19 @@ CREATE TABLE IF NOT EXISTS review_attempts (
 );
 CREATE INDEX IF NOT EXISTS idx_review_attempts_claim ON review_attempts(claim_epoch, candidate_sha, state);
 
+-- A candidate that the referees did NOT approve (a few defects left when review rounds ran out) may still be published as a DRAFT
+-- under human_gate=high_risk_only. The waiver authorizes ONLY push_branch / create_draft_pr, while mark_pr_ready, enqueue and merge keep
+-- requiring a real cross-family APPROVE. Rows are immutable evidence of what was waived.
+CREATE TABLE IF NOT EXISTS review_waivers (
+    unit_key TEXT NOT NULL,
+    candidate_sha TEXT NOT NULL,
+    claim_epoch INTEGER NOT NULL,
+    defect_count INTEGER NOT NULL CHECK(defect_count >= 1),
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (unit_key, candidate_sha, claim_epoch)
+);
+
 CREATE TABLE IF NOT EXISTS review_receipts (
     unit_key TEXT NOT NULL,
     candidate_sha TEXT NOT NULL,
@@ -1625,7 +1638,7 @@ class AutopilotDB:
                     raise AutopilotError(
                         f"{op_type} requires candidate_sha matching current_candidate_sha={urow['current_candidate_sha']!r}"
                     )
-                auth_attempt_id = self._verify_publish_receipts_in_tx(unit_key, str(eff_cand), claim_epoch=claim_epoch)
+                auth_attempt_id = self._verify_publish_receipts_in_tx(unit_key, str(eff_cand), claim_epoch=claim_epoch, op_type=op_type)
                 if op_type in ("enqueue_pr", "merge_pr"):
                     self._check_t3_and_ready_prereqs_in_tx(
                         unit_key=unit_key,
@@ -1735,6 +1748,7 @@ class AutopilotDB:
                             str(row["candidate_sha"]),
                             claim_epoch=caller_epoch,
                             expected_attempt_id=row["authorized_attempt_id"],
+                            op_type=op_type,
                         )
                     except AutopilotError:
                         return SendGrant(False, op_id, op_type, caller_owner_kind, caller_epoch, unit_key=unit_key)
@@ -1914,6 +1928,7 @@ class AutopilotDB:
                             str(row["candidate_sha"]),
                             claim_epoch=int(row["claim_epoch"]),
                             expected_attempt_id=row["authorized_attempt_id"],
+                            op_type=str(row["op_type"]),
                         )
                     except AutopilotError as exc_rev:
                         # Settle unsendable op to `not_executed` with unsent_proof so it never wedges the unit as `in_flight`!
@@ -3633,6 +3648,30 @@ class AutopilotDB:
             )
             return round_idx
 
+    def record_review_waiver(self, unit_key: str, candidate_sha: str, *, claim_epoch: int, defect_count: int, reason: str) -> None:
+        """Allow publishing THIS candidate as a Draft although the referees did not approve it. Needs an active claim, the unit's
+        current candidate, a passing verify receipt for it, and at least one open defect (otherwise a normal approval is the path)."""
+        if defect_count < 1:
+            raise AutopilotError("A review waiver needs at least one open defect; an approved candidate needs no waiver")
+        with self.immediate_tx():
+            crow = self._conn.execute(
+                "SELECT 1 FROM run_claims WHERE claim_epoch = ? AND unit_key = ? AND state = 'active'", (int(claim_epoch), unit_key)
+            ).fetchone()
+            if crow is None:
+                raise AutopilotError(f"Inactive or mismatched claim_epoch={claim_epoch} for review waiver on ({unit_key}, {candidate_sha})")
+            urow = self._conn.execute("SELECT current_candidate_sha FROM work_units WHERE unit_key = ?", (unit_key,)).fetchone()
+            if urow is None or urow["current_candidate_sha"] != candidate_sha:
+                raise AutopilotError(f"Review waiver for {candidate_sha} is not the current candidate of {unit_key}")
+            vrow = self._conn.execute(
+                "SELECT exit_code, claim_epoch FROM verify_receipts WHERE unit_key = ? AND candidate_sha = ?", (unit_key, candidate_sha)
+            ).fetchone()
+            if vrow is None or int(vrow["exit_code"]) != 0 or vrow["claim_epoch"] is None or int(vrow["claim_epoch"]) != int(claim_epoch):
+                raise AutopilotError(f"Review waiver needs a passing verify receipt for ({unit_key}, {candidate_sha}) on this claim")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO review_waivers(unit_key, candidate_sha, claim_epoch, defect_count, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (unit_key, candidate_sha, int(claim_epoch), int(defect_count), str(reason)[:400], now_iso()),
+            )
+
     def _verify_publish_receipts_in_tx(
         self,
         unit_key: str,
@@ -3640,6 +3679,7 @@ class AutopilotDB:
         *,
         claim_epoch: int,
         expected_attempt_id: str | None = None,
+        op_type: str | None = None,
     ) -> str | None:
         if claim_epoch is None or isinstance(claim_epoch, bool):
             raise AutopilotError(
@@ -3666,6 +3706,16 @@ class AutopilotDB:
             raise AutopilotError(
                 f"Verify receipt for ({unit_key}, {candidate_sha}) belongs to claim_epoch={vrow['claim_epoch']!r} != active {claim_epoch_int}"
             )
+
+        # Draft-only waiver: the candidate passed the verify gate but the referees left a few defects. It may be pushed and opened
+        # as a Draft; every other candidate-bound action (ready, enqueue, merge) falls through to the real approval check below.
+        if op_type in ("push_branch", "create_draft_pr"):
+            wrow = self._conn.execute(
+                "SELECT 1 FROM review_waivers WHERE unit_key = ? AND candidate_sha = ? AND claim_epoch = ?",
+                (unit_key, candidate_sha, claim_epoch_int),
+            ).fetchone()
+            if wrow is not None:
+                return f"waiver:{claim_epoch_int}"
 
         frozen_writer, frozen_refs = self._parse_claim_frozen_families(crow)
 
