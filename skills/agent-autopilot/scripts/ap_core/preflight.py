@@ -15,6 +15,7 @@ must be USABLE BY THE SANDBOX (same readers as the sandbox, with remaining lifet
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import fcntl
 import json
 import os
@@ -304,6 +305,13 @@ def unavailable_referee_families(
     """Families that cannot do a turn right now, after a bounded host-side refresh attempt for each unusable one."""
     now = time.time() if now is None else now
     bad: set[str] = set(f for f in (broken_families(state_root, now) if state_root is not None else {}) if f in families)
+    if state_root is not None:
+        now_iso_str = dt.datetime.fromtimestamp(now, dt.timezone.utc).replace(microsecond=0).isoformat()
+        fq = _load_state(state_root).get("_family_quota")
+        if isinstance(fq, dict):
+            for fam_k, rec in fq.items():
+                if fam_k in families and isinstance(rec, dict) and str(rec.get("until") or "") > now_iso_str:
+                    bad.add(str(fam_k))
     for fam in families:
         if fam in bad:
             continue
@@ -539,15 +547,19 @@ def active_holds(state_root: Path, now: float | None = None) -> list[dict[str, A
 
 
 
-# ---- writer quota & fallback: track per-family quota windows so primary -> fallback never ping-pongs when both are exhausted ----
+# ---- writer quota & fallback: track host-wide family quota windows so primary -> fallback never ping-pongs when both are exhausted ----
 def record_writer_quota(state_root: Path, project_id: str, family: str, until_iso: str, reason: str = "") -> None:
     with _state_lock(state_root):
         state = _load_state(state_root)
+        entry = {"until": str(until_iso), "reason": str(reason)[:200]}
         wq = state.get("_writer_quota") if isinstance(state.get("_writer_quota"), dict) else {}
         proj_q = wq.get(str(project_id)) if isinstance(wq.get(str(project_id)), dict) else {}
-        proj_q[str(family)] = {"until": str(until_iso), "reason": str(reason)[:200]}
+        proj_q[str(family)] = entry
         wq[str(project_id)] = proj_q
         state["_writer_quota"] = wq
+        fq = state.get("_family_quota") if isinstance(state.get("_family_quota"), dict) else {}
+        fq[str(family)] = entry
+        state["_family_quota"] = fq
         _save_state(state_root, state)
 
 
@@ -564,6 +576,8 @@ def choose_writer_family(
     wq = state.get("_writer_quota")
     proj_q = wq.get(str(project_id)) if isinstance(wq, dict) else None
     proj_q = proj_q if isinstance(proj_q, dict) else {}
+    fq = state.get("_family_quota")
+    fq = fq if isinstance(fq, dict) else {}
     candidates: list[str] = []
     for raw_f in (primary_family, *(fallback_families or ())):
         f = str(raw_f or "").strip()
@@ -571,8 +585,11 @@ def choose_writer_family(
             candidates.append(f)
     active_untils: list[str] = []
     for fam in candidates:
-        rec = proj_q.get(fam)
-        until = str(rec.get("until") or "") if isinstance(rec, dict) else ""
+        rec_f = fq.get(fam) if isinstance(fq.get(fam), dict) else None
+        rec_p = proj_q.get(fam) if isinstance(proj_q.get(fam), dict) else None
+        until_f = str(rec_f.get("until") or "") if rec_f else ""
+        until_p = str(rec_p.get("until") or "") if rec_p else ""
+        until = max(until_f, until_p)
         if until and str(now_iso) < until:
             active_untils.append(until)
             continue
