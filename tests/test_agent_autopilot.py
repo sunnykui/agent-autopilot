@@ -29,6 +29,11 @@ import tempfile as _tempfile  # noqa: E402
 _TEST_STATE_ROOT = _tempfile.mkdtemp(prefix="ap-test-state-")
 os.environ["AGENT_AUTOPILOT_STATE_DIR"] = _TEST_STATE_ROOT
 _atexit.register(shutil.rmtree, _TEST_STATE_ROOT, ignore_errors=True)
+# The cache root too: it holds the run directories, worktrees and managed repos of LIVE units. Reclaim / orphan-sweep tests work on
+# temporary databases; pointed at the real cache they deleted a running unit's run directory (2026-12-03, a stuck reclaim).
+_TEST_CACHE_ROOT = _tempfile.mkdtemp(prefix="ap-test-cache-")
+os.environ["AGENT_AUTOPILOT_CACHE_DIR"] = _TEST_CACHE_ROOT
+_atexit.register(shutil.rmtree, _TEST_CACHE_ROOT, ignore_errors=True)
 AP_SCRIPTS = REPO_ROOT / "skills" / "agent-autopilot" / "scripts"
 if str(AP_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(AP_SCRIPTS))
@@ -13843,6 +13848,14 @@ class TestSuiteIsHermetic(unittest.TestCase):
 
         live = (Path.home() / ".local" / "state" / "agent-autopilot").resolve()
         self.assertNotEqual(default_state_root(), live)
+
+    def test_default_cache_root_is_never_the_live_host_cache(self):
+        from ap_core.models import default_cache_root
+
+        live = (Path.home() / ".cache" / "agent-work" / "autopilot").resolve()
+        got = default_cache_root()
+        self.assertNotEqual(got, live)
+        self.assertFalse(str(got).startswith(str(live)), "tests must never touch live run directories / worktrees")
 
 
 if __name__ == "__main__":
