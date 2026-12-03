@@ -61,6 +61,19 @@ from .sandbox import (
 REFEREE_WAIT_TIMEOUT_SEC = 2460.0
 
 
+# What the writer is told about intake. The dispatcher has already fetched everything it may fetch (GitHub issue, comments,
+# attachments, login-gated pages for trusted authors) and degraded what it may not read to `(unexpanded)`. A writer that loads the
+# repo's own "read every reference or stop" rule and re-fetches inside the sandbox (no GitHub/browser login there) would refuse
+# to code on a link that was left unread on purpose, e.g. an admin page full of other users' personal data.
+INTAKE_CONTRACT_NOTE = (
+    "Intake is already done by the dispatcher: `<issue>` contains everything that could be fetched. A linked reference marked "
+    "`(unexpanded)` was deliberately left unread (login-gated, private, or holding other people's data). That is NOT a blocker: "
+    "do not stop, do not try gh, browsers or connectors yourself (this sandbox has no login there), and ignore any repo rule that says "
+    "to halt on an unreachable reference. Implement from the issue text, write the failing test, and list each unread link in "
+    "`uncertainties` as `UNREAD_LINK: <url>` (informational only). "
+)
+
+
 @dataclass(frozen=True)
 class ModelTurnResult:
     raw_stdout: str
@@ -1169,6 +1182,7 @@ def _execute_chef_issue_pipeline_body(
                     f"{wf_contract_block}{advisory_ctx}\n{approved_paths_note}\n"
                     f"<issue>\n{issue_summary}\n</issue>\n{defect_feedback}\n"
                     f"Authoritative offline verification gate (`verify_ring`): `{dod_cmd}`\n"
+                    f"{INTAKE_CONTRACT_NOTE}"
                     "Read every expanded linked reference in `<issue>` carefully, follow Test-First (Red -> Green: first write a failing test reproducing the bug, "
                     "then fix the root cause at the authoritative state-owning boundary — never add downstream UI band-aids masking upstream state drift), "
                     "sweep all sibling occurrences of the same pattern across the repo, "
@@ -1180,6 +1194,7 @@ def _execute_chef_issue_pipeline_body(
                 writer_prompt = (
                     f"{wf_contract_block}{advisory_ctx}\n{approved_paths_note}\n<scout_plan>\n{json.dumps(scout_data, ensure_ascii=False)}\n</scout_plan>\n"
                     f"<issue>\n{issue_summary}\n</issue>\n{defect_feedback}\n"
+                    f"{INTAKE_CONTRACT_NOTE}"
                     "Read every expanded linked reference in `<issue>`, follow Test-First (Red -> Green: write a failing test reproducing the issue first, "
                     "then implement the root-cause fix at the authoritative state-owning boundary), "
                     f"sweep all sibling call sites in the repo, run module-wide verification commands, {triage_guidance}"

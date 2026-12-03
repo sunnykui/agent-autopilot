@@ -20,6 +20,14 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # Legacy state-machine suites claim across many projects at once; the host-wide heavy cap has its own tests below.
 os.environ.setdefault("AGENT_AUTOPILOT_MAX_GLOBAL_IN_PROGRESS", "1000")
+# Hermetic host state: the suite must never read or write the live ~/.local/state/agent-autopilot (circuit breaker, digest marker,
+# notifier ledger ...). A tripped real brake used to turn merge tests red. Tests that need their own root set it explicitly.
+import atexit as _atexit  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+
+_TEST_STATE_ROOT = _tempfile.mkdtemp(prefix="ap-test-state-")
+os.environ["AGENT_AUTOPILOT_STATE_DIR"] = _TEST_STATE_ROOT
+_atexit.register(shutil.rmtree, _TEST_STATE_ROOT, ignore_errors=True)
 AP_SCRIPTS = REPO_ROOT / "skills" / "agent-autopilot" / "scripts"
 if str(AP_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(AP_SCRIPTS))
@@ -12409,6 +12417,43 @@ class TestBrakeReviewRound3Part2(unittest.TestCase):
 
         for p in ("apps/foo/prod/values.yaml", "apps/foo-prod/values.yaml", "apps/argocd/app.yaml"):
             self.assertEqual(hg.classify_hard_stop_hit(f"{p} (matches global_hard_stop_anchored)"), "prod_change", p)
+
+
+class TestWriterIntakeContract(unittest.TestCase):
+    """The writer must be told that intake is already done: an unread link is a note, never a reason to stop.
+
+    Why: the dispatcher degrades an unreadable linked page to `(unexpanded)` and carries on, but the writer then loaded the
+    repo's own "read every reference or stop" rule, tried gh/browser inside the sandbox (no login there) and refused to code.
+    A path allowlist for credentials cannot fix that class; the contract in the prompt does.
+    """
+
+    def test_both_writer_prompts_carry_the_contract(self):
+        import inspect
+
+        from ap_core import chef_loop as _cl
+
+        src = inspect.getsource(_cl)
+        self.assertIn("INTAKE_CONTRACT_NOTE = (", src)
+        self.assertEqual(src.count("{INTAKE_CONTRACT_NOTE}"), 2, "direct-writer and scout-writer prompts must both include it")
+
+    def test_contract_says_what_the_writer_must_and_must_not_do(self):
+        from ap_core import chef_loop
+
+        note = chef_loop.INTAKE_CONTRACT_NOTE
+        self.assertIn("(unexpanded)", note)
+        self.assertIn("do not stop", note.lower())
+        self.assertIn("do not try gh", note.lower())
+        self.assertIn("UNREAD_LINK", note)
+        # the genuine stop reasons stay with the triage rules, not with unread links
+        self.assertNotIn("NEEDS_HUMAN_DECISION", note)
+
+
+class TestSuiteIsHermetic(unittest.TestCase):
+    def test_default_state_root_is_never_the_live_host_state(self):
+        from ap_core.models import default_state_root
+
+        live = (Path.home() / ".local" / "state" / "agent-autopilot").resolve()
+        self.assertNotEqual(default_state_root(), live)
 
 
 if __name__ == "__main__":
