@@ -8994,6 +8994,7 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
                     trust_tier="T1",
                     writer_family="codex",
                     referee_families=("claude",),
+                    max_per_day=12,
                     write_scope=("src/**",),
                     verify_cmd="python3 -c 'import sys; sys.path.insert(0, \"src\"); import calc; assert calc.add(2, 3) == 5'",
                     extra={"direct_writer": True, "max_review_rounds": 2, "max_verify_retries": 3},
@@ -9138,8 +9139,8 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
                 db.record_claim_outcome(ce2, "failed:AutopilotError")
                 db.finish_reclaim_leases_free(ce2, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
 
-                # Re-claim unit #12 -> worktree must start with resumed marker AND prompt must contain persist defect X;
-                # leaving worktree unchanged on first turn triggers EmptyCandidateError (doesn't waste Referee)!
+                # Re-claim unit #12: Round 2 candidate ALREADY passed verify_ring before referee crashed, so candidate_reused
+                # skips wasting a writer turn AND passes Round 1's `persist defect X` + delta diff straight to Round 2 referee!
                 with db.immediate_tx():
                     db._conn.execute("UPDATE work_units SET waiting_until = NULL WHERE unit_key = 'org/v19#12'")
                 ce3 = db.claim_and_reserve(
@@ -9159,13 +9160,91 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
 
                     def run_writer(self, **kw: Any) -> ModelTurnResult:
                         self.w += 1
-                        wt = Path(kw["worktree"])
+                        return ModelTurnResult(raw_stdout="unexpected writer call")
+
+                    def run_referee(self, **kw: Any) -> ModelTurnResult:
+                        seen_on_resume["ref_prompt"] = str(kw["prompt"])
+                        return ModelTurnResult(raw_stdout=json.dumps({
+                            "round_index": 2, "verdict": "APPROVE", "defect_count": 0,
+                            "three_col_defects": [], "uncertainties": [],
+                        }))
+
+                res_runner = _ResumeRunner()
+                res12 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg, unit_key="org/v19#12", repo="org/v19",
+                    issue_summary="#12 Crash & resume", claim_epoch=ce3,
+                    managed_gitdir=mg, worktree_dir=base / "wt12b", repo_main=repo_main,
+                    run_dir=base / "run12b", advisory_dir=adv_dir, model_runner=res_runner,
+                    gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-v19c",
+                )
+                self.assertEqual(res12["status"], "published")
+                self.assertEqual(res_runner.w, 0, "Verified candidate must be reused without re-running writer")
+                self.assertIn("persist defect X", seen_on_resume["ref_prompt"])
+                db.record_claim_outcome(ce3, "succeeded")
+                db.finish_reclaim_leases_free(ce3, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # 4b. Also verify genuine writer-crash resume (crash on Round 2 writer turn BEFORE verify): restores R1 tree + defects!
+                db.ensure_work_unit(unit_key="org/v19#120", project_id="v19-demo", repo="org/v19", issue_number=120)
+                ce4 = db.claim_and_reserve(
+                    unit_key="org/v19#120", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w4.service", expected_cgroup_dir="/cg/4",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-120",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-v4.tok",
+                )
+
+                class _WriterCrashR2Runner:
+                    def __init__(self) -> None:
+                        self.w = 0
+
+                    def run_scout(self, **kw: Any) -> ModelTurnResult:
+                        raise AssertionError("skip")
+
+                    def run_writer(self, **kw: Any) -> ModelTurnResult:
+                        self.w += 1
                         if self.w == 1:
-                            seen_on_resume["initial_file"] = (wt / "src" / "calc.py").read_text(encoding="utf-8")
-                            seen_on_resume["prompt"] = str(kw["prompt"])
-                            # Actually apply the fix on turn 1
-                            (wt / "src" / "calc.py").write_text("def add(a, b):\n    return a + b  # fixed X\n", encoding="utf-8")
-                        return ModelTurnResult(raw_stdout="resumed fix")
+                            (Path(kw["worktree"]) / "src" / "calc.py").write_text(
+                                "def add(a, b):\n    return a + b  # resumed marker 1\n", encoding="utf-8"
+                            )
+                            return ModelTurnResult(raw_stdout="w1")
+                        raise RuntimeError("writer R2 crash")
+
+                    def run_referee(self, **kw: Any) -> ModelTurnResult:
+                        return ModelTurnResult(raw_stdout=json.dumps({
+                            "round_index": 1, "verdict": "REVISE", "defect_count": 1,
+                            "three_col_defects": [{"location": "src/calc.py:2", "failure_case": "persist defect Y", "minimal_fix": "fix Y"}],
+                            "uncertainties": [],
+                        }))
+
+                with self.assertRaises(RuntimeError):
+                    execute_chef_issue_pipeline(
+                        db=db, cfg=cfg, unit_key="org/v19#120", repo="org/v19",
+                        issue_summary="#120 Writer crash resume", claim_epoch=ce4,
+                        managed_gitdir=mg, worktree_dir=base / "wt120a", repo_main=repo_main,
+                        run_dir=base / "run120a", advisory_dir=adv_dir, model_runner=_WriterCrashR2Runner(),
+                        gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-v19d",
+                    )
+                db.record_claim_outcome(ce4, "failed:RuntimeError")
+                db.finish_reclaim_leases_free(ce4, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+                with db.immediate_tx():
+                    db._conn.execute("UPDATE work_units SET waiting_until = NULL WHERE unit_key = 'org/v19#120'")
+                ce5 = db.claim_and_reserve(
+                    unit_key="org/v19#120", cfg=cfg, slot_keys=["s1"],
+                    worker_unit_name="w5.service", expected_cgroup_dir="/cg/5",
+                    base_sha=base_sha, authorized_head_ref="agent/issue-120",
+                    bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-v5.tok",
+                )
+                seen_w_resume: dict[str, str] = {}
+
+                class _WriterResumeFixRunner:
+                    def run_scout(self, **kw: Any) -> ModelTurnResult:
+                        raise AssertionError("skip")
+
+                    def run_writer(self, **kw: Any) -> ModelTurnResult:
+                        wt = Path(kw["worktree"])
+                        seen_w_resume["initial_file"] = (wt / "src" / "calc.py").read_text(encoding="utf-8")
+                        seen_w_resume["prompt"] = str(kw["prompt"])
+                        (wt / "src" / "calc.py").write_text("def add(a, b):\n    return a + b  # fixed Y\n", encoding="utf-8")
+                        return ModelTurnResult(raw_stdout="fixed Y")
 
                     def run_referee(self, **kw: Any) -> ModelTurnResult:
                         return ModelTurnResult(raw_stdout=json.dumps({
@@ -9173,16 +9252,16 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
                             "three_col_defects": [], "uncertainties": [],
                         }))
 
-                res12 = execute_chef_issue_pipeline(
-                    db=db, cfg=cfg, unit_key="org/v19#12", repo="org/v19",
-                    issue_summary="#12 Crash & resume", claim_epoch=ce3,
-                    managed_gitdir=mg, worktree_dir=base / "wt12b", repo_main=repo_main,
-                    run_dir=base / "run12b", advisory_dir=adv_dir, model_runner=_ResumeRunner(),
-                    gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-v19c",
+                res120 = execute_chef_issue_pipeline(
+                    db=db, cfg=cfg, unit_key="org/v19#120", repo="org/v19",
+                    issue_summary="#120 Writer crash resume", claim_epoch=ce5,
+                    managed_gitdir=mg, worktree_dir=base / "wt120b", repo_main=repo_main,
+                    run_dir=base / "run120b", advisory_dir=adv_dir, model_runner=_WriterResumeFixRunner(),
+                    gh_transport=FakeGitHubTransport(), hmac_secret=b"sec-v19e",
                 )
-                self.assertEqual(res12["status"], "published")
-                self.assertIn("resumed marker", seen_on_resume["initial_file"])
-                self.assertIn("persist defect X", seen_on_resume["prompt"])
+                self.assertEqual(res120["status"], "published")
+                self.assertIn("resumed marker 1", seen_w_resume["initial_file"])
+                self.assertIn("persist defect Y", seen_w_resume["prompt"])
             finally:
                 db.close()
 
@@ -9256,6 +9335,7 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
                     trust_tier="T3",
                     writer_family="codex",
                     referee_families=("claude",),
+                    max_per_day=12,
                     write_scope=("src/**",),
                     merge_paths=("src/**",),
                     verify_cmd="python3 -c 'import sys; sys.path.insert(0, \"src\"); import calc; assert calc.add(2, 3) == 5'",

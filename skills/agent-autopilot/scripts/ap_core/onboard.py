@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -399,7 +400,7 @@ def _synthesize_cold_start_sop_markdown(
         f"2. **Test-First (`Red -> Green`) & Whole-Class Root-Cause Fix**: Reproduce every bug with a failing regression test first; "
         f"fix the root cause in the authoritative state-owning layer (never mask upstream dirty state with UI-only `if` patches), and sweep sibling call sites across the workspace so solving 1 issue eliminates its entire bug class.\n"
         f"3. **Self-Evolving Anti-Recurrence Guard**: Every fix must leave behind an executable contract/regression test or narrowed type so the defect class cannot silently regress.\n"
-        f"4. **Model-Judged Tri-Family Escalation**: If a change touches auth, billing/credits, schema migrations, subtle concurrency, or cross-service contracts, emit `ESCALATE_MULTI_REFEREE: <reason>` to invoke parallel Claude (`claude-fable-5-2`) + Codex (`gpt-6.2-astra`) + AGY (`gemini-4-carbon-high`) review.\n"
+        f"4. **Model-Judged Multi-Family Escalation**: If a change touches auth, billing/credits, schema migrations, subtle concurrency, or cross-service contracts, emit `ESCALATE_MULTI_REFEREE: <reason>` to invoke parallel independent flagship referees.\n"
         f"5. **Two-Stage Issue Closure**: When post-merge Dev/E2E acceptance is enabled (`extra.require_dev_acceptance: true`), PR bodies MUST reference issues with `Refs #N` (never `Fixes/Closes/Resolves #N`).\n"
     )
 
@@ -489,7 +490,15 @@ def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
     if pkg_json.is_file():
         pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
         scripts = pkg.get("scripts") or {}
-        mgr = "pnpm" if ((repo_dir / "pnpm-lock.yaml").is_file() or (repo_dir / "pnpm-workspace.yaml").is_file() or "pnpm" in str(pkg.get("packageManager") or "") or not ((repo_dir / "yarn.lock").is_file() or (repo_dir / "package-lock.json").is_file())) else ("yarn" if (repo_dir / "yarn.lock").is_file() else "npm")
+        pkg_mgr_field = str(pkg.get("packageManager") or "").lower()
+        if (repo_dir / "pnpm-lock.yaml").is_file() or (repo_dir / "pnpm-workspace.yaml").is_file() or "pnpm" in pkg_mgr_field:
+            mgr = "pnpm"
+        elif (repo_dir / "yarn.lock").is_file() or "yarn" in pkg_mgr_field:
+            mgr = "yarn"
+        elif (repo_dir / "bun.lock").is_file() or (repo_dir / "bun.lockb").is_file() or "bun" in pkg_mgr_field:
+            mgr = "bun"
+        else:
+            mgr = "npm"
         run_prefix = f"{mgr} run"
         test_cmd = f"{mgr} test" if mgr != "yarn" else "yarn test"
         if "no tests allowed" in agents_txt.lower():
@@ -540,7 +549,11 @@ def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
     ):
         scopes = [d + "/**" for d in ("src", "app", "packages", "skills", "tests") if (repo_dir / d).is_dir()]
         return ("python3 -B -m pytest", scopes or ["src/**", "tests/**"], "Python pytest workspace.")
-    return ("python3 -B -m unittest discover -s tests -p 'test_*.py'", ["src/**", "skills/**", "tests/**"], "Python workspace.")
+    if (repo_dir / "tests").is_dir():
+        return ("python3 -B -m unittest discover -s tests -p 'test_*.py'", ["src/**", "skills/**", "tests/**"], "Python workspace.")
+    if any(repo_dir.glob("test_*.py")):
+        return ("python3 -B -m unittest discover -s . -p 'test_*.py'", ["src/**", "skills/**", "tests/**"], "Python workspace (root tests).")
+    return ("python3 -B -m compileall -q .", ["src/**", "skills/**", "tests/**"], "Python workspace (syntax check until tests are added).")
 
 
 def onboard_project(
@@ -618,6 +631,24 @@ def onboard_project(
         repo_notes=repo_notes,
         anatomy=anatomy,
     )
+    eff_extra = dict(extra or {})
+    eff_refs = tuple(str(x).strip() for x in (referee_families or []) if str(x).strip())
+    if kind == "issue" and not eff_refs:
+        from . import preflight
+
+        usable_fams = [f for f in ("claude", "codex", "agy") if preflight.family_usable(f, self_refreshing=True)[0]]
+        if len(usable_fams) == 1 and usable_fams[0] == writer_family:
+            # Open-source single-subscription fallback: run clean-room same-family referee and publish Draft PRs safely.
+            eff_refs = (writer_family,)
+            eff_extra.setdefault("allow_single_family_referee", True)
+            if sys.platform == "darwin":
+                eff_extra.setdefault("execution_isolation", "host")
+            eff_extra.setdefault("use_public_model_defaults", True)
+        elif len(usable_fams) >= 2 and writer_family in usable_fams:
+            cross_usable = [f for f in usable_fams if f != writer_family]
+            if cross_usable:
+                eff_refs = (cross_usable[0],)
+
     cfg = WorkflowConfig(
         project_id=project_id,
         kind=kind,
@@ -632,14 +663,14 @@ def onboard_project(
         write_scope=eff_scope,
         verify_cmd=eff_verify,
         writer_family=writer_family,
-        referee_families=tuple(str(x).strip() for x in (referee_families or []) if str(x).strip()),
+        referee_families=eff_refs,
         schedule_interval_sec=schedule_interval_sec,
         routine_driver=routine_driver or ("custom" if kind == "routine" else ""),
         delegated_cmd=delegated_cmd,
         token_file=token_file,
         assignee=assignee,
         require_labels=tuple(str(x).strip() for x in (require_labels or []) if str(x).strip()),
-        extra=dict(extra or {}),
+        extra=eff_extra,
         prompt_body=default_body,
     )
 

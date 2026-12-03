@@ -48,9 +48,11 @@ def _parse_iso_utc(raw: Any) -> dt.datetime | None:
 def _detect_host_cli_families(host_cli_families: set[str] | None) -> set[str]:
     if host_cli_families is not None:
         return {str(f).strip().lower() for f in host_cli_families if str(f).strip()}
+    from . import preflight
+
     found: set[str] = set()
-    for fam, exe in (("codex", "codex"), ("claude", "claude"), ("agy", "agy")):
-        if shutil.which(exe):
+    for fam in ("codex", "claude", "agy"):
+        if preflight.find_family_binary(fam):
             found.add(fam)
     return found
 
@@ -87,15 +89,29 @@ def _update_workflow_frontmatter(
     previous: dict[str, Any] = {}
     skipped_keys: list[str] = []
     for k, v in updates.items():
-        cur_val = data.get(k) if k in data else "__MISSING__"
-        if expected_current is not None and k in expected_current and cur_val != expected_current[k]:
-            skipped_keys.append(k)
-            continue
-        previous[k] = cur_val
-        if v == "__MISSING__":
-            data.pop(k, None)
+        if k.startswith("extra."):
+            subk = k.split(".", 1)[1]
+            extra_obj = dict(data.get("extra") or {}) if isinstance(data.get("extra"), dict) else {}
+            cur_val = extra_obj.get(subk) if subk in extra_obj else "__MISSING__"
+            if expected_current is not None and k in expected_current and cur_val != expected_current[k]:
+                skipped_keys.append(k)
+                continue
+            previous[k] = cur_val
+            if v == "__MISSING__":
+                extra_obj.pop(subk, None)
+            else:
+                extra_obj[subk] = v
+            data["extra"] = extra_obj
         else:
-            data[k] = v
+            cur_val = data.get(k) if k in data else "__MISSING__"
+            if expected_current is not None and k in expected_current and cur_val != expected_current[k]:
+                skipped_keys.append(k)
+                continue
+            previous[k] = cur_val
+            if v == "__MISSING__":
+                data.pop(k, None)
+            else:
+                data[k] = v
     if not previous:
         return {}, skipped_keys
     new_text = "---\n" + json.dumps(data, ensure_ascii=False, indent=2) + tail
@@ -310,7 +326,31 @@ def _compute_system_metrics(
     wf_by_id = {w.project_id: w for w in workflows}
     proj_rows = {str(r["project_id"]): dict(r) for r in db._conn.execute("SELECT * FROM projects").fetchall()}
     limits = load_global_limits()
-    load1 = load1_fn() if load1_fn is not None else _read_load1(Path("/proc/loadavg"))
+    if load1_fn is not None:
+        load1 = load1_fn()
+    else:
+        load1 = _read_load1(Path("/proc/loadavg"))
+        if load1 is None and hasattr(os, "getloadavg"):
+            try:
+                load1 = float(os.getloadavg()[0])
+            except OSError:
+                load1 = None
+
+    timeout_7d_by_proj: dict[str, int] = {}
+    for tr_to in db._conn.execute(
+        "SELECT project_id, COUNT(*) AS cnt FROM turn_usage_ledger WHERE role = 'writer' AND status = 'timeout' AND created_at >= ? GROUP BY project_id",
+        (cutoff_7d,),
+    ).fetchall():
+        timeout_7d_by_proj[str(tr_to["project_id"])] = int(tr_to["cnt"] or 0)
+
+    ci_misses_by_proj: dict[str, list[str]] = {}
+    for ev_ci in db._conn.execute(
+        "SELECT detail FROM autopilot_events WHERE kind = 'ci_parity_miss' AND ts >= ?",
+        (cutoff_7d,),
+    ).fetchall():
+        parts = str(ev_ci["detail"] or "").split("|", 2)
+        if len(parts) >= 3 and parts[0]:
+            ci_misses_by_proj.setdefault(parts[0], []).append(parts[2])
 
     claims_7d = db._conn.execute(
         """
@@ -510,7 +550,15 @@ def _compute_system_metrics(
             or issue_zero_delivery_burn
         )
 
-        refs = resolve_cross_family_referees(wf.writer_family, wf.referee_families) if wf is not None else ()
+        refs = (
+            resolve_cross_family_referees(
+                wf.writer_family, wf.referee_families, allow_single_family=bool(wf.extra.get("allow_single_family_referee", False))
+            )
+            if wf is not None
+            else ()
+        )
+        raw_wto = wf.extra.get("writer_timeout_sec") if wf is not None else None
+        cur_wto = int(raw_wto) if isinstance(raw_wto, int) and not isinstance(raw_wto, bool) else 2400
         per_project[pid] = {
             "project_id": pid,
             "kind": ukind,
@@ -546,6 +594,10 @@ def _compute_system_metrics(
             "review_rejected_7d": rev_rej,
             "review_reject_rate_7d": round(rev_rej_rate, 4),
             "high_round_units_7d": high_round_units,
+            "writer_timeouts_7d": timeout_7d_by_proj.get(pid, 0),
+            "writer_timeout_sec": cur_wto,
+            "ci_parity_misses_7d": len(ci_misses_by_proj.get(pid, [])),
+            "ci_parity_checks_7d": ci_misses_by_proj.get(pid, [])[:10],
             "referee_families": list(refs),
             "writer_family": wf.writer_family if wf is not None else "",
             "schedule_interval_sec": int(wf.schedule_interval_sec) if wf is not None else 0,
@@ -703,6 +755,37 @@ def apply_evolution_experiment(
         out_exp = db.get_evolution_experiment(exp_id)
         assert out_exp is not None
         return out_exp
+    elif action == "tune_writer_timeout":
+        wf_path = _workflow_file_path(pid, config_root)
+        cur_data, _ = _read_workflow_frontmatter(wf_path)
+        cur_extra = cur_data.get("extra") if isinstance(cur_data.get("extra"), dict) else {}
+        new_wto = max(60, min(14400, int(payload["new_writer_timeout_sec"])))
+        prev_snap = {"extra.writer_timeout_sec": cur_extra.get("writer_timeout_sec", "__MISSING__")}
+        applied_snap = {"extra.writer_timeout_sec": new_wto}
+        rollback_payload = {"workflow_path": str(wf_path), "updates": prev_snap, "applied_values": applied_snap}
+        db.update_evolution_experiment(
+            exp_id,
+            state="applied",
+            expected_states=("proposed",),
+            review_after=review_after,
+            rollback_payload=rollback_payload,
+            now_str=ts,
+        )
+        try:
+            _update_workflow_frontmatter(wf_path, applied_snap)
+        except Exception:
+            db.update_evolution_experiment(
+                exp_id,
+                state="proposed",
+                expected_states=("applied",),
+                review_after="",
+                rollback_payload={},
+                now_str=ts,
+            )
+            raise
+        out_exp = db.get_evolution_experiment(exp_id)
+        assert out_exp is not None
+        return out_exp
     elif action == "prune_stale_cache":
         croot = (cache_root if cache_root is not None else default_cache_root()).resolve()
         # Re-verify live active/reclaiming claims right before deleting anything.
@@ -779,7 +862,7 @@ def rollback_evolution_experiment(
         settled_at=ts,
         now_str=ts,
     )
-    if action in ("adjust_cooldown", "enable_dual_referee") and rb.get("workflow_path") and isinstance(rb.get("updates"), dict):
+    if action in ("adjust_cooldown", "enable_dual_referee", "tune_writer_timeout") and rb.get("workflow_path") and isinstance(rb.get("updates"), dict):
         wf_path = Path(str(rb["workflow_path"]))
         if wf_path.is_file() and not wf_path.is_symlink():
             exp_cur = rb.get("applied_values") if isinstance(rb.get("applied_values"), dict) else None
@@ -1073,6 +1156,33 @@ def run_system_efficiency_audit(
                 action_payload={"command": "agent-autopilot top"},
             )
 
+        # 8c. Writer timeout auto-tuning & local-vs-CI parity gap detector
+        if pm["writer_timeouts_7d"] >= 2 and pm["writer_timeout_sec"] < 5400:
+            new_wto = min(5400, max(pm["writer_timeout_sec"] + 600, int(round(pm["writer_timeout_sec"] * 1.5))))
+            add_finding(
+                project_id=pid,
+                kind="writer_timeout_pressure",
+                severity="high" if pm["writer_timeouts_7d"] >= 3 else "med",
+                metric_name="writer_timeouts_7d",
+                baseline_value=float(pm["writer_timeouts_7d"]),
+                summary=f"{pid} hit {pm['writer_timeouts_7d']} writer timeouts in 7d at {pm['writer_timeout_sec']}s; raise budget to {new_wto}s",
+                evidence={"writer_timeouts_7d": pm["writer_timeouts_7d"], "current_timeout_sec": pm["writer_timeout_sec"]},
+                action_kind="tune_writer_timeout",
+                action_payload={"new_writer_timeout_sec": new_wto},
+            )
+        if pm["ci_parity_misses_7d"] >= 2:
+            add_finding(
+                project_id=pid,
+                kind="ci_verify_parity_gap",
+                severity="high" if pm["ci_parity_misses_7d"] >= 3 else "med",
+                metric_name="ci_parity_misses_7d",
+                baseline_value=float(pm["ci_parity_misses_7d"]),
+                summary=f"{pid} had {pm['ci_parity_misses_7d']} candidates pass local verify_cmd but fail remote CI ({pm['ci_parity_checks_7d'][:3]})",
+                evidence={"ci_parity_misses_7d": pm["ci_parity_misses_7d"], "failed_checks": pm["ci_parity_checks_7d"]},
+                action_kind="inspect_ci_parity",
+                action_payload={"failed_checks": pm["ci_parity_checks_7d"]},
+            )
+
     # 9. Host disk pressure & deep stale cache dirs
     if metrics["disk_used_pct"] >= 80.0:
         add_finding(
@@ -1131,13 +1241,22 @@ def run_system_efficiency_audit(
                 latest = _metric_value_for_experiment(metrics, pid, str(exp["metric_name"]))
                 base_val = float(exp["baseline_value"])
                 action = str(exp["action_kind"])
+                rb_meta = dict(exp.get("rollback_payload") or {})
                 improved = False
-                if action == "promote_concurrency":
+                if rb_meta.get("irreversible"):
+                    # Irreversible cleanup (e.g. prune_stale_cache): settle honestly without claiming a file rollback.
+                    improved = latest is None or latest <= base_val
+                elif action == "promote_concurrency":
                     pm = metrics["projects"].get(pid)
                     improved = bool(pm is not None and pm["effective_cap"] > base_val and not pm["unhealthy"])
                 elif action == "enable_dual_referee":
                     pm = metrics["projects"].get(pid)
-                    improved = bool(pm is not None and len(pm["referee_families"]) >= 2 and not pm["unhealthy"])
+                    improved = bool(
+                        pm is not None
+                        and len(pm["referee_families"]) >= 2
+                        and not pm["unhealthy"]
+                        and pm.get("ci_parity_misses_7d", 0) == 0
+                    )
                 elif latest is not None:
                     improved = (latest == 0.0) or (base_val > 0.0 and latest <= base_val * 0.80)
 
@@ -1147,6 +1266,17 @@ def run_system_efficiency_audit(
                             db.update_evolution_experiment(
                                 exp_id,
                                 state="verified_better",
+                                expected_states=("applied",),
+                                latest_value=latest,
+                                settled_at=ts,
+                                now_str=ts,
+                            )
+                        )
+                    elif rb_meta.get("irreversible"):
+                        resolved_experiments.append(
+                            db.update_evolution_experiment(
+                                exp_id,
+                                state="resolved",
                                 expected_states=("applied",),
                                 latest_value=latest,
                                 settled_at=ts,
@@ -1257,9 +1387,12 @@ def run_dream_consolidation(
             rul = sanitize_terminal_text(it["rule_text"], max_chars)
             lines.append(f"- [{it['target_area']}] {sym} -> {rul} (hits={it['hits']})")
 
+            corrob_hits = int(it["corroborated_hits"]) if "corroborated_hits" in it else int(it["hits"])
             if int(it["hits"]) >= 2:
                 area_s = str(it["target_area"] or "").strip().strip("/")
-                if area_s and area_s.lower() not in _GENERIC_NON_PATH_AREAS and "/" in area_s:
+                # Only promote directories to learned_high_risk when backed by >=2 corroborated failures (verify/CI/[HIGH]/consensus),
+                # never uncorroborated single-referee remarks!
+                if corrob_hits >= 2 and area_s and area_s.lower() not in _GENERIC_NON_PATH_AREAS and "/" in area_s:
                     proj_hotspots.add(area_s)
                 prop_dir = ensure_secure_dir(sroot / "proposals" / it["sig"], 0o700)
                 gate_payload = {
@@ -1442,10 +1575,11 @@ def run_dream_consolidation(
     )
     auto_applied_experiments: list[str] = []
     if not db.readonly:
+        croot_auto = default_config_root()
         for exp in db.list_evolution_experiments(states=("proposed",)):
-            if str(exp.get("action_kind") or "") == "prune_stale_cache":
+            if str(exp.get("action_kind") or "") in ("prune_stale_cache", "tune_writer_timeout"):
                 try:
-                    apply_evolution_experiment(db, str(exp["exp_id"]), now=ref_now)
+                    apply_evolution_experiment(db, str(exp["exp_id"]), config_root=croot_auto, now=ref_now)
                     auto_applied_experiments.append(str(exp["exp_id"]))
                 except (AutopilotError, OSError):
                     continue

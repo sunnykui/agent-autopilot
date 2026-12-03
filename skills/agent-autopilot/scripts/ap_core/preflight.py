@@ -102,14 +102,26 @@ def _regular_file(path: Path) -> bool:
         return False
 
 
-def _login_present(family: str, home: Path | None = None) -> bool:
+def _login_present(family: str, home: Path | None = None, env: Mapping[str, str] | None = None) -> bool:
     h = home or Path.home()
+    eff_env = env if env is not None else os.environ
     if family == "agy":
-        return any(_regular_file(h.joinpath(*parts, name)) for parts, name in AGY_TOKEN_LOCATIONS)
+        if any(_regular_file(h.joinpath(*parts, name)) for parts, name in AGY_TOKEN_LOCATIONS):
+            return True
+        return bool(str(eff_env.get("GEMINI_API_KEY") or eff_env.get("GOOGLE_API_KEY") or "").strip())
     if family == "codex":
-        return (h / ".codex" / "auth.json").is_file()
+        if (h / ".codex" / "auth.json").is_file():
+            return True
+        return bool(str(eff_env.get("OPENAI_API_KEY") or "").strip())
     if family == "claude":
-        return (h / ".claude" / ".credentials.json").is_file()
+        if (h / ".claude" / ".credentials.json").is_file():
+            return True
+        if str(eff_env.get("ANTHROPIC_API_KEY") or "").strip():
+            return True
+        if os.uname().sysname == "Darwin" and home is None:
+            rc, _ = _run("security find-generic-password -s 'Claude Code-credentials' >/dev/null 2>&1", 5)
+            return rc == 0
+        return False
     return True
 
 
@@ -153,10 +165,10 @@ def refresh_cmd_for_family(family: str, home: Path | None = None) -> str:
     """Host-side command that makes the family's CLI rewrite a fresh login file (the sandbox has no refresh token, so the host must)."""
     cwd = _private_cwd(home)
     if family == "agy":
-        agy = _find_agy_binary(home)
+        agy = find_family_binary("agy", home)
         return f"cd '{cwd}' && '{agy}' --print 'Reply with exactly the word OK' --print-timeout 60s --output-format text" if agy else ""
     # claude/codex: a one-word prompt through the host CLI makes it refresh its own login file when it has expired (a few tokens).
-    exe = shutil.which("claude" if family == "claude" else "codex") if family in ("claude", "codex") else None
+    exe = find_family_binary(family, home) if family in ("claude", "codex") else ""
     if not exe:
         return ""
     if family == "claude":

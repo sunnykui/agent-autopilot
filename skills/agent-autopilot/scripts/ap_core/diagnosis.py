@@ -248,15 +248,34 @@ def clear_failure(state_root: Path, unit_key: str) -> None:
 _NETWORK_MARKERS = tuple(m for m in _TRANSIENT_MARKERS if m not in ("timeout", "timed out", "rate limit", "too many requests", "temporarily"))
 
 
-def classify(text: str) -> Diagnosis:
-    """Zero-token classification. Only the error lines are examined (never frames, source lines or the transcript above them)."""
-    err = error_lines(text, limit=1)  # the error itself: earlier lines are log output, however alarming their words
+_GENERIC_EXIT_FOOTER_RE = re.compile(
+    r"\b(exited with code|returned non-zero exit status|command failed|subprocess exited|process exited)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_single_line(ln: str) -> Diagnosis | None:
     for cls, pattern, meaning in _RULES:
-        if pattern.search(err):
+        if pattern.search(ln):
             return Diagnosis(cls=cls, explanation=meaning, source="rule")
-    low = err.lower()
+    low = ln.lower()
     if any(marker in low for marker in _NETWORK_MARKERS):
         return Diagnosis(cls="network", explanation="稍后会自动重试，间隔逐次拉长", source="rule")
+    return None
+
+
+def classify(text: str) -> Diagnosis:
+    """Zero-token classification. Only the error line is examined (peeking 1-3 lines above ONLY when the last line is a generic exit-code footer)."""
+    err = error_lines(text, limit=1)
+    hit = _classify_single_line(err)
+    if hit is not None:
+        return hit
+    if _GENERIC_EXIT_FOOTER_RE.search(err):
+        for prev_ln in reversed(error_lines(text, limit=4).splitlines()[:-1]):
+            if re.match(r"^\s*(error|fatal|exception|[A-Za-z0-9_.]+Error)\b", prev_ln, re.IGNORECASE):
+                prev_hit = _classify_single_line(prev_ln)
+                if prev_hit is not None:
+                    return prev_hit
     return Diagnosis(cls="unknown", explanation="", source="none")
 
 
@@ -296,11 +315,20 @@ def _llm_budget_ok(state_root: Path, signature: str, now: dt.datetime) -> bool:
 def model_diagnose(
     state_root: Path, unit_key: str, kind: str, text: str, rec: FailureRecord, runner: ModelRunner, *, now: dt.datetime | None = None
 ) -> Diagnosis | None:
-    """One small tool-less model call for an unexplained failure that repeated. None when not allowed, not available or not parseable."""
+    """One small tool-less model call for an unexplained failure that repeated. Supports Claude, Codex, or Agy."""
+    from . import preflight
+
     now = now or dt.datetime.now(dt.timezone.utc)
     if rec.count < LLM_MIN_REPEAT:
         return None
-    exe = shutil.which("claude")
+    chosen_fam = ""
+    exe = ""
+    for cand_fam in ("claude", "codex", "agy"):
+        cand_exe = preflight.find_family_binary(cand_fam)
+        if cand_exe:
+            chosen_fam = cand_fam
+            exe = cand_exe
+            break
     if not exe or not _llm_budget_ok(state_root, rec.signature, now):
         return None
     cwd = state_root / "failures" / "model-cwd"  # private and empty: no project settings, hooks or instructions to load
@@ -312,10 +340,15 @@ def model_diagnose(
         fd = os.open(str(prompt_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(_PROMPT.format(unit=_safe_unit(unit_key), kind=_safe_unit(kind), evidence=evidence))
-        cmd = (
-            f"cd '{cwd}' && '{exe}' -p --model claude-sonnet-5-5 --tools '' --strict-mcp-config --no-session-persistence --setting-sources '' "
-            f"--output-format text < '{prompt_path}'"
-        )
+        if chosen_fam == "claude":
+            cmd = (
+                f"cd '{cwd}' && '{exe}' -p --tools '' --strict-mcp-config --no-session-persistence --setting-sources '' "
+                f"--output-format text < '{prompt_path}'"
+            )
+        elif chosen_fam == "codex":
+            cmd = f"cd '{cwd}' && '{exe}' exec --skip-git-repo-check -c 'service_tier=\"fast\"' - < '{prompt_path}'"
+        else:
+            cmd = f"cd '{cwd}' && '{exe}' --print 'Diagnose failure JSON' --output-format text < '{prompt_path}'"
         rc, out = runner(cmd, MODEL_TIMEOUT_SEC)
     except OSError:
         return None

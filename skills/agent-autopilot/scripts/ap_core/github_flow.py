@@ -2383,13 +2383,24 @@ def reconcile_published_prs_for_project(
     allow_no_ci = bool(extra.get("allow_merge_without_ci", False))
     auto_merge_configured = bool(extra.get("auto_merge_pr", False)) and str(cfg.trust_tier) in ("T3", "T4")
     # The autonomy brake: when recent quality dropped, auto-MERGE pauses host-wide (PRs are still produced and stay open).
-    breaker_open = auto_merge_configured and circuit_breaker.is_open()
+    breaker_open = auto_merge_configured and circuit_breaker.is_open(db.db_path.parent)
     auto_merge_enabled = auto_merge_configured and not breaker_open
     allow_single_tok = bool(extra.get("allow_single_token_auto_merge", False))
     raw_mf = extra.get("max_pr_changed_files")
     max_files = int(raw_mf) if isinstance(raw_mf, int) and not isinstance(raw_mf, bool) else 25
     raw_ml = extra.get("max_pr_diff_lines")
     max_lines = int(raw_ml) if isinstance(raw_ml, int) and not isinstance(raw_ml, bool) else 1200
+    behind_synced_this_tick = 0
+    behind_inflight_in_db = db.has_inflight_behind_sync_for_project(cfg.project_id)
+    has_up_to_date_ready_pr = any(
+        s is not None
+        and s.state == "OPEN"
+        and not s.is_draft
+        and s.mergeable == "MERGEABLE"
+        and s.merge_state_status not in ("BEHIND", "DIRTY", "BLOCKED")
+        and s.checks_state != "FAILURE"
+        for s in snapshots_by_unit.values()
+    )
 
     for unit in db.list_published_units_for_followup(cfg.project_id, limit=20):
         uk = str(unit["unit_key"])
@@ -2447,25 +2458,28 @@ def reconcile_published_prs_for_project(
         )
         is_conflict = snap.mergeable == "CONFLICTING" or snap.merge_state_status == "DIRTY"
         is_ci_fail = snap.checks_state == "FAILURE"
+        risk_block_pre = unit_blocks_auto_merge(unit)
+        if risk_block_pre == [SCAN_FAILED]:
+            risk_block_pre = []
         is_behind_strict = (
             auto_merge_enabled
             and bool(extra.get("pr_followup_enabled", False))
+            and not risk_block_pre
+            and not breaker_open
             and not snap.is_draft
             and snap.mergeable == "MERGEABLE"
             and snap.merge_state_status == "BEHIND"
         )
+        is_pure_behind = is_behind_strict and not (is_conflict or is_ci_fail or has_fresh_cr)
+        if is_pure_behind and (
+            behind_synced_this_tick >= 1 or merges_done >= 1 or behind_inflight_in_db or has_up_to_date_ready_pr
+        ):
+            # Sync at most ONE head-of-queue BEHIND PR at a time (and wait if an already-synced Ready PR is ahead running CI/soak)
+            # so advancing main never triggers an O(N^2) CI stampede across ticks!
+            deferred_merges.append({"unit_key": uk, "reason": "behind_base_queued"})
+            continue
 
         if is_conflict or is_ci_fail or has_fresh_cr or is_behind_strict:
-            # push_branch strictly enforces that an existing PR is Draft; revert Ready -> Draft BEFORE re-queuing!
-            if not snap.is_draft:
-                tr_d = transport.send_single_mutation(
-                    repo=repo,
-                    op_type="convert_pr_to_draft",
-                    payload={"pullRequestId": pr_id},
-                )
-                if not tr_d.ok:
-                    deferred_merges.append({"unit_key": uk, "reason": f"draft_revert_failed:{tr_d.error_detail}"})
-                    continue
             tags: list[str] = []
             fb_parts: list[str] = [f"PR follow-up triggered for head `{cand[:12]}` against `{cfg.authorized_base_ref}`:"]
             if is_conflict:
@@ -2477,8 +2491,8 @@ def reconcile_published_prs_for_project(
             elif is_behind_strict:
                 tags.append("behind_base")
                 fb_parts.append(
-                    f"- Base branch `{cfg.authorized_base_ref}` advanced under strict branch protection (mergeStateStatus=BEHIND); "
-                    "rebase cleanly onto latest base branch so auto-merge can proceed."
+                    f"- [BEHIND_BASE_FAST_SYNC:{cand}] Base branch `{cfg.authorized_base_ref}` advanced under strict branch protection "
+                    "(mergeStateStatus=BEHIND); rebase cleanly onto latest base branch so auto-merge can proceed."
                 )
             if is_ci_fail:
                 tags.append("ci_failure")
@@ -2487,18 +2501,49 @@ def reconcile_published_prs_for_project(
             if has_fresh_cr:
                 tags.append("changes_requested")
                 fb_parts.append(f"- Trusted reviewer requested changes:\n{snap.review_comments_excerpt}")
-            watermark = f"{cand}:{'+'.join(tags)}:{','.join(snap.failed_checks)}:{snap.latest_change_request_at or ''}"
+            cur_base_sha = str((managed_gitdir_by_repo or {}).get(repo, (None, ""))[1] or "")
+            wm_extra = f":base-{cur_base_sha[:16]}" if (is_pure_behind and cur_base_sha) else ""
+            watermark = f"{cand}:{'+'.join(tags)}:{','.join(snap.failed_checks)}:{snap.latest_change_request_at or ''}{wm_extra}"[:240]
+            # Check duplicate watermark BEFORE reverting Ready -> Draft so a repeated tick never strands a Ready PR in Draft!
+            if watermark and str(unit.get("pr_feedback_watermark") or "") == watermark:
+                continue
+            # push_branch strictly enforces that an existing PR is Draft; revert Ready -> Draft BEFORE re-queuing!
+            reverted_to_draft = False
+            if not snap.is_draft:
+                tr_d = transport.send_single_mutation(
+                    repo=repo,
+                    op_type="convert_pr_to_draft",
+                    payload={"pullRequestId": pr_id},
+                )
+                if not tr_d.ok:
+                    deferred_merges.append({"unit_key": uk, "reason": f"draft_revert_failed:{tr_d.error_detail}"})
+                    continue
+                reverted_to_draft = True
+            if is_ci_fail and db.get_candidate_verify_status(uk, cand) == 0:
+                db.record_event("ci_parity_miss", uk, f"{cfg.project_id}|{cand[:12]}|{', '.join(snap.failed_checks) or 'CI check failed'}")
+            # Only waive follow-up budget when we have a concrete new base_sha that differs from cand; otherwise cap normally to prevent infinite loops.
+            waive_budget = bool(is_pure_behind and cur_base_sha and cur_base_sha != cand)
             rq_st = db.requeue_unit_for_pr_followup(
                 uk,
                 expected_candidate_sha=cand,
                 feedback_text="\n".join(fb_parts),
                 watermark=watermark,
                 max_cycles=max_cycles,
+                count_against_budget=not waive_budget,
             )
             if rq_st == "requeued":
                 requeued_units.append(uk)
+                if is_pure_behind:
+                    behind_synced_this_tick += 1
             elif rq_st == "exhausted":
                 escalated_units.append(uk)
+            elif reverted_to_draft and is_pure_behind:
+                # Requeue raced (stale/duplicate): restore Ready state so a healthy PR is never left stranded in Draft!
+                transport.send_single_mutation(
+                    repo=repo,
+                    op_type="mark_pr_ready",
+                    payload={"pullRequestId": pr_id},
+                )
             continue
 
         checks_ok = snap.checks_state == "SUCCESS" or (allow_no_ci and snap.checks_state == "NONE")
