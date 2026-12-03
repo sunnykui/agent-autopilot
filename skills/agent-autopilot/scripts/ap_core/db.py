@@ -4410,6 +4410,15 @@ class AutopilotDB:
                 """,
                 (unit_key, candidate_sha),
             ).fetchone()
+            if att is None:
+                # A followup candidate that already passed verify_ring has already addressed prior rounds' defects; if its own
+                # review crashed before settling, never attach an older candidate's stale defects to it.
+                passed_verify = self._conn.execute(
+                    "SELECT 1 FROM verify_receipts WHERE unit_key = ? AND candidate_sha = ? AND exit_code = 0 LIMIT 1",
+                    (unit_key, candidate_sha),
+                ).fetchone()
+                if passed_verify is not None:
+                    return []
         if att is None:
             att = self._conn.execute(
                 """

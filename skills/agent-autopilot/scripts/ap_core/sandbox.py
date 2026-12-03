@@ -3645,18 +3645,21 @@ def run_optional_ui_verify(
 # a CLI that is not on the service PATH, an endpoint the allowlist forgot, a token nobody refreshes. On a single-owner host the owner
 # chose the opposite trade: the model CLI runs in the REAL environment (real HOME, logins, network, PATH) and only what must never be
 # reachable from an agent turn is taken away:
-#   * the whole filesystem is read-only, except the unit's worktree, its outbox, /tmp and the CLIs' own state directories;
+#   * the whole filesystem is read-only, except the unit's worktree, its outbox, a private /tmp and the CLIs' own state directories;
+#   * its own pid/ipc namespaces and a private /run: no session bus, keyring or agent sockets (each of those leads out of the guard);
 #   * everything that leads to production or to other machines is masked: the Mac CLI bridge (aws/kubectl/helm/... forwarders and
 #     their token), ~/.ssh, ~/.aws, ~/.kube, acceptance passwords, autopilot's sealed tokens;
 #   * GitHub credentials are masked: every GitHub mutation stays with the dispatcher's receipt-gated operations.
 # Scope checks, protected paths, per-unit worktrees, verify and review receipts are unchanged: none of them depended on the sandbox.
-THIN_RW_HOME_ENTRIES: tuple[str, ...] = (".codex", ".claude", ".claude.json", ".gemini", ".cache", ".npm", ".config", ".local/share/pnpm")
+# Writable: ONLY the CLIs' own state. Not ~/.config (systemd user units, autopilot's WORKFLOW policy, autostart live there) and not
+# ~/.cache as a whole (autopilot's managed repos, other units' worktrees and the acceptance passwords live under ~/.cache/agent-work).
+THIN_RW_HOME_ENTRIES: tuple[str, ...] = (".codex", ".claude", ".claude.json", ".gemini", ".npm", ".cache", ".local/share/pnpm")
 THIN_MASKED_HOME_DIRS: tuple[str, ...] = (
+    ".cache/agent-work",  # autopilot's managed repos + every unit's worktree/run dir + acceptance passwords; this unit's worktree is re-bound
     ".config/mac-cli-bridge",  # token of the Mac CLI bridge: aws / kubectl / helm / aliyun / lark-cli run there with the owner's rights
-    ".ssh", ".aws", ".kube", ".gnupg",
-    ".config/gh", ".config/git",  # GitHub login and credential helpers
-    ".cache/agent-work/jp-prod-e2e",  # acceptance passwords
-    ".local/state/agent-autopilot/sealed_tokens",
+    ".ssh", ".aws", ".kube", ".gnupg", ".secrets",
+    ".config/gh", ".config/git", ".local/share/keyrings",  # GitHub login, credential helpers, the keyring files
+    ".local/state/agent-autopilot", ".local/state/autopilot",  # autopilot's DB, HMAC key, sealed tokens
 )
 THIN_MASKED_FILES: tuple[str, ...] = (
     "/usr/local/libexec/mac-cli-shim.py",
@@ -3665,7 +3668,24 @@ THIN_MASKED_FILES: tuple[str, ...] = (
 THIN_SCRUBBED_ENV: tuple[str, ...] = (
     "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN", "KUBECONFIG", "MAC_CLI_PORT", "MAC_CLI_TAILSCALE_IP", "SSH_AUTH_SOCK",
+    # the session bus and runtime dir lead OUT of the guard: `systemd-run --user`, the keyring (where gh keeps its token), agent sockets
+    "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "GNOME_KEYRING_CONTROL", "GPG_AGENT_INFO",
 )
+# Under /run only name resolution is needed. Everything else there is a way out: /run/user/<uid>/bus (systemd user manager: a transient
+# unit runs OUTSIDE the guard), the keyring, ssh/gpg agent sockets.
+THIN_RUN_RO_BINDS: tuple[str, ...] = ("/run/systemd/resolve", "/run/resolvconf", "/run/NetworkManager/resolv.conf")
+
+
+def _worktree_gitdir(worktree: Path) -> Path | None:
+    """The per-worktree git dir a linked worktree's `.git` file points to (index/HEAD live there), or None."""
+    try:
+        txt = (worktree / ".git").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not txt.startswith("gitdir:"):
+        return None
+    p = Path(txt.split(":", 1)[1].strip())
+    return p if p.is_dir() and not p.is_symlink() else None
 
 
 def build_thin_guard_bwrap(
@@ -3674,42 +3694,63 @@ def build_thin_guard_bwrap(
     outbox_dir: Path,
     worktree: Path | None = None,
     review_bundle_dir: Path | None = None,
+    managed_gitdir: Path | None = None,
     extra_masked_files: tuple[str, ...] = (),
     home: Path | None = None,
     path_env: str | None = None,
 ) -> list[str]:
     """bwrap argv for one model turn under the thin guardrail. `inner_cmd` must use real host paths."""
     hhome = (home or Path.home()).resolve()
-    # The root is a fresh tmpfs holding read-only binds of every real top-level entry: the real `/` cannot take the extra mount points
+    # Own pid and ipc namespaces: the turn cannot signal or inspect the dispatcher, other workers or the owner's shells.
+    argv: list[str] = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--tmpfs", "/"]
+    # The root is a fresh tmpfs holding read-only binds of the real top-level entries: the real `/` cannot take the extra mount points
     # (/ap-outbox, /ap-review-bundle) that prompts and CLIs refer to, a tmpfs root can.
-    argv: list[str] = ["bwrap", "--die-with-parent", "--new-session", "--tmpfs", "/"]
     for name in sorted(os.listdir("/")):
-        if name in ("dev", "proc", "tmp", "ap-outbox", "ap-review-bundle", "lost+found"):
+        if name in ("dev", "proc", "tmp", "run", "ap-outbox", "ap-review-bundle", "lost+found"):
             continue
         src = Path("/") / name
         if src.is_symlink():
             argv.extend(["--symlink", os.readlink(src), f"/{name}"])
         elif src.is_dir():
             argv.extend(["--ro-bind", f"/{name}", f"/{name}"])
-    argv.extend(["--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp"])
+    # Private /dev, /proc (of the new pid namespace), /tmp and /run.
+    argv.extend(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"])
+    for rp in THIN_RUN_RO_BINDS:
+        if Path(rp).exists():
+            argv.extend(["--ro-bind", rp, rp])
     for rel in THIN_RW_HOME_ENTRIES:
         p = hhome / rel
         if p.exists() and not p.is_symlink():
             argv.extend(["--bind", str(p), str(p)])
-    # Masks come AFTER the writable binds so nothing above can re-expose them (e.g. ~/.config is writable, ~/.config/gh is not there).
+    # Masks come AFTER the writable binds so nothing above can re-expose them. A masked entry that is a symlink is masked at its target.
     for rel in THIN_MASKED_HOME_DIRS:
         p = hhome / rel
-        if p.is_dir() and not p.is_symlink():
-            argv.extend(["--tmpfs", str(p)])
+        target = p.resolve() if p.is_symlink() else p
+        if target.is_dir():
+            argv.extend(["--tmpfs", str(target)])
     for raw in (*THIN_MASKED_FILES, *extra_masked_files):
         p = (hhome / raw[2:]) if raw.startswith("~/") else Path(raw)
-        if p.is_file() and not p.is_symlink():
-            argv.extend(["--ro-bind", "/dev/null", str(p)])
+        target = p.resolve() if p.is_symlink() else p
+        if target.is_file():
+            argv.extend(["--ro-bind", "/dev/null", str(target)])
     argv.extend(["--bind", str(outbox_dir.resolve()), "/ap-outbox"])
     if review_bundle_dir is not None:
         argv.extend(["--ro-bind", str(review_bundle_dir.resolve()), "/ap-review-bundle"])
     if worktree is not None:
         wt_real = str(worktree.resolve())
+        # git inside the worktree needs the shared repository READ-ONLY (objects; its hooks/config must not be writable: the dispatcher
+        # runs git against it on the host) and only this worktree's own git dir (index, HEAD) writable.
+        if managed_gitdir is not None and managed_gitdir.is_dir():
+            mg = str(managed_gitdir.resolve())
+            argv.extend(["--ro-bind", mg, mg])
+            # Staging a file writes a blob. The object store is content-addressed (a write cannot move a ref or change what a commit
+            # means), so it alone is writable; hooks, config, refs and packed-refs of the shared repository stay read-only.
+            obj = Path(mg) / "objects"
+            if obj.is_dir() and not obj.is_symlink():
+                argv.extend(["--bind", str(obj), str(obj)])
+            wgd = _worktree_gitdir(worktree)
+            if wgd is not None and str(wgd.resolve()).startswith(mg + os.sep):
+                argv.extend(["--bind", str(wgd.resolve()), str(wgd.resolve())])
         argv.extend(["--bind", wt_real, wt_real, "--chdir", wt_real])
     elif review_bundle_dir is not None:
         argv.extend(["--chdir", "/ap-review-bundle"])

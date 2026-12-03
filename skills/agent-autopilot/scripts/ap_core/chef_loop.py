@@ -556,6 +556,21 @@ def _format_verify_failure_excerpt(v_full: str, *, max_chars: int = 2400) -> tup
     return excerpt, primary_sig
 
 
+DEFAULT_HARD_LABELS = ("priority/p0", "p0", "agent:hard", "hard", "complex")
+
+
+def is_hard_unit(extra: Any, issue_summary: str, unit_row: Any) -> bool:
+    """Does this unit deserve the stronger writer model? Labelled hard/top-priority, or it already failed once."""
+    header = str(issue_summary or "").split("\n\n", 1)[0]
+    labels_line = next((ln for ln in header.splitlines() if ln.startswith("Labels:")), "")
+    labels = {x.strip().lower() for x in labels_line.partition(":")[2].split(",") if x.strip()}
+    wanted = {str(x).strip().lower() for x in ((extra or {}).get("hard_labels") or DEFAULT_HARD_LABELS)}
+    if labels & wanted:
+        return True
+    get = unit_row.get if hasattr(unit_row, "get") else (lambda k, d=None: unit_row[k] if k in unit_row.keys() else d)
+    return any(int(get(k) or 0) >= 1 for k in ("auto_recovery_cycles", "failure_streak", "review_rounds_used"))
+
+
 def _issue_hash(issue_summary: str) -> str:
     import hashlib
 
@@ -1073,6 +1088,12 @@ def _execute_chef_issue_pipeline_body(
                 models_cfg[mk] = mv.strip()
     scout_model = str(models_cfg[f"{writer_family}_scout"])
     writer_model = str(models_cfg[f"{writer_family}_writer"])
+    # A harder unit gets the stronger writer model when the project names one (`models.<family>_writer_hard`): an issue labelled as
+    # hard / top priority, or a unit that already failed once (a recovery cycle, an earlier crash, or review rounds already spent).
+    hard_writer_model = str(models_cfg.get(f"{writer_family}_writer_hard") or "").strip()
+    if hard_writer_model and is_hard_unit(cfg.extra, issue_summary, db.get_unit(unit_key) or {}):
+        writer_model = hard_writer_model
+        db.record_event("writer_model_escalated", unit_key, f"{writer_family}: {hard_writer_model}")
     referee_models = {
         fam_k: str(models_cfg.get(f"{fam_k}_referee") or "")
         for fam_k in ("claude", "codex", "agy")
@@ -1323,6 +1344,10 @@ def _execute_chef_issue_pipeline_body(
                         "uncertainties": list((reuse_doc or {}).get("uncertainties") or []),
                     }),
                     model_used="reused-candidate",
+                    cost_usd=0.0,
+                    cost_known=True,
+                    usage_known=True,
+                    protocol_decoded=True,
                 )
             else:
                 try:
@@ -1362,8 +1387,23 @@ def _execute_chef_issue_pipeline_body(
                 )
                 wake = parse_quota_reset(combined)
                 if wake:
-                    db.mark_unit_waiting_quota(unit_key, wake, "writer_quota_window")
-                    raise QuotaExhaustedError("Writer hit quota window", wake_at_iso=wake, family=writer_family)
+                    # Out of quota on this writer family: record its reset window and switch to the next non-exhausted configured
+                    # fallback family; if every configured writer family is in quota, wait until the earliest reset instead of spinning.
+                    sroot = default_state_root()
+                    preflight.record_writer_quota(sroot, cfg.project_id, writer_family, wake, f"{writer_family} writer out of quota")
+                    cur_iso = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+                    fb_list = list(cfg.extra.get("writer_fallback_families") or [])
+                    next_fam, earliest_wake = preflight.choose_writer_family(
+                        sroot, cfg.project_id, cfg.writer_family, fb_list, cur_iso
+                    )
+                    if next_fam and next_fam != writer_family:
+                        soon = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=30)).replace(microsecond=0).isoformat()
+                        db.mark_unit_waiting_quota(unit_key, soon, f"writer_quota_fallback:{writer_family}->{next_fam}")
+                        db.record_event("writer_fallback", unit_key, f"{writer_family} out of quota until {wake}; next attempt uses {next_fam}")
+                        raise QuotaExhaustedError("Writer hit quota window; falling back", wake_at_iso=soon, family=writer_family)
+                    eff_wake = earliest_wake or wake
+                    db.mark_unit_waiting_quota(unit_key, eff_wake, "writer_quota_window")
+                    raise QuotaExhaustedError("Writer hit quota window", wake_at_iso=eff_wake, family=writer_family)
                 raise AutopilotError(f"Writer failed: {sanitize_terminal_text(combined[-1200:], 800)}")
             if use_direct_writer:
                 writer_data = parse_writer_output_relaxed(
@@ -1617,7 +1657,7 @@ def _execute_chef_issue_pipeline_body(
             # a static review never uses them, so it must not block on, or spend model calls for, logins it will not use.
             unavail_fams: frozenset[str] = (
                 preflight.unavailable_referee_families(
-                    state_root=default_state_root(), self_refreshing=str(cfg.extra.get("execution_isolation") or "") == "thin"
+                    state_root=default_state_root(), self_refreshing=str(cfg.extra.get("execution_isolation") or "") in ("thin", "host")
                 )
                 if (dynamic_ref_enabled or has_model_multi_referee_signal(writer_data.get("uncertainties") or []))
                 else frozenset()

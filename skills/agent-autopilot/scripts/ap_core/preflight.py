@@ -536,3 +536,45 @@ def active_holds(state_root: Path, now: float | None = None) -> list[dict[str, A
         out.append({"project_id": pid, "reason": str(hold.get("reason") or ""), "since": float(hold["since"]),
                     "hours": max(0.0, (now - float(hold["since"])) / 3600.0), "last_output": str(hold.get("last_output") or "")})
     return sorted(out, key=lambda h: h["since"])
+
+
+
+# ---- writer quota & fallback: track per-family quota windows so primary -> fallback never ping-pongs when both are exhausted ----
+def record_writer_quota(state_root: Path, project_id: str, family: str, until_iso: str, reason: str = "") -> None:
+    with _state_lock(state_root):
+        state = _load_state(state_root)
+        wq = state.get("_writer_quota") if isinstance(state.get("_writer_quota"), dict) else {}
+        proj_q = wq.get(str(project_id)) if isinstance(wq.get(str(project_id)), dict) else {}
+        proj_q[str(family)] = {"until": str(until_iso), "reason": str(reason)[:200]}
+        wq[str(project_id)] = proj_q
+        state["_writer_quota"] = wq
+        _save_state(state_root, state)
+
+
+def choose_writer_family(
+    state_root: Path,
+    project_id: str,
+    primary_family: str,
+    fallback_families: tuple[str, ...] | list[str],
+    now_iso: str,
+) -> tuple[str, str]:
+    """Return `(usable_family, '')` for the first non-quota-exhausted writer in `[primary, *fallbacks]`, or `('', earliest_until)`
+    when every configured writer family is currently waiting on quota."""
+    state = _load_state(state_root)
+    wq = state.get("_writer_quota")
+    proj_q = wq.get(str(project_id)) if isinstance(wq, dict) else None
+    proj_q = proj_q if isinstance(proj_q, dict) else {}
+    candidates: list[str] = []
+    for raw_f in (primary_family, *(fallback_families or ())):
+        f = str(raw_f or "").strip()
+        if f in ("claude", "codex", "agy") and f not in candidates:
+            candidates.append(f)
+    active_untils: list[str] = []
+    for fam in candidates:
+        rec = proj_q.get(fam)
+        until = str(rec.get("until") or "") if isinstance(rec, dict) else ""
+        if until and str(now_iso) < until:
+            active_untils.append(until)
+            continue
+        return fam, ""
+    return "", (min(active_untils) if active_untils else "")
