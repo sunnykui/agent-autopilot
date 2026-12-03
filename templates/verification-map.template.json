@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "defaultFallbackSpec": "tests/e2e/smoke.spec.ts",
+  "rules": [
+    {
+      "id": "auth-and-session",
+      "prefixes": [
+        "apps/api/src/modules/auth/",
+        "apps/web/src/stores/auth"
+      ],
+      "ownerLayer": "api-auth-and-session-gate",
+      "deployComponents": ["api", "web"],
+      "unitCommands": [
+        "pnpm --dir apps/api test auth",
+        "pnpm --dir apps/web test auth"
+      ],
+      "e2eSpecs": [
+        "tests/e2e/auth-smoke.spec.ts"
+      ]
+    },
+    {
+      "id": "billing-and-ledger",
+      "prefixes": [
+        "apps/api/src/modules/billing/",
+        "apps/web/src/pages/billing"
+      ],
+      "ownerLayer": "api-billing-ledger",
+      "deployComponents": ["api", "web"],
+      "unitCommands": [
+        "pnpm --dir apps/api test billing"
+      ],
+      "e2eSpecs": [
+        "tests/e2e/billing-smoke.spec.ts"
+      ]
+    }
+  ]
+}

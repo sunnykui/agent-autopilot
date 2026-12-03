@@ -1043,6 +1043,9 @@ def parse_workflow_file(path: Path) -> WorkflowConfig:
     if "direct_writer" in extra_dict and extra_dict["direct_writer"] is not None:
         if not isinstance(extra_dict["direct_writer"], bool):
             raise PolicyFreezeError(f"extra.direct_writer in {path} must be boolean")
+    if "dynamic_multi_referee" in extra_dict and extra_dict["dynamic_multi_referee"] is not None:
+        if not isinstance(extra_dict["dynamic_multi_referee"], bool):
+            raise PolicyFreezeError(f"extra.dynamic_multi_referee in {path} must be boolean")
     if "max_review_rounds" in extra_dict and extra_dict["max_review_rounds"] is not None:
         raw_mr = extra_dict["max_review_rounds"]
         manifest_max_mr = int(POLICY_MANIFEST["chef_pipeline"]["max_review_rounds"])
@@ -1200,7 +1203,13 @@ def parse_writer_output_relaxed(raw_text: str, *, fallback_summary: str) -> dict
         return validate_writer_output(extract_json_object(raw_text))
     except (AutopilotError, json.JSONDecodeError, ValueError):
         pass
-    cleaned = sanitize_terminal_text(raw_text or "", 1000)
+    cleaned = sanitize_terminal_text(raw_text or "", 2000)
+    extracted_unc: list[str] = []
+    for raw_ln in (raw_text or "").splitlines():
+        s_ln = raw_ln.strip().lstrip("#-*•>` ").rstrip("`").strip()
+        up_ln = s_ln.upper()
+        if up_ln.startswith("NEEDS_HUMAN_DECISION") or up_ln.startswith("ESCALATE_MULTI_REFEREE"):
+            extracted_unc.append(sanitize_terminal_text(s_ln, 400))
     picked = ""
     for line in cleaned.splitlines():
         s = line.strip().lstrip("#-*•> ").strip()
@@ -1216,7 +1225,7 @@ def parse_writer_output_relaxed(raw_text: str, *, fallback_summary: str) -> dict
         "summary_le_300_chars": picked,
         "changed_files": [],
         "executed_checks": [],
-        "uncertainties": [],
+        "uncertainties": extracted_unc,
     }
 
 
@@ -1250,3 +1259,95 @@ def validate_referee_output(data: dict[str, Any], *, expected_round: int | None 
     if expected_round is not None and raw_ri != expected_round:
         raise AutopilotError(f"Referee round_index={raw_ri} != expected_round={expected_round}")
     return data
+
+
+_PATH_LIKE_TOKEN_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+_CLEAN_AREA_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){0,3}$")
+
+
+def _canonicalize_area_candidate(cand: str, *, require_slash: bool) -> str:
+    cleaned = re.sub(
+        r"^(?:\./)+",
+        "",
+        cand.split(" (", 1)[0].split(":", 1)[0].strip(),
+    ).lstrip("/")
+    if not cleaned or cleaned.lower() == "general":
+        return ""
+    if cleaned.endswith((".patch", ".diff")) and "/" not in cleaned:
+        return ""
+    parts = [seg for seg in cleaned.replace("\\", "/").split("/") if seg and seg != "."]
+    if not parts:
+        return ""
+    if require_slash and len(parts) < 2:
+        return ""
+    if len(parts) >= 3 and "." in parts[-1]:
+        parts = parts[:-1]
+    depth = 3 if (len(parts) >= 3 and parts[0] in ("apps", "packages", "services", "runtimes")) else 2
+    area = "/".join(parts[:depth]) if len(parts) >= 2 else parts[0]
+    if _CLEAN_AREA_TOKEN_RE.match(area):
+        return sanitize_terminal_text(area, 64) or ""
+    return ""
+
+
+def normalize_target_area(
+    raw_area: str | None = "",
+    *,
+    paths: tuple[str, ...] | list[str] = (),
+    fallback: str = "general",
+) -> str:
+    """Normalize a pitfall/defect `target_area` to a compact repo module key (<=64 chars).
+
+    Priority:
+      1. Explicit `raw_area` when it is already a valid area token (e.g. `apps/api/src`,
+         `testing`, `e2e/dev-acceptance`) — NEVER overridden by words in `symptom`/`paths`.
+      2. Multi-segment path-like tokens (`a/b/...`) extracted from `raw_area` or `paths`.
+      3. Clean `fallback`, or `'general'`.
+    """
+    raw_str = str(raw_area or "").strip()
+    if raw_str and raw_str.lower() != "general":
+        if _CLEAN_AREA_TOKEN_RE.match(raw_str):
+            explicit = _canonicalize_area_candidate(raw_str, require_slash=False)
+            if explicit:
+                return explicit
+        for m in _PATH_LIKE_TOKEN_RE.finditer(raw_str):
+            extracted = _canonicalize_area_candidate(m.group(0), require_slash=True)
+            if extracted:
+                return extracted
+
+    for p in paths:
+        s = str(p or "").strip()
+        if not s:
+            continue
+        for m in _PATH_LIKE_TOKEN_RE.finditer(s):
+            extracted = _canonicalize_area_candidate(m.group(0), require_slash=True)
+            if extracted:
+                return extracted
+
+    fb_str = str(fallback or "").strip()
+    if fb_str and _CLEAN_AREA_TOKEN_RE.match(fb_str):
+        return sanitize_terminal_text(fb_str, 64) or "general"
+    return "general"
+
+
+def normalize_rule_fingerprint(rule_text: str) -> str:
+    """Produce a line-number-, hash-, and issue-ID-invariant fingerprint for pitfall aggregation.
+
+    Ensures recurring defects in the same `target_area` increment `hits` (`hits >= 2`) instead
+    of splintering into `hits = 1` rows due to `:line` numbers or `In <file>:<line>, ` prefixes.
+    """
+    txt = str(rule_text or "").strip()
+    # Strip leading Referee location prefix: `In path/to/file.ts:12-34 (fn), `
+    txt = re.sub(r"^[Ii]n\s+\S+(?:\s*\([^)]{0,160}\))?\s*(?:[,—:-]|\s+—)\s*", "", txt)
+    # Strip file:line ranges, `line 42`, `#123` issue/PR refs, migration timestamps, and hex hashes
+    txt = re.sub(r":\d+(?:[,-]\d+)*\b", "", txt)
+    txt = re.sub(r"\bline\s+\d+\b", "line", txt, flags=re.I)
+    txt = re.sub(r"#\d+\b", "", txt)
+    txt = re.sub(r"\b20\d{6,12}_[A-Za-z0-9_]+\b", "migration", txt)
+    txt = re.sub(r"\b(?:0x)?[0-9a-fA-F]{8,64}\b", "", txt)
+    txt = txt.replace("`", " ").lower()
+    txt = re.sub(r"[^a-z0-9_/\u4e00-\u9fff]+", " ", txt)
+    tokens = [t for t in txt.split() if t]
+    if not tokens:
+        return " ".join(str(rule_text or "").lower().split())[:120]
+    return " ".join(tokens[:24])
+

@@ -256,11 +256,231 @@ def _discover_exemplar_files(repo_dir: Path, max_files: int = 8) -> dict[str, li
     return buckets
 
 
+def _inspect_repo_anatomy(repo_dir: Path) -> dict[str, Any]:
+    """Inspect a repository (even a brand-new stranger repo with no SOP) to extract stack, module, and risk boundaries."""
+    if not repo_dir.is_dir():
+        return {
+            "has_repo_sop": False,
+            "sop_files": [],
+            "package_manager": "unknown",
+            "subpackages": [],
+            "migration_dirs": [],
+            "sensitive_boundaries": [],
+            "test_runners": [],
+        }
+    sop_files = [
+        rel
+        for rel in ("AGENTS.md", "CLAUDE.md", ".cursorrules", "CONTRIBUTING.md")
+        if (repo_dir / rel).is_file() and not (repo_dir / rel).is_symlink()
+    ]
+    pkg_mgr = "unknown"
+    for lock_rel, mgr_name in (
+        ("pnpm-lock.yaml", "pnpm"),
+        ("pnpm-workspace.yaml", "pnpm"),
+        ("yarn.lock", "yarn"),
+        ("package-lock.json", "npm"),
+        ("bun.lockb", "bun"),
+        ("Cargo.lock", "cargo"),
+        ("Cargo.toml", "cargo"),
+        ("go.mod", "go"),
+        ("uv.lock", "uv"),
+        ("poetry.lock", "poetry"),
+        ("pyproject.toml", "python"),
+    ):
+        if (repo_dir / lock_rel).is_file():
+            pkg_mgr = mgr_name
+            break
+
+    subpackages: list[str] = []
+    for group in ("apps", "packages", "services", "crates"):
+        gdir = repo_dir / group
+        if gdir.is_dir() and not gdir.is_symlink():
+            for child in sorted(gdir.iterdir()):
+                if child.is_dir() and not child.name.startswith(".") and not child.is_symlink():
+                    subpackages.append(f"{group}/{child.name}")
+
+    migration_dirs: list[str] = []
+    sensitive_boundaries: list[str] = []
+    for cand in (
+        "prisma/migrations",
+        "apps/api/prisma/migrations",
+        "migrations",
+        "drizzle",
+        "db/migrations",
+    ):
+        if (repo_dir / cand).is_dir():
+            migration_dirs.append(cand)
+    for root_scan in (repo_dir / "src", repo_dir / "apps", repo_dir / "packages", repo_dir / "services"):
+        if not root_scan.is_dir() or root_scan.is_symlink():
+            continue
+        for dirpath, dirnames, _ in os.walk(root_scan):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in ("node_modules", "dist", "build", ".git", "__pycache__", "target", ".next")
+            ]
+            dp = Path(dirpath)
+            rel_d = dp.relative_to(repo_dir).as_posix()
+            leaf_l = dp.name.lower()
+            if leaf_l in ("auth", "billing", "payments", "credits", "security", "egress-gateway", "migrations", "i18n", "locales"):
+                if len(sensitive_boundaries) < 16:
+                    sensitive_boundaries.append(rel_d)
+
+    test_runners: list[str] = []
+    pkg_json = repo_dir / "package.json"
+    if pkg_json.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            raw_pkg = pkg_json.read_text(encoding="utf-8")
+            for runner in ("vitest", "playwright", "jest", "mocha"):
+                if runner in raw_pkg and runner not in test_runners:
+                    test_runners.append(runner)
+    if (repo_dir / "pyproject.toml").is_file() or (repo_dir / "pytest.ini").is_file():
+        test_runners.append("pytest")
+    if (repo_dir / "tests").is_dir() and "unittest" not in test_runners:
+        test_runners.append("unittest")
+    if (repo_dir / "Cargo.toml").is_file():
+        test_runners.append("cargo")
+    if (repo_dir / "go.mod").is_file():
+        test_runners.append("go-test")
+
+    return {
+        "has_repo_sop": bool(sop_files),
+        "sop_files": sop_files,
+        "package_manager": pkg_mgr,
+        "subpackages": subpackages[:24],
+        "migration_dirs": migration_dirs,
+        "sensitive_boundaries": sorted(set(sensitive_boundaries)),
+        "test_runners": test_runners,
+    }
+
+
+def _synthesize_cold_start_sop_markdown(
+    *,
+    project_id: str,
+    kind: str,
+    ws_resolved: Path,
+    authorized_base_ref: str,
+    branch_prefix: str,
+    trust_tier: str,
+    eff_verify: str,
+    eff_scope: tuple[str, ...],
+    repo_notes: str,
+    anatomy: dict[str, Any],
+) -> str:
+    """Synthesize authoritative SOP contract in WORKFLOW.md so even a brand-new stranger repo starts with battle-tested guardrails."""
+    if kind != "issue":
+        return (
+            f"# {project_id} Autopilot Authoritative Contract\n\n"
+            f"- Kind: `{kind}` | Workspace: `{ws_resolved}`\n"
+            f"- Base Branch: `{authorized_base_ref}` | Branch Prefix: `{branch_prefix}` | Tier: `{trust_tier}`\n"
+            f"- Notes: {repo_notes}\n"
+        )
+    sop_mode = (
+        f"Existing repo SOP detected ({', '.join(f'`{x}`' for x in anatomy['sop_files'])}) — read & honor all repo-local `AGENTS.md` files."
+        if anatomy.get("has_repo_sop")
+        else "Cold-start stranger repository (no `AGENTS.md` in repo) — enforcing synthesized Universal Engineering SOP below."
+    )
+    subpkg_line = ", ".join(f"`{x}`" for x in (anatomy.get("subpackages") or [])[:10]) or "(single-package layout)"
+    sens_line = ", ".join(f"`{x}`" for x in (anatomy.get("sensitive_boundaries") or [])[:10]) or "(standard paths)"
+    mig_line = ", ".join(f"`{x}`" for x in (anatomy.get("migration_dirs") or [])) or "(none detected)"
+    scope_line = ", ".join(f"`{x}`" for x in eff_scope) or "(none)"
+    return (
+        f"# {project_id} Autopilot Authoritative SOP Contract\n\n"
+        f"- **Kind**: `{kind}` | **Workspace**: `{ws_resolved}` | **Package Manager**: `{anatomy.get('package_manager', 'unknown')}`\n"
+        f"- **Base Branch**: `{authorized_base_ref}` | **Branch Prefix**: `{branch_prefix}` | **Tier**: `{trust_tier}`\n"
+        f"- **Write Scope**: {scope_line}\n"
+        f"- **Authoritative Verify Gate**: `{eff_verify}` ({repo_notes})\n"
+        f"- **SOP Mode**: {sop_mode}\n"
+        f"- **Detected Modules**: {subpkg_line}\n"
+        f"- **High-Risk / Sensitive Boundaries**: {sens_line} | **Migrations**: {mig_line}\n\n"
+        f"## Universal Engineering Hard Invariants (Mandatory for Writer & Referee)\n"
+        f"1. **Fail-Closed Context Reading**: Read all linked files, sibling modules, and issue context completely before editing. "
+        f"If requirements are genuinely contradictory, missing external credentials, or require paid/destructive choices, stop and output `NEEDS_HUMAN_DECISION: <one-sentence question + recommended default>`.\n"
+        f"2. **Test-First (`Red -> Green`) & Whole-Class Root-Cause Fix**: Reproduce every bug with a failing regression test first; "
+        f"fix the root cause in the authoritative state-owning layer (never mask upstream dirty state with UI-only `if` patches), and sweep sibling call sites across the workspace so solving 1 issue eliminates its entire bug class.\n"
+        f"3. **Self-Evolving Anti-Recurrence Guard**: Every fix must leave behind an executable contract/regression test or narrowed type so the defect class cannot silently regress.\n"
+        f"4. **Model-Judged Tri-Family Escalation**: If a change touches auth, billing/credits, schema migrations, subtle concurrency, or cross-service contracts, emit `ESCALATE_MULTI_REFEREE: <reason>` to invoke parallel Claude (`claude-fable-5-2`) + Codex (`gpt-6.2-astra`) + AGY (`gemini-4-carbon-high`) review.\n"
+        f"5. **Two-Stage Issue Closure**: When post-merge Dev/E2E acceptance is enabled (`extra.require_dev_acceptance: true`), PR bodies MUST reference issues with `Refs #N` (never `Fixes/Closes/Resolves #N`).\n"
+    )
+
+
+def _bootstrap_stranger_repo_sop_files(
+    *,
+    repo_dir: Path,
+    project_id: str,
+    inferred_verify: str,
+    anatomy: dict[str, Any],
+) -> dict[str, str]:
+    """Optionally bootstrap starter `AGENTS.md` and `scripts/ap-verify.sh` inside a cold-start repository without clobbering existing files."""
+    created: dict[str, str] = {}
+    if not repo_dir.is_dir() or repo_dir.is_symlink():
+        return created
+
+    verify_rel = "scripts/ap-verify.sh"
+    verify_abs = repo_dir / verify_rel
+    if not verify_abs.exists() and not (repo_dir / "scripts" / "verify.sh").exists():
+        scripts_dir = repo_dir / "scripts"
+        if not scripts_dir.is_symlink():
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            inner_cmd = inferred_verify if inferred_verify and "ap-verify.sh" not in inferred_verify else "true"
+            verify_abs.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f"# Auto-bootstrapped deterministic verification gate for {project_id}\n"
+                f"{inner_cmd}\n",
+                encoding="utf-8",
+            )
+            os.chmod(verify_abs, 0o755)
+            created["verify_script"] = str(verify_abs)
+
+    agents_abs = repo_dir / "AGENTS.md"
+    if not agents_abs.exists():
+        subpkg_bullets = "\n".join(f"- `{m}`" for m in (anatomy.get("subpackages") or [])) or "- Single-package repository"
+        eff_gate = "bash scripts/ap-verify.sh" if verify_abs.is_file() else inferred_verify
+        agents_abs.write_text(
+            f"# {project_id} Engineering SOP (`AGENTS.md`)\n\n"
+            f"## Module Map\n{subpkg_bullets}\n\n"
+            f"## Verification Gate\n"
+            f"- Run `{eff_gate}` before opening or updating any PR.\n\n"
+            f"## Core Rules\n"
+            f"1. **Test-First (`Red -> Green`)**: Add or update a failing regression/contract test before fixing bugs.\n"
+            f"2. **Owning-Layer Root Cause**: Fix bugs in the module that owns the authoritative state and sweep sibling call sites across the repo.\n"
+            f"3. **Safe Migrations**: Never ship destructive SQL migrations (`DROP`, `TRUNCATE`, non-nullable `ADD COLUMN` without `DEFAULT`) without explicit human sign-off.\n",
+            encoding="utf-8",
+        )
+        created["agents_md"] = str(agents_abs)
+    return created
+
+
+def _is_verify_cli_usable_in_clean_tree(repo_dir: Path, cli_rel: str) -> bool:
+    """`verify_ring` runs against `$CLEAN_TREE` exported from git `HEAD`; an untracked `scripts/ap-verify.sh` would fail until committed!"""
+    if not (repo_dir / cli_rel).is_file():
+        return False
+    if not (repo_dir / ".git").exists():
+        return True
+    head_chk = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if head_chk.returncode != 0:
+        return True
+    tracked = subprocess.run(
+        ["git", "-C", str(repo_dir), "cat-file", "-e", f"HEAD:{cli_rel}"],
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    return tracked.returncode == 0
+
+
 def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
     """Infer (verify_cmd, write_scope, repo_notes) from explicit verify CLIs first, then repo manifests and AGENTS.md."""
     agents_txt = (repo_dir / "AGENTS.md").read_text(encoding="utf-8", errors="replace") if (repo_dir / "AGENTS.md").is_file() else ""
     for cli_rel in ("scripts/ap-verify.sh", "scripts/verify.sh"):
-        if (repo_dir / cli_rel).is_file():
+        if _is_verify_cli_usable_in_clean_tree(repo_dir, cli_rel):
             # Never auto-include `scripts/**` in write_scope when a repo verify CLI lives under scripts/
             # (and policy_manifest.json hard-stops tampering with scripts/{ap-verify,verify,check}.sh).
             scopes = [d + "/**" for d in ("apps", "packages", "services", "crates", "src", "skills", "tests", "docs") if (repo_dir / d).is_dir()]
@@ -269,12 +489,15 @@ def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
     if pkg_json.is_file():
         pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
         scripts = pkg.get("scripts") or {}
+        mgr = "pnpm" if ((repo_dir / "pnpm-lock.yaml").is_file() or (repo_dir / "pnpm-workspace.yaml").is_file() or "pnpm" in str(pkg.get("packageManager") or "") or not ((repo_dir / "yarn.lock").is_file() or (repo_dir / "package-lock.json").is_file())) else ("yarn" if (repo_dir / "yarn.lock").is_file() else "npm")
+        run_prefix = f"{mgr} run"
+        test_cmd = f"{mgr} test" if mgr != "yarn" else "yarn test"
         if "no tests allowed" in agents_txt.lower():
             # Repo policy explicitly forbids unit tests in AGENTS.md: rely on static typecheck + lint + format:check
             parts = [
-                "pnpm run typecheck" if "typecheck" in scripts else "",
-                "pnpm run lint" if "lint" in scripts else "",
-                "pnpm run format:check" if "format:check" in scripts else "",
+                f"{run_prefix} typecheck" if "typecheck" in scripts else "",
+                f"{run_prefix} lint" if "lint" in scripts else "",
+                f"{run_prefix} format:check" if "format:check" in scripts else "",
             ]
             vcmd = " && ".join(p for p in parts if p)
             scopes = [d + "/**" for d in ("apps", "packages", "dashboard", "src", "docs") if (repo_dir / d).is_dir()]
@@ -284,11 +507,14 @@ def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
                 "AGENTS.md declares no-test policy; static typecheck/lint gates enforced.",
             )
         if "test" in scripts and "typecheck" in scripts:
-            scopes = [d + "/**" for d in ("apps", "packages", "services", "src", "skills") if (repo_dir / d).is_dir()]
-            return ("pnpm run typecheck && pnpm test", scopes or ["apps/**", "packages/**", "src/**"], "Node/TS workspace.")
+            scopes = [d + "/**" for d in ("apps", "packages", "services", "src", "skills", "tests") if (repo_dir / d).is_dir()]
+            return (f"{run_prefix} typecheck && {test_cmd}", scopes or ["apps/**", "packages/**", "src/**"], f"Node/TS workspace ({mgr}).")
         if "typecheck" in scripts:
-            scopes = [d + "/**" for d in ("apps", "packages", "services", "src", "skills") if (repo_dir / d).is_dir()]
-            return ("pnpm run typecheck", scopes or ["apps/**", "packages/**", "src/**"], "Node/TS workspace.")
+            scopes = [d + "/**" for d in ("apps", "packages", "services", "src", "skills", "tests") if (repo_dir / d).is_dir()]
+            return (f"{run_prefix} typecheck", scopes or ["apps/**", "packages/**", "src/**"], f"Node/TS workspace ({mgr}).")
+        if "test" in scripts:
+            scopes = [d + "/**" for d in ("apps", "packages", "services", "src", "skills", "tests") if (repo_dir / d).is_dir()]
+            return (test_cmd, scopes or ["apps/**", "packages/**", "src/**"], f"Node/JS workspace ({mgr}).")
     nested_cargos = sorted(p for p in repo_dir.glob("*/Cargo.toml") if not p.parent.name.startswith("."))
     if (repo_dir / "Cargo.toml").is_file():
         member_scopes = [f"{p.parent.name}/**" for p in nested_cargos if p.parent.name not in ("src", "crates", "target")]
@@ -302,9 +528,18 @@ def _infer_repo_defaults(repo_dir: Path) -> tuple[str, list[str], str]:
             [f"{sub_name}/**", "src/**"],
             f"Nested Rust workspace ({first_rel.as_posix()}).",
         )
+    if (repo_dir / "go.mod").is_file():
+        scopes = [d + "/**" for d in ("cmd", "internal", "pkg", "api", "src") if (repo_dir / d).is_dir()]
+        return ("go test ./...", scopes or ["cmd/**", "internal/**", "pkg/**"], "Go module workspace.")
     if (repo_dir / "scripts" / "check.sh").is_file():
         scopes = [d + "/**" for d in ("apps", "clusters", "src", "tests", "docs") if (repo_dir / d).is_dir()]
         return ("bash scripts/check.sh", scopes or ["src/**", "tests/**"], "Repo gate via scripts/check.sh.")
+    if (repo_dir / "pytest.ini").is_file() or (
+        (repo_dir / "pyproject.toml").is_file()
+        and "[tool.pytest" in (repo_dir / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+    ):
+        scopes = [d + "/**" for d in ("src", "app", "packages", "skills", "tests") if (repo_dir / d).is_dir()]
+        return ("python3 -B -m pytest", scopes or ["src/**", "tests/**"], "Python pytest workspace.")
     return ("python3 -B -m unittest discover -s tests -p 'test_*.py'", ["src/**", "skills/**", "tests/**"], "Python workspace.")
 
 
@@ -330,27 +565,58 @@ def onboard_project(
     enabled: bool = True,
     extra: dict[str, Any] | None = None,
     prompt_body: str = "",
+    bootstrap_repo_sop: bool = False,
     config_root: Path | None = None,
     state_root: Path | None = None,
     overwrite: bool = False,
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Create authoritative WORKFLOW.md (0600) + isolated non-authoritative PROJECT_MAP.md / PITFALLS.md / feature-map.json."""
     croot = config_root or default_config_root()
     sroot = state_root or default_state_root()
     ws_resolved = workspace_path.expanduser().resolve()
 
-    inferred_verify, inferred_scope, repo_notes = _infer_repo_defaults(ws_resolved)
-    eff_verify = verify_cmd if verify_cmd is not None else (inferred_verify if kind == "issue" else "")
-    eff_scope = tuple(write_scope if write_scope is not None else (inferred_scope if kind == "issue" else []))
+    prod_cd_gate = (
+        inspect_repo_prod_cd_risk(repo_dir=ws_resolved, base_ref=authorized_base_ref)
+        if kind in ("issue", "delegated")
+        else {"workflows_tree_sha": "none", "workflows_scanned": 0, "auto_prod_deploy_on_base": False, "flagged_workflows": [], "unverified_environments": []}
+    )
+    if trust_tier in ("T3", "T4") and prod_cd_gate["auto_prod_deploy_on_base"]:
+        raise AutopilotError(
+            f"Refusing onboard at {trust_tier}: push-to-{authorized_base_ref} production deploy workflow(s) detected without environment gate: "
+            f"{prod_cd_gate['flagged_workflows']}"
+        )
 
     proj_cfg_dir = ensure_secure_dir(croot / "projects" / project_id, 0o700)
     workflow_path = proj_cfg_dir / "WORKFLOW.md"
 
-    default_body = prompt_body or (
-        f"# {project_id} Autopilot Authoritative Contract\n\n"
-        f"- Kind: `{kind}` | Workspace: `{ws_resolved}`\n"
-        f"- Base Branch: `{authorized_base_ref}` | Branch Prefix: `{branch_prefix}` | Tier: `{trust_tier}`\n"
-        f"- Notes: {repo_notes}\n"
+    anatomy = _inspect_repo_anatomy(ws_resolved) if kind in ("issue", "delegated") else {"has_repo_sop": False, "sop_files": [], "package_manager": "unknown", "subpackages": [], "migration_dirs": [], "sensitive_boundaries": [], "test_runners": []}
+    pre_verify, _, _ = _infer_repo_defaults(ws_resolved)
+    bootstrapped_files: dict[str, str] = {}
+    if bootstrap_repo_sop and kind == "issue" and (overwrite or not workflow_path.exists()):
+        bootstrapped_files = _bootstrap_stranger_repo_sop_files(
+            repo_dir=ws_resolved,
+            project_id=project_id,
+            inferred_verify=verify_cmd or pre_verify,
+            anatomy=anatomy,
+        )
+        if bootstrapped_files:
+            anatomy = _inspect_repo_anatomy(ws_resolved)
+
+    inferred_verify, inferred_scope, repo_notes = _infer_repo_defaults(ws_resolved)
+    eff_verify = verify_cmd if verify_cmd is not None else (inferred_verify if kind == "issue" else "")
+    eff_scope = tuple(write_scope if write_scope is not None else (inferred_scope if kind == "issue" else []))
+
+    default_body = prompt_body or _synthesize_cold_start_sop_markdown(
+        project_id=project_id,
+        kind=kind,
+        ws_resolved=ws_resolved,
+        authorized_base_ref=authorized_base_ref,
+        branch_prefix=branch_prefix,
+        trust_tier=trust_tier,
+        eff_verify=eff_verify,
+        eff_scope=eff_scope,
+        repo_notes=repo_notes,
+        anatomy=anatomy,
     )
     cfg = WorkflowConfig(
         project_id=project_id,
@@ -376,17 +642,6 @@ def onboard_project(
         extra=dict(extra or {}),
         prompt_body=default_body,
     )
-
-    prod_cd_gate = (
-        inspect_repo_prod_cd_risk(repo_dir=ws_resolved, base_ref=authorized_base_ref)
-        if kind in ("issue", "delegated")
-        else {"workflows_tree_sha": "none", "workflows_scanned": 0, "auto_prod_deploy_on_base": False, "flagged_workflows": [], "unverified_environments": []}
-    )
-    if trust_tier in ("T3", "T4") and prod_cd_gate["auto_prod_deploy_on_base"]:
-        raise AutopilotError(
-            f"Refusing onboard at {trust_tier}: push-to-{authorized_base_ref} production deploy workflow(s) detected without environment gate: "
-            f"{prod_cd_gate['flagged_workflows']}"
-        )
 
     if overwrite or not workflow_path.exists():
         import uuid as _uuid
@@ -423,6 +678,7 @@ def onboard_project(
                 "project_id": project_id,
                 "generated_at": now_iso(),
                 "authoritative": False,
+                "anatomy": anatomy,
                 "exemplar_files_by_module": exemplars,
             },
             ensure_ascii=False,
@@ -438,10 +694,15 @@ def onboard_project(
             f"- `{mod}`: " + ", ".join(f"`{f}`" for f in files)
             for mod, files in exemplars.items()
         ) or "- (Routine / non-code workspace)"
+        subpkg_summary = ", ".join(f"`{m}`" for m in (anatomy.get("subpackages") or [])[:12]) or "(single-package)"
+        sens_summary = ", ".join(f"`{m}`" for m in (anatomy.get("sensitive_boundaries") or [])[:12]) or "(none detected)"
         pmap_path.write_text(
             f"# 5-Second Genius Map: `{project_id}` (Advisory Only)\n\n"
             f"- **Workspace**: `{ws_resolved}`\n"
             f"- **Repos**: {', '.join(repos or ['(local routine)'])}\n"
+            f"- **Package Manager / Runners**: `{anatomy.get('package_manager', 'unknown')}` / {', '.join(f'`{r}`' for r in (anatomy.get('test_runners') or [])) or '(default)'}\n"
+            f"- **Modules**: {subpkg_summary}\n"
+            f"- **High-Risk Boundaries**: {sens_summary}\n"
             f"- **Executable DoD Gate**: `{eff_verify or '(routine probe)'}`\n"
             f"- **Repo Rules**: {repo_notes}\n\n"
             f"## Golden Exemplar Files (Copy Idioms From Here)\n{exemplar_lines}\n",
@@ -463,6 +724,8 @@ def onboard_project(
         "feature_map": str(fmap_path),
         "pitfalls": str(pit_path),
         "prod_cd_gate": prod_cd_gate,
+        "bootstrapped_repo_sop": bootstrapped_files,
+        "cold_start_sop_synthesized": bool(kind == "issue" and not anatomy.get("has_repo_sop")),
     }
 
 

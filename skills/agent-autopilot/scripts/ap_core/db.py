@@ -1298,7 +1298,9 @@ class AutopilotDB:
                 )
             if urow["terminal_state"] in ("done", "needs-human"):
                 raise AutopilotError(f"Cannot claim terminal unit {unit_key} ({urow['terminal_state']})")
-            if urow["status"] == "running" or (cfg.kind == "issue" and urow["status"] == "published"):
+            if urow["status"] == "running" or (
+                cfg.kind == "issue" and urow["status"] in ("published", "awaiting_dev_acceptance")
+            ):
                 raise AutopilotError(f"Cannot claim unit {unit_key} already in status={urow['status']!r}")
             if urow["waiting_until"] and str(urow["waiting_until"]) > now_iso():
                 raise AutopilotError(f"Unit {unit_key} is waiting_quota/resource until {urow['waiting_until']}")
@@ -3052,8 +3054,9 @@ class AutopilotDB:
         unit_key: str,
         claim_epoch: int,
         candidate_sha: str,
+        override_referees: tuple[str, ...] | list[str] | None = None,
     ) -> tuple[str, int, str, tuple[str, ...]] | None:
-        """Atomically reserve one non-reusable `attempt_id` bound to active `claim_epoch` + `candidate_sha` + frozen families."""
+        """Atomically reserve one non-reusable `attempt_id` bound to active `claim_epoch` + `candidate_sha` + frozen/escalated families."""
         max_rounds = int(POLICY_MANIFEST["chef_pipeline"]["max_review_rounds"])
         with self.immediate_tx():
             crow = self._conn.execute(
@@ -3066,6 +3069,15 @@ class AutopilotDB:
             if not frozen_writer or not frozen_refs:
                 raise AutopilotError(
                     f"Claim claim_epoch={claim_epoch} lacks frozen writer/referee families; refusing review attempt"
+                )
+            eff_refs = (
+                resolve_cross_family_referees(frozen_writer, override_referees)
+                if override_referees
+                else frozen_refs
+            )
+            if not set(frozen_refs).issubset(set(eff_refs)):
+                raise AutopilotError(
+                    f"override_referees {list(eff_refs)} cannot drop required frozen claim referees {list(frozen_refs)}"
                 )
             urow = self._conn.execute(
                 "SELECT review_rounds_used, current_candidate_sha FROM work_units WHERE unit_key = ?",
@@ -3115,9 +3127,9 @@ class AutopilotDB:
                     writer_family, required_referees_json, state, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?)
                 """,
-                (att_id, unit_key, int(claim_epoch), str(candidate_sha), nxt, frozen_writer, json.dumps(list(frozen_refs)), ts),
+                (att_id, unit_key, int(claim_epoch), str(candidate_sha), nxt, frozen_writer, json.dumps(list(eff_refs)), ts),
             )
-            return att_id, nxt, frozen_writer, frozen_refs
+            return att_id, nxt, frozen_writer, eff_refs
 
     def settle_review_attempt(
         self,
@@ -3476,9 +3488,9 @@ class AutopilotDB:
                 raise AutopilotError(
                     f"Review attempt writer {att_writer!r} mismatches frozen claim writer {frozen_writer!r}"
                 )
-            if frozen_refs and (set(att_req_refs) != set(frozen_refs) or len(att_req_refs) != len(frozen_refs)):
+            if frozen_refs and (not set(frozen_refs).issubset(set(att_req_refs)) or len(set(att_req_refs)) != len(att_req_refs)):
                 raise AutopilotError(
-                    f"Review attempt referees {list(att_req_refs)} mismatch frozen claim referees {list(frozen_refs)}"
+                    f"Review attempt referees {list(att_req_refs)} missing frozen claim referees {list(frozen_refs)}"
                 )
             rrows = self._conn.execute(
                 """
@@ -3601,11 +3613,14 @@ class AutopilotDB:
 
     def record_pitfall(self, *, project_id: str, target_area: str, symptom: str, rule_text: str) -> dict[str, Any]:
         import hashlib as _hl
+        from .models import normalize_rule_fingerprint, normalize_target_area
 
         max_len = int(POLICY_MANIFEST["chef_pipeline"]["max_pitfall_rule_chars"])
+        norm_area = normalize_target_area(target_area, paths=[symptom, rule_text])
         clean_rule = " ".join(rule_text.split())[:max_len]
         clean_symptom = " ".join(symptom.split())[:max_len]
-        sig = _hl.sha256(f"{project_id}|{target_area}|{clean_rule}".encode("utf-8")).hexdigest()[:16]
+        rule_fp = normalize_rule_fingerprint(clean_rule)
+        sig = _hl.sha256(f"{project_id}|{norm_area}|{rule_fp}".encode("utf-8")).hexdigest()[:16]
         with self.immediate_tx():
             ts = now_iso()
             row = self._conn.execute("SELECT hits FROM pitfalls WHERE sig = ?", (sig,)).fetchone()
@@ -3613,7 +3628,7 @@ class AutopilotDB:
                 self._conn.execute(
                     "INSERT INTO pitfalls(sig, project_id, target_area, symptom, rule_text, hits, status, created_at, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, 1, 'advisory', ?, ?)",
-                    (sig, project_id, target_area, clean_symptom, clean_rule, ts, ts),
+                    (sig, project_id, norm_area, clean_symptom, clean_rule, ts, ts),
                 )
             else:
                 self._conn.execute(
@@ -4060,16 +4075,23 @@ class AutopilotDB:
         *,
         merged_at: str | None = None,
         merged_head_oid: str | None = None,
+        require_dev_acceptance: bool = False,
     ) -> bool:
-        """Conditionally transition a non-vetoed unit to terminal `done` once its PR is verified MERGED on GitHub."""
+        """Conditionally transition a non-vetoed unit once its PR is verified MERGED on GitHub.
+
+        When `require_dev_acceptance=True`, parks the unit in `awaiting_dev_acceptance` until
+        host-side batch Dev E2E verification settles it via `settle_dev_acceptance`.
+        """
         ts = now_iso()
         eff_merged_at = str(merged_at or "").strip() or ts
+        next_status = "awaiting_dev_acceptance" if require_dev_acceptance else "done"
+        next_terminal = "" if require_dev_acceptance else "done"
         with self.immediate_tx():
             cur = self._conn.execute(
                 """
                 UPDATE work_units
-                SET status = 'done',
-                    terminal_state = 'done',
+                SET status = ?,
+                    terminal_state = ?,
                     pr_feedback_text = NULL,
                     merged_at = COALESCE(merged_at, ?),
                     merged_head_oid = COALESCE(?, merged_head_oid),
@@ -4080,8 +4102,60 @@ class AutopilotDB:
                   AND status IN ('published', 'queued')
                   AND COALESCE(terminal_state, '') = ''
                 """,
-                (eff_merged_at, merged_head_oid, ts, unit_key),
+                (next_status, next_terminal, eff_merged_at, merged_head_oid, ts, unit_key),
             )
+            return cur.rowcount == 1
+
+    def list_units_awaiting_dev_acceptance(self, project_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM work_units
+            WHERE project_id = ?
+              AND status = 'awaiting_dev_acceptance'
+              AND veto_pending = 0
+              AND scope_quarantined = 0
+            ORDER BY merged_at ASC, updated_at ASC
+            LIMIT ?
+            """,
+            (project_id, max(1, int(limit))),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def settle_dev_acceptance(self, unit_key: str, *, passed: bool, note: str = "") -> bool:
+        """Settle a merged unit after host-side live Dev acceptance (`done` on pass, `needs-human` on failure)."""
+        from .models import sanitize_terminal_text
+
+        ts = now_iso()
+        clean_note = sanitize_terminal_text(note, 500)
+        with self.immediate_tx():
+            if passed:
+                cur = self._conn.execute(
+                    """
+                    UPDATE work_units
+                    SET status = 'done',
+                        terminal_state = 'done',
+                        last_error = NULL,
+                        updated_at = ?
+                    WHERE unit_key = ?
+                      AND status = 'awaiting_dev_acceptance'
+                      AND veto_pending = 0
+                    """,
+                    (ts, unit_key),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE work_units
+                    SET status = 'paused',
+                        terminal_state = 'needs-human',
+                        pause_reason_kind = 'non_veto_escalation',
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE unit_key = ?
+                      AND status = 'awaiting_dev_acceptance'
+                    """,
+                    (f"Dev live acceptance failed: {clean_note or 'verify-dev exited non-zero'}", ts, unit_key),
+                )
             return cur.rowcount == 1
 
     def requeue_unit_for_pr_followup(

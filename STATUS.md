@@ -1,6 +1,6 @@
 # `agent-autopilot` 交接状态与通用运维手册（`STATUS.md`）
 
-更新时间：2026-11-29（`America/Los_Angeles`）
+更新时间：2026-12-02（`America/Los_Angeles`）
 仓库：`sunnykui/agent-autopilot`
 
 ---
@@ -47,6 +47,13 @@
    - **零 Token PR 跟进与安全自动合 PR 闭环（全部默认关闭，按项目 `extra.pr_followup_enabled` / `extra.auto_merge_pr` 显式开启）**：独立于 WIP/日限额的调度巡检循环监听 `published` 单元的真实 CI / 冲突 / 可信评审（仅 `OWNER/MEMBER/COLLABORATOR` 且排除机器人自身）与水位防循环；红 CI/冲突/新返工意见时先将 Ready PR 退回 Draft 再重排入队，且 `probe` 优先认领数据库在途跟进 PR；新增不可重放、受 `veto` 即时作废的 `supervisor_merge` 属主通道，经离线回执校验（取冻结与实时较低档位、禁含受保护路径、验体积与 `merge_paths`）、浸泡期、每 tick 全局至多 1 次自动合并、实时快照复查及 `expectedHeadOid` 原子执行合并；`dream` 成熟度按 `unit_key` 去重并在开启跟进时严格要求真实合并后满 48 小时。
    - **生产发布闸门（合 PR ≠ 上生产）**：新增 `inspect_repo_prod_cd_risk` 扫描 `.github/workflows` 拦截“推主干即无保护部署生产”的工作流，接入 `onboard`（拒授 T3/T4）、`doctor` 透出与自动合 PR 前强制校验（且要求操作者对权威基线 `.github/workflows` 树哈希签注 `extra.prod_cd_gate_workflows_sha`，工作流变更即自动失效）。
    - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **70/70 全绿** + `claude-fable-5-2` 开工前架构挑刺 + 三轮对抗性代码审查 **APPROVE**。
+9. **模型自主判断的三方动态裁判 + 两阶段真机验收闭环 + 陌生仓库零 SOP 冷启动合成（2026-12-02）**：
+   - **三方动态分级与模型自判升级（`extra.dynamic_multi_referee: true`）**：低风险纯文档/多语言/单测小改动（`<=4` 文件、`<=120` 行）走 `claude-sonnet-5-5` 快速单审；常规业务改动走 `claude-opus-5-5` 主力单审；当写手或首轮裁判发出 `ESCALATE_MULTI_REFEREE:`（兼容 `direct_writer` 散文提取）或命中高危路径/大体积兜底时，自动并行拉起 Claude（`claude-fable-5-2`）+ Codex（`gpt-6.2-astra`）+ AGY（`gemini-4-carbon-high`）三大家族会审（`db.py` 在预留与发版两端强制 `set(frozen_refs).issubset(...)` 绝不降级冻结裁判）。
+   - **首轮歧义挂起与零刷屏人工通知**：写手识别需求自相矛盾或高代价不可逆决策时输出 `NEEDS_HUMAN_DECISION:` 首轮即停（不空耗 3 轮），`dispatch` 按项目预埋历史行并按 `(unit_key, sha256(last_error))` 去重触发一次性通知。
+   - **严格分支保护跟进（`BEHIND` 自动重排）+ 两阶段真机验收列车（`accept-dev`）+ 自定义例程超时（`extra.routine_timeout_sec`）**：主干推进导致严格分支保护 PR 进入 `BEHIND` 时自动转回跟进重基线；合入后支持 `awaiting_dev_acceptance` 逐单元按 `AP_ACCEPT_SUMMARY_JSON` 结算真机验收并回流 `pitfalls`。
+   - **陌生仓库零 SOP 冷启动接入（`onboard --dynamic-multi-referee --bootstrap-repo-sop`）**：自动解剖包管理器、子模块与敏感目录，在无 `AGENTS.md` 的新仓库自动向权威 `WORKFLOW.md` 合成通用工程铁律，并支持可选初始化仓库 `AGENTS.md` 与 `scripts/ap-verify.sh`（未提交进 `HEAD` 前不误指 `verify_cmd`）。
+   - **通用安全门禁库 + 全局自学习闭环（`delivery_guards.py` + `GLOBAL_LESSONS.md` + `learned_risk_areas.json`）**：将破坏性 SQL Git 对象扫描器、Python AST 静态防错检查器与崩溃可恢复 WAL/熔断器沉淀为 `ap_core/delivery_guards.py` 及 `templates/{verification-map.template.json,gitops-promote.template.py}`；`dream` 自动把跨 ≥2 项目重复踩坑合成进 `advisory/GLOBAL_LESSONS.md` 回注给所有项目（含冷启动新仓），把单仓 `hits >= 2` 故障目录写入 `learned_risk_areas.json` 自动触发三方顶配审查（30 天无复发自动衰减回单路快审），并自动执行零风险 `prune_stale_cache` 清理。
+   - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **79/79 全绿** + `claude-fable-5-2` 独立对抗性审查 **VERDICT: APPROVE**。
 
 ---
 

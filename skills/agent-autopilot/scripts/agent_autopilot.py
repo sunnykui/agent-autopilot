@@ -12,6 +12,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -31,6 +32,7 @@ from ap_core.dream import (  # noqa: E402
     rollback_evolution_experiment,
     run_dream_consolidation,
     run_system_efficiency_audit,
+    sync_project_pitfalls_markdown,
 )
 from ap_core.git_gate import (  # noqa: E402
     check_autopilot_scope,
@@ -1334,39 +1336,50 @@ def _execute_custom_routine_payload(cfg: WorkflowConfig, db: AutopilotDB) -> tup
     ws = Path(cfg.workspace_path).expanduser().resolve()
     routine_cmd = str(cfg.extra.get("routine_cmd") or "").strip()
     routine_prompt = str(cfg.extra.get("routine_prompt") or cfg.prompt_body or "").strip()
+    raw_rtmo = cfg.extra.get("routine_timeout_sec")
+    r_tmo = min(7200, max(60, int(raw_rtmo))) if isinstance(raw_rtmo, int) and not isinstance(raw_rtmo, bool) else 600
     t0 = time.monotonic()
-    if routine_cmd:
-        proc = subprocess.run(
-            ["/bin/bash", "-lc", routine_cmd],
-            cwd=str(ws) if ws.is_dir() else None,
-            capture_output=True,
-            text=True,
-            timeout=600,
-            check=False,
+    try:
+        if routine_cmd:
+            proc = subprocess.run(
+                ["/bin/bash", "-lc", routine_cmd],
+                cwd=str(ws) if ws.is_dir() else None,
+                capture_output=True,
+                text=True,
+                timeout=r_tmo,
+                check=False,
+            )
+            mode = "routine_cmd"
+        else:
+            codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
+            proc = subprocess.run(
+                [
+                    codex_bin,
+                    "exec",
+                    "-C",
+                    str(ws),
+                    "-s",
+                    "workspace-write",
+                    "-c",
+                    "features.multi_agent=false",
+                    "--skip-git-repo-check",
+                    "-",
+                ],
+                input=routine_prompt,
+                capture_output=True,
+                text=True,
+                timeout=r_tmo,
+                check=False,
+            )
+            mode = "routine_prompt"
+    except subprocess.TimeoutExpired as texc:
+        mode = "routine_cmd" if routine_cmd else "routine_prompt"
+        proc = subprocess.CompletedProcess(
+            args=texc.cmd,
+            returncode=124,
+            stdout=(texc.stdout.decode("utf-8", errors="replace") if isinstance(texc.stdout, bytes) else (texc.stdout or "")),
+            stderr=(texc.stderr.decode("utf-8", errors="replace") if isinstance(texc.stderr, bytes) else (texc.stderr or "")) + f"\nroutine timed out after {r_tmo}s",
         )
-        mode = "routine_cmd"
-    else:
-        codex_bin = shutil.which("codex") or "/usr/local/bin/codex"
-        proc = subprocess.run(
-            [
-                codex_bin,
-                "exec",
-                "-C",
-                str(ws),
-                "-s",
-                "workspace-write",
-                "-c",
-                "features.multi_agent=false",
-                "--skip-git-repo-check",
-                "-",
-            ],
-            input=routine_prompt,
-            capture_output=True,
-            text=True,
-            timeout=600,
-            check=False,
-        )
-        mode = "routine_prompt"
     dur_ms = int((time.monotonic() - t0) * 1000)
     ok = proc.returncode == 0
     if not ok:
@@ -1439,6 +1452,15 @@ def _submit_routine_worker_nonblocking(
             frozen_cache_dev=int(st_rp.st_dev),
             frozen_cache_ino=int(st_rp.st_ino),
         )
+        raw_rtmo = cfg.extra.get("routine_timeout_sec")
+        r_tmo_ov = (
+            {
+                "runtime_max_sec": min(7320, max(180, int(raw_rtmo) + 120)),
+                "wrapper_sigterm_sec": min(7380, max(240, int(raw_rtmo) + 180)),
+            }
+            if isinstance(raw_rtmo, int) and not isinstance(raw_rtmo, bool)
+            else None
+        )
         sd_proc = spawn_transient_unit_under_flock(
             unit_name=uname,
             cmd=[
@@ -1455,6 +1477,7 @@ def _submit_routine_worker_nonblocking(
             wait=False,
             unit_kind="worker",
             extra_env=_worker_root_env(state_root),
+            timeout_overrides=r_tmo_ov,
         )
         if sd_proc.returncode != 0:
             raise AutopilotError(f"routine systemd-run failed ({sd_proc.returncode}): {sd_proc.stderr.strip()}")
@@ -1945,11 +1968,30 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
         secret = load_or_create_hmac_secret(sroot)
         urow_w = db.get_unit(args.unit_key)
         issue_num_w = int(urow_w["issue_number"]) if (urow_w and urow_w.get("issue_number")) else 0
-        rich_issue_md = (
-            gh_tr.fetch_issue_context_markdown(repo, issue_num_w, fallback_title=args.issue_title)
-            if issue_num_w > 0
-            else f"{args.unit_key}: {args.issue_title}"
-        )
+        strict_links_cfg = bool(cfg.extra.get("strict_issue_links", True))
+        allow_unreach = list(cfg.extra.get("allow_unreachable_urls") or [])
+        try:
+            rich_issue_md = (
+                gh_tr.fetch_issue_context_markdown(
+                    repo,
+                    issue_num_w,
+                    fallback_title=args.issue_title,
+                    strict_links=strict_links_cfg,
+                    allow_unreachable_urls=allow_unreach,
+                )
+                if issue_num_w > 0
+                else f"{args.unit_key}: {args.issue_title}"
+            )
+        except AutopilotError as ctx_exc:
+            db.mark_unit_needs_human(
+                args.unit_key,
+                f"Context intake failed (refusing blind implementation): {sanitize_terminal_text(str(ctx_exc), 400)}",
+                non_veto=True,
+            )
+            db.record_claim_outcome(ce, "failed:needs-context")
+            outcome_recorded = True
+            print(json.dumps({"status": "needs-human", "reason": "needs_context", "detail": str(ctx_exc)}, ensure_ascii=False))
+            return 1
         try:
             res = execute_chef_issue_pipeline(
                 db=db,
@@ -2318,6 +2360,8 @@ def cmd_onboard(args: argparse.Namespace) -> int:
         extra["routine_cmd"] = args.routine_cmd
     if getattr(args, "routine_prompt", ""):
         extra["routine_prompt"] = args.routine_prompt
+    if getattr(args, "dynamic_multi_referee", False):
+        extra["dynamic_multi_referee"] = True
     res = onboard_project(
         project_id=args.project_id,
         kind=args.kind,
@@ -2339,6 +2383,7 @@ def cmd_onboard(args: argparse.Namespace) -> int:
         enabled=not args.disabled,
         extra=extra or None,
         prompt_body=getattr(args, "routine_prompt", ""),
+        bootstrap_repo_sop=bool(getattr(args, "bootstrap_repo_sop", False)),
         overwrite=args.overwrite,
     )
     db = AutopilotDB(default_state_root() / "autopilot.db")
@@ -2863,6 +2908,48 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         finally:
             db_dream.close()
 
+    # Phase 5: Automatic post-merge Dev browser acceptance batch train (outside dispatcher.lock, per-issue settlement).
+    for pid, wf_acc in sorted(wfs.items()):
+        if (
+            not wf_acc.enabled
+            or wf_acc.kind != "issue"
+            or not bool(wf_acc.extra.get("require_dev_acceptance"))
+            or not bool(wf_acc.extra.get("auto_accept_dev_train"))
+            or not str(wf_acc.extra.get("dev_verify_cmd") or "").strip()
+        ):
+            continue
+        try:
+            cursor_key = f"{pid}:accept_dev"
+            acc_interval = max(60, int(wf_acc.extra.get("dev_accept_interval_sec") or 600))
+            db_acc_chk = AutopilotDB(sroot / "autopilot.db")
+            try:
+                pending_acc = db_acc_chk.list_units_awaiting_dev_acceptance(pid, limit=20)
+                if not pending_acc:
+                    continue
+                crow = db_acc_chk._conn.execute(
+                    "SELECT last_full_run_ts FROM routine_cursors WHERE project_id = ?",
+                    (cursor_key,),
+                ).fetchone()
+                if crow is not None and (now_ts - int(crow["last_full_run_ts"])) < acc_interval:
+                    continue
+                with db_acc_chk.immediate_tx():
+                    db_acc_chk._conn.execute(
+                        "INSERT OR REPLACE INTO routine_cursors(project_id, last_full_run_ts, updated_at) VALUES (?, ?, ?)",
+                        (cursor_key, now_ts, now_iso()),
+                    )
+            finally:
+                db_acc_chk.close()
+            acc_out = _execute_accept_dev_batch(wf_acc, sroot, limit=20)
+            executed.append({"project_id": pid, "accept_dev": acc_out})
+        except Exception as exc:
+            executed.append({"project_id": pid, "accept_dev_error": sanitize_terminal_text(str(exc), 200)})
+
+    # Phase 6: Proactive one-shot notification for newly parked `needs-human` units (zero babysitting required).
+    with contextlib.suppress(Exception):
+        notif_res = _dispatch_needs_human_notifications(sroot, wfs)
+        if notif_res:
+            executed.append({"needs_human_notifications": notif_res})
+
     print(
         json.dumps(
             {
@@ -2879,6 +2966,124 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConfig]) -> list[dict[str, str]]:
+    """Notify operator ONCE per `(unit_key, reason_hash)` when a unit enters `needs-human`, seeding per-project historical rows."""
+    import hashlib
+
+    enabled_pids = [
+        pid
+        for pid, wf in sorted(wfs.items())
+        if wf.enabled and (bool(wf.extra.get("notify_needs_human")) or bool(wf.extra.get("notify_needs_human_cmd")))
+    ]
+    if not enabled_pids:
+        return []
+
+    ledger_path = sroot / "notified_needs_human.json"
+    if not (sroot / "autopilot.db").is_file():
+        return []
+    db_ro = AutopilotDB(sroot / "autopilot.db", readonly=True)
+    try:
+        marks = ",".join("?" for _ in enabled_pids)
+        rows = db_ro._conn.execute(
+            f"SELECT unit_key, project_id, repo, issue_number, last_error FROM work_units "
+            f"WHERE terminal_state = 'needs-human' AND project_id IN ({marks})",
+            tuple(enabled_pids),
+        ).fetchall()
+    finally:
+        db_ro.close()
+
+    def _reason_sig(raw_err: Any) -> str:
+        return hashlib.sha256(str(raw_err or "").strip().encode("utf-8")).hexdigest()[:16]
+
+    seeded_projects: set[str] = set()
+    seen_units: dict[str, str] = {}
+    if ledger_path.is_file():
+        try:
+            loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                if "units" in loaded and isinstance(loaded.get("units"), dict):
+                    seen_units = {str(k): str(v) for k, v in loaded["units"].items()}
+                    seeded_projects = {str(p) for p in (loaded.get("seeded_projects") or [])}
+                else:
+                    # Upgrade flat pre-seeded dict seamlessly without re-sending
+                    seen_units = {str(k): "legacy_seeded" for k in loaded.keys()}
+                    seeded_projects = {str(r["project_id"]) for r in rows if str(r["unit_key"]) in seen_units}
+        except Exception:
+            pass
+
+    changed = False
+    newly_enabled_pids = [pid for pid in enabled_pids if pid not in seeded_projects]
+    if newly_enabled_pids:
+        for r in rows:
+            if str(r["project_id"]) in newly_enabled_pids:
+                seen_units[str(r["unit_key"])] = _reason_sig(r["last_error"])
+        seeded_projects.update(newly_enabled_pids)
+        changed = True
+
+    sent: list[dict[str, str]] = []
+    for r in rows:
+        uk = str(r["unit_key"])
+        rsig = _reason_sig(r["last_error"])
+        if seen_units.get(uk) in (rsig, "legacy_seeded"):
+            if seen_units.get(uk) == "legacy_seeded":
+                seen_units[uk] = rsig
+                changed = True
+            continue
+        seen_units[uk] = rsig
+        changed = True
+        wf = wfs.get(str(r["project_id"]))
+        if wf is None:
+            continue
+        reason = sanitize_terminal_text(str(r["last_error"] or "Requires human decision"), 360)
+        repo_s = str(r["repo"] or "")
+        ino = int(r["issue_number"] or 0)
+        if bool(wf.extra.get("notify_needs_human_github")) and repo_s and ino > 0:
+            card_md = (
+                "### 🎯 Autopilot Decision Gate (`needs-human`)\n"
+                f"- **Action Needed**: Clarify requirement or approve protected/architectural change for `{uk}`.\n"
+                f"- **Reason**: `{reason}`\n"
+                f"- **Next Step**: Update the Issue description (or run `agent-autopilot approve-paths {uk} --allow <glob>` / `agent-autopilot clear-veto {uk}`) to resume.\n"
+            )
+            env_gh = dict(os.environ)
+            env_gh["GH_PROMPT_DISABLED"] = "1"
+            subprocess.run(
+                ["gh", "issue", "edit", str(ino), "--repo", repo_s, "--add-label", "agent:needs-human"],
+                env=env_gh,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            subprocess.run(
+                ["gh", "issue", "comment", str(ino), "--repo", repo_s, "--body", card_md],
+                env=env_gh,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+        custom_cmd = str(wf.extra.get("notify_needs_human_cmd") or "").strip()
+        if custom_cmd:
+            env_c = dict(os.environ)
+            env_c["AP_NOTIFY_UNIT"] = uk
+            env_c["AP_NOTIFY_PROJECT"] = wf.project_id
+            env_c["AP_NOTIFY_REASON"] = reason
+            subprocess.run(
+                ["/bin/bash", "-lc", custom_cmd],
+                env=env_c,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+        sent.append({"unit_key": uk, "reason": reason})
+
+    if changed:
+        payload = {"seeded_projects": sorted(seeded_projects), "units": seen_units}
+        ledger_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return sent
 
 
 def cmd_top(args: argparse.Namespace) -> int:
@@ -3231,6 +3436,195 @@ def cmd_approve_paths(args: argparse.Namespace) -> int:
             db.close()
 
 
+def _execute_accept_dev_batch(
+    cfg: WorkflowConfig,
+    sroot: Path,
+    *,
+    limit: int = 20,
+    cmd_override: str = "",
+    allow_batch_exit_code: bool = False,
+) -> dict[str, Any]:
+    """Execute host-side Dev E2E acceptance and settle EACH unit individually via `AP_ACCEPT_SUMMARY_JSON`."""
+    import tempfile
+
+    dev_cmd = str(cmd_override or cfg.extra.get("dev_verify_cmd") or "").strip()
+    if not dev_cmd:
+        raise AutopilotError(f"Project {cfg.project_id!r} has no extra.dev_verify_cmd configured in WORKFLOW.md")
+
+    db_ro = AutopilotDB(sroot / "autopilot.db")
+    try:
+        pending = db_ro.list_units_awaiting_dev_acceptance(cfg.project_id, limit=max(1, int(limit or 20)))
+    finally:
+        db_ro.close()
+
+    if not pending:
+        return {
+            "project_id": cfg.project_id,
+            "status": "noop",
+            "passed": True,
+            "exit_code": 0,
+            "pending_units": [],
+            "settled_units": [],
+            "failed_units": {},
+            "deferred_units": [],
+        }
+
+    issue_to_unit: dict[int, str] = {}
+    issue_nums: list[str] = []
+    unit_keys: list[str] = []
+    for u in pending:
+        uk = str(u["unit_key"])
+        unit_keys.append(uk)
+        if u.get("issue_number"):
+            ino = int(u["issue_number"])
+            issue_to_unit[ino] = uk
+            issue_nums.append(str(ino))
+
+    tmp_root = sroot / "tmp"
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="accept-dev-", dir=str(tmp_root)) as tmp_dir:
+        summary_json_path = Path(tmp_dir) / "accept_summary.json"
+        env = dict(os.environ)
+        env["AP_ACCEPT_ISSUES"] = ",".join(issue_nums)
+        env["AP_ACCEPT_UNITS"] = ",".join(unit_keys)
+        env["AP_ACCEPT_SUMMARY_JSON"] = str(summary_json_path)
+        proc = subprocess.run(
+            ["/bin/bash", "-lc", dev_cmd],
+            cwd=str(Path(cfg.workspace_path).expanduser()),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=int(cfg.extra.get("dev_verify_timeout_sec") or 720),
+            check=False,
+        )
+        tail_note = sanitize_terminal_text((proc.stderr or proc.stdout or "")[-600:], 400)
+        summary_data: dict[str, Any] | None = None
+        if summary_json_path.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                loaded = json.loads(summary_json_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    summary_data = loaded
+
+    settled_passed: list[str] = []
+    settled_failed: dict[str, str] = {}
+    deferred_units: list[str] = []
+
+    if summary_data is not None:
+        passed_issues = [int(x) for x in (summary_data.get("passedIssues") or []) if str(x).isdigit()]
+        raw_failed = summary_data.get("failedIssues") or {}
+        failed_issues: dict[int, str] = {}
+        if isinstance(raw_failed, dict):
+            for k, v in raw_failed.items():
+                if str(k).isdigit():
+                    failed_issues[int(k)] = str(v or "")
+        for d_item in summary_data.get("deferredIssues") or []:
+            d_no = d_item.get("issueNo") if isinstance(d_item, dict) else d_item
+            if str(d_no).isdigit() and int(d_no) in issue_to_unit:
+                deferred_units.append(issue_to_unit[int(d_no)])
+
+        with acquire_dispatcher_lock(sroot):
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                for ino in passed_issues:
+                    uk = issue_to_unit.get(ino)
+                    if uk and db.settle_dev_acceptance(uk, passed=True, note="Live Dev browser acceptance passed"):
+                        settled_passed.append(uk)
+                for ino, err_detail in failed_issues.items():
+                    uk = issue_to_unit.get(ino)
+                    clean_err = sanitize_terminal_text(err_detail or tail_note or "Dev E2E failed", 400)
+                    if uk and db.settle_dev_acceptance(uk, passed=False, note=clean_err):
+                        settled_failed[uk] = clean_err
+                        db.record_pitfall(
+                            project_id=cfg.project_id,
+                            target_area="e2e/dev-acceptance",
+                            symptom=f"{uk} failed post-merge live Dev E2E: {clean_err[:200]}",
+                            rule_text="Ensure real browser user-entry flow and deployed cluster runtime sync pass before closing issues.",
+                        )
+                if settled_failed:
+                    sync_project_pitfalls_markdown(db, cfg.project_id, state_root=sroot)
+            finally:
+                db.close()
+
+        overall_ok = len(settled_failed) == 0 and proc.returncode == 0
+        return {
+            "project_id": cfg.project_id,
+            "status": "settled_per_unit",
+            "passed": overall_ok,
+            "exit_code": proc.returncode,
+            "settled_units": settled_passed,
+            "failed_units": settled_failed,
+            "deferred_units": deferred_units,
+            "issues": issue_nums,
+            "output_tail": tail_note,
+        }
+
+    # No structured summary written: refuse blind batch settlement unless --allow-batch-exit-code was explicitly passed!
+    if not allow_batch_exit_code:
+        return {
+            "project_id": cfg.project_id,
+            "status": "missing_summary_deferred",
+            "passed": False,
+            "exit_code": proc.returncode,
+            "settled_units": [],
+            "failed_units": {},
+            "deferred_units": unit_keys,
+            "issues": issue_nums,
+            "output_tail": tail_note or "dev_verify_cmd did not write AP_ACCEPT_SUMMARY_JSON; refusing blind batch settlement",
+        }
+
+    passed = proc.returncode == 0
+    with acquire_dispatcher_lock(sroot):
+        db = AutopilotDB(sroot / "autopilot.db")
+        try:
+            for uk in unit_keys:
+                if db.settle_dev_acceptance(uk, passed=passed, note=tail_note):
+                    if passed:
+                        settled_passed.append(uk)
+                    else:
+                        settled_failed[uk] = tail_note
+            if settled_failed:
+                db.record_pitfall(
+                    project_id=cfg.project_id,
+                    target_area="e2e/dev-acceptance",
+                    symptom=f"Post-merge live Dev E2E failed for {unit_keys[:3]}: {tail_note[:160]}",
+                    rule_text="Ensure real browser user-entry flow and deployed cluster runtime sync pass before closing issues.",
+                )
+                sync_project_pitfalls_markdown(db, cfg.project_id, state_root=sroot)
+        finally:
+            db.close()
+
+    return {
+        "project_id": cfg.project_id,
+        "status": "settled_batch_exit_code",
+        "passed": passed,
+        "exit_code": proc.returncode,
+        "settled_units": settled_passed,
+        "failed_units": settled_failed,
+        "deferred_units": [],
+        "issues": issue_nums,
+        "output_tail": tail_note,
+    }
+
+
+def cmd_accept_dev(args: argparse.Namespace) -> int:
+    """Run host-side batch Dev E2E acceptance for merged `awaiting_dev_acceptance` units."""
+    sroot = default_state_root()
+    wfs = {w.project_id: w for w in load_all_workflows()}
+    cfg = wfs.get(args.project)
+    if cfg is None:
+        raise AutopilotError(f"Unknown project_id: {args.project}")
+    out = _execute_accept_dev_batch(
+        cfg,
+        sroot,
+        limit=int(getattr(args, "limit", 20) or 20),
+        cmd_override=str(getattr(args, "cmd_override", "") or ""),
+        allow_batch_exit_code=bool(getattr(args, "allow_batch_exit_code", False)),
+    )
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if out.get("passed") else 1
+
+
 def cmd_import_legacy(args: argparse.Namespace) -> int:
     sroot = default_state_root()
     db = AutopilotDB(sroot / "autopilot.db")
@@ -3276,6 +3670,8 @@ def build_parser() -> argparse.ArgumentParser:
     ob.add_argument("--require-labels", default="", help="Optional comma-separated required labels (e.g. 'agent:auto').")
     ob.add_argument("--token-file", default="")
     ob.add_argument("--interval-sec", type=int, default=300)
+    ob.add_argument("--dynamic-multi-referee", action="store_true", help="Enable model-judged + risk-tiered tri-family referee escalation.")
+    ob.add_argument("--bootstrap-repo-sop", action="store_true", help="Bootstrap starter AGENTS.md and scripts/ap-verify.sh in cold-start repos.")
     ob.add_argument("--disabled", action="store_true")
     ob.add_argument("--overwrite", action="store_true")
 
@@ -3332,6 +3728,19 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("unit_key")
     app.add_argument("--allow", action="append", required=True, help="Protected schema/migration path glob to approve (repeatable).")
 
+    acd = sub.add_parser(
+        "accept-dev",
+        help="Execute host-side batch Dev E2E acceptance (`extra.dev_verify_cmd`) for merged `awaiting_dev_acceptance` units.",
+    )
+    acd.add_argument("--project", required=True, help="Project ID to verify.")
+    acd.add_argument("--limit", type=int, default=20, help="Max merged units in this batch train.")
+    acd.add_argument("--cmd", dest="cmd_override", default="", help="Optional override verification command.")
+    acd.add_argument(
+        "--allow-batch-exit-code",
+        action="store_true",
+        help="Fallback to raw exit-code batch settlement when AP_ACCEPT_SUMMARY_JSON is absent.",
+    )
+
     il = sub.add_parser("import-legacy", help="Backup and import legacy autopilot terminal issues.")
     il.add_argument("--legacy-dir", default="~/.local/state/legacy-autopilot")
     il.add_argument("--backup-dir", default="~/.local/state/agent-autopilot/backups/legacy-autopilot")
@@ -3379,6 +3788,7 @@ def main(argv: list[str] | None = None) -> int:
         "resolve-op": cmd_resolve_op,
         "approve-promotion": cmd_approve_promotion,
         "approve-paths": cmd_approve_paths,
+        "accept-dev": cmd_accept_dev,
         "import-legacy": cmd_import_legacy,
         "worker-exec": cmd_worker_exec,
         "delegated-exec": cmd_delegated_exec,

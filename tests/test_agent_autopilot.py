@@ -9375,6 +9375,1065 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_fable_sop_unification_closures(self) -> None:
+        """Verify incremental SOP unification & self-evolution fixes on top of Chef 6-Principle loop."""
+        from unittest.mock import patch
+        from ap_core.chef_loop import ModelTurnResult, execute_chef_issue_pipeline
+        from ap_core.dream import count_matureable_runs, sync_project_pitfalls_markdown
+        from ap_core.github_flow import LiveGitHubCliTransport
+        from ap_core.models import AutopilotError, ensure_secure_dir, normalize_target_area
+
+        # 1. Prose plans / CJK descriptions normalize to canonical module keys and aggregate hits>=2 in PITFALLS.md
+        prose_area = "在 apps/web/src/components/app-sidebar.tsx 的「设置」下方添加本地化帮助中心链接"
+        self.assertEqual(normalize_target_area(prose_area), "apps/web/src")
+        self.assertEqual(
+            normalize_target_area("diff.patch (whole change)", paths=["skills/viral-recreate/scripts/remake_workflow.py:42"]),
+            "skills/viral-recreate",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sroot = ensure_secure_dir(base / "state", 0o700)
+            adv_dir = ensure_secure_dir(sroot / "advisory" / "vc", 0o700)
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                p1 = db.record_pitfall(
+                    project_id="vc",
+                    target_area=prose_area,
+                    symptom="apps/web/src/features/help/page.tsx:10 missing screenshot",
+                    rule_text="Include static webp screenshots per chapter",
+                )
+                p2 = db.record_pitfall(
+                    project_id="vc",
+                    target_area="另一段计划文字 apps/web/src/features/help/index.tsx",
+                    symptom="apps/web/src/features/help/index.tsx:20 missing screenshot",
+                    rule_text="Include static webp screenshots per chapter",
+                )
+                self.assertEqual(p1["target_area"], "apps/web/src")
+                self.assertEqual(p2["hits"], 2)
+                pit_md = sync_project_pitfalls_markdown(db, "vc", advisory_dir=adv_dir).read_text(encoding="utf-8")
+                self.assertIn("[apps/web/src]", pit_md)
+                self.assertIn("(hits=2)", pit_md)
+                self.assertNotIn("添加本地化帮助中心链接", pit_md)
+
+                # 2. `fetch_issue_context_markdown(..., strict_links=True)` expands cross-repo links and fails closed on broken URLs
+                live_tr = LiveGitHubCliTransport()
+
+                def fake_run(cmd, *a, **kw):
+                    if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "116":
+                        body_json = json.dumps(
+                            {
+                                "number": 116,
+                                "title": "Help handbook",
+                                "body": "See https://github.com/one2x-ai/videoclaw-fe/issues/740 and https://bad.example/404.",
+                                "labels": [{"name": "bug"}],
+                                "comments": [],
+                            }
+                        )
+                        return subprocess.CompletedProcess(cmd, 0, body_json, "")
+                    if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "740":
+                        ref_json = json.dumps(
+                            {
+                                "number": 740,
+                                "title": "Master handbook spec",
+                                "state": "OPEN",
+                                "body": "11 chapters required.",
+                                "comments": [],
+                            }
+                        )
+                        return subprocess.CompletedProcess(cmd, 0, ref_json, "")
+                    return subprocess.CompletedProcess(cmd, 1, "", "gh failed")
+
+                with patch("ap_core.github_flow.subprocess.run", side_effect=fake_run), patch(
+                    "urllib.request.urlopen", side_effect=OSError("HTTP 404")
+                ):
+                    with self.assertRaises(AutopilotError) as ctx_err:
+                        live_tr.fetch_issue_context_markdown("one2x-ai/videoclaw", 116, strict_links=True)
+                    self.assertIn("UNREACHABLE_LINKED_CONTEXT", str(ctx_err.exception))
+
+                    expanded_md = live_tr.fetch_issue_context_markdown(
+                        "one2x-ai/videoclaw",
+                        116,
+                        strict_links=True,
+                        allow_unreachable_urls=("https://bad.example/404",),
+                    )
+                    self.assertIn("Master handbook spec", expanded_md)
+                    self.assertIn("11 chapters required.", expanded_md)
+
+                # 3. `cfg.prompt_body` (`WORKFLOW.md` invariants) + Test-First (`Red -> Green`) reaches Writer & Referee,
+                #    PR body uses `Refs` (not `Fixes`/`Closes`), and `require_dev_acceptance=True` parks merged unit until `settle_dev_acceptance`.
+                src_r = base / "repo"
+                base_sha = _init_git_repo(src_r)
+                rc = ensure_secure_dir(base / "cache" / "vc" / "o__r", 0o700)
+                mg = ensure_managed_bare_repo(src_r, rc / "managed.git")
+                cfg = WorkflowConfig(
+                    project_id="vc",
+                    kind="issue",
+                    enabled=True,
+                    repos=("o/r",),
+                    workspace_path=str(src_r),
+                    write_scope=("src/**",),
+                    verify_cmd="test -f src/fix.txt",
+                    writer_family="codex",
+                    referee_families=("claude",),
+                    prompt_body="HARD_INVARIANT_SENTINEL_XYZ: keep egress files byte-identical.",
+                    extra={"direct_writer": True, "pr_followup_enabled": True, "require_dev_acceptance": True},
+                )
+                db.upsert_project(cfg)
+                db.ensure_lease_slots("vc", ["vc:slot-1"], sroot / "locks")
+                db.ensure_work_unit(unit_key="o/r#42", project_id="vc", repo="o/r", issue_number=42)
+                st_rc = os.lstat(rc)
+                rdir = ensure_secure_dir(rc / "runs" / "claim-42", 0o700)
+                ce = db.claim_and_reserve(
+                    unit_key="o/r#42",
+                    cfg=cfg,
+                    slot_keys=["vc:slot-1"],
+                    worker_unit_name="ap-test-42.service",
+                    expected_cgroup_dir="/sys/fs/cgroup/ap-test-42.service",
+                    base_sha=base_sha,
+                    authorized_head_ref="agent/42",
+                    run_dir=str(rdir),
+                    worktree_path=str(rc / "worktrees" / "wt-42"),
+                    managed_gitdir=str(mg),
+                    frozen_cache_dir=str(rc),
+                    frozen_cache_dev=int(st_rc.st_dev),
+                    frozen_cache_ino=int(st_rc.st_ino),
+                    bound_gh_login="autopilot-bot",
+                    ephemeral_token_file=str(sroot / "tok"),
+                )
+
+                captured_prompts: dict[str, Any] = {}
+
+                class InspectingRunner:
+                    def run_scout(self, **kw):
+                        raise AssertionError("direct_writer skips scout")
+
+                    def run_writer(self, **kw):
+                        captured_prompts["writer"] = kw["prompt"]
+                        wt_p = kw["worktree"]
+                        (wt_p / "src").mkdir(parents=True, exist_ok=True)
+                        (wt_p / "src" / "fix.txt").write_text("fixed\n", encoding="utf-8")
+                        return ModelTurnResult(
+                            raw_stdout='{"summary_le_300_chars":"fix(vc): update src/fix.txt (Refs #42)","changed_files":["src/fix.txt"],"executed_checks":["test -f src/fix.txt"],"uncertainties":[]}',
+                            exit_code=0,
+                        )
+
+                    def run_referee(self, **kw):
+                        captured_prompts["referee"] = kw["prompt"]
+                        inv_p = kw["review_bundle_dir"] / "workflow_invariants.md"
+                        captured_prompts["bundle_invariants"] = inv_p.read_text(encoding="utf-8") if inv_p.is_file() else ""
+                        return ModelTurnResult(
+                            raw_stdout='{"round_index":1,"verdict":"APPROVE","defect_count":0,"three_col_defects":[],"uncertainties":[]}',
+                            exit_code=0,
+                        )
+
+                fake_gh = FakeGitHubTransport()
+                res = execute_chef_issue_pipeline(
+                    db=db,
+                    cfg=cfg,
+                    unit_key="o/r#42",
+                    repo="o/r",
+                    issue_summary="# o/r#42: Demo bug",
+                    claim_epoch=ce,
+                    managed_gitdir=mg,
+                    worktree_dir=rc / "worktrees" / "wt-42",
+                    repo_main=src_r,
+                    run_dir=rdir,
+                    advisory_dir=adv_dir,
+                    model_runner=InspectingRunner(),
+                    gh_transport=fake_gh,
+                    hmac_secret=b"test-hmac-secret-32-bytes-012345",
+                    use_bwrap_verify=False,
+                )
+                self.assertEqual(res["status"], "published")
+                self.assertIn("HARD_INVARIANT_SENTINEL_XYZ", captured_prompts["writer"])
+                self.assertIn("Red -> Green", captured_prompts["writer"])
+                self.assertIn("HARD_INVARIANT_SENTINEL_XYZ", captured_prompts["bundle_invariants"])
+                self.assertIn("workflow_invariants.md", captured_prompts["referee"])
+                pr_obj = fake_gh.prs[res["pr_id"]]
+                self.assertIn("Refs o/r#42", pr_obj.body)
+                self.assertNotRegex(pr_obj.body, r"\b(?:Fixes|Closes|Resolves)\s+#?\d+")
+
+                # Merge parks in `awaiting_dev_acceptance` (NOT `done`, and cannot mature until `settle_dev_acceptance`!)
+                self.assertTrue(
+                    db.mark_unit_merged("o/r#42", merged_at="2026-12-01T00:00:00+00:00", merged_head_oid=res["candidate_sha"], require_dev_acceptance=True)
+                )
+                self.assertEqual(db.get_unit("o/r#42")["status"], "awaiting_dev_acceptance")
+                future_72h = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=72)
+                self.assertEqual(count_matureable_runs(db, workflows=[cfg], now=future_72h), 0)
+
+                self.assertTrue(db.settle_dev_acceptance("o/r#42", passed=True, note="jp-uat green"))
+                self.assertEqual(db.get_unit("o/r#42")["status"], "done")
+                self.assertEqual(count_matureable_runs(db, workflows=[cfg], now=future_72h), 1)
+            finally:
+                db.close()
+
+    def test_h1_awaiting_dev_acceptance_blocks_reprobe_and_reclaim(self) -> None:
+        """H1: Open GitHub issues whose PR merged into `awaiting_dev_acceptance` MUST NOT be re-probed or re-claimed."""
+        from ap_core.models import ensure_secure_dir
+        from ap_core.routine_flow import probe_github_issues_zero_token
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sroot = base / "state"
+            src_r = base / "src_repo"
+            base_sha = _init_git_repo(src_r)
+            rc = ensure_secure_dir(base / "cache" / "vc" / "o__r", 0o700)
+            mg = ensure_managed_bare_repo(src_r, rc / "managed.git")
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                cfg = WorkflowConfig(
+                    project_id="vc",
+                    kind="issue",
+                    enabled=True,
+                    repos=("o/r",),
+                    workspace_path=str(src_r),
+                    write_scope=("src/**",),
+                    extra={"require_dev_acceptance": True},
+                )
+                db.upsert_project(cfg)
+                db.ensure_lease_slots("vc", ["vc:slot-1"], sroot / "locks")
+                db.ensure_work_unit(unit_key="o/r#42", project_id="vc", repo="o/r", issue_number=42)
+                db._conn.execute("UPDATE work_units SET status = 'published', pr_id = '10' WHERE unit_key = 'o/r#42'")
+                db._conn.commit()
+                self.assertTrue(
+                    db.mark_unit_merged(
+                        "o/r#42",
+                        merged_at="2026-12-02T00:00:00+00:00",
+                        merged_head_oid=base_sha,
+                        require_dev_acceptance=True,
+                    )
+                )
+                self.assertEqual(db.get_unit("o/r#42")["status"], "awaiting_dev_acceptance")
+
+                fake_open_list = json.dumps([{"number": 42, "title": "Still open with Refs #42", "labels": []}])
+                with unittest.mock.patch(
+                    "ap_core.routine_flow.subprocess.run",
+                    return_value=subprocess.CompletedProcess(["gh"], 0, stdout=fake_open_list, stderr=""),
+                ):
+                    prb = probe_github_issues_zero_token(cfg, db)
+                self.assertFalse(prb["actionable"])
+                self.assertEqual(prb["candidates"], [])
+
+                st_rc = os.lstat(rc)
+                with self.assertRaisesRegex(AutopilotError, "awaiting_dev_acceptance"):
+                    db.claim_and_reserve(
+                        unit_key="o/r#42",
+                        cfg=cfg,
+                        slot_keys=["vc:slot-1"],
+                        worker_unit_name="ap-test-42b.service",
+                        expected_cgroup_dir="/sys/fs/cgroup/ap-test-42b.service",
+                        base_sha=base_sha,
+                        authorized_head_ref="agent/42",
+                        run_dir=str(rc / "runs" / "claim-42b"),
+                        worktree_path=str(rc / "worktrees" / "wt-42b"),
+                        managed_gitdir=str(mg),
+                        frozen_cache_dir=str(rc),
+                        frozen_cache_dev=int(st_rc.st_dev),
+                        frozen_cache_ino=int(st_rc.st_ino),
+                        bound_gh_login="autopilot-bot",
+                        ephemeral_token_file=str(sroot / "tok"),
+                    )
+            finally:
+                db.close()
+
+    def test_m2_m6_strict_link_shorthand_and_spa_shell_rejection(self) -> None:
+        """M2 & M6: Expand `#N`/`owner/repo#N` shorthand, order refs before comments, reject <200 char SPA shells & silent truncation."""
+        import io
+        from ap_core.github_flow import LiveGitHubCliTransport
+
+        tr = LiveGitHubCliTransport(token="fake-tok")
+
+        def fake_subproc(cmd, **kw):
+            if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "200":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "number": 200,
+                            "title": "Handbook sync",
+                            "body": "Follow #116 and one2x-ai/other#99 plus https://docs.example.com/spec and self comment https://github.com/one2x-ai/videoclaw/issues/200#issuecomment-12345",
+                            "labels": [{"name": "bug"}],
+                            "comments": [{"author": {"login": "pm"}, "body": "Please match #116"}],
+                        }
+                    ),
+                    stderr="",
+                )
+            # #116 is a PR -> `gh issue view 116` fails, `gh pr view 116` succeeds!
+            if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "116":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="not an issue")
+            if cmd[:3] == ["gh", "pr", "view"] and cmd[3] == "116":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "number": 116,
+                            "title": "Prior handbook PR",
+                            "state": "MERGED",
+                            "body": "Canonical handbook layout",
+                            "files": [{"path": "docs/help-center/index.md"}],
+                        }
+                    ),
+                    stderr="",
+                )
+            if cmd[:3] == ["gh", "issue", "view"] and cmd[3] == "99":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "number": 99,
+                            "title": "Cross-repo spec",
+                            "state": "OPEN",
+                            "body": "Authoritative upstream requirement",
+                            "comments": [],
+                        }
+                    ),
+                    stderr="",
+                )
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        class FakeHttpResp:
+            def __init__(self, html: str):
+                self.status = 200
+                self.headers = {"Content-Type": "text/html; charset=utf-8"}
+                self._buf = io.BytesIO(html.encode("utf-8"))
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        rich_html = "<html><head><script>window.boot=1</script></head><body>" + ("Detailed specification paragraph. " * 10) + "</body></html>"
+        with unittest.mock.patch("ap_core.github_flow.subprocess.run", side_effect=fake_subproc), unittest.mock.patch(
+            "urllib.request.urlopen", return_value=FakeHttpResp(rich_html)
+        ):
+            md = tr.fetch_issue_context_markdown("one2x-ai/videoclaw", 200, strict_links=True)
+
+        self.assertIn("PR one2x-ai/videoclaw#116 [MERGED]", md)
+        self.assertIn("Issue one2x-ai/other#99 [OPEN]", md)
+        self.assertLess(md.index("## Expanded Linked References"), md.index("## Recent Discussion"))
+
+        # Short SPA shell (<200 readable chars) MUST fail closed in strict mode
+        spa_shell = "<html><script>bundle()</script><body><div id='root'>Loading...</div></body></html>"
+        with unittest.mock.patch("ap_core.github_flow.subprocess.run", side_effect=fake_subproc), unittest.mock.patch(
+            "urllib.request.urlopen", return_value=FakeHttpResp(spa_shell)
+        ):
+            with self.assertRaisesRegex(AutopilotError, "UNREACHABLE_LINKED_CONTEXT"):
+                tr.fetch_issue_context_markdown("one2x-ai/videoclaw", 200, strict_links=True)
+
+        # Silent truncation refused when exceeding max_chars in strict mode
+        with unittest.mock.patch("ap_core.github_flow.subprocess.run", side_effect=fake_subproc), unittest.mock.patch(
+            "urllib.request.urlopen", return_value=FakeHttpResp(rich_html)
+        ):
+            with self.assertRaisesRegex(AutopilotError, "CONTEXT_TRUNCATION_REFUSED"):
+                tr.fetch_issue_context_markdown("one2x-ai/videoclaw", 200, strict_links=True, max_chars=250)
+
+    def test_m7_pitfall_explicit_area_and_fingerprint_aggregation(self) -> None:
+        """M7: Explicit `target_area` wins over `symptom` bare words; recurring rules with different line numbers increment `hits`."""
+        from ap_core.models import normalize_target_area
+
+        self.assertEqual(normalize_target_area("apps/api/src", paths=["flaky", "Check retry"]), "apps/api/src")
+        self.assertEqual(normalize_target_area("testing", paths=["【铁律】禁止手写"]), "testing")
+        self.assertEqual(normalize_target_area("", paths=["flaky network timeout"], fallback="general"), "general")
+
+        with tempfile.TemporaryDirectory() as td:
+            db = AutopilotDB(Path(td) / "autopilot.db")
+            try:
+                r1 = db.record_pitfall(
+                    project_id="videoclaw",
+                    target_area="apps/api/src",
+                    symptom="flaky",
+                    rule_text="In apps/api/src/modules/generation/a.ts:10-20 (foo), validate tenantId before query (#201)",
+                )
+                r2 = db.record_pitfall(
+                    project_id="videoclaw",
+                    target_area="apps/api/src",
+                    symptom="flaky",
+                    rule_text="In apps/api/src/modules/generation/b.ts:88 (bar), validate tenantId before query (#209)",
+                )
+                self.assertEqual(r1["target_area"], "apps/api/src")
+                self.assertEqual(r1["sig"], r2["sig"])
+                self.assertEqual(r2["hits"], 2)
+            finally:
+                db.close()
+
+    def test_h4_accept_dev_per_unit_settlement_and_missing_summary_guard(self) -> None:
+        """H4: `_execute_accept_dev_batch` settles passed/failed issues individually, defers undeployed issues, and refuses blind batch settlement."""
+        import agent_autopilot as ap_cli
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sroot = base / "state"
+            ws = base / "ws"
+            ws.mkdir(parents=True)
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                cfg = WorkflowConfig(
+                    project_id="vc",
+                    kind="issue",
+                    enabled=True,
+                    repos=("o/r",),
+                    workspace_path=str(ws),
+                    extra={"require_dev_acceptance": True, "dev_verify_cmd": "true"},
+                )
+                db.upsert_project(cfg)
+                for ino in (101, 102, 103):
+                    uk = f"o/r#{ino}"
+                    db.ensure_work_unit(unit_key=uk, project_id="vc", repo="o/r", issue_number=ino)
+                    db._conn.execute("UPDATE work_units SET status = 'published', pr_id = ? WHERE unit_key = ?", (str(ino), uk))
+                    db._conn.commit()
+                    db.mark_unit_merged(uk, merged_at="2026-12-02T00:00:00+00:00", merged_head_oid=f"sha{ino}", require_dev_acceptance=True)
+            finally:
+                db.close()
+
+            # 1. Command that exits 1 without writing AP_ACCEPT_SUMMARY_JSON MUST NOT mark any unit done or needs-human!
+            res_missing = ap_cli._execute_accept_dev_batch(cfg, sroot, cmd_override="echo 'kubectl unreachable' >&2; exit 1")
+            self.assertEqual(res_missing["status"], "missing_summary_deferred")
+            db_chk1 = AutopilotDB(sroot / "autopilot.db")
+            try:
+                for ino in (101, 102, 103):
+                    self.assertEqual(db_chk1.get_unit(f"o/r#{ino}")["status"], "awaiting_dev_acceptance")
+            finally:
+                db_chk1.close()
+
+            # 2. Structured summary settles #101 -> done, #102 -> needs-human, and leaves #103 in awaiting_dev_acceptance!
+            write_summary_cmd = (
+                'python3 -c \'import json, os; '
+                'open(os.environ["AP_ACCEPT_SUMMARY_JSON"], "w").write(json.dumps({'
+                '"passedIssues": [101], "failedIssues": {"102": "jp-uat billing spec failed"}, '
+                '"deferredIssues": [{"issueNo": 103, "reason": "not yet deployed"}]'
+                '}))\'; exit 1'
+            )
+            res_struct = ap_cli._execute_accept_dev_batch(cfg, sroot, cmd_override=write_summary_cmd)
+            self.assertEqual(res_struct["status"], "settled_per_unit")
+            self.assertEqual(res_struct["settled_units"], ["o/r#101"])
+            self.assertIn("o/r#102", res_struct["failed_units"])
+            self.assertEqual(res_struct["deferred_units"], ["o/r#103"])
+
+            db_chk2 = AutopilotDB(sroot / "autopilot.db")
+            try:
+                self.assertEqual(db_chk2.get_unit("o/r#101")["status"], "done")
+                self.assertEqual(db_chk2.get_unit("o/r#101")["terminal_state"], "done")
+                self.assertEqual(db_chk2.get_unit("o/r#102")["status"], "paused")
+                self.assertEqual(db_chk2.get_unit("o/r#102")["terminal_state"], "needs-human")
+                self.assertIn("jp-uat billing spec failed", db_chk2.get_unit("o/r#102")["last_error"])
+                self.assertEqual(db_chk2.get_unit("o/r#103")["status"], "awaiting_dev_acceptance")
+                self.assertFalse(db_chk2.get_unit("o/r#103")["terminal_state"])
+                pit_rows = db_chk2._conn.execute("SELECT * FROM pitfalls WHERE project_id = 'vc'").fetchall()
+                self.assertEqual(len(pit_rows), 1)
+                self.assertEqual(pit_rows[0]["target_area"], "e2e/dev-acceptance")
+            finally:
+                db_chk2.close()
+
+            # 3. `cmd_accept_dev` CLI settles remaining #103 -> done once deployed
+            pass_103_cmd = (
+                'python3 -c \'import json, os; '
+                'open(os.environ["AP_ACCEPT_SUMMARY_JSON"], "w").write(json.dumps({'
+                '"passedIssues": [103], "failedIssues": {}, "deferredIssues": []'
+                '}))\' '
+            )
+            with unittest.mock.patch.object(ap_cli, "default_state_root", return_value=sroot), unittest.mock.patch.object(
+                ap_cli, "load_all_workflows", return_value=[cfg]
+            ):
+                rc_cli = ap_cli.main(["accept-dev", "--project", "vc", "--cmd", pass_103_cmd])
+            self.assertEqual(rc_cli, 0)
+            db_chk3 = AutopilotDB(sroot / "autopilot.db")
+            try:
+                self.assertEqual(db_chk3.get_unit("o/r#103")["status"], "done")
+                self.assertEqual(db_chk3.get_unit("o/r#103")["terminal_state"], "done")
+            finally:
+                db_chk3.close()
+
+    def test_dynamic_tri_family_referee_plan_and_pipeline_execution(self) -> None:
+        """Dynamic referee scaling: Sonnet 5.5 (low) -> Opus 5.5 (standard) -> Fable 5.2 + GPT-6.2-Astra + Gemini 4 Carbon High (high / model-judged + mid-round escalation)."""
+        from ap_core.chef_loop import select_dynamic_review_plan
+        from ap_core.models import POLICY_MANIFEST
+
+        m_cfg = POLICY_MANIFEST["chef_pipeline"]["configurable_models"]
+        self.assertEqual(m_cfg["agy_referee"], "gemini-4-carbon-high")
+        self.assertEqual(m_cfg["codex_referee"], "gpt-6.2-astra")
+        self.assertEqual(m_cfg["claude_low_risk_referee"], "claude-sonnet-5-5")
+        self.assertEqual(m_cfg["claude_referee"], "claude-opus-5-5")
+        self.assertEqual(m_cfg["claude_high_risk_referee"], "claude-fable-5-2")
+
+        # 1. Low-risk docs/locale/tests -> claude-sonnet-5-5
+        low_plan = select_dynamic_review_plan(
+            writer_family="codex",
+            base_referees=("claude",),
+            models_cfg=m_cfg,
+            touched_paths=("apps/web/src/locales/ja.json", "docs/guide.md"),
+            changed_files_count=2,
+            diff_lines_count=40,
+            dynamic_enabled=True,
+        )
+        self.assertEqual(low_plan["tier"], "low")
+        self.assertEqual(low_plan["cross_referees"], ("claude",))
+        self.assertEqual(low_plan["extra_flagship_families"], ())
+        self.assertEqual(low_plan["models"]["claude"], "claude-sonnet-5-5")
+
+        # 2. Standard code change (including tricky basenames like latest_handler.py / requirements.txt / .svg) -> claude-opus-5-5
+        for tricky_std in (("src/calc.py",), ("src/latest_handler.py",), ("requirements.txt",), ("public/logo.svg",)):
+            std_plan = select_dynamic_review_plan(
+                writer_family="codex",
+                base_referees=("claude",),
+                models_cfg=m_cfg,
+                touched_paths=tricky_std,
+                changed_files_count=1,
+                diff_lines_count=20,
+                dynamic_enabled=True,
+            )
+            self.assertEqual(std_plan["tier"], "standard", f"{tricky_std} must not downgrade to low-risk!")
+            self.assertEqual(std_plan["models"]["claude"], "claude-opus-5-5")
+
+        # 2b. Relaxed direct_writer prose parser preserves NEEDS_HUMAN_DECISION and ESCALATE_MULTI_REFEREE
+        from ap_core.models import parse_writer_output_relaxed
+        prose_parsed = parse_writer_output_relaxed(
+            "Updated concurrency lock.\n- ESCALATE_MULTI_REFEREE: lock ordering across workers\n",
+            fallback_summary="fix",
+        )
+        self.assertEqual(prose_parsed["uncertainties"], ["ESCALATE_MULTI_REFEREE: lock ordering across workers"])
+
+        # 3. High-risk billing path OR model-emitted ESCALATE_MULTI_REFEREE -> all 3 families!
+        high_plan = select_dynamic_review_plan(
+            writer_family="codex",
+            base_referees=("claude",),
+            models_cfg=m_cfg,
+            touched_paths=("apps/api/src/modules/billing/credits.service.ts",),
+            changed_files_count=2,
+            diff_lines_count=80,
+            dynamic_enabled=True,
+        )
+        self.assertEqual(high_plan["tier"], "high")
+        self.assertEqual(high_plan["cross_referees"], ("claude", "agy"))
+        self.assertEqual(high_plan["extra_flagship_families"], ("codex",))
+        self.assertEqual(high_plan["models"]["claude"], "claude-fable-5-2")
+        self.assertEqual(high_plan["models"]["codex"], "gpt-6.2-astra")
+        self.assertEqual(high_plan["models"]["agy"], "gemini-4-carbon-high")
+
+        # 4. End-to-end pipeline: Writer signals ESCALATE_MULTI_REFEREE; Round 1 gpt-6.2-astra finds a defect -> REVISE; Round 2 all 3 APPROVE!
+        class _TriRefereeRunner:
+            def __init__(self, *, writer_escalates: bool, claude_escalates_round1: bool = False) -> None:
+                self.writer_escalates = writer_escalates
+                self.claude_escalates_round1 = claude_escalates_round1
+                self.writer_round = 0
+                self.referee_calls: list[tuple[int, str, str]] = []
+                self._lock = threading.Lock()
+
+            def run_scout(self, **kw: Any) -> ModelTurnResult:
+                return ModelTurnResult(
+                    raw_stdout=json.dumps(
+                        {
+                            "symptom": "race in calc",
+                            "repro_or_executable_dod_cmd": "true",
+                            "exemplar_files": ["src/calc.py"],
+                            "in_scope_target_files": ["src/calc.py"],
+                        }
+                    ),
+                    protocol_decoded=True,
+                )
+
+            def run_writer(self, *, worktree: Path, **kw: Any) -> ModelTurnResult:
+                self.writer_round += 1
+                (worktree / "src" / "calc.py").write_text(f"def add(a, b):\n    return int(a) + int(b) + {self.writer_round - 1}\n", encoding="utf-8")
+                unc = ["ESCALATE_MULTI_REFEREE: subtle concurrency boundary"] if self.writer_escalates else []
+                return ModelTurnResult(
+                    raw_stdout=json.dumps(
+                        {
+                            "summary_le_300_chars": f"Round {self.writer_round} fix",
+                            "changed_files": ["src/calc.py"],
+                            "executed_checks": ["true"],
+                            "uncertainties": unc,
+                        }
+                    ),
+                    protocol_decoded=True,
+                )
+
+            def run_referee(self, *, family: str, model: str, outbox_dir: Path, **kw: Any) -> ModelTurnResult:
+                with self._lock:
+                    self.referee_calls.append((self.writer_round, family, model))
+                r_idx = self.writer_round
+                defects: list[dict[str, str]] = []
+                unc: list[str] = []
+                if self.claude_escalates_round1 and r_idx == 1 and family == "claude" and model != "claude-fable-5-2":
+                    unc.append("ESCALATE_MULTI_REFEREE: verify subtle edge case with Codex and AGY")
+                if r_idx == 1 and family == "codex":
+                    defects.append(
+                        {
+                            "location": "src/calc.py:2",
+                            "failure_case": "gpt-6.2-astra caught overflow edge case",
+                            "minimal_fix": "clamp input bounds",
+                        }
+                    )
+                verdict_obj = {
+                    "verdict": "REVISE" if defects else "APPROVE",
+                    "round_index": r_idx,
+                    "defect_count": len(defects),
+                    "three_col_defects": defects,
+                    "uncertainties": unc,
+                }
+                txt = json.dumps(verdict_obj)
+                if family == "codex":
+                    (outbox_dir / "verdict.json").write_text(txt, encoding="utf-8")
+                    return ModelTurnResult(raw_stdout="done", outbox_verdict_json=txt, model_used=model, protocol_decoded=True)
+                return ModelTurnResult(raw_stdout=txt, outbox_verdict_json=None, model_used=model, protocol_decoded=True)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo_main = base / "repo"
+            base_sha = _init_git_repo(repo_main)
+            sroot = base / "state"
+            adv_dir = sroot / "advisory" / "tri"
+            adv_dir.mkdir(parents=True)
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                cfg_dyn = WorkflowConfig(
+                    project_id="tri",
+                    kind="issue",
+                    enabled=True,
+                    repos=("org/tri",),
+                    workspace_path=str(repo_main),
+                    trust_tier="T2",
+                    writer_family="codex",
+                    write_scope=("src/**",),
+                    verify_cmd="true",
+                    extra={"dynamic_multi_referee": True, "direct_writer": True},
+                )
+                db.upsert_project(cfg_dyn)
+                db.ensure_lease_slots("tri", ["s1"], sroot / "locks")
+                mg = ensure_managed_bare_repo(repo_main, base / "mg.git")
+
+                # Case A: Writer emits ESCALATE_MULTI_REFEREE -> Round 1 calls all 3, Codex flags defect -> Round 2 all 3 approve!
+                db.ensure_work_unit(unit_key="org/tri#1", project_id="tri", repo="org/tri", issue_number=1)
+                ce_a = db.claim_and_reserve(
+                    unit_key="org/tri#1",
+                    cfg=cfg_dyn,
+                    slot_keys=["s1"],
+                    worker_unit_name="w-tri1.service",
+                    expected_cgroup_dir="/cg/tri1",
+                    base_sha=base_sha,
+                    authorized_head_ref="agent/issue-1",
+                    bound_gh_login="autopilot-bot",
+                    ephemeral_token_file="/tmp/ap-tri1.tok",
+                )
+                runner_a = _TriRefereeRunner(writer_escalates=True)
+                gh_shared = FakeGitHubTransport()
+                res_a = execute_chef_issue_pipeline(
+                    db=db,
+                    cfg=cfg_dyn,
+                    unit_key="org/tri#1",
+                    repo="org/tri",
+                    issue_summary="#1 Billing concurrency check",
+                    claim_epoch=ce_a,
+                    managed_gitdir=mg,
+                    worktree_dir=base / "wt_a",
+                    repo_main=repo_main,
+                    run_dir=base / "run_a",
+                    advisory_dir=adv_dir,
+                    model_runner=runner_a,
+                    gh_transport=gh_shared,
+                    hmac_secret=b"tri-secret",
+                )
+                self.assertEqual(res_a["status"], "published")
+                self.assertEqual(res_a["defect_trajectory"], [1, 0])
+                r1_models = {fam: mdl for (rd, fam, mdl) in runner_a.referee_calls if rd == 1}
+                self.assertEqual(
+                    r1_models,
+                    {"claude": "claude-fable-5-2", "agy": "gemini-4-carbon-high", "codex": "gpt-6.2-astra"},
+                )
+                db.begin_reclaim_claim(ce_a)
+                db.finish_reclaim_leases_free(ce_a, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+                # Case B: Single-referee Claude (`claude-opus-5-5`) emits ESCALATE_MULTI_REFEREE mid-round -> fans out to Codex + AGY!
+                db.ensure_work_unit(unit_key="org/tri#2", project_id="tri", repo="org/tri", issue_number=2)
+                ce_b = db.claim_and_reserve(
+                    unit_key="org/tri#2",
+                    cfg=cfg_dyn,
+                    slot_keys=["s1"],
+                    worker_unit_name="w-tri2.service",
+                    expected_cgroup_dir="/cg/tri2",
+                    base_sha=base_sha,
+                    authorized_head_ref="agent/issue-2",
+                    bound_gh_login="autopilot-bot",
+                    ephemeral_token_file="/tmp/ap-tri2.tok",
+                )
+                runner_b = _TriRefereeRunner(writer_escalates=False, claude_escalates_round1=True)
+                res_b = execute_chef_issue_pipeline(
+                    db=db,
+                    cfg=cfg_dyn,
+                    unit_key="org/tri#2",
+                    repo="org/tri",
+                    issue_summary="#2 Subtle state transition",
+                    claim_epoch=ce_b,
+                    managed_gitdir=mg,
+                    worktree_dir=base / "wt_b",
+                    repo_main=repo_main,
+                    run_dir=base / "run_b",
+                    advisory_dir=adv_dir,
+                    model_runner=runner_b,
+                    gh_transport=gh_shared,
+                    hmac_secret=b"tri-secret",
+                )
+                self.assertEqual(res_b["status"], "published")
+                self.assertEqual(res_b["defect_trajectory"], [1, 0])
+                r1_b_set = {(fam, mdl) for (rd, fam, mdl) in runner_b.referee_calls if rd == 1}
+                self.assertIn(("claude", "claude-opus-5-5"), r1_b_set)
+                self.assertIn(("claude", "claude-fable-5-2"), r1_b_set)
+                self.assertIn(("codex", "gpt-6.2-astra"), r1_b_set)
+                self.assertIn(("agy", "gemini-4-carbon-high"), r1_b_set)
+            finally:
+                db.close()
+
+    def test_needs_human_decision_round1_park_and_zero_spam_notification(self) -> None:
+        """Writer NEEDS_HUMAN_DECISION parks on Round 1 without burning 3 rounds, and _dispatch_needs_human_notifications seeds old rows with 0 spam."""
+        import shlex
+        import agent_autopilot as ap_cli
+
+        class _AmbiguousIssueRunner:
+            def run_scout(self, **kw: Any) -> ModelTurnResult:
+                raise AssertionError("direct_writer skips scout")
+
+            def run_writer(self, **kw: Any) -> ModelTurnResult:
+                return ModelTurnResult(
+                    raw_stdout=json.dumps(
+                        {
+                            "summary_le_300_chars": "Issue contradicts itself on pricing tier",
+                            "changed_files": [],
+                            "executed_checks": [],
+                            "uncertainties": ["NEEDS_HUMAN_DECISION: Should Enterprise cap at 50 or unlimited seats? Recommend 50."],
+                        }
+                    ),
+                    protocol_decoded=True,
+                )
+
+            def run_referee(self, **kw: Any) -> ModelTurnResult:
+                raise AssertionError("Referee must never run when Writer requests NEEDS_HUMAN_DECISION")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo_main = base / "repo"
+            base_sha = _init_git_repo(repo_main)
+            sroot = base / "state"
+            adv_dir = sroot / "advisory" / "nh"
+            adv_dir.mkdir(parents=True)
+            notify_log = base / "notify.log"
+
+            cfg = WorkflowConfig(
+                project_id="nh",
+                kind="issue",
+                enabled=True,
+                repos=("org/nh",),
+                workspace_path=str(repo_main),
+                trust_tier="T2",
+                writer_family="codex",
+                write_scope=("src/**",),
+                verify_cmd="true",
+                extra={
+                    "direct_writer": True,
+                    "notify_needs_human": True,
+                    "notify_needs_human_cmd": f'printf "%s|%s\\n" "$AP_NOTIFY_UNIT" "$AP_NOTIFY_REASON" >> {shlex.quote(str(notify_log))}',
+                },
+            )
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                db.upsert_project(cfg)
+                db.ensure_lease_slots("nh", ["s1"], sroot / "locks")
+                mg = ensure_managed_bare_repo(repo_main, base / "mg.git")
+
+                # Historical needs-human unit already in DB before first notification run:
+                db.ensure_work_unit(unit_key="org/nh#1", project_id="nh", repo="org/nh", issue_number=1)
+                db.mark_unit_needs_human("org/nh#1", "historical_old_unit", non_veto=True)
+            finally:
+                db.close()
+
+            # 1st notification tick seeds historical row -> 0 notifications sent!
+            sent0 = ap_cli._dispatch_needs_human_notifications(sroot, {"nh": cfg})
+            self.assertEqual(sent0, [])
+            self.assertFalse(notify_log.exists())
+
+            # Now run an ambiguous issue (#2) that triggers NEEDS_HUMAN_DECISION on Round 1:
+            db2 = AutopilotDB(sroot / "autopilot.db")
+            try:
+                db2.ensure_work_unit(unit_key="org/nh#2", project_id="nh", repo="org/nh", issue_number=2)
+                ce = db2.claim_and_reserve(
+                    unit_key="org/nh#2",
+                    cfg=cfg,
+                    slot_keys=["s1"],
+                    worker_unit_name="w-nh2.service",
+                    expected_cgroup_dir="/cg/nh2",
+                    base_sha=base_sha,
+                    authorized_head_ref="agent/issue-2",
+                    bound_gh_login="autopilot-bot",
+                    ephemeral_token_file="/tmp/ap-nh2.tok",
+                )
+                res_nh = execute_chef_issue_pipeline(
+                    db=db2,
+                    cfg=cfg,
+                    unit_key="org/nh#2",
+                    repo="org/nh",
+                    issue_summary="#2 Ambiguous enterprise seat limit",
+                    claim_epoch=ce,
+                    managed_gitdir=mg,
+                    worktree_dir=base / "wt_nh2",
+                    repo_main=repo_main,
+                    run_dir=base / "run_nh2",
+                    advisory_dir=adv_dir,
+                    model_runner=_AmbiguousIssueRunner(),
+                    gh_transport=FakeGitHubTransport(),
+                    hmac_secret=b"nh-secret",
+                )
+                self.assertEqual(res_nh["status"], "needs-human")
+                self.assertEqual(res_nh["reason"], "needs_human_decision")
+                u2 = db2.get_unit("org/nh#2")
+                self.assertEqual(u2["terminal_state"], "needs-human")
+                self.assertIn("Recommend 50", u2["last_error"])
+            finally:
+                db2.close()
+
+            # 2nd notification tick notifies ONLY newly added org/nh#2 once; 3rd tick sends nothing!
+            sent1 = ap_cli._dispatch_needs_human_notifications(sroot, {"nh": cfg})
+            self.assertEqual(len(sent1), 1)
+            self.assertEqual(sent1[0]["unit_key"], "org/nh#2")
+            self.assertIn("org/nh#2|", notify_log.read_text(encoding="utf-8"))
+            sent2 = ap_cli._dispatch_needs_human_notifications(sroot, {"nh": cfg})
+            self.assertEqual(sent2, [])
+
+    def test_stranger_repo_cold_start_sop_synthesis_and_bootstrap(self) -> None:
+        """Stranger repository with zero SOP gets synthesized Universal Engineering Hard Invariants in WORKFLOW.md + optional repo SOP bootstrap."""
+        from ap_core.models import parse_workflow_file
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            stranger = base / "stranger-saas"
+            (stranger / "apps" / "api" / "src" / "modules" / "auth").mkdir(parents=True)
+            (stranger / "apps" / "api" / "prisma" / "migrations").mkdir(parents=True)
+            (stranger / "apps" / "web" / "src").mkdir(parents=True)
+            (stranger / "apps" / "api" / "src" / "modules" / "auth" / "login.ts").write_text("export const ok = true;\n", encoding="utf-8")
+            (stranger / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (stranger / "package.json").write_text(
+                json.dumps({"name": "stranger-saas", "scripts": {"typecheck": "tsc --noEmit", "test": "vitest run"}}),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=stranger, check=True, capture_output=True)
+
+            # 1. Default cold-start onboard (does NOT dirty working tree, synthesizes full SOP into WORKFLOW.md + PROJECT_MAP.md)
+            ob1 = onboard_project(
+                project_id="stranger-saas",
+                kind="issue",
+                workspace_path=stranger,
+                repos=["acme/stranger-saas"],
+                config_root=base / "cfg1",
+                state_root=base / "st1",
+            )
+            self.assertTrue(ob1["cold_start_sop_synthesized"])
+            self.assertEqual(ob1["bootstrapped_repo_sop"], {})
+            self.assertFalse((stranger / "AGENTS.md").exists())
+            wf1 = parse_workflow_file(Path(ob1["workflow_path"]))
+            self.assertEqual(wf1.verify_cmd, "pnpm run typecheck && pnpm test")
+            self.assertIn("Universal Engineering Hard Invariants", wf1.prompt_body)
+            self.assertIn("apps/api", wf1.prompt_body)
+            self.assertIn("apps/api/src/modules/auth", wf1.prompt_body)
+            self.assertIn("ESCALATE_MULTI_REFEREE", wf1.prompt_body)
+            fmap1 = json.loads(Path(ob1["feature_map"]).read_text(encoding="utf-8"))
+            self.assertEqual(fmap1["anatomy"]["package_manager"], "pnpm")
+            self.assertIn("vitest", fmap1["anatomy"]["test_runners"])
+
+            # 2. When repo already has a committed HEAD, `bootstrap_repo_sop=True` writes starter files WITHOUT pointing verify_cmd
+            # at an untracked scripts/ap-verify.sh until committed; once committed, verify_cmd switches to bash scripts/ap-verify.sh!
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=stranger, check=True)
+            subprocess.run(["git", "config", "user.name", "Tester"], cwd=stranger, check=True)
+            subprocess.run(["git", "add", "."], cwd=stranger, check=True)
+            subprocess.run(["git", "commit", "-m", "initial"], cwd=stranger, check=True, capture_output=True)
+
+            # Without overwrite=True on existing cfg1, bootstrap_repo_sop must NOT touch workspace!
+            ob_noop = onboard_project(
+                project_id="stranger-saas",
+                kind="issue",
+                workspace_path=stranger,
+                repos=["acme/stranger-saas"],
+                bootstrap_repo_sop=True,
+                overwrite=False,
+                config_root=base / "cfg1",
+                state_root=base / "st1",
+            )
+            self.assertEqual(ob_noop["bootstrapped_repo_sop"], {})
+            self.assertFalse((stranger / "AGENTS.md").exists())
+
+            ob2 = onboard_project(
+                project_id="stranger-saas-boot",
+                kind="issue",
+                workspace_path=stranger,
+                repos=["acme/stranger-saas"],
+                bootstrap_repo_sop=True,
+                config_root=base / "cfg2",
+                state_root=base / "st2",
+            )
+            self.assertIn("agents_md", ob2["bootstrapped_repo_sop"])
+            self.assertIn("verify_script", ob2["bootstrapped_repo_sop"])
+            self.assertTrue((stranger / "AGENTS.md").is_file())
+            self.assertTrue(os.access(stranger / "scripts" / "ap-verify.sh", os.X_OK))
+            wf2_untracked = parse_workflow_file(Path(ob2["workflow_path"]))
+            self.assertEqual(wf2_untracked.verify_cmd, "pnpm run typecheck && pnpm test")
+            self.assertNotIn("scripts/**", wf2_untracked.write_scope)
+
+            subprocess.run(["git", "add", "AGENTS.md", "scripts/ap-verify.sh"], cwd=stranger, check=True)
+            subprocess.run(["git", "commit", "-m", "commit sop"], cwd=stranger, check=True, capture_output=True)
+            ob3 = onboard_project(
+                project_id="stranger-saas-boot",
+                kind="issue",
+                workspace_path=stranger,
+                repos=["acme/stranger-saas"],
+                overwrite=True,
+                config_root=base / "cfg2",
+                state_root=base / "st2",
+            )
+            wf3 = parse_workflow_file(Path(ob3["workflow_path"]))
+            self.assertEqual(wf3.verify_cmd, "bash scripts/ap-verify.sh")
+            self.assertNotIn("scripts/**", wf3.write_scope)
+
+            # 3. Custom `extra.routine_timeout_sec` is honored by `_execute_custom_routine_payload` (clamped [60..7200]s)
+            import agent_autopilot as ap_cli
+            db_rt = AutopilotDB(base / "rt.db")
+            try:
+                cfg_rt = WorkflowConfig(
+                    project_id="rt-custom",
+                    kind="routine",
+                    enabled=True,
+                    repos=(),
+                    workspace_path=str(stranger),
+                    routine_driver="custom",
+                    extra={"routine_cmd": "true", "routine_timeout_sec": 3600},
+                )
+                db_rt.upsert_project(cfg_rt)
+                with unittest.mock.patch.object(ap_cli.subprocess, "run", wraps=ap_cli.subprocess.run) as mock_run:
+                    ok_rt, _ = ap_cli._execute_custom_routine_payload(cfg_rt, db_rt)
+                    self.assertTrue(ok_rt)
+                    self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 3600)
+            finally:
+                db_rt.close()
+
+    def test_universal_delivery_guards_and_closed_loop_self_learning(self) -> None:
+        """Universal delivery_guards (SQL blob scan, Python AST safety, PromotionWal) + closed-loop GLOBAL_LESSONS & learned_risk_areas escalation."""
+        from ap_core.chef_loop import (
+            _load_learned_high_risk_areas,
+            load_advisory_context_for_scout_or_writer,
+            select_dynamic_review_plan,
+        )
+        from ap_core.delivery_guards import (
+            PromotionWal,
+            check_git_blob_destructive_migrations,
+            scan_python_static_safety,
+            scan_sql_for_destructive_ops,
+        )
+        from ap_core.dream import run_dream_consolidation
+        from ap_core.models import POLICY_MANIFEST
+
+        # 1. SQL destructive migration scanner
+        self.assertTrue(scan_sql_for_destructive_ops('ALTER TABLE u DROP "email";', "m1.sql"))
+        self.assertTrue(scan_sql_for_destructive_ops("INSERT INTO t VALUES ('--'); DROP TABLE users;", "m2.sql"))
+        self.assertTrue(scan_sql_for_destructive_ops("ALTER TABLE u ADD email text NOT NULL;", "m3.sql"))
+        self.assertEqual(scan_sql_for_destructive_ops("ALTER TABLE u ALTER COLUMN email DROP NOT NULL;", "m4.sql"), [])
+        self.assertEqual(scan_sql_for_destructive_ops('ALTER TYPE "Role" ADD VALUE \'ADMIN\';', "m5.sql"), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            # 2. Git-blob migration check + Python AST static safety + PromotionWal
+            repo = base / "mig-repo"
+            base_sha = _init_git_repo(repo)
+            mig_dir = repo / "apps" / "collector" / "prisma" / "migrations" / "20261202_bad"
+            mig_dir.mkdir(parents=True)
+            (mig_dir / "migration.sql").write_text("TRUNCATE events;\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "bad migration"], cwd=repo, check=True, capture_output=True)
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            ok_mig, hits_mig = check_git_blob_destructive_migrations(repo, base_sha, head_sha)
+            self.assertFalse(ok_mig)
+            self.assertTrue(any("TRUNCATE" in h for h in hits_mig))
+
+            py_dir = base / "py_scan"
+            py_dir.mkdir()
+            (py_dir / "bad.py").write_text(
+                "import json\n\ndef f(x):\n    y = json.dumps(x)\n    if x:\n        import json\n    return {'a': 1, 'a': 2}\n",
+                encoding="utf-8",
+            )
+            ast_hits = scan_python_static_safety([py_dir])
+            self.assertTrue(any("shadows module-level import" in h for h in ast_hits))
+            self.assertTrue(any("duplicate dictionary key" in h for h in ast_hits))
+
+            wal = PromotionWal(base / "wal_root")
+            self.assertFalse(wal.has_pending())
+            wal.write_pending({"dev_sha": head_sha})
+            self.assertTrue(wal.has_pending())
+            self.assertEqual(wal.load_pending()["dev_sha"], head_sha)
+            wal.clear_pending()
+            self.assertFalse(wal.has_pending())
+            wal.trip_breaker("failed-prod-promote", head_sha, "smoke failed")
+            self.assertIn("failed-prod-promote:", wal.is_breaker_tripped(head_sha))
+
+            # 3. Closed-loop dream: GLOBAL_LESSONS.md + learned_risk_areas.json -> automatic tri-family escalation!
+            sroot = base / "state"
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                shared_rule = "Always validate tenantId in owning service layer before DB query"
+                db.record_pitfall(project_id="proj-a", target_area="src/engine/scheduler", symptom="r1", rule_text=shared_rule)
+                db.record_pitfall(project_id="proj-a", target_area="src/engine/scheduler", symptom="r2", rule_text=shared_rule)
+                db.record_pitfall(project_id="proj-b", target_area="apps/api/orders", symptom="r3", rule_text=shared_rule)
+
+                wf_a = WorkflowConfig(
+                    project_id="proj-a",
+                    kind="issue",
+                    enabled=True,
+                    repos=("org/a",),
+                    workspace_path=str(repo),
+                    extra={"dynamic_multi_referee": True},
+                )
+                db.upsert_project(wf_a)
+                d_res = run_dream_consolidation(
+                    db,
+                    state_root=sroot,
+                    workflows=[wf_a],
+                    host_cli_families={"codex", "claude", "agy"},
+                )
+                self.assertEqual(d_res["global_lessons_count"], 1)
+                self.assertIn("src/engine", d_res["learned_risk_areas"]["proj-a"])
+                # dynamic_multi_referee=True should NOT trigger noisy cross_family_gap!
+                self.assertFalse(
+                    any(f["kind"] == "cross_family_gap" for f in d_res["evolution_audit"]["findings"])
+                )
+
+                # Brand-new stranger project C immediately inherits <global_lessons> from proj-a & proj-b!
+                adv_c = sroot / "advisory" / "proj-c"
+                adv_c.mkdir(parents=True)
+                ctx_c = load_advisory_context_for_scout_or_writer(adv_c)
+                self.assertIn("<global_lessons>", ctx_c)
+                self.assertIn("Always validate tenantId", ctx_c)
+
+                # Next diff touching learned hotspot `src/engine/scheduler/job.py` auto-escalates to tri-family flagship!
+                learned_a = _load_learned_high_risk_areas(sroot / "advisory" / "proj-a")
+                self.assertIn("src/engine", learned_a)
+                plan_hot = select_dynamic_review_plan(
+                    writer_family="codex",
+                    base_referees=("claude",),
+                    models_cfg=POLICY_MANIFEST["chef_pipeline"]["configurable_models"],
+                    touched_paths=("src/engine/scheduler/job.py",),
+                    changed_files_count=1,
+                    diff_lines_count=15,
+                    dynamic_enabled=True,
+                    learned_high_risk_areas=learned_a,
+                )
+                self.assertEqual(plan_hot["tier"], "high")
+                self.assertEqual(plan_hot["models"]["claude"], "claude-fable-5-2")
+                self.assertEqual(plan_hot["models"]["codex"], "gpt-6.2-astra")
+                self.assertEqual(plan_hot["models"]["agy"], "gemini-4-carbon-high")
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

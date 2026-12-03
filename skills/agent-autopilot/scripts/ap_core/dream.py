@@ -20,6 +20,7 @@ from .models import (
     default_config_root,
     default_state_root,
     ensure_secure_dir,
+    normalize_target_area,
     now_iso,
     now_utc,
     parse_workflow_file,
@@ -201,7 +202,8 @@ def sync_project_pitfalls_markdown(
     for r in fresh_rows:
         sym = sanitize_terminal_text(r["symptom"], max_chars)
         rul = sanitize_terminal_text(r["rule_text"], max_chars)
-        lines.append(f"- [{r['target_area']}] {sym} -> {rul} (hits={r['hits']})")
+        norm_area = normalize_target_area(r["target_area"], paths=[sym, rul])
+        lines.append(f"- [{norm_area}] {sym} -> {rul} (hits={r['hits']})")
     pit_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return pit_md
 
@@ -216,7 +218,8 @@ def _select_matureable_runs(
 
     Deduplicates per `unit_key` (only the latest published run counts toward `clean_matured_runs`),
     and for projects with `extra.pr_followup_enabled=True` requires real GitHub merge (`merged_at <= cutoff`
-    and `merged_head_oid == current_candidate_sha`).
+    and `merged_head_oid == current_candidate_sha`). When `extra.require_dev_acceptance=True`, also requires
+    `u.status == 'done'` (host-side live Dev acceptance passed).
     """
     ref_now = now or now_utc()
     maturity_hours = int(POLICY_MANIFEST["chef_pipeline"]["staircase_maturity_hours"])
@@ -224,10 +227,13 @@ def _select_matureable_runs(
     followup_pids = {
         wf.project_id for wf in (workflows or []) if bool(wf.extra.get("pr_followup_enabled"))
     }
+    dev_accept_pids = {
+        wf.project_id for wf in (workflows or []) if bool(wf.extra.get("require_dev_acceptance"))
+    }
     has_merged_cols = db._table_has_column("work_units", "merged_at") and db._table_has_column(
         "work_units", "merged_head_oid"
     )
-    extra_sel = ", u.merged_at, u.merged_head_oid, u.current_candidate_sha, u.pr_id" if has_merged_cols else ""
+    extra_sel = ", u.status AS unit_status, u.merged_at, u.merged_head_oid, u.current_candidate_sha, u.pr_id" if has_merged_cols else ", u.status AS unit_status"
     raw_rows = db._conn.execute(
         f"""
         SELECT h.run_id, h.project_id, h.unit_key, h.completed_at{extra_sel}
@@ -259,6 +265,8 @@ def _select_matureable_runs(
             continue
         seen_units.add(uk)
         pid = str(d["project_id"])
+        if pid in dev_accept_pids and str(d.get("unit_status") or "") != "done":
+            continue
         if pid in followup_pids and has_merged_cols:
             m_at = str(d.get("merged_at") or "").strip()
             m_oid = str(d.get("merged_head_oid") or "").strip()
@@ -820,6 +828,7 @@ def run_system_efficiency_audit(
     ts = ref_now.replace(microsecond=0).isoformat()
     expires_at = (ref_now + dt.timedelta(days=_DEFAULT_EXPERIMENT_TTL_DAYS)).replace(microsecond=0).isoformat()
     wf_list = list(workflows or [])
+    wf_by_pid = {wf.project_id: wf for wf in wf_list}
     avail_families = _detect_host_cli_families(host_cli_families)
 
     metrics = _compute_system_metrics(
@@ -1012,8 +1021,10 @@ def run_system_efficiency_audit(
                 action_payload={"command": "agent-autopilot top"},
             )
 
-        # 8. Underconfigured cross-family review when >=3 CLIs installed
-        if pm["kind"] == "issue" and len(avail_families) >= 3 and len(pm["referee_families"]) < 2:
+        # 8. Underconfigured cross-family review when >=3 CLIs installed (skip if dynamic_multi_referee is already enabled!)
+        wf_obj = wf_by_pid.get(pid)
+        has_dyn_multi = bool(wf_obj is not None and wf_obj.extra.get("dynamic_multi_referee"))
+        if pm["kind"] == "issue" and len(avail_families) >= 3 and len(pm["referee_families"]) < 2 and not has_dyn_multi:
             extra_ref = sorted(avail_families - {pm["writer_family"]} - set(pm["referee_families"]))
             if extra_ref:
                 new_refs = sorted(set(pm["referee_families"]) | {extra_ref[0]})
@@ -1227,6 +1238,11 @@ def run_dream_consolidation(
         by_project.setdefault(p["project_id"], []).append(p)
         by_rule_projects.setdefault(p["rule_text"], set()).add(p["project_id"])
 
+    _GENERIC_NON_PATH_AREAS = frozenset({"general", "testing", "environment", "routine", "e2e/dev-acceptance"})
+    global_lessons_entries: list[tuple[int, str, str, list[str]]] = []
+    seen_global_rules: set[str] = set()
+    learned_risk_by_project: dict[str, list[str]] = {}
+
     for pid in sorted(all_pit_projects):
         items = by_project.get(pid, [])
         adv_dir = ensure_secure_dir(sroot / "advisory" / pid, 0o700)
@@ -1235,12 +1251,16 @@ def run_dream_consolidation(
             f"# {pid} Pitfall Rules (Advisory — Excluded from Referee & Visual)",
             "",
         ]
+        proj_hotspots: set[str] = set()
         for it in items[:50]:
             sym = sanitize_terminal_text(it["symptom"], max_chars)
             rul = sanitize_terminal_text(it["rule_text"], max_chars)
             lines.append(f"- [{it['target_area']}] {sym} -> {rul} (hits={it['hits']})")
 
             if int(it["hits"]) >= 2:
+                area_s = str(it["target_area"] or "").strip().strip("/")
+                if area_s and area_s.lower() not in _GENERIC_NON_PATH_AREAS and "/" in area_s:
+                    proj_hotspots.add(area_s)
                 prop_dir = ensure_secure_dir(sroot / "proposals" / it["sig"], 0o700)
                 gate_payload = {
                     "sig": it["sig"],
@@ -1256,14 +1276,70 @@ def run_dream_consolidation(
                 gp.write_text(json.dumps(gate_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 gate_proposals.append(str(gp))
 
-            if len(by_rule_projects.get(it["rule_text"], set())) >= 2:
+            shared_projs = sorted(by_rule_projects.get(it["rule_text"], set()))
+            if len(shared_projs) >= 2:
                 prop_dir = ensure_secure_dir(sroot / "proposals" / it["sig"], 0o700)
                 lp = prop_dir / "LESSONS_LEARNED.patch"
                 patch_txt = f"+ - **坑点**：{sym} → **规矩**：{rul}\n"
                 lp.write_text(patch_txt, encoding="utf-8")
                 lesson_proposals.append(str(lp))
+                if rul not in seen_global_rules:
+                    seen_global_rules.add(rul)
+                    global_lessons_entries.append((len(shared_projs), sym, rul, shared_projs))
 
         pit_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        risk_json_p = adv_dir / "learned_risk_areas.json"
+        if proj_hotspots:
+            sorted_hs = sorted(proj_hotspots)[:20]
+            learned_risk_by_project[pid] = sorted_hs
+            risk_json_p.write_text(
+                json.dumps(
+                    {
+                        "project_id": pid,
+                        "updated_at": ref_now.replace(microsecond=0).isoformat(),
+                        "ttl_days": _PITFALL_TTL_DAYS,
+                        "high_risk_areas": sorted_hs,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(risk_json_p, 0o600)
+        elif risk_json_p.is_file() and not risk_json_p.is_symlink():
+            try:
+                risk_json_p.unlink()
+            except OSError:
+                pass
+
+    # 2a. Synthesize cross-project GLOBAL_LESSONS.md so rules learned in >=2 repos automatically protect ALL repos (incl. cold-start repos)!
+    global_adv_root = ensure_secure_dir(sroot / "advisory", 0o700)
+    global_lessons_path = global_adv_root / "GLOBAL_LESSONS.md"
+    if global_lessons_entries:
+        global_lessons_entries.sort(key=lambda x: (-x[0], x[2]))
+        gl_lines = [
+            "# Global Cross-Project Lessons (Advisory — Excluded from Referee & Visual)",
+            "",
+        ]
+        for proj_cnt, _sym, rul, _proj_names in global_lessons_entries[:20]:
+            gl_lines.append(f"- [shared:{proj_cnt} repos] {rul}")
+        tmp_gl = global_adv_root / f".GLOBAL_LESSONS.md.{os.getpid()}.tmp"
+        try:
+            tmp_gl.write_text("\n".join(gl_lines) + "\n", encoding="utf-8")
+            os.chmod(tmp_gl, 0o600)
+            os.replace(tmp_gl, global_lessons_path)
+        finally:
+            try:
+                if tmp_gl.exists():
+                    tmp_gl.unlink()
+            except OSError:
+                pass
+    elif global_lessons_path.is_file() and not global_lessons_path.is_symlink():
+        try:
+            global_lessons_path.unlink()
+        except OSError:
+            pass
 
     # 2b. Zero-schema Observation Buffer & Human Intervention Digest (OBSERVATIONS.md — strictly excluded from Referee!)
     obs_cutoff = ref_now - dt.timedelta(days=14)
@@ -1355,7 +1431,7 @@ def run_dream_consolidation(
                 }
             )
 
-    # 4. Run closed-loop zero-token self-evolution audit
+    # 4. Run closed-loop zero-token self-evolution audit + auto-apply strictly safe, zero-blast-radius cleanups
     evolution_audit = run_system_efficiency_audit(
         db,
         state_root=sroot,
@@ -1364,13 +1440,25 @@ def run_dream_consolidation(
         now=ref_now,
         readonly=False,
     )
+    auto_applied_experiments: list[str] = []
+    if not db.readonly:
+        for exp in db.list_evolution_experiments(states=("proposed",)):
+            if str(exp.get("action_kind") or "") == "prune_stale_cache":
+                try:
+                    apply_evolution_experiment(db, str(exp["exp_id"]), now=ref_now)
+                    auto_applied_experiments.append(str(exp["exp_id"]))
+                except (AutopilotError, OSError):
+                    continue
 
     return {
         "matured_runs": matured_count,
         "projects_updated": sorted(by_project.keys()),
         "observations_updated": obs_projects,
+        "learned_risk_areas": learned_risk_by_project,
+        "global_lessons_count": len(global_lessons_entries),
         "gate_proposals": gate_proposals,
         "lesson_proposals": lesson_proposals,
         "eligible_promotions": eligible_promotions,
         "evolution_audit": evolution_audit,
+        "auto_applied_experiments": auto_applied_experiments,
     }

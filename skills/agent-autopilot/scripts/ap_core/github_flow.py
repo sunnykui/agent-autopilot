@@ -1123,8 +1123,136 @@ class LiveGitHubCliTransport:
         login = proc.stdout.strip() if proc.returncode == 0 else ""
         return login or None
 
-    def fetch_issue_context_markdown(self, repo: str, issue_number: int, *, fallback_title: str = "", max_chars: int = 24000) -> str:
-        """Fetch full GitHub Issue title, labels, body, and recent comments before entering isolated model_ring."""
+    def _expand_single_linked_url(self, url_str: str, *, origin_repo: str, origin_issue: int) -> str:
+        """Expand a linked GitHub issue/PR/commit/blob/tree or HTTP reference URL for offline `model_ring`."""
+        import base64 as _b64
+        import urllib.parse as _up
+        import urllib.request as _ur
+
+        parsed = _up.urlparse(url_str)
+        if parsed.hostname == "github.com":
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 4:
+                owner, rname, kind, id_or_ref = parts[0], parts[1], parts[2], parts[3]
+                rest = "/".join(parts[4:])
+                full_repo = f"{owner}/{rname}"
+                if kind == "issues" and id_or_ref.isdigit():
+                    if full_repo == origin_repo and int(id_or_ref) == origin_issue:
+                        return ""
+                    p = subprocess.run(
+                        ["gh", "issue", "view", id_or_ref, "--repo", full_repo, "--json", "number,title,state,body,comments"],
+                        env=self._gh_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    if p.returncode == 0:
+                        d = json.loads(p.stdout or "{}")
+                        ctail = "\n".join(
+                            f"@{((c.get('author') or {}).get('login') or 'user')}: {str(c.get('body') or '').strip()[:600]}"
+                            for c in list(d.get("comments") or [])[-5:]
+                        )
+                        return f"Issue {full_repo}#{d.get('number')} [{d.get('state')}] {d.get('title')}\n{str(d.get('body') or '')[:2500]}" + (
+                            f"\nRecent comments:\n{ctail}" if ctail else ""
+                        )
+                    # Shorthand `#N` or `owner/repo#N` may refer to a Pull Request — fallback to `gh pr view`
+                    p_pr = subprocess.run(
+                        ["gh", "pr", "view", id_or_ref, "--repo", full_repo, "--json", "number,title,state,body,files"],
+                        env=self._gh_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    if p_pr.returncode != 0:
+                        raise AutopilotError(
+                            f"gh issue/pr view failed for {url_str}: {(p.stderr or p.stdout or p_pr.stderr or p_pr.stdout).strip()[:200]}"
+                        )
+                    d_pr = json.loads(p_pr.stdout or "{}")
+                    flist_pr = ", ".join(str(f.get("path") or "") for f in list(d_pr.get("files") or [])[:35])
+                    return f"PR {full_repo}#{d_pr.get('number')} [{d_pr.get('state')}] {d_pr.get('title')}\nFiles: {flist_pr}\n{str(d_pr.get('body') or '')[:2200]}"
+                if kind == "pull" and id_or_ref.isdigit():
+                    p = subprocess.run(
+                        ["gh", "pr", "view", id_or_ref, "--repo", full_repo, "--json", "number,title,state,body,files"],
+                        env=self._gh_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    if p.returncode != 0:
+                        raise AutopilotError(f"gh pr view failed for {url_str}: {(p.stderr or p.stdout).strip()[:200]}")
+                    d = json.loads(p.stdout or "{}")
+                    flist = ", ".join(str(f.get("path") or "") for f in list(d.get("files") or [])[:35])
+                    return f"PR {full_repo}#{d.get('number')} [{d.get('state')}] {d.get('title')}\nFiles: {flist}\n{str(d.get('body') or '')[:2200]}"
+                if kind == "commit" and re.match(r"^[0-9a-fA-F]{7,40}$", id_or_ref):
+                    p = subprocess.run(
+                        ["gh", "api", f"repos/{full_repo}/commits/{id_or_ref}", "--jq", "{sha: .sha, message: .commit.message, files: [.files[].filename]}"],
+                        env=self._gh_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    if p.returncode != 0:
+                        raise AutopilotError(f"gh api commit failed for {url_str}: {(p.stderr or p.stdout).strip()[:200]}")
+                    return f"Commit {full_repo}@{id_or_ref}:\n{(p.stdout or '')[:2500]}"
+                if kind in ("blob", "tree") and id_or_ref:
+                    api_target = f"repos/{full_repo}/contents/{rest}?ref={_up.quote(id_or_ref, safe='')}"
+                    p = subprocess.run(
+                        ["gh", "api", api_target],
+                        env=self._gh_env(),
+                        capture_output=True,
+                        text=True,
+                        timeout=20,
+                        check=False,
+                    )
+                    if p.returncode == 0 and p.stdout.strip():
+                        parsed_c = json.loads(p.stdout)
+                        if isinstance(parsed_c, list):
+                            entries = "\n".join(f"{e.get('type')}:{e.get('path')}" for e in parsed_c[:80])
+                            return f"Directory {full_repo}/{rest} (ref={id_or_ref}):\n{entries[:2500]}"
+                        if isinstance(parsed_c, dict) and parsed_c.get("content") and parsed_c.get("encoding") == "base64":
+                            pth = str(parsed_c.get("path") or rest)
+                            if re.search(r"\.(png|jpe?g|gif|webp|mp4|mov|pdf|zip)$", pth, re.I):
+                                return f"[Binary repo asset verified: {full_repo}/{pth}, size={parsed_c.get('size')}]"
+                            dec = _b64.b64decode(parsed_c["content"]).decode("utf-8", errors="replace")
+                            return f"File {full_repo}/{pth}:\n{dec[:3000]}"
+
+        req = _ur.Request(url_str, headers={"User-Agent": "agent-autopilot-intake/1.0"})
+        with _ur.urlopen(req, timeout=15) as resp:
+            status_code = getattr(resp, "status", 200)
+            if status_code >= 400:
+                raise AutopilotError(f"HTTP {status_code} for {url_str}")
+            ctype = str(resp.headers.get("Content-Type") or "")
+            raw_bytes = resp.read(262144)
+            if re.match(r"^(image|video|audio|application/octet-stream)", ctype, re.I):
+                if len(raw_bytes) == 0:
+                    raise AutopilotError(f"Binary asset returned 0 bytes for {url_str}")
+                return f"[Binary asset verified reachable: content-type={ctype}, sampled_bytes={len(raw_bytes)}]"
+            txt = raw_bytes.decode("utf-8", errors="replace")
+            txt = re.sub(r"<script[\s\S]*?</script>", " ", txt, flags=re.I)
+            txt = re.sub(r"<style[\s\S]*?</style>", " ", txt, flags=re.I)
+            txt = re.sub(r"<[^>]+>", " ", txt)
+            txt = " ".join(txt.split())
+            if len(txt) < 200:
+                raise AutopilotError(
+                    f"Readable content too short for {url_str} ({len(txt)} < 200 chars; possible empty SPA shell or login wall)"
+                )
+            return txt[:3000]
+
+    def fetch_issue_context_markdown(
+        self,
+        repo: str,
+        issue_number: int,
+        *,
+        fallback_title: str = "",
+        max_chars: int = 120000,
+        strict_links: bool = False,
+        allow_unreachable_urls: tuple[str, ...] | list[str] = (),
+    ) -> str:
+        """Fetch full GitHub Issue title, labels, body, comments, and expanded linked references before entering isolated model_ring."""
         try:
             proc = subprocess.run(
                 [
@@ -1144,27 +1272,102 @@ class LiveGitHubCliTransport:
                 check=False,
             )
             if proc.returncode != 0:
+                if strict_links:
+                    raise AutopilotError(
+                        f"Failed to fetch {repo}#{issue_number} via gh (refusing silent title-only degradation): "
+                        f"{sanitize_terminal_text(proc.stderr or proc.stdout, 300)}"
+                    )
                 return f"{repo}#{issue_number}: {fallback_title}".strip()
             data = json.loads(proc.stdout or "{}")
             title = str(data.get("title") or fallback_title or "")
             labels = ", ".join(str(l.get("name") or "") for l in (data.get("labels") or []) if l.get("name"))
             body = str(data.get("body") or "").strip()
-            comments_raw = list(data.get("comments") or [])[-12:]
+            all_comments = list(data.get("comments") or [])
+            if strict_links and len(all_comments) > 60:
+                raise AutopilotError(
+                    f"CONTEXT_CAP_EXCEEDED: {repo}#{issue_number} has {len(all_comments)} comments (> 60); refusing silent truncation"
+                )
+            comments_raw = all_comments[-60:]
             c_lines = []
             for idx, c in enumerate(comments_raw, 1):
                 author = str((c.get("author") or {}).get("login") or "commenter")
                 cbody = str(c.get("body") or "").strip()
                 if cbody:
                     c_lines.append(f"[Comment #{idx} by @{author}]\n{cbody[:2000]}")
+
+            combined_src = body + "\n" + "\n".join(str(c.get("body") or "") for c in comments_raw)
+            self_issue_url = f"https://github.com/{repo}/issues/{int(issue_number)}"
+            raw_urls = re.findall(r"https?://[^\s<>()\[\]\"'`]+", combined_src)
+            dedup_urls: list[str] = []
+            for u in raw_urls:
+                cu = u.rstrip(".,;:!?)'\"`")
+                cu_base = cu.split("#", 1)[0].rstrip("/")
+                if cu and cu_base != self_issue_url and cu not in dedup_urls:
+                    dedup_urls.append(cu)
+
+            # Extract shorthand `owner/repo#N` and `#N` outside code blocks
+            stripped_code = re.sub(r"```[\s\S]*?```", " ", combined_src)
+            stripped_code = re.sub(r"`[^`\n]+`", " ", stripped_code)
+            for m_cr in re.finditer(r"(?:^|[\s(\[{\"'])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b", stripped_code, flags=re.M):
+                su = f"https://github.com/{m_cr.group(1)}/issues/{m_cr.group(2)}"
+                if su != self_issue_url and su not in dedup_urls:
+                    dedup_urls.append(su)
+            for m_loc in re.finditer(r"(?:^|[\s(\[{\"'])#(\d+)\b", stripped_code, flags=re.M):
+                su_loc = f"https://github.com/{repo}/issues/{m_loc.group(1)}"
+                if su_loc != self_issue_url and su_loc not in dedup_urls:
+                    dedup_urls.append(su_loc)
+
+            if strict_links and len(dedup_urls) > 40:
+                raise AutopilotError(
+                    f"CONTEXT_CAP_EXCEEDED: {repo}#{issue_number} references {len(dedup_urls)} links (> 40); refusing silent link truncation"
+                )
+
+            expanded_blocks: list[str] = []
+            if dedup_urls:
+                allow_set = {str(x).strip() for x in allow_unreachable_urls if str(x).strip()}
+                broken_urls: list[str] = []
+                for u in dedup_urls[:40]:
+                    try:
+                        summary = self._expand_single_linked_url(u, origin_repo=repo, origin_issue=int(issue_number))
+                        if not summary:
+                            if strict_links and u not in allow_set:
+                                raise AutopilotError(f"Empty expansion summary for {u}")
+                        else:
+                            expanded_blocks.append(f"### Linked Reference: {u}\n{summary}")
+                    except Exception as link_exc:
+                        if u in allow_set or not strict_links:
+                            expanded_blocks.append(f"### Linked Reference (unexpanded): {u}\n[{sanitize_terminal_text(str(link_exc), 200)}]")
+                        else:
+                            broken_urls.append(f"{u} ({sanitize_terminal_text(str(link_exc), 180)})")
+                if broken_urls:
+                    raise AutopilotError(
+                        f"UNREACHABLE_LINKED_CONTEXT in {repo}#{issue_number} (refusing to code blind without reading linked references): "
+                        + "; ".join(broken_urls)
+                    )
+
             assembled = f"# {repo}#{issue_number}: {title}\n"
             if labels:
                 assembled += f"Labels: {labels}\n"
             if body:
                 assembled += f"\n## Issue Description\n{body}\n"
+            # Place Expanded Linked References BEFORE Recent Discussion so references are never truncated at the tail
+            if expanded_blocks:
+                assembled += "\n## Expanded Linked References\n" + "\n\n".join(expanded_blocks) + "\n"
             if c_lines:
                 assembled += "\n## Recent Discussion\n" + "\n\n".join(c_lines) + "\n"
-            return assembled[:max_chars]
-        except Exception:
+
+            if len(assembled) > max_chars:
+                if strict_links:
+                    raise AutopilotError(
+                        f"CONTEXT_TRUNCATION_REFUSED: Expanded context for {repo}#{issue_number} is {len(assembled)} chars (> {max_chars})"
+                    )
+                return assembled[:max_chars]
+            return assembled
+        except AutopilotError:
+            raise
+        except Exception as exc:
+            if strict_links:
+                raise AutopilotError(f"Failed to expand issue context for {repo}#{issue_number}: {exc}") from exc
             return f"{repo}#{issue_number}: {fallback_title}".strip()
 
     def _graphql(self, query: str, variables: dict[str, Any], *, use_merge_token: bool = False) -> dict[str, Any]:
@@ -2057,7 +2260,13 @@ def reconcile_published_prs_for_project(
             continue
 
         if snap.state == "MERGED":
-            if db.mark_unit_merged(uk, merged_at=snap.merged_at or now_iso(), merged_head_oid=snap.head_ref_oid):
+            req_dev_acc = bool(cfg.extra.get("require_dev_acceptance"))
+            if db.mark_unit_merged(
+                uk,
+                merged_at=snap.merged_at or now_iso(),
+                merged_head_oid=snap.head_ref_oid,
+                require_dev_acceptance=req_dev_acc,
+            ):
                 merged_units.append(uk)
             continue
 
@@ -2092,8 +2301,15 @@ def reconcile_published_prs_for_project(
         )
         is_conflict = snap.mergeable == "CONFLICTING" or snap.merge_state_status == "DIRTY"
         is_ci_fail = snap.checks_state == "FAILURE"
+        is_behind_strict = (
+            auto_merge_enabled
+            and bool(extra.get("pr_followup_enabled", False))
+            and not snap.is_draft
+            and snap.mergeable == "MERGEABLE"
+            and snap.merge_state_status == "BEHIND"
+        )
 
-        if is_conflict or is_ci_fail or has_fresh_cr:
+        if is_conflict or is_ci_fail or has_fresh_cr or is_behind_strict:
             # push_branch strictly enforces that an existing PR is Draft; revert Ready -> Draft BEFORE re-queuing!
             if not snap.is_draft:
                 tr_d = transport.send_single_mutation(
@@ -2111,6 +2327,12 @@ def reconcile_published_prs_for_project(
                 fb_parts.append(
                     f"- Merge conflict detected (mergeable={snap.mergeable}, mergeStateStatus={snap.merge_state_status}); "
                     "rebase cleanly onto latest base branch and resolve all conflicts."
+                )
+            elif is_behind_strict:
+                tags.append("behind_base")
+                fb_parts.append(
+                    f"- Base branch `{cfg.authorized_base_ref}` advanced under strict branch protection (mergeStateStatus=BEHIND); "
+                    "rebase cleanly onto latest base branch so auto-merge can proceed."
                 )
             if is_ci_fail:
                 tags.append("ci_failure")
@@ -2246,7 +2468,13 @@ def reconcile_published_prs_for_project(
                     has_separate_merge_token=has_separate_merge_token if use_sep_tok else False,
                 )
                 if m_res.get("status") == "succeeded_verified":
-                    db.mark_unit_merged(uk, merged_at=now_iso(), merged_head_oid=cand)
+                    req_dev_acc = bool(cfg.extra.get("require_dev_acceptance"))
+                    db.mark_unit_merged(
+                        uk,
+                        merged_at=now_iso(),
+                        merged_head_oid=cand,
+                        require_dev_acceptance=req_dev_acc,
+                    )
                     merged_units.append(uk)
                     auto_merged_units.append(uk)
                     merges_done += 1

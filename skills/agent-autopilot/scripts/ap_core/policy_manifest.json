@@ -23,13 +23,15 @@
     "configurable_models": {
       "claude_scout": "claude-sonnet-5-5",
       "claude_writer": "claude-sonnet-5-5",
+      "claude_low_risk_referee": "claude-sonnet-5-5",
       "claude_referee": "claude-opus-5-5",
+      "claude_high_risk_referee": "claude-fable-5-2",
       "codex_scout": "gpt-6.2-sol",
       "codex_writer": "gpt-6.2-sol",
       "codex_referee": "gpt-6.2-astra",
-      "agy_scout": "gemini-4-neon-medium",
-      "agy_writer": "gemini-4-neon-high",
-      "agy_referee": "gemini-4-neon-high",
+      "agy_scout": "gemini-4-carbon-medium",
+      "agy_writer": "gemini-4-carbon-high",
+      "agy_referee": "gemini-4-carbon-high",
       "visual_inspector": "gpt-6.1-terra"
     },
     "enable_ui_verify_default": false,

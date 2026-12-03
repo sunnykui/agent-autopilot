@@ -153,7 +153,7 @@ def probe_github_issues_zero_token(
             if existing:
                 if existing["terminal_state"] in ("done", "needs-human") or int(existing["veto_pending"]):
                     continue
-                if existing["status"] in ("running", "published"):
+                if existing["status"] in ("running", "published", "awaiting_dev_acceptance"):
                     continue
                 if existing["waiting_until"] and str(existing["waiting_until"]) > dt.datetime.now(dt.timezone.utc).isoformat():
                     continue
