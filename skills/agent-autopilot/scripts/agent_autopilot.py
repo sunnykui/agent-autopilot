@@ -1330,6 +1330,27 @@ def _execute_lark_payments_payload(cfg: WorkflowConfig, db: AutopilotDB, pending
     }
 
 
+def _diagnose_failed_run(db: AutopilotDB, unit_key: str, kind: str, text: str) -> str:
+    """Keep the evidence, find out what kind of failure this is, store the class (retry policy) and a one-paragraph explanation on the
+    unit, and try the one safe automatic repair (a bounded host login refresh). Returns the explanation. Never raises."""
+    try:
+        from ap_core import diagnosis, preflight
+
+        sroot = default_state_root()
+        rec = diagnosis.record_failure(sroot, unit_key, kind, text)
+        diag = diagnosis.diagnose(sroot, unit_key, kind, text, rec, runner=preflight._shell)
+        if diag.cls == "login":
+            with contextlib.suppress(Exception):
+                preflight.unavailable_referee_families(state_root=sroot)
+        explanation = diagnosis.explain(diag, rec)
+        db.record_failure_diagnosis(unit_key, diag.cls, explanation)
+        with contextlib.suppress(Exception):
+            db.record_event("failure_diagnosed", unit_key, f"{diag.cls}|{diag.source}|x{rec.count}|{rec.signature}")
+        return explanation
+    except Exception as exc:  # noqa: BLE001 - a diagnosis must never turn one failure into two
+        return f"diagnosis unavailable: {type(exc).__name__}"
+
+
 def _execute_custom_routine_payload(cfg: WorkflowConfig, db: AutopilotDB) -> tuple[bool, dict[str, Any]]:
     """Execute a universal custom routine via deterministic shell `routine_cmd` or sandboxed `codex exec` `routine_prompt`."""
     from ap_core.dream import sync_project_pitfalls_markdown
@@ -1390,9 +1411,19 @@ def _execute_custom_routine_payload(cfg: WorkflowConfig, db: AutopilotDB) -> tup
             project_id=cfg.project_id,
             target_area="routine",
             symptom=f"Custom routine ({mode}) exited {proc.returncode}",
-            rule_text=sanitize_terminal_text(proc.stderr or proc.stdout or "Verify routine command/prompt prerequisites", 180),
+            # The END of the output is where the error is (a traceback starts with frame headers): keep the tail, not the head.
+            rule_text=sanitize_terminal_text((proc.stderr or proc.stdout or "Verify routine command/prompt prerequisites")[-400:], 300),
         )
         sync_project_pitfalls_markdown(db, cfg.project_id)
+        _diagnose_failed_run(
+            db, f"{cfg.project_id}:routine", f"routine:{mode}:exit{proc.returncode}",
+            f"{proc.stdout or ''}\n{proc.stderr or ''}",
+        )
+    else:
+        with contextlib.suppress(Exception):
+            from ap_core import diagnosis as _diag
+
+            _diag.clear_failure(default_state_root(), f"{cfg.project_id}:routine")
     with db.immediate_tx():
         db._conn.execute(
             "INSERT INTO run_history(run_id, project_id, unit_key, status, duration_ms, completed_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -2052,6 +2083,13 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
                     args.unit_key,
                     f"worker_exec_{type(exc_unhandled).__name__}: {sanitize_terminal_text(str(exc_unhandled), 360)}",
                 )
+            # Diagnose before the retry: evidence kept, class stored (decides the back-off), explanation replaces the bare error.
+            import traceback as _tb
+
+            _diagnose_failed_run(
+                db, args.unit_key, f"worker:{type(exc_unhandled).__name__}",
+                f"{_tb.format_exc()}\n{type(exc_unhandled).__name__}: {exc_unhandled}",
+            )
         raise
     finally:
         if tbc_fd is not None:
@@ -2086,7 +2124,7 @@ def cmd_routine_exec(args: argparse.Namespace) -> int:
         with db.immediate_tx():
             if ok:
                 db._conn.execute(
-                    "UPDATE work_units SET status = 'queued', failure_streak = 0, updated_at = ? WHERE unit_key = ?",
+                    "UPDATE work_units SET status = 'queued', failure_streak = 0, failure_class = NULL, updated_at = ? WHERE unit_key = ?",
                     (now_iso(), cl["unit_key"]),
                 )
             db.record_claim_outcome(ce, "succeeded" if ok else "failed")

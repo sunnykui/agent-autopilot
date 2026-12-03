@@ -13225,6 +13225,209 @@ class TestProtectedPathPauseAlwaysHasAnExit(unittest.TestCase):
             db.check_resumable("o/r#1")
 
 
+class TestDiagnoseBeforeRetry(unittest.TestCase):
+    """A failed run keeps its evidence, gets a signature and a class, waits when waiting makes sense, and reaches the owner (if ever)
+    with a one-paragraph explanation instead of `max_retries_exceeded`."""
+
+    TRACEBACK = (
+        "Traceback (most recent call last):\n"
+        '  File "/home/u/routines/jp-dev-autopin.py", line 468, in <module>\n'
+        "    sys.exit(cmd_probe() if ns.probe else cmd_execute())\n"
+        '  File "/home/u/routines/jp-dev-autopin.py", line 431, in cmd_execute\n'
+        '    raise SystemExit(f"git commit failed: {cm.stderr or cm.stdout}")\n'
+        "SystemExit: git commit failed: nothing to commit, working tree clean (run 47051462111)\n"
+    )
+
+    def _dir(self) -> Path:
+        td = tempfile.mkdtemp(prefix="ap-diag-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        return Path(td)
+
+    def test_the_quoted_line_is_the_error_not_the_first_frame_and_the_signature_ignores_volatile_parts(self) -> None:
+        from ap_core.diagnosis import last_meaningful_line, signature_of
+
+        self.assertTrue(last_meaningful_line(self.TRACEBACK).startswith("SystemExit: git commit failed"))
+        sig1, label = signature_of(self.TRACEBACK)
+        sig2, _ = signature_of(self.TRACEBACK.replace("47051462111", "47099999999").replace("line 468", "line 470"))
+        sig3, _ = signature_of("ConnectionResetError: [Errno 104] Connection reset by peer")
+        self.assertEqual(sig1, sig2, "another run id is the same failure")
+        self.assertNotEqual(sig1, sig3)
+        self.assertIn("nothing to commit", label)
+
+    def test_evidence_keeps_the_tail_counts_repeats_and_a_success_resets_the_streak(self) -> None:
+        from ap_core.diagnosis import EVIDENCE_KEEP, clear_failure, record_failure
+
+        sroot = self._dir()
+        long_text = "HEAD-MARKER\n" + ("x" * 20000) + "\n" + self.TRACEBACK
+        r1 = record_failure(sroot, "p:routine", "routine", long_text)
+        self.assertEqual(r1.count, 1)
+        body = Path(r1.evidence_path).read_text()
+        self.assertIn("nothing to commit", body)
+        self.assertNotIn("HEAD-MARKER", body, "the tail is what matters")
+        self.assertEqual(oct(Path(r1.evidence_path).stat().st_mode & 0o777), "0o600")
+        self.assertEqual(record_failure(sroot, "p:routine", "routine", self.TRACEBACK).count, 2)
+        self.assertEqual(record_failure(sroot, "p:routine", "routine", "ValueError: something else").count, 1)
+        self.assertEqual(record_failure(sroot, "other:routine", "routine", self.TRACEBACK).count, 1, "per unit")
+        record_failure(sroot, "p:routine", "routine", self.TRACEBACK)
+        clear_failure(sroot, "p:routine")
+        self.assertEqual(record_failure(sroot, "p:routine", "routine", self.TRACEBACK).count, 1)
+        for i in range(EVIDENCE_KEEP + 5):
+            record_failure(sroot, "many:routine", "routine", f"E{i}", now=dt.datetime(2026, 1, 1, 0, 0, i, tzinfo=dt.timezone.utc))
+        self.assertEqual(len(list((sroot / "failures" / "many_routine").glob("*.log"))), EVIDENCE_KEEP)
+
+    def test_known_failures_are_classified_without_a_model_and_only_some_are_waitable(self) -> None:
+        from ap_core.diagnosis import classify
+
+        cases = {
+            "gh: API rate limit exceeded for user ID 1": ("rate_limit", True),
+            "AGY OAuth token file unavailable or symlinked in /home/u/.gemini": ("login", True),
+            "fatal: Unable to create '/repo/.git/index.lock': File exists.": ("resource_busy", True),
+            "routine timed out after 1200s": ("timeout", True),
+            "curl: (56) Recv failure: Connection reset by peer": ("network", True),
+            "kyrios PR #176 CI check failed: [...]": ("ci_failed", False),
+            "bash: line 1: kubectl: command not found": ("config", False),
+            self.TRACEBACK: ("unknown", False),
+        }
+        for text, (cls, waitable) in cases.items():
+            d = classify(text)
+            self.assertEqual((d.cls, d.waitable), (cls, waitable), text[:60])
+
+    def test_the_explanation_is_one_readable_paragraph_with_the_evidence_path(self) -> None:
+        from ap_core.diagnosis import classify, explain, record_failure
+
+        sroot = self._dir()
+        record_failure(sroot, "p:routine", "routine", self.TRACEBACK)
+        rec = record_failure(sroot, "p:routine", "routine", self.TRACEBACK)
+        text = explain(classify(self.TRACEBACK), rec)
+        self.assertTrue(text.startswith("【诊断】"))
+        self.assertIn("同一错误第 2 次", text)
+        self.assertIn("nothing to commit", text)
+        self.assertIn(rec.evidence_path, text)
+        self.assertLessEqual(len(text), 480)
+
+    def test_a_model_is_asked_only_for_an_unexplained_repeat_once_per_signature_and_can_never_make_a_failure_waitable(self) -> None:
+        from ap_core import diagnosis as dg
+
+        sroot, calls = self._dir(), []
+
+        def runner(cmd: str, timeout: int) -> tuple[int, str]:
+            calls.append(cmd)
+            return 0, 'noise {"class": "network", "root_cause_zh": "工作区没有改动却尝试提交", "next_step_zh": "提交前先判断是否有改动"} tail'
+
+        with unittest.mock.patch("ap_core.diagnosis.shutil.which", return_value="/bin/claude"):
+            first = dg.record_failure(sroot, "p:routine", "routine", self.TRACEBACK)
+            self.assertEqual(dg.diagnose(sroot, "p:routine", "routine", self.TRACEBACK, first, runner=runner).cls, "unknown")
+            self.assertEqual(calls, [], "a first occurrence is not worth a model call")
+            second = dg.record_failure(sroot, "p:routine", "routine", self.TRACEBACK)
+            d = dg.diagnose(sroot, "p:routine", "routine", self.TRACEBACK, second, runner=runner)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--tools ''", calls[0])
+            self.assertEqual(d.source, "model")
+            self.assertIn("工作区没有改动", d.explanation)
+            self.assertFalse(d.waitable, "a model may explain; only the rules decide the retry policy")
+            third = dg.record_failure(sroot, "p:routine", "routine", self.TRACEBACK)
+            dg.diagnose(sroot, "p:routine", "routine", self.TRACEBACK, third, runner=runner)
+            self.assertEqual(len(calls), 1, "one model call per signature per day")
+            # a known class never reaches the model
+            rl = dg.record_failure(sroot, "q:routine", "routine", "API rate limit exceeded")
+            rl = dg.record_failure(sroot, "q:routine", "routine", "API rate limit exceeded")
+            self.assertEqual(dg.diagnose(sroot, "q:routine", "routine", "API rate limit exceeded", rl, runner=runner).cls, "rate_limit")
+            self.assertEqual(len(calls), 1)
+        self.assertEqual(list((sroot / "failures").glob(".prompt-*")), [], "the prompt file is removed")
+
+    def _claimed(self) -> tuple[AutopilotDB, int]:
+        base = self._dir()
+        repo_main = base / "repo"
+        base_sha = _init_git_repo(repo_main)
+        db = AutopilotDB(base / "state" / "autopilot.db")
+        self.addCleanup(db.close)
+        cfg = WorkflowConfig(project_id="dg", kind="issue", enabled=True, repos=("org/d",), workspace_path=str(repo_main), trust_tier="T1",
+                             writer_family="codex", write_scope=("src/**",), verify_cmd="true", max_per_day=50, extra={})
+        db.upsert_project(cfg)
+        db.ensure_lease_slots("dg", ["s1"], base / "state" / "locks")
+        db.ensure_work_unit(unit_key="org/d#1", project_id="dg", repo="org/d", issue_number=1)
+        self._cfg, self._base_sha = cfg, base_sha
+        return db, self._claim(db)
+
+    def _claim(self, db: AutopilotDB) -> int:
+        db._conn.execute("UPDATE work_units SET waiting_until = NULL WHERE unit_key = 'org/d#1'")
+        return db.claim_and_reserve(
+            unit_key="org/d#1", cfg=self._cfg, slot_keys=["s1"], worker_unit_name="w.service", expected_cgroup_dir="/cg/1",
+            base_sha=self._base_sha, authorized_head_ref="agent/issue-1", bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-dg.tok",
+        )
+
+    def _fail_once(self, db: AutopilotDB, ce: int, cls: str | None) -> dict[str, Any]:
+        if cls is not None:
+            db.record_failure_diagnosis("org/d#1", cls, f"【诊断】{cls}：最后一行：boom")
+        db.record_claim_outcome(ce, "failed:Boom")
+        db.finish_reclaim_leases_free(ce, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+        return dict(db.get_unit("org/d#1"))
+
+    def test_a_waitable_failure_backs_off_for_minutes_and_is_not_an_ask_after_three_tries(self) -> None:
+        from ap_core.failure_policy import WAITABLE_MAX_STREAK
+
+        db, ce = self._claimed()
+        unit: dict[str, Any] = {}
+        for attempt in range(1, WAITABLE_MAX_STREAK):
+            unit = self._fail_once(db, ce, "network")
+            self.assertEqual(unit["status"], "queued", f"attempt {attempt}")
+            wait = (dt.datetime.fromisoformat(unit["waiting_until"]) - dt.datetime.now(dt.timezone.utc)).total_seconds()
+            self.assertGreater(wait, 240, "minutes, not 30 seconds")
+            ce = self._claim(db)
+            self.assertIsNone(db.get_unit("org/d#1")["failure_class"], "a claim resets the class")
+        unit = self._fail_once(db, ce, "network")
+        self.assertEqual((unit["status"], unit["terminal_state"]), ("paused", "needs-human"))
+        self.assertTrue(unit["last_error"].startswith("【诊断】"))
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM autopilot_events WHERE kind='needs_human'").fetchone()[0], 1)
+
+    def test_an_unexplained_failure_keeps_three_strikes_but_the_reason_is_the_diagnosis(self) -> None:
+        db, ce = self._claimed()
+        for _ in range(2):
+            unit = self._fail_once(db, ce, "unknown")
+            self.assertEqual(unit["status"], "queued")
+            ce = self._claim(db)
+        unit = self._fail_once(db, ce, "unknown")
+        self.assertEqual((unit["status"], unit["terminal_state"]), ("paused", "needs-human"))
+        self.assertIn("最后一行：boom", unit["last_error"])
+        self.assertNotEqual(unit["last_error"], "max_retries_exceeded")
+
+    def test_a_crash_that_never_reached_the_diagnosis_still_parks_after_three_with_the_old_marker(self) -> None:
+        db, ce = self._claimed()
+        for _ in range(2):
+            self._fail_once(db, ce, None)
+            ce = self._claim(db)
+        unit = self._fail_once(db, ce, None)
+        self.assertEqual(unit["terminal_state"], "needs-human")
+        self.assertEqual(unit["last_error"], "max_retries_exceeded")
+
+    def test_a_failed_routine_leaves_the_real_error_on_the_unit_and_in_the_pitfall(self) -> None:
+        import agent_autopilot as ap_cli
+
+        base = self._dir()
+        ws = base / "ws"
+        ws.mkdir()
+        script = base / "boom.py"
+        script.write_text("import sys\nprint('x' * 3000)\nraise SystemExit('git commit failed: nothing to commit, working tree clean')\n")
+        db = AutopilotDB(base / "state" / "autopilot.db")
+        self.addCleanup(db.close)
+        cfg = WorkflowConfig(project_id="rt", kind="routine", enabled=True, repos=(), workspace_path=str(ws), trust_tier="T1",
+                             writer_family="codex", write_scope=(), verify_cmd="", extra={"routine_cmd": f"python3 {script}"})
+        db.upsert_project(cfg)
+        db.ensure_work_unit(unit_key="rt:routine", project_id="rt", repo="", issue_number=None)
+        db._conn.execute("UPDATE work_units SET status = 'running' WHERE unit_key = 'rt:routine'")
+        with unittest.mock.patch.dict(os.environ, {"AGENT_AUTOPILOT_STATE_DIR": str(base / "state")}), \
+                unittest.mock.patch("ap_core.diagnosis.shutil.which", return_value=None):
+            ok, _payload = ap_cli._execute_custom_routine_payload(cfg, db)
+        self.assertFalse(ok)
+        unit = db.get_unit("rt:routine")
+        self.assertTrue(unit["last_error"].startswith("【诊断】"), unit["last_error"])
+        self.assertIn("nothing to commit", unit["last_error"])
+        self.assertEqual(unit["failure_class"], "unknown")
+        rules = [r["rule_text"] for r in db._conn.execute("SELECT rule_text FROM pitfalls WHERE project_id = 'rt'").fetchall()]
+        self.assertTrue(any("nothing to commit" in r for r in rules), rules)
+        self.assertTrue(list((base / "state" / "failures" / "rt_routine").glob("*.log")))
+
+
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
         from ap_core.models import default_state_root

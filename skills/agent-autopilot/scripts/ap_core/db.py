@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterator
 
+from .failure_policy import DEFAULT_MAX_STREAK, WAITABLE_FAILURE_CLASSES, WAITABLE_MAX_STREAK, waitable_backoff_sec
 from .host_guard import HEAVY_UNIT_KINDS, count_global_heavy_claims, load_global_limits
 from .models import (
     ACTION_TYPES,
@@ -368,6 +369,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_units", "auto_recovery_cycles", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "risk_classes_json", "TEXT"),
     ("work_units", "intake_retries", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_units", "failure_class", "TEXT"),
     ("work_units", "last_confirmed_head_oid", "TEXT"),
     ("work_units", "veto_remote_sync_pending", "INTEGER NOT NULL DEFAULT 0"),
     ("work_units", "scope_quarantined", "INTEGER NOT NULL DEFAULT 0"),
@@ -1462,7 +1464,9 @@ class AutopilotDB:
                 (claim_epoch, unit_key, worker_unit_name, expected_cgroup_dir, ts, *ordered_slots),
             )
             self._conn.execute(
-                "UPDATE work_units SET status = 'running', waiting_until = NULL, updated_at = ? WHERE unit_key = ?",
+                # failure_class is reset on every claim: a class left by an earlier failure must never decide the retry policy of a
+                # later, different one (e.g. a crash that never reached the diagnosis).
+                "UPDATE work_units SET status = 'running', waiting_until = NULL, failure_class = NULL, updated_at = ? WHERE unit_key = ?",
                 (ts, unit_key),
             )
             return claim_epoch
@@ -3188,13 +3192,23 @@ class AutopilotDB:
             urow = self._conn.execute("SELECT * FROM work_units WHERE unit_key = ?", (crow["unit_key"],)).fetchone()
             if urow is not None and urow["status"] == "running":
                 streak = int(urow["failure_streak"]) + 1
-                if streak >= 3:
+                # A diagnosed "the other side is busy / a login can be refreshed" failure waits with a growing back-off and only becomes
+                # an ask after many hours; anything else keeps the three-strikes rule. Either way the reason is the diagnosis, never a
+                # bare retry counter.
+                waitable = str(urow["failure_class"] or "") in WAITABLE_FAILURE_CLASSES
+                if streak >= (WAITABLE_MAX_STREAK if waitable else DEFAULT_MAX_STREAK):
+                    reason = str(urow["last_error"] or "") or "max_retries_exceeded"
                     self._conn.execute(
-                        "UPDATE work_units SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = 'non_veto_escalation', failure_streak = ?, last_error = COALESCE(last_error, 'max_retries_exceeded'), updated_at = ? WHERE unit_key = ?",
-                        (streak, ts, crow["unit_key"]),
+                        "UPDATE work_units SET status = 'paused', terminal_state = 'needs-human', pause_reason_kind = 'non_veto_escalation', failure_streak = ?, last_error = ?, updated_at = ? WHERE unit_key = ?",
+                        (streak, reason, ts, crow["unit_key"]),
+                    )
+                    self._conn.execute(  # counted like every other ask (see mark_unit_needs_human)
+                        "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, 'needs_human', ?, ?)",
+                        (ts, crow["unit_key"], f"non_veto_escalation|{reason}"[:400]),
                     )
                 else:
-                    backoff_until = (now_utc() + dt.timedelta(seconds=30 * streak)).replace(microsecond=0).isoformat()
+                    wait_sec = waitable_backoff_sec(streak) if waitable else 30 * streak
+                    backoff_until = (now_utc() + dt.timedelta(seconds=wait_sec)).replace(microsecond=0).isoformat()
                     self._conn.execute(
                         "UPDATE work_units SET status = 'queued', failure_streak = ?, waiting_until = ?, updated_at = ? WHERE unit_key = ?",
                         (streak, backoff_until, ts, crow["unit_key"]),
@@ -4266,6 +4280,21 @@ class AutopilotDB:
     def _table_has_column(self, table: str, column: str) -> bool:
         cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
         return column in cols
+
+    def record_failure_diagnosis(self, unit_key: str, failure_class: str, explanation: str) -> None:
+        """Store what the diagnosis found on a still-running unit: the class decides the retry policy when the claim is released, the
+        explanation is what the owner reads if it ever becomes an ask. Never overwrites an existing needs-human reason."""
+        with self.immediate_tx():
+            self._conn.execute(
+                """
+                UPDATE work_units
+                SET failure_class = ?, last_error = ?, updated_at = ?
+                WHERE unit_key = ?
+                  AND COALESCE(terminal_state, '') != 'needs-human'
+                  AND status = 'running'
+                """,
+                (str(failure_class)[:40], str(explanation)[:500], now_iso(), unit_key),
+            )
 
     def record_unit_last_error_best_effort(self, unit_key: str, error_msg: str) -> None:
         """Record a worker crash error on a running unit without overwriting an existing needs-human reason."""
