@@ -55,7 +55,7 @@
    - **通用安全门禁库 + 全局自学习闭环（`delivery_guards.py` + `GLOBAL_LESSONS.md` + `learned_risk_areas.json`）**：将破坏性 SQL Git 对象扫描器、Python AST 静态防错检查器与崩溃可恢复 WAL/熔断器沉淀为 `ap_core/delivery_guards.py` 及 `templates/{verification-map.template.json,gitops-promote.template.py}`；`dream` 自动把跨 ≥2 项目重复踩坑合成进 `advisory/GLOBAL_LESSONS.md` 回注给所有项目（含冷启动新仓），把单仓 `hits >= 2` 故障目录写入 `learned_risk_areas.json` 自动触发三方顶配审查（30 天无复发自动衰减回单路快审），并自动执行零风险 `prune_stale_cache` 清理。
    - 验证：`python3 -B -m unittest discover -s tests -p "test_*.py"` **79/79 全绿** + `claude-fable-5-2` 独立对抗性审查 **VERDICT: APPROVE**。
 
-10. **“卡死且没有回头路”这一类问题的系统性修复（2026-12-02，未提交，已 `./install.sh` 上线）**：起因是某业务仓库的一个 issue 连续两次卡死：①issue 里的私有截图附件和需登录的 Dev 会话页被匿名抓取，读不到就整单暂停；②合并后 3 秒验收，GitHub 搜索还没索引到刚合的 PR，被当成真失败暂停；人在 GitHub 上摘掉 `agent:needs-human` 标签、评论、改正文都不会唤醒，且 autopilot 自己贴的提示还写着“改 Issue 描述即可恢复”（与代码不符）。
+10. **“卡死且没有回头路”这一类问题的系统性修复（2026-12-02，已合入 `master`，已 `./install.sh` 上线）**：起因是某业务仓库的一个 issue 连续两次卡死：①issue 里的私有截图附件和需登录的 Dev 会话页被匿名抓取，读不到就整单暂停；②合并后 3 秒验收，GitHub 搜索还没索引到刚合的 PR，被当成真失败暂停；人在 GitHub 上摘掉 `agent:needs-human` 标签、评论、改正文都不会唤醒，且 autopilot 自己贴的提示还写着“改 Issue 描述即可恢复”（与代码不符）。
    - **暂停必有回头路（权威层修，不在展示层补）**：新增暂停类型 `context_unreachable`；人在 GitHub 上**摘掉 `agent:needs-human` 标签**即为通用“我修好了，重试”信号，调度新增零 Token 阶段 `_auto_resume_labeled_pauses`（Phase 1b）自动重新排队，覆盖一切人可解除的暂停（读不到上下文、验收失败、重试用尽……）。**从不自动解除**：`veto`（走 `clear-veto`）与受保护路径暂停（走 `approve-paths`）。护栏：issue 必须仍为 OPEN 且标签已不在、取“该标签最后一次事件=移除”且不早于暂停时刻（摘了又加回=继续停着）、按暂停时刻版本校验（旧信号不放行新暂停）、整阶段 25 秒时限 + 每轮最多 5 个 + 最久未探测优先、项目开关 `extra.auto_resume_on_label_removal`（默认开，`false` 关闭）。手动 `agent-autopilot resume <unit_key>` 同源：先在锁外去标签，失败则零改动可重试；已合并单据回到 `awaiting_dev_acceptance` 而不是 `queued`（防二次实现）。
    - **外部查询暂时失败统一走策略模块 `ap_core/failure_policy.py`**：暂时性失败（超时、5xx、限流、`gh` 取数失败；合并后 15 分钟内 `NO_MERGED_PR_FOUND`）先退避重试（5/10/20 分钟，4 次后才转人工）；内容缺失/无权/配置错误（404、403、内容过短、未配置）仍立即转人工。验收阶段对“合并后查不到 PR”只延后不结算，也不再向 `PITFALLS.md` 写入误导性经验。
    - **机器人读得到人能看到的内容**：私有仓库 `user-attachments` 附件改用本机 GitHub 登录（仅发往 `https://github.com:443`，跳转后的签名地址不带令牌）；`extra.authenticated_fetchers` 让指定 Dev 站用本机凭证文件登录后渲染页面取文字（`ap_core/authenticated_page_text.mjs`）。范围硬限制：必须配置 `path_prefixes` 白名单与 `trusted_authors`（只读可信作者在 issue/评论里贴的链接）、顶层导航被限制在凭证同源、填密码/取正文前反复复核来源、密码不进命令行参数、返回文本包进不可被嵌套标签闭合的 `<untrusted_page_text>`。
@@ -74,6 +74,18 @@
    - 已知残余风险（需另行决定）：①`delivery_guards.py` 破坏性 SQL/代码扫描未接入流水线（见上），建议下一步接入并保持转人工；②Dev 管理员账号密码按用户要求设为简单密码且公网可登录；认证页文字仍会进入模型提示（已用白名单 + 可信作者限制范围，但内容本身的提示注入无法完全消除）。
 
 ---
+
+11. **“解放负责人”的三项改造 + 三档信任规则（2026-12-03，已合入 `master` `6998387`，已 `./install.sh` 上线）**：起因是负责人仍然要盯着、逐个追问“卡在哪”。用数据复盘：停下来等人的单子里，多数是系统自己的毛病（评审永远收敛不到 0 个缺陷、环境不一致），不是需要人判断。
+    - **写手接单契约**（`chef_loop.INTAKE_CONTRACT_NOTE`）：调度器已把读不到的链接降级为 `(unexpanded)`，但写手会按仓库里“外链必须读完、读不到就停”的规则在沙箱里重新抓取（沙箱没有登录）并拒绝开工。提示词现在明确：接单已完成，未展开的链接不是阻塞，列为 `UNREAD_LINK` 继续做。**不要靠放宽凭据路径白名单解决这类问题**（管理后台页面含他人隐私，渲染文字会进提示词和 PR）。
+    - **评审不收敛改发 Draft**：`human_gate: high_risk_only` 下，评审轮数用完且剩余缺陷 ≤3（`unconverged_publish_max_defects`）时，把**最后被评审的**候选版本发成 Draft，PR 正文写明“未批准”并列出缺陷。数据库发布不变量未削弱：新表 `review_waivers` 只授权 `push_branch` / `create_draft_pr`，标记 ready、入队、合并仍需真正的跨家族批准；单元记 `review_unresolved` 风险类，永不自动合并。
+    - **三档信任规则**（`human_gate.py`，单一来源 + 契约测试）：`auto`（自己做完并合并）/ `draft_only`（做完发 Draft，负责人有空再合并，不阻塞别的活）/ `human_first`（只在不可逆地动线上数据时先经批准）。读不到上下文、评审不收敛、环境坏了都**不是**档位理由，由系统自己诊断处理。
+    - **人工介入指标**：`mark_unit_needs_human` 每次“叫人”记一条 `needs_human` 事件（同一原因重复停放只记一次）；日报新增“人工介入（过去 7 天）”，按**锚定的原因前缀**分类，并区分“系统毛病”和“真正需要批准/拍板”。放不放权看这个数字。
+    - **开工前环境自检**（`ap_core/preflight.py`，接在 `cmd_dispatch` 认领之前）：内置 `gh_auth`（项目有自己的 token 时跳过）和每个写手/评审家族的 `login_<家族>` 检查，外加项目 `extra.preflight` 自定义检查（`check_cmd` / `fix_cmd`，每小时最多修 3 次，次数在执行前记录）。修不好就是普通等待 `waiting_resource:<名字>`，不是需要人；挂起会持久化（原因、起始、最后输出），超过 2 小时进日报。自检永不抛异常进调度 tick，有 240 秒共享时间预算，超时杀整个进程组。
+    - **凭据“可用”的定义 = 沙箱真的会接受**（`sandbox.family_credentials_usable`，与沙箱共用读取和脱敏代码，要求剩余有效期 ≥15 分钟）：文件存在不算，环境变量不算（沙箱不传环境变量）。不可用时先在**宿主机**用对应 CLI 发一句话请求刷新（每家族单飞锁、全机一个预算；刷新没能延长一个仍有效的登录，就等它到期再试，不白烧预算）。
+    - **agy 登录位置**：agy 1.5.x 把登录存在 `~/.gemini/jetski-standalone-oauth-token`，旧版在 `~/.gemini/antigravity-cli/antigravity-oauth-token`。宿主读取新旧都认（新优先；存在但损坏的文件直接报错，不被旧文件掩盖），沙箱两个文件名都放同一份脱敏令牌。此前“令牌文件不存在”的评审失败是读错位置，不是没登录。
+    - **高风险评审降级**：升级评审缺一个额外家族时（凭据不可用且刷新无效），在仍有跨家族基础评审的前提下去掉它，记 `review_degraded` 事件，单元只发 Draft、永不自动合并。项目自己的基础评审家族不会被替换。
+    - **测试隔离**：测试套件改用临时状态目录，不再读主机真实的熔断/凭据状态（主机熔断一跳闸，5 条合并测试曾变红）。
+    - **未闭环**：①新版 agy 在沙箱里用脱敏令牌的端到端评审尚未在真实高风险评审上验证；②宿主机一句话请求能否把快到期/已到期的 agy 登录续上，正在实测；③第 3 项“失败后先诊断再重试”未做，例行任务失败仍只留下被截断的堆栈；④已知旧失败 `test_round22_all_codex_closures` 未处理。
 
 ## 2. 支持的三类工作流模式
 
