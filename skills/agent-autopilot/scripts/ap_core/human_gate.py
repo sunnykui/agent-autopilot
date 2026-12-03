@@ -68,6 +68,48 @@ def hard_stop_requires_human(extra: Mapping[str, Any] | None, violations: list[s
     return any(classify_hard_stop_hit(v) in HIGH_RISK_CATEGORIES for v in violations)
 
 
+# ---- Trust tiers: the single source of "who decides what" (agreed with the owner 2026-12-03) ----
+#   auto        the agent decides and finishes alone: implement, CI, cross-family review, auto-merge, Dev deploy, replay the issue's own
+#               scenario, receipt, close. The default for everything not listed below.
+#   draft_only  the agent does ALL the work and opens a Draft PR; it never auto-merges, and it does not block other work. The owner
+#               merges when convenient (or never): money, access control, privacy, supply chain, irreversible outward actions, and any
+#               candidate the referees did not approve (review_unresolved).
+#   human_first the agent may prepare but must not act before the owner approves, because the effect is irreversible on live data:
+#               schema/migration, destroying data, creating/changing secrets, prod changes, and integrity anomalies of its own state.
+# Unreadable context, a non-converging review or a broken environment are NOT reasons for a tier: they are diagnosed and fixed or
+# worked around by the agent (see INTAKE_CONTRACT_NOTE, the Draft publish for unconverged reviews and the preflight).
+TIER_AUTO = "auto"
+TIER_DRAFT_ONLY = "draft_only"
+TIER_HUMAN_FIRST = "human_first"
+
+HARD_STOP_TIERS: dict[str, str] = {c: TIER_HUMAN_FIRST for c in sorted(HIGH_RISK_CATEGORIES)}
+SCAN_TIERS: dict[str, str] = {
+    "money": TIER_DRAFT_ONLY,
+    "access_control": TIER_DRAFT_ONLY,
+    "privacy": TIER_DRAFT_ONLY,
+    "prod_change": TIER_DRAFT_ONLY,
+    "supply_chain": TIER_DRAFT_ONLY,
+    "destructive_data": TIER_DRAFT_ONLY,
+    "external_irreversible": TIER_DRAFT_ONLY,
+    "review_unresolved": TIER_DRAFT_ONLY,
+}
+
+
+def tier_of_hard_stop(category: str) -> str:
+    """Tier of a hard-stop category from `classify_hard_stop_hit`; anything that is not high-risk is the agent's own call."""
+    return HARD_STOP_TIERS.get(category, TIER_AUTO)
+
+
+def describe_trust_tiers() -> str:
+    return (
+        "三档规则：① 自动（agent 自己做完并合并）；② Draft（agent 做完，你有空再合并，不阻塞别的活）："
+        + "、".join(sorted(SCAN_TIERS))
+        + "；③ 先经你批准（只在会不可逆地动线上数据时）："
+        + "、".join(sorted(HARD_STOP_TIERS))
+        + "。"
+    )
+
+
 # Autonomous recovery budget when the pipeline cannot converge (review/verify/retry exhaustion): full fresh cycles with growing
 # back-off. The failures are already recorded as pitfalls, so each cycle starts better informed. Only after the last cycle does
 # the agent stop on its own decision and leave a factual report - it does not ask a human to review.

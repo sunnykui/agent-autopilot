@@ -2644,6 +2644,11 @@ class AutopilotDB:
                 """,
                 (kind, reason, json.dumps(list(blocked_protected_paths)), now_iso(), now_iso(), unit_key),
             )
+            # Every time the owner is asked is counted: the digest shows how often and why, so autonomy is judged on data.
+            self._conn.execute(
+                "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, 'needs_human', ?, ?)",
+                (now_iso(), unit_key, f"{kind}|{reason}"[:400]),
+            )
 
     def set_unit_risk_classes(self, unit_key: str, classes: dict[str, list[str]]) -> None:
         """Record the high-risk classes of the candidate; a non-empty record forbids auto-merge of the unit's PR."""

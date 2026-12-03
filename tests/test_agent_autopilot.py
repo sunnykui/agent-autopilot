@@ -12569,6 +12569,74 @@ class TestUnconvergedReviewPublishesDraft(unittest.TestCase):
         self.assertNotEqual(res["status"], "published")
 
 
+class TestTrustTiersAndHumanTouchMetric(unittest.TestCase):
+    """The three trust tiers are one table; every way the owner can be asked is counted and shown in the digest."""
+
+    def _db(self) -> AutopilotDB:
+        td = tempfile.mkdtemp(prefix="ap-tiers-")
+        self.addCleanup(shutil.rmtree, td, ignore_errors=True)
+        db = AutopilotDB(Path(td) / "autopilot.db")
+        self.addCleanup(db.close)
+        return db
+
+    def test_every_risk_class_and_hard_stop_category_has_exactly_one_tier(self) -> None:
+        from ap_core import human_gate as hg
+        from ap_core import risk_scan
+
+        self.assertTrue(set(risk_scan.CLASSES) <= set(hg.SCAN_TIERS), "a new risk class needs a tier")
+        self.assertIn("review_unresolved", hg.SCAN_TIERS)
+        self.assertEqual(set(hg.HARD_STOP_TIERS), set(hg.HIGH_RISK_CATEGORIES))
+        self.assertEqual(set(hg.SCAN_TIERS.values()), {hg.TIER_DRAFT_ONLY})
+        self.assertEqual(set(hg.HARD_STOP_TIERS.values()), {hg.TIER_HUMAN_FIRST})
+        self.assertEqual(hg.tier_of_hard_stop("harness_or_ci"), hg.TIER_AUTO)  # dropped and worked around, never asked
+        self.assertEqual(hg.tier_of_hard_stop("db_migration"), hg.TIER_HUMAN_FIRST)
+        text = hg.describe_trust_tiers()
+        for name in list(hg.SCAN_TIERS) + list(hg.HARD_STOP_TIERS):
+            self.assertIn(name, text)
+
+    def test_parking_a_unit_for_a_human_is_recorded_as_an_event(self) -> None:
+        db = self._db()
+        db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+        db.mark_unit_needs_human("o/r#1", "Change needs protected paths (human approval): ['x']", non_veto=True)
+        rows = db._conn.execute("SELECT kind, unit_key, detail FROM autopilot_events WHERE kind = 'needs_human'").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIn("protected paths", rows[0]["detail"])
+
+    def test_digest_counts_interventions_by_cause_and_separates_system_faults(self) -> None:
+        from ap_core import circuit_breaker as cb
+        from ap_core.digest import PLUMBING_CLASSES, build_digest, classify_intervention
+
+        self.assertEqual(classify_intervention("non_veto_escalation|Exhausted max_review_rounds=3 without reaching 0 defects"), "评审不收敛")
+        self.assertEqual(classify_intervention("non_veto_escalation|Change needs protected paths (human approval)"), "受保护路径/迁移（第三档）")
+        self.assertEqual(classify_intervention("non_veto_escalation|Context intake failed: UNREACHABLE_LINKED_CONTEXT"), "读不到链接/凭据")
+        self.assertEqual(classify_intervention("veto|owner is adding to the issue"), "你主动暂停")
+        self.assertEqual(classify_intervention("something new"), "其他")
+        self.assertIn("评审不收敛", PLUMBING_CLASSES)
+        self.assertNotIn("受保护路径/迁移（第三档）", PLUMBING_CLASSES)
+
+        db = self._db()
+        for n, why in enumerate(("Exhausted max_review_rounds=3", "Exhausted max_review_rounds=3", "Change needs protected paths (human approval)"), start=1):
+            db.ensure_work_unit(unit_key=f"o/r#{n}", project_id="p", repo="o/r", issue_number=n)
+            db.mark_unit_needs_human(f"o/r#{n}", why, non_veto=True)
+        db.record_event("published_unconverged", "o/r#9", "1 open defect")
+        now = dt.datetime.now(dt.timezone.utc)
+        text = build_digest(db._conn, now, {"open": False}, cb.DEFAULTS)
+        self.assertIn("## 人工介入（过去 7 天）", text)
+        self.assertIn("共 3 次叫你，其中 2 次是系统自己的毛病", text)
+        self.assertIn("评审不收敛：2（系统毛病）", text)
+        self.assertIn("受保护路径/迁移（第三档）：1", text)
+        self.assertIn("已发 Draft（没停下等你）：1", text)
+        self.assertIn("三档规则", text)
+
+    def test_digest_with_no_interventions_says_so(self) -> None:
+        from ap_core import circuit_breaker as cb
+        from ap_core.digest import build_digest
+
+        db = self._db()
+        text = build_digest(db._conn, dt.datetime.now(dt.timezone.utc), {"open": False}, cb.DEFAULTS)
+        self.assertIn("0 次叫你", text)
+
+
 class TestSuiteIsHermetic(unittest.TestCase):
     def test_default_state_root_is_never_the_live_host_state(self):
         from ap_core.models import default_state_root

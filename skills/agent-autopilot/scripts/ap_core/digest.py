@@ -8,6 +8,28 @@ import statistics
 from typing import Any, Callable, Mapping
 
 
+# (label, patterns). First match wins. Plumbing classes are bugs of the system, not requests for the owner's judgement:
+# the target is that only "protected" and "decision" ever show up here.
+_INTERVENTION_CLASSES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("评审不收敛", ("max_review_rounds", "review_rounds_exhausted")),
+    ("受保护路径/迁移（第三档）", ("protected path", "protected_path", "approve-paths")),
+    ("读不到链接/凭据", ("UNREACHABLE", "Context intake", "intake", "login", "authentication", "oauth", "OAuth")),
+    ("环境/基线", ("baseline_red", "token", "sandbox", "preflight", "waiting_resource")),
+    ("验收", ("acceptance", "NO_MERGED_PR", "DEPLOYMENT_NOT_VERIFIED")),
+    ("需要你拍板的需求", ("NEEDS_HUMAN_DECISION", "Clarify", "decision")),
+    ("你主动暂停", ("owner is adding", "veto|")),
+)
+PLUMBING_CLASSES = frozenset({"评审不收敛", "读不到链接/凭据", "环境/基线", "验收"})
+
+
+def classify_intervention(detail: str) -> str:
+    low = str(detail or "")
+    for label, pats in _INTERVENTION_CLASSES:
+        if any(p.lower() in low.lower() for p in pats):
+            return label
+    return "其他"
+
+
 def _pr_link(repo: str, num: Any) -> str:
     return f"https://github.com/{repo}/pull/{num}" if repo and num else "-"
 
@@ -96,6 +118,29 @@ def build_digest(
     out.append(f"- agent 自己判断停下：{len(self_stopped)}" + ("".join(f"\n  - {u['unit_key']} — {_short(u['last_error'], 90)}" for u in self_stopped[:5])))
     out.append("")
 
+    # ---- how often the owner was needed, and why (the data that decides whether to loosen the leash) ----
+    if has_events:
+        week = (now - dt.timedelta(days=7)).isoformat()
+        touches = [dict(r) for r in conn.execute(
+            "SELECT unit_key, detail FROM autopilot_events WHERE kind = 'needs_human' AND julianday(ts) >= julianday(?)", (week,)).fetchall()]
+        counts: dict[str, int] = {}
+        for t in touches:
+            counts[classify_intervention(t["detail"])] = counts.get(classify_intervention(t["detail"]), 0) + 1
+        unconverged = conn.execute(
+            "SELECT COUNT(*) AS c FROM autopilot_events WHERE kind = 'published_unconverged' AND julianday(ts) >= julianday(?)", (week,)
+        ).fetchone()["c"]
+        out.append("## 人工介入（过去 7 天）")
+        if not touches:
+            out.append("- 0 次叫你。")
+        else:
+            plumbing = sum(n for k, n in counts.items() if k in PLUMBING_CLASSES)
+            out.append(f"- 共 {len(touches)} 次叫你，其中 {plumbing} 次是系统自己的毛病（应该趋近 0）：")
+            for k, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+                out.append(f"  - {k}：{n}" + ("（系统毛病）" if k in PLUMBING_CLASSES else ""))
+        if unconverged:
+            out.append(f"- 评审没收敛但已发 Draft（没停下等你）：{unconverged}")
+        out.append("")
+
     # ---- efficiency ----
     runs = [dict(r) for r in conn.execute(
         "SELECT status, duration_ms, cost_usd, cost_known FROM run_history WHERE julianday(completed_at) >= julianday(?)", (since,)).fetchall()]
@@ -118,4 +163,8 @@ def build_digest(
             f"无结果运行 {m.get('no_result_claims', 0)}/{m.get('heavy_claims', 0)}（比例上限 {float(breaker_cfg.get('max_no_result_rate', 0)):.0%}，"
             f"样本不足 {breaker_cfg.get('min_claims')} 次时不判定）"
         )
+    from .human_gate import describe_trust_tiers
+
+    out.append("")
+    out.append(describe_trust_tiers())
     return "\n".join(out) + "\n"
