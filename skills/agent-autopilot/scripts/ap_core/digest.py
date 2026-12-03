@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping
 # as file names), first match wins. Plumbing classes are faults of the system, not requests for the owner's judgement: the target is
 # that only "needs your approval" and "needs your decision" ever show up here.
 _INTERVENTION_CLASSES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("运行反复失败（已诊断）", ("【诊断】", "max_retries_exceeded", "worker_exec_")),
     ("评审不收敛", ("Exhausted max_review_rounds", "Persistent review_rounds_used", "Decision loop did not converge")),
     ("读不到链接/凭据", ("Context intake failed", "UNREACHABLE_LINKED_CONTEXT")),
     ("环境/基线", ("baseline_red", "DoD failed", "Refusing to reclaim", "preflight", "waiting_resource")),
@@ -21,7 +22,7 @@ _INTERVENTION_CLASSES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("需要你批准的改动", ("Change needs protected paths", "Lockfile change requires", "PR exceeds size limit")),
     ("需要你拍板的需求", ("NEEDS_HUMAN_DECISION", "Clarify requirement")),
 )
-PLUMBING_CLASSES = frozenset({"评审不收敛", "读不到链接/凭据", "环境/基线", "写手没产出/越界", "验收", "系统完整性异常"})
+PLUMBING_CLASSES = frozenset({"运行反复失败（已诊断）", "评审不收敛", "读不到链接/凭据", "环境/基线", "写手没产出/越界", "验收", "系统完整性异常"})
 
 
 def classify_intervention(detail: str) -> str:

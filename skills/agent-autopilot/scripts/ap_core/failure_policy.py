@@ -83,3 +83,16 @@ def is_lookup_lag(err: str, merged_at_iso: str | None, now: dt.datetime | None =
 def intake_backoff_sec(attempt: int) -> int:
     """5, 10, 20 minutes for attempts 1, 2, 3."""
     return INTAKE_BASE_BACKOFF_SEC * (2 ** max(0, int(attempt) - 1))
+
+
+# ---- retry policy for a run that failed and was diagnosed (ap_core/diagnosis.py) ----
+# Classes that mean "the other side is busy / flapping / a login can be refreshed": wait and try again with a growing back-off.
+# They are never an ask to the owner after three tries; only after WAITABLE_MAX_STREAK consecutive failures (several hours).
+WAITABLE_FAILURE_CLASSES = frozenset({"network", "rate_limit", "login", "timeout", "resource_busy"})
+DEFAULT_MAX_STREAK = 3
+WAITABLE_MAX_STREAK = 8
+
+
+def waitable_backoff_sec(streak: int) -> int:
+    """5, 10, 20, 40 minutes, then hourly."""
+    return min(3600, 300 * (2 ** max(0, int(streak) - 1)))
