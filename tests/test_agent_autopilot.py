@@ -12815,7 +12815,7 @@ class TestPreflight(unittest.TestCase):
         binary.parent.mkdir(parents=True)
         binary.write_text("#!/bin/sh\n")
         binary.chmod(0o755)
-        self._agy(home, 5)  # valid for 5 more minutes: under the 15-minute margin, but the CLI will not renew it early
+        self._agy(home, 12)  # valid for 12 more minutes: under the 15-minute margin, but the CLI will not renew it this early
 
         def runner(cmd: str, timeout: int) -> tuple[int, str]:
             calls.append(cmd)
@@ -12824,7 +12824,7 @@ class TestPreflight(unittest.TestCase):
         for i in range(4):
             self.assertEqual(unavailable_referee_families(("agy",), home, state_root=sroot, runner=runner, now=100.0 + i), frozenset({"agy"}))
         self.assertEqual(len(calls), 1, "one attempt, then wait for the login to lapse (the hourly budget is kept for when it matters)")
-        self._agy(home, -1)  # it lapsed: now a refresh may run again
+        self._agy(home, 3)  # inside the window in which the CLI does renew: worth another attempt before it lapses
         unavailable_referee_families(("agy",), home, state_root=sroot, runner=runner, now=200.0)
         self.assertEqual(len(calls), 2)
 
