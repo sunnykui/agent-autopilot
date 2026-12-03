@@ -234,6 +234,36 @@ def refresh_family_login(
         return ok, why
 
 
+BROKEN_FAMILY_TTL_SEC = 6 * 3600
+
+
+def mark_family_broken(state_root: Path, family: str, reason: str, now: float | None = None) -> None:
+    """An extra referee family failed at run time for a reason a login refresh cannot fix (e.g. the sandbox may not reach an endpoint its
+    CLI needs). Until the TTL passes it is treated as unavailable, so the next review is planned without it (and becomes Draft-only)
+    instead of failing the whole round again."""
+    now = time.time() if now is None else now
+    with _state_lock(state_root):
+        state = _load_state(state_root)
+        proj = _proj(state, "_hostrefresh")
+        broken = proj.get("broken") if isinstance(proj.get("broken"), dict) else {}
+        broken[str(family)] = {"until": now + BROKEN_FAMILY_TTL_SEC, "reason": str(reason)[:300], "since": now}
+        proj["broken"] = broken
+        _save_state(state_root, state)
+
+
+def broken_families(state_root: Path, now: float | None = None) -> dict[str, str]:
+    """{family: reason} for families currently marked broken."""
+    now = time.time() if now is None else now
+    d = _load_state(state_root).get("_hostrefresh")
+    broken = (d.get("broken") if isinstance(d, dict) else None) or {}
+    out: dict[str, str] = {}
+    for fam, rec in broken.items() if isinstance(broken, dict) else []:
+        until = rec.get("until") if isinstance(rec, dict) else None
+        if isinstance(until, (int, float)) and not isinstance(until, bool) and now < float(until):
+            out[str(fam)] = str(rec.get("reason") or "")
+    return out
+
+
 def unavailable_referee_families(
     families: tuple[str, ...] = ("claude", "codex", "agy"),
     home: Path | None = None,
@@ -246,8 +276,10 @@ def unavailable_referee_families(
 ) -> frozenset[str]:
     """Families the sandbox cannot use right now, after a bounded host-side refresh attempt for each unusable one."""
     now = time.time() if now is None else now
-    bad: set[str] = set()
+    bad: set[str] = set(f for f in (broken_families(state_root, now) if state_root is not None else {}) if f in families)
     for fam in families:
+        if fam in bad:
+            continue
         if family_usable(fam, home, min_valid_sec=min_valid_sec)[0]:
             continue
         if state_root is not None and refresh_family_login(fam, home, state_root, runner, now, min_valid_sec=min_valid_sec)[0]:
