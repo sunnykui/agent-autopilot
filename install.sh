@@ -7,17 +7,23 @@ Usage: bash ./install.sh [OPTIONS]
 
 Options:
   --allow-claude-permissions  Pre-allow `codex-dispatch` and `agent-autopilot` in ~/.claude/settings.json
-  --install-systemd-units     Install `agent-autopilot-dispatch.{service,timer}` + CPU-capped `app-autopilot.slice` into ~/.config/systemd/user/ (does NOT start timer)
+  --install-systemd-units     Install `agent-autopilot-dispatch.{service,timer}` + CPU-capped `app-autopilot.slice` into ~/.config/systemd/user/ (Linux; does NOT start timer)
+  --install-launchd-agent     Install `~/Library/LaunchAgents/ai.agent-autopilot.dispatch.plist` (macOS; does NOT load agent)
+  --strict-doctor             Fail with non-zero exit code if post-install `doctor` reports missing prerequisites
   -h, --help                  Show this help message
 EOF
 }
 
 ALLOW_PERMS=0
 INSTALL_SYSTEMD=0
+INSTALL_LAUNCHD=0
+STRICT_DOCTOR=0
 for arg in "$@"; do
   case "$arg" in
     --allow-claude-permissions) ALLOW_PERMS=1 ;;
     --install-systemd-units) INSTALL_SYSTEMD=1 ;;
+    --install-launchd-agent) INSTALL_LAUNCHD=1 ;;
+    --strict-doctor) STRICT_DOCTOR=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -60,6 +66,9 @@ install_one_skill() {
     exit 1
   fi
   ln -sfn "${dst_dir}/scripts/${main_script}" "${BIN_DIR}/${cli_name}"
+  if [ -d "${HOME}/.agents/skills" ]; then
+    ln -sfn "${dst_dir}" "${HOME}/.agents/skills/${skill_name}"
+  fi
   echo "Installed skill to ${dst_dir} -> ${BIN_DIR}/${cli_name}"
 }
 
@@ -130,5 +139,41 @@ print(f"Updated permissions.allow in {settings_path}")
 PY
 fi
 
-python3 -B "${SKILLS_PARENT}/codex-dispatch/scripts/codex_dispatch.py" doctor || true
-python3 -B "${SKILLS_PARENT}/agent-autopilot/scripts/agent_autopilot.py" doctor || true
+if [ "${INSTALL_LAUNCHD}" -eq 1 ]; then
+  LA_DIR="${HOME}/Library/LaunchAgents"
+  mkdir -p "${LA_DIR}"
+  PLIST_PATH="${LA_DIR}/ai.agent-autopilot.dispatch.plist"
+  cat > "${PLIST_PATH}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.agent-autopilot.dispatch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${BIN_DIR}/agent-autopilot</string>
+    <string>dispatch</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+</dict>
+</plist>
+EOF
+  echo "Installed launchd plist into ${PLIST_PATH} (load with: launchctl load -w ${PLIST_PATH})"
+fi
+
+if [ "${STRICT_DOCTOR}" -eq 1 ]; then
+  python3 -B "${SKILLS_PARENT}/codex-dispatch/scripts/codex_dispatch.py" doctor
+  python3 -B "${SKILLS_PARENT}/agent-autopilot/scripts/agent_autopilot.py" doctor
+else
+  python3 -B "${SKILLS_PARENT}/codex-dispatch/scripts/codex_dispatch.py" doctor || true
+  python3 -B "${SKILLS_PARENT}/agent-autopilot/scripts/agent_autopilot.py" doctor || true
+fi

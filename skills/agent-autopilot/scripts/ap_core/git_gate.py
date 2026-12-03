@@ -79,6 +79,9 @@ def _safe_git_env(
         "GIT_OPTIONAL_LOCKS": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": "core.hooksPath",
+        "GIT_CONFIG_VALUE_0": "/dev/null",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_DIR": str(git_dir),
     }
@@ -107,6 +110,9 @@ def resolve_repo_common_objects_dir(repo_main: Path) -> Path | None:
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": "/dev/null",
         },
         capture_output=True,
         text=True,
@@ -226,6 +232,9 @@ def resolve_commit_oid(repo_main: Path, ref_or_sha: str) -> str:
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_VALUE_0": "/dev/null",
         },
         capture_output=True,
         text=True,
@@ -1776,6 +1785,47 @@ def try_resume_candidate_into_worktree(
         f"Previous changed files summary:\n{stat_txt}"
     )
     return False, old_tree, note
+
+
+def compute_candidate_delta_diff(
+    *,
+    managed_gitdir: Path,
+    previous_candidate_sha: str,
+    current_candidate_sha: str,
+    repo_main: Path | None = None,
+    max_chars: int = 120000,
+) -> tuple[str, set[str]]:
+    """Compute unified diff and touched file set between two candidate commits (`previous..current`)."""
+    if not previous_candidate_sha or not current_candidate_sha or previous_candidate_sha == current_candidate_sha:
+        return "", set()
+    mg = managed_gitdir.resolve()
+    alt: list[Path] = []
+    if repo_main is not None:
+        mobj = resolve_repo_common_objects_dir(repo_main)
+        if mobj is not None:
+            alt.append(mobj)
+    env = _safe_git_env(git_dir=mg, alt_object_dirs=alt)
+    names_proc = subprocess.run(
+        ["git", "diff", "--name-only", previous_candidate_sha, current_candidate_sha],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    if names_proc.returncode != 0:
+        return "", set()
+    touched = {ln.strip() for ln in (names_proc.stdout or "").splitlines() if ln.strip()}
+    diff_proc = subprocess.run(
+        ["git", "diff", "--unified=5", previous_candidate_sha, current_candidate_sha],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    diff_txt = (diff_proc.stdout or "")[:max_chars] if diff_proc.returncode == 0 else ""
+    return diff_txt, touched
 
 
 def verify_worktree_clean(*, managed_gitdir: Path, wt_gitdir: Path, worktree: Path) -> bool:

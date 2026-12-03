@@ -1,6 +1,6 @@
 # `agent-autopilot` 交接状态与通用运维手册（`STATUS.md`）
 
-更新时间：2026-12-02（`America/Los_Angeles`）
+更新时间：2026-12-03（`America/Los_Angeles`）
 仓库：`sunnykui/agent-autopilot`
 
 ---
@@ -86,6 +86,15 @@
     - **高风险评审降级**：升级评审缺一个额外家族时（凭据不可用且刷新无效），在仍有跨家族基础评审的前提下去掉它，记 `review_degraded` 事件，单元只发 Draft、永不自动合并。项目自己的基础评审家族不会被替换。
     - **测试隔离**：测试套件改用临时状态目录，不再读主机真实的熔断/凭据状态（主机熔断一跳闸，5 条合并测试曾变红）。
     - **未闭环**：①新版 agy 在沙箱里用脱敏令牌的端到端评审尚未在真实高风险评审上验证；②宿主机一句话请求能否把快到期/已到期的 agy 登录续上，正在实测；③第 3 项“失败后先诊断再重试”未做，例行任务失败仍只留下被截断的堆栈；④已知旧失败 `test_round22_all_codex_closures` 未处理。
+
+12. **全链路止血提效 + 真闭环自进化 + 开源通用化就绪（2026-12-03）**：
+    - **主机执行模式（`execution_isolation: "host"`）、跨家族共享额度与 Codex 快速档（PR #12 / #13 / #14）**：支持单租户宿主机直跑模式（独立进程组 `killpg` 回收后台子进程、强制 `-c core.hooksPath=/dev/null` 屏蔽恶意 Git Hook）；全机共享写手与高风险附加裁判额度窗口（Claude 5h 限额时自动无损切 `agy` 并在恢复后自动切回）；Codex 默认启用 `-c 'service_tier="fast"'`；PR 跟进支持 `extra.max_followup_review_rounds: 1`。
+    - **根治超时/撞额度丢弃工作树与裁判“移动球门”**：
+      - 写手超时或撞限额退出时先对工作树执行范围与密钥门禁采样（`writer_partial_salvaged`）：若超时前已完成有效修改且通过本地 `verify_cmd`，当场送审发布；若尚未完成则持久化部分候选供备用家族或下轮断点续写；同时支持 `extra.writer_timeout_sec` 配置。
+      - 第 2 轮起自动向裁判包注入 `delta_from_prev_round.diff` 增量补丁，对未改动旧文件提出的非高危挑刺自动降级为备注；单轮 PR 跟进遇到非高危备注不再误打 `review_unresolved` 锁死 Draft；复用已验证候选时保留上轮 `REVISE` 缺陷供复审核验，修绿 `test_v19`。
+      - **止住 `BEHIND` 重跑 CI 风暴**：`reconcile_published_prs_for_project` 每 tick 至多同步 1 个队首 `BEHIND` PR，不扣减 `pr_followup_cycles` 预算，且在 `chef_loop` 内走零 LLM Token 的 `cherry-pick + verify_cmd` 快速重基线通道。
+    - **真闭环自进化（`dream.py` + `diagnosis.py`）**：记录单回合耗时 `duration_ms` 与远端 `ci_parity_miss` 漏检事件；7 天内写手超时 ≥2 次自动立项并执行 `tune_writer_timeout`（24h 复核回滚）；仅经验证失败、CI 失败或多裁判共识证实的缺陷才升格 `learned_high_risk.json`；`diagnosis` 支持倒序扫描尾部多行错误与多厂商 CLI 诊断。
+    - **开源通用化开箱即用**：支持单家订阅降级模式（`allow_single_family_referee` 净室同家族审查并强制保留 Draft PR）、`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` 与 macOS 钥匙串登录探测、锁文件精确识别（不再把无锁文件 npm 仓库误判为 pnpm）、macOS `F_GETPATH` / `renameatx_np` / `launchd` 后台调度及中英双语文档（`README.md` + `README.zh-CN.md`）。
 
 ## 2. 支持的三类工作流模式
 

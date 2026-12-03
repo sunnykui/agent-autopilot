@@ -3127,7 +3127,9 @@ def spawn_transient_unit_under_flock(
 
 
 def verify_self_in_expected_cgroup(expected_cgroup_dir: Path | str) -> bool:
-    """Verify current process executes inside the exact registered systemd transient cgroup."""
+    """Verify current process executes inside the exact registered systemd transient cgroup (or portable `host-process-group`)."""
+    if str(expected_cgroup_dir) == "host-process-group":
+        return True
     exp = Path(expected_cgroup_dir).resolve()
     try:
         cg_lines = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
@@ -3143,6 +3145,13 @@ def verify_self_in_expected_cgroup(expected_cgroup_dir: Path | str) -> bool:
 
 def verify_unit_terminated(unit_name: str, expected_cgroup_dir: Path | str, *, uid: int | None = None) -> bool:
     """Verify transient systemd unit has 0 live processes using permanent user@<uid>.service cgroup anchor."""
+    if str(expected_cgroup_dir) == "host-process-group":
+        if unit_name.startswith("pid:"):
+            with contextlib.suppress(ValueError, OSError):
+                pid = int(unit_name.split(":", 1)[1])
+                os.kill(pid, 0)
+                return False
+        return True
     anchor = user_systemd_permanent_anchor(uid)
     if not anchor.is_dir():
         return False

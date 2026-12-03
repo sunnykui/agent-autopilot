@@ -284,6 +284,7 @@ CREATE TABLE IF NOT EXISTS turn_usage_ledger (
     cost_usd REAL,
     cost_known INTEGER NOT NULL DEFAULT 0,
     usage_known INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_turn_usage_claim ON turn_usage_ledger(claim_epoch);
@@ -304,6 +305,8 @@ CREATE TABLE IF NOT EXISTS pitfalls (
     symptom TEXT NOT NULL,
     rule_text TEXT NOT NULL,
     hits INTEGER NOT NULL DEFAULT 1,
+    corroborated INTEGER NOT NULL DEFAULT 1,
+    corroborated_hits INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'advisory',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -426,6 +429,9 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_units", "merged_head_oid", "TEXT"),
     ("verify_receipts", "changed_files_count", "INTEGER"),
     ("verify_receipts", "diff_lines_count", "INTEGER"),
+    ("turn_usage_ledger", "duration_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("pitfalls", "corroborated", "INTEGER NOT NULL DEFAULT 1"),
+    ("pitfalls", "corroborated_hits", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -505,6 +511,11 @@ class AutopilotDB:
                             # legacy Codex rows may be multi-thread partial subtotals so keep cost_known=0!
                             self._conn.execute(
                                 "UPDATE turn_usage_ledger SET cost_known = 1 WHERE cost_usd IS NOT NULL AND family != 'codex'"
+                            )
+                        elif tbl == "pitfalls" and col == "corroborated_hits":
+                            # Preserve corroborated hit counts on pre-existing rows while keeping uncorroborated rows at 0.
+                            self._conn.execute(
+                                "UPDATE pitfalls SET corroborated_hits = CASE WHEN COALESCE(corroborated, 1) = 1 THEN hits ELSE 0 END"
                             )
                 # `paused_at` must be refreshed by EVERY transition into needs-human (there are many direct writers): a stale value
                 # would let an old 'label removed' event resume a brand-new pause.
@@ -1419,7 +1430,10 @@ class AutopilotDB:
 
             rd_state = "bound" if (run_dir_dev is not None and run_dir_ino is not None) else "uncreated"
             frozen_writer = str(cfg.writer_family or "codex").strip()
-            frozen_refs = resolve_cross_family_referees(frozen_writer, cfg.referee_families)
+            allow_single_fam = bool(cfg.extra.get("allow_single_family_referee", False))
+            frozen_refs = resolve_cross_family_referees(
+                frozen_writer, cfg.referee_families, allow_single_family=allow_single_fam
+            )
             claim_epoch = self._next_counter_in_tx("claim_epoch")
             ts = now_iso()
             self._conn.execute(
@@ -2852,8 +2866,9 @@ class AutopilotDB:
         cost_usd: float | None = None,
         cost_known: bool | None = None,
         usage_known: bool = False,
+        duration_ms: int = 0,
     ) -> None:
-        """Idempotently persist one model turn's token/cost telemetry into `turn_usage_ledger`."""
+        """Idempotently persist one model turn's token/cost/latency telemetry into `turn_usage_ledger`."""
         def _clean_int(v: Any) -> int:
             if isinstance(v, bool) or not isinstance(v, int) or v < 0:
                 return 0
@@ -2872,8 +2887,8 @@ class AutopilotDB:
                 INSERT OR IGNORE INTO turn_usage_ledger(
                     turn_id, claim_epoch, unit_key, project_id, role, family, model, status,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, thinking_tokens,
-                    cost_usd, cost_known, usage_known, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cost_usd, cost_known, usage_known, duration_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(turn_id),
@@ -2892,6 +2907,7 @@ class AutopilotDB:
                     clean_cost,
                     1 if eff_cost_known else 0,
                     1 if usage_known else 0,
+                    _clean_int(duration_ms),
                     now_iso(),
                 ),
             )
@@ -3335,10 +3351,11 @@ class AutopilotDB:
         if not isinstance(parsed_refs, list):
             raise AutopilotError(f"frozen_referee_families_json must be a list on claim_epoch={crow['claim_epoch']}")
         refs: list[str] = []
+        is_single_fam_frozen = len(parsed_refs) == 1 and parsed_refs[0] == raw_w
         for rf in parsed_refs:
             if not isinstance(rf, str) or rf not in VALID_MODEL_FAMILIES:
                 raise AutopilotError(f"Invalid frozen referee family {rf!r} on claim_epoch={crow['claim_epoch']}")
-            if raw_w and rf == raw_w:
+            if raw_w and rf == raw_w and not is_single_fam_frozen:
                 raise AutopilotError(f"Cross-family invariant violated in frozen claim: writer={raw_w!r} == referee={rf!r}")
             if rf not in refs:
                 refs.append(rf)
@@ -3366,8 +3383,9 @@ class AutopilotDB:
                 raise AutopilotError(
                     f"Claim claim_epoch={claim_epoch} lacks frozen writer/referee families; refusing review attempt"
                 )
+            is_single_fam_claim = frozen_refs == (frozen_writer,)
             eff_refs = (
-                resolve_cross_family_referees(frozen_writer, override_referees)
+                resolve_cross_family_referees(frozen_writer, override_referees, allow_single_family=is_single_fam_claim)
                 if override_referees
                 else frozen_refs
             )
@@ -3449,7 +3467,8 @@ class AutopilotDB:
             round_idx = int(att["round_index"])
             writer_family = str(att["writer_family"])
             required_refs = tuple(json.loads(str(att["required_referees_json"])))
-            if not required_refs or writer_family not in VALID_MODEL_FAMILIES or writer_family in required_refs:
+            is_single_fam_att = required_refs == (writer_family,)
+            if not required_refs or writer_family not in VALID_MODEL_FAMILIES or (writer_family in required_refs and not is_single_fam_att):
                 raise AutopilotError(f"Corrupt review_attempt {attempt_id!r} family binding")
 
             if att["state"] != "open":
@@ -3477,7 +3496,7 @@ class AutopilotDB:
                 rfam = str(item.get("referee_family") or "").strip()
                 if rfam not in required_refs:
                     raise AutopilotError(f"Unexpected referee_family {rfam!r} for attempt {attempt_id!r} (required {list(required_refs)})")
-                if rfam == writer_family:
+                if rfam == writer_family and not is_single_fam_att:
                     raise AutopilotError(f"Cross-family referee violation: writer={writer_family!r} == referee={rfam!r}")
                 if rfam in seen_refs:
                     raise AutopilotError(f"Duplicate referee outcome for {rfam!r} in attempt {attempt_id!r}")
@@ -3599,6 +3618,31 @@ class AutopilotDB:
                 "referees_recorded": sorted(valid_verdicts.keys()),
                 "required_referees": list(required_refs),
             }
+
+    def record_clean_rebase_approval(
+        self,
+        *,
+        unit_key: str,
+        claim_epoch: int,
+        candidate_sha: str,
+    ) -> dict[str, Any]:
+        """Record an approved zero-token clean-rebase attempt for an already-reviewed PR whose patch cherry-picked cleanly onto base and passed verify."""
+        reserved = self.reserve_review_attempt(unit_key=unit_key, claim_epoch=claim_epoch, candidate_sha=candidate_sha)
+        if reserved is None:
+            raise AutopilotError(f"Cannot reserve clean-rebase review attempt on {unit_key}")
+        att_id, _, _, req_refs = reserved
+        outcomes = [
+            {
+                "referee_family": rf,
+                "referee_model": "zero-token-clean-rebase",
+                "verdict": "APPROVE",
+                "defect_count": 0,
+                "defects": [],
+                "raw_path": "zero-token-clean-rebase",
+            }
+            for rf in req_refs
+        ]
+        return self.settle_review_attempt(attempt_id=att_id, outcomes=outcomes)
 
     def record_review_receipt(
         self,
@@ -3886,7 +3930,10 @@ class AutopilotDB:
                 )
             att_writer = str(att["writer_family"])
             att_req_refs = tuple(json.loads(str(att["required_referees_json"])))
-            if not att_req_refs or att_writer not in VALID_MODEL_FAMILIES or att_writer in att_req_refs:
+            allow_single_draft = (frozen_refs == (frozen_writer,)) and (op_type in ("push_branch", "create_draft_pr"))
+            if not att_req_refs or att_writer not in VALID_MODEL_FAMILIES or (
+                att_writer in att_req_refs and not (allow_single_draft and att_req_refs == (att_writer,))
+            ):
                 raise AutopilotError(f"Corrupt review_attempt {target_att_id!r} family binding")
             if frozen_writer and att_writer != frozen_writer:
                 raise AutopilotError(
@@ -3918,7 +3965,7 @@ class AutopilotDB:
                     or int(r["claim_epoch"]) != att_ce
                     or int(r["claim_epoch"]) != claim_epoch_int
                     or str(r["writer_family"]) != att_writer
-                    or str(r["referee_family"]) == str(r["writer_family"])
+                    or (str(r["referee_family"]) == str(r["writer_family"]) and not (allow_single_draft and att_req_refs == (att_writer,)))
                     or str(r["verdict"]) != "APPROVE"
                     or int(r["defect_count"]) != 0
                 ):
@@ -4015,7 +4062,9 @@ class AutopilotDB:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def record_pitfall(self, *, project_id: str, target_area: str, symptom: str, rule_text: str) -> dict[str, Any]:
+    def record_pitfall(
+        self, *, project_id: str, target_area: str, symptom: str, rule_text: str, corroborated: bool = True
+    ) -> dict[str, Any]:
         import hashlib as _hl
         from .models import normalize_rule_fingerprint, normalize_target_area
 
@@ -4025,19 +4074,21 @@ class AutopilotDB:
         clean_symptom = " ".join(symptom.split())[:max_len]
         rule_fp = normalize_rule_fingerprint(clean_rule)
         sig = _hl.sha256(f"{project_id}|{norm_area}|{rule_fp}".encode("utf-8")).hexdigest()[:16]
+        c_inc = 1 if corroborated else 0
         with self.immediate_tx():
             ts = now_iso()
-            row = self._conn.execute("SELECT hits FROM pitfalls WHERE sig = ?", (sig,)).fetchone()
+            row = self._conn.execute("SELECT hits, corroborated, corroborated_hits FROM pitfalls WHERE sig = ?", (sig,)).fetchone()
             if row is None:
                 self._conn.execute(
-                    "INSERT INTO pitfalls(sig, project_id, target_area, symptom, rule_text, hits, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, 1, 'advisory', ?, ?)",
-                    (sig, project_id, norm_area, clean_symptom, clean_rule, ts, ts),
+                    "INSERT INTO pitfalls(sig, project_id, target_area, symptom, rule_text, hits, corroborated, corroborated_hits, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'advisory', ?, ?)",
+                    (sig, project_id, norm_area, clean_symptom, clean_rule, c_inc, c_inc, ts, ts),
                 )
             else:
+                new_c = 1 if (int(row["corroborated"] or 0) or c_inc) else 0
                 self._conn.execute(
-                    "UPDATE pitfalls SET hits = hits + 1, updated_at = ? WHERE sig = ?",
-                    (ts, sig),
+                    "UPDATE pitfalls SET hits = hits + 1, corroborated = ?, corroborated_hits = COALESCE(corroborated_hits, 0) + ?, updated_at = ? WHERE sig = ?",
+                    (new_c, c_inc, ts, sig),
                 )
             out = self._conn.execute("SELECT * FROM pitfalls WHERE sig = ?", (sig,)).fetchone()
             assert out is not None
@@ -4455,6 +4506,78 @@ class AutopilotDB:
                     out.append({"location": loc, "failure_case": fc, "minimal_fix": mf})
         return out
 
+    def get_latest_unit_revise_info(self, unit_key: str) -> tuple[str, list[dict[str, str]]]:
+        """Return `(candidate_sha, defects)` from the most recent `revise` review attempt on `unit_key` (even if a newer candidate passed verify)."""
+        att = self._conn.execute(
+            """
+            SELECT attempt_id, candidate_sha FROM review_attempts
+            WHERE unit_key = ? AND state = 'revise'
+            ORDER BY created_at DESC, round_index DESC LIMIT 1
+            """,
+            (unit_key,),
+        ).fetchone()
+        if att is None:
+            return "", []
+        csha = str(att["candidate_sha"] or "")
+        rows = self._conn.execute(
+            "SELECT defects_json FROM review_receipts WHERE attempt_id = ? AND verdict = 'REVISE'",
+            (str(att["attempt_id"]),),
+        ).fetchall()
+        out: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for r in rows:
+            try:
+                items = json.loads(str(r["defects_json"] or "[]"))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(items, list):
+                continue
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                loc = str(it.get("location") or "").strip()
+                fc = str(it.get("failure_case") or "").strip()
+                mf = str(it.get("minimal_fix") or "").strip()
+                key = (loc.lower(), fc.lower())
+                if loc and fc and key not in seen:
+                    seen.add(key)
+                    out.append({"location": loc, "failure_case": fc, "minimal_fix": mf})
+        return csha, out
+
+    def get_candidate_verify_status(self, unit_key: str, candidate_sha: str) -> int | None:
+        """Return latest `exit_code` from `verify_receipts` for `(unit_key, candidate_sha)`, or `None` if unverified."""
+        if not candidate_sha:
+            return None
+        row = self._conn.execute(
+            "SELECT exit_code FROM verify_receipts WHERE unit_key = ? AND candidate_sha = ? ORDER BY created_at DESC LIMIT 1",
+            (unit_key, candidate_sha),
+        ).fetchone()
+        return int(row["exit_code"]) if row is not None else None
+
+    def has_approved_review_for_candidate(self, unit_key: str, candidate_sha: str) -> bool:
+        """Return True iff `(unit_key, candidate_sha)` has a settled `approved` review_attempt or legacy unanimous `APPROVE` receipt."""
+        if not candidate_sha:
+            return False
+        att = self._conn.execute(
+            "SELECT 1 FROM review_attempts WHERE unit_key = ? AND candidate_sha = ? AND state = 'approved' LIMIT 1",
+            (unit_key, candidate_sha),
+        ).fetchone()
+        return att is not None
+
+    def has_inflight_behind_sync_for_project(self, project_id: str) -> bool:
+        """Return True when `project_id` already has a unit queued or running a `[BEHIND_BASE_FAST_SYNC` follow-up."""
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM work_units
+            WHERE project_id = ?
+              AND status IN ('queued', 'running')
+              AND COALESCE(pr_feedback_text, '') LIKE '%[BEHIND_BASE_FAST_SYNC%'
+            LIMIT 1
+            """,
+            (project_id,),
+        ).fetchone()
+        return row is not None
+
     def list_published_units_for_followup(self, project_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
         """Readonly-safe list of open `published` units with a bound PR eligible for zero-token PR follow-up."""
         if not self._table_has_column("work_units", "pr_followup_cycles"):
@@ -4642,6 +4765,7 @@ class AutopilotDB:
         feedback_text: str,
         watermark: str,
         max_cycles: int = 3,
+        count_against_budget: bool = True,
     ) -> str:
         """Conditionally re-queue a published unit for PR follow-up (`requeued` | `exhausted` | `stale`)."""
         ts = now_iso()
@@ -4661,7 +4785,7 @@ class AutopilotDB:
             if clean_wm and str(urow["pr_feedback_watermark"] or "") == clean_wm:
                 return "duplicate_watermark"
             cycles = int(urow["pr_followup_cycles"] or 0)
-            if cycles >= max(1, int(max_cycles)):
+            if count_against_budget and cycles >= max(1, int(max_cycles)):
                 self._conn.execute(
                     """
                     UPDATE work_units
@@ -4678,11 +4802,12 @@ class AutopilotDB:
                     (f"PR follow-up exhausted after {cycles} cycles: {clean_fb[:200]}", ts, unit_key, expected_candidate_sha),
                 )
                 return "exhausted"
+            cycle_inc = 1 if count_against_budget else 0
             cur = self._conn.execute(
                 """
                 UPDATE work_units
                 SET status = 'queued',
-                    pr_followup_cycles = pr_followup_cycles + 1,
+                    pr_followup_cycles = pr_followup_cycles + ?,
                     pr_feedback_text = ?,
                     pr_feedback_watermark = ?,
                     review_rounds_used = 0,
@@ -4696,7 +4821,7 @@ class AutopilotDB:
                   AND scope_quarantined = 0
                   AND current_candidate_sha = ?
                 """,
-                (clean_fb, clean_wm, ts, unit_key, expected_candidate_sha),
+                (cycle_inc, clean_fb, clean_wm, ts, unit_key, expected_candidate_sha),
             )
             return "requeued" if cur.rowcount == 1 else "stale"
 

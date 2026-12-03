@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,7 @@ from ap_core.models import (  # noqa: E402
     pinned_proc_fd_path,
     read_nonempty_token_file,
     resolve_cross_family_referees,
+    resolve_workflow_referees,
     sanitize_terminal_text,
 )
 from ap_core.host_guard import (  # noqa: E402
@@ -357,11 +359,13 @@ class LiveSandboxedModelRunner:
         repo_main_dir: Path | None = None,
         ro_workspace_deps: tuple[str, ...] = (),
         isolation: str = "sandbox",
+        writer_timeout_sec: int = 2400,
     ) -> None:
         # "sandbox": the full model ring (synthetic home, projected logins, egress allowlist, tool server).
         # "thin": the real environment behind the thin guardrail (see sandbox.build_thin_guard_bwrap).
         # "host": no isolation at all (owner's decision for a single-owner host): the real binary, real HOME, logins, network and PATH.
         self.isolation = isolation if isolation in ("thin", "host") else "sandbox"
+        self.writer_timeout_sec = max(60, min(14400, int(writer_timeout_sec)))
         self.host_binaries = host_binaries
         self.cache_root = cache_root
         self.run_dir_fd = run_dir_fd
@@ -561,19 +565,70 @@ class LiveSandboxedModelRunner:
                 retain_fds=model_retain_fds,
             )
             out_fmt = "jsonl" if family == "codex" else ("stream-json" if family == "agy" else "json")
+            turn_timeout_sec = self.writer_timeout_sec if role_key.endswith(":issue_model") else 2400
+            t_turn_start = time.monotonic()
+            host_pgid: int | None = None
             try:
-                proc = subprocess.run(
-                    argv,
-                    input=stdin_payload,
-                    capture_output=True,
-                    text=True,
-                    pass_fds=tuple(model_retain_fds),
-                    timeout=2400,
-                    check=False,
-                    cwd=run_cwd,
-                    env=run_env,
-                )
+                if host_mode:
+                    # Redirect stdout/stderr to 0600 files inside sock_dir so:
+                    # (1) `setsid`/`nohup` grandchildren inheriting fd 1/2 can NEVER block `wait()` past exit/timeout, and
+                    # (2) TimeoutExpired never mixes CPython `bytes` partial output with `str`!
+                    host_out_path = sock_dir / "host_stdout.txt"
+                    host_err_path = sock_dir / "host_stderr.txt"
+                    out_fd = os.open(str(host_out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    err_fd = os.open(str(host_err_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        p_live = subprocess.Popen(
+                            argv,
+                            stdin=subprocess.PIPE,
+                            stdout=out_fd,
+                            stderr=err_fd,
+                            text=True,
+                            pass_fds=tuple(model_retain_fds),
+                            cwd=run_cwd,
+                            env=run_env,
+                            start_new_session=True,
+                        )
+                    finally:
+                        os.close(out_fd)
+                        os.close(err_fd)
+                    host_pgid = p_live.pid
+                    if p_live.stdin is not None:
+                        with contextlib.suppress(BrokenPipeError, OSError):
+                            if stdin_payload:
+                                p_live.stdin.write(stdin_payload)
+                            p_live.stdin.close()
+                    try:
+                        rc_live = p_live.wait(timeout=turn_timeout_sec)
+                    except subprocess.TimeoutExpired:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(p_live.pid, signal.SIGTERM)
+                        time.sleep(0.2)
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(p_live.pid, signal.SIGKILL)
+                        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                            p_live.wait(timeout=3)
+                        out_s = host_out_path.read_text(encoding="utf-8", errors="replace") if host_out_path.is_file() else ""
+                        err_s = host_err_path.read_text(encoding="utf-8", errors="replace") if host_err_path.is_file() else ""
+                        raise subprocess.TimeoutExpired(argv, turn_timeout_sec, output=out_s, stderr=err_s) from None
+                    out_s = host_out_path.read_text(encoding="utf-8", errors="replace") if host_out_path.is_file() else ""
+                    err_s = host_err_path.read_text(encoding="utf-8", errors="replace") if host_err_path.is_file() else ""
+                    proc = subprocess.CompletedProcess(argv, rc_live, out_s, err_s)
+                else:
+                    proc = subprocess.run(
+                        argv,
+                        input=stdin_payload,
+                        capture_output=True,
+                        text=True,
+                        pass_fds=tuple(model_retain_fds),
+                        timeout=turn_timeout_sec,
+                        check=False,
+                        cwd=run_cwd,
+                        env=run_env,
+                    )
             except subprocess.TimeoutExpired as texc:
+                elapsed_ms = max(0, int((time.monotonic() - t_turn_start) * 1000))
+
                 def _dec_full(v: Any) -> str:
                     if v is None:
                         return ""
@@ -592,7 +647,7 @@ class LiveSandboxedModelRunner:
                 )
                 return ModelTurnResult(
                     raw_stdout="",
-                    raw_stderr=partial_err + f"\nerror: {family} model turn timed out after 2400s\n",
+                    raw_stderr=partial_err + f"\nerror: {family} model turn timed out after {turn_timeout_sec}s\n",
                     outbox_verdict_json=None,
                     exit_code=124,
                     model_used=str(salvaged.get("model_reported") or model),
@@ -606,7 +661,15 @@ class LiveSandboxedModelRunner:
                     cost_known=bool(salvaged["cost_known"]),
                     usage_known=bool(salvaged["usage_known"]),
                     protocol_decoded=True,
+                    duration_ms=elapsed_ms,
                 )
+            finally:
+                if host_pgid is not None:
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(host_pgid, signal.SIGTERM)
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(host_pgid, signal.SIGKILL)
+            elapsed_ms = max(0, int((time.monotonic() - t_turn_start) * 1000))
             raw_out = proc.stdout or ""
             raw_err = proc.stderr or ""
             parsed = parse_cli_turn_output(
@@ -647,6 +710,7 @@ class LiveSandboxedModelRunner:
                 cost_known=bool(parsed["cost_known"]),
                 usage_known=bool(parsed["usage_known"]),
                 protocol_decoded=True,
+                duration_ms=elapsed_ms,
             )
         finally:
             for _lnk in temp_dep_links:
@@ -2068,6 +2132,8 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
             )
         tbc, tbc_fd = prepare_trusted_base_cache_fd(managed_gitdir=mg, base_sha=str(cl["base_sha"]), cache_root=pinned_rc)
         ro_ws_deps_w = tuple(str(x).strip() for x in (cfg.extra.get("ro_workspace_deps") or []) if str(x).strip())
+        raw_wto = cfg.extra.get("writer_timeout_sec")
+        eff_wto = int(raw_wto) if isinstance(raw_wto, int) and not isinstance(raw_wto, bool) else 2400
         runner = LiveSandboxedModelRunner(
             bins,
             default_cache_root(),
@@ -2078,6 +2144,7 @@ def cmd_worker_exec(args: argparse.Namespace) -> int:
             repo_main_dir=ws,
             ro_workspace_deps=ro_ws_deps_w,
             isolation=str(cfg.extra.get("execution_isolation") or "sandbox"),
+            writer_timeout_sec=eff_wto,
         )
         if tbc_fd is not None and (pinned_proc_fd_path(tbc_fd) / "cargo_home").is_dir():
             # Pre-model toolchain smoke check: retain `ct_smoke_fd` and `vo_smoke_fd` open (`skip_clean_tree_copy=True`), empty via fd, and ONLY `os.rmdir` empty shells!
@@ -2427,7 +2494,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             continue
         if w.kind == "issue":
             needed_slots.add(f"{w.writer_family}_cli")
-            for rf in resolve_cross_family_referees(w.writer_family, w.referee_families):
+            for rf in resolve_workflow_referees(w):
                 needed_slots.add(f"{rf}_cli")
             if not gh_ok:
                 missing_tools.add("gh_cli")
@@ -2464,7 +2531,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "enabled": w.enabled,
                 "tier": w.trust_tier,
                 "writer_family": w.writer_family,
-                "referee_families": list(resolve_cross_family_referees(w.writer_family, w.referee_families)),
+                "referee_families": list(resolve_workflow_referees(w)),
                 **(
                     {
                         "prod_cd_gate": inspect_repo_prod_cd_risk(
@@ -2880,7 +2947,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 pf = run_preflight(
                     wf.extra, project_id=pid, state_root=sroot,
                     skip_gh_auth=bool(getattr(wf, "token_file", "") or os.environ.get("GH_TOKEN")),
-                    referee_families=(wf.writer_family, *resolve_cross_family_referees(wf.writer_family, wf.referee_families or ())),
+                    referee_families=tuple(dict.fromkeys([wf.writer_family, *resolve_workflow_referees(wf)])),
                     deadline=preflight_deadline,
                     self_refreshing=str(wf.extra.get("execution_isolation") or "") in ("thin", "host"),
                 )
@@ -4413,6 +4480,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     dp = sub.add_parser("dispatch", help="Supervisor tick: recover dead workers, probe all projects, and dispatch.")
     dp.add_argument("--dry-run", action="store_true")
+    dp.add_argument("--once", action="store_true", help="Compatibility alias (dispatch runs a single tick).")
 
     sub.add_parser("top", help="Inspect live SQLite + real systemd/cgroup status.")
     sub.add_parser("status", help="Alias for top.")

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -227,16 +229,27 @@ def open_dir_nofollow(
 
 
 def pinned_proc_fd_path(dir_fd: int) -> Path:
-    """Return a current-process `/proc/<pid>/fd/<dir_fd>` path anchored to the open kernel directory object."""
-    return Path(f"/proc/{os.getpid()}/fd/{dir_fd}")
+    """Return a current-process path anchored to the open kernel directory object (`/proc/<pid>/fd/<fd>` on Linux, `F_GETPATH` on Darwin)."""
+    proc_p = Path(f"/proc/{os.getpid()}/fd/{dir_fd}")
+    if Path("/proc/self/fd").is_dir():
+        return proc_p
+    if sys.platform == "darwin":
+        raw = fcntl.fcntl(int(dir_fd), 50, bytes(4096))
+        return Path(raw.split(b"\x00", 1)[0].decode("utf-8"))
+    return proc_p
 
 
 def renameat2_noreplace(src_dir_fd: int, src_name: str, dst_dir_fd: int, dst_name: str) -> None:
-    """Atomically rename `(src_dir_fd, src_name) -> (dst_dir_fd, dst_name)` using Linux `renameat2(..., RENAME_NOREPLACE=1)`."""
+    """Atomically rename `(src_dir_fd, src_name) -> (dst_dir_fd, dst_name)` without overwriting (`renameat2` on Linux, `renameatx_np` on macOS)."""
     import ctypes as _ctypes
 
-    libc = _ctypes.CDLL("libc.so.6", use_errno=True)
-    rc = libc.renameat2(int(src_dir_fd), os.fsencode(src_name), int(dst_dir_fd), os.fsencode(dst_name), 1)
+    if sys.platform == "darwin":
+        libc = _ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        # RENAME_EXCL = 0x00000004 on macOS XNU
+        rc = libc.renameatx_np(int(src_dir_fd), os.fsencode(src_name), int(dst_dir_fd), os.fsencode(dst_name), 4)
+    else:
+        libc = _ctypes.CDLL("libc.so.6", use_errno=True)
+        rc = libc.renameat2(int(src_dir_fd), os.fsencode(src_name), int(dst_dir_fd), os.fsencode(dst_name), 1)
     if rc != 0:
         err = _ctypes.get_errno()
         raise OSError(err, os.strerror(err), src_name, None, dst_name)
@@ -964,7 +977,9 @@ def _coerce_label_tuple(raw: Any, field_name: str) -> tuple[str, ...]:
     raise PolicyFreezeError(f"{field_name} must be a list of strings or comma-separated string")
 
 
-def _coerce_referee_families(raw: Any, *, writer_family: str, source_label: str) -> tuple[str, ...]:
+def _coerce_referee_families(
+    raw: Any, *, writer_family: str, source_label: str, allow_single_family: bool = False
+) -> tuple[str, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, (list, tuple)):
@@ -978,7 +993,7 @@ def _coerce_referee_families(raw: Any, *, writer_family: str, source_label: str)
             raise PolicyFreezeError(
                 f"Invalid referee_family {item!r} in {source_label}; allowed: {list(VALID_MODEL_FAMILIES)}"
             )
-        if fam == writer_family:
+        if fam == writer_family and not allow_single_family:
             raise PolicyFreezeError(
                 f"Cross-family referee violation in {source_label}: referee_family {fam!r} MUST differ from writer_family {writer_family!r}"
             )
@@ -1016,10 +1031,23 @@ def parse_workflow_file(path: Path) -> WorkflowConfig:
         raise PolicyFreezeError(f"Invalid writer_family in {path}: {writer_family!r}")
 
     extra_dict = dict(fm.get("extra") or {})
+    allow_single_fam = bool(extra_dict.get("allow_single_family_referee", False))
     has_top_refs = "referee_families" in fm and fm["referee_families"] is not None
     has_extra_refs = "referee_families" in extra_dict and extra_dict["referee_families"] is not None
-    top_refs = _coerce_referee_families(fm["referee_families"], writer_family=writer_family, source_label=str(path)) if has_top_refs else ()
-    extra_refs = _coerce_referee_families(extra_dict["referee_families"], writer_family=writer_family, source_label=str(path)) if has_extra_refs else ()
+    top_refs = (
+        _coerce_referee_families(
+            fm["referee_families"], writer_family=writer_family, source_label=str(path), allow_single_family=allow_single_fam
+        )
+        if has_top_refs
+        else ()
+    )
+    extra_refs = (
+        _coerce_referee_families(
+            extra_dict["referee_families"], writer_family=writer_family, source_label=str(path), allow_single_family=allow_single_fam
+        )
+        if has_extra_refs
+        else ()
+    )
     if has_top_refs and has_extra_refs and top_refs != extra_refs:
         raise PolicyFreezeError(
             f"Conflicting top-level referee_families={list(top_refs)} and extra.referee_families={list(extra_refs)} in {path}"
@@ -1116,11 +1144,13 @@ def resolve_cross_family_referee(writer_family: str) -> str:
 def resolve_cross_family_referees(
     writer_family: str,
     referee_families: tuple[str, ...] | list[str] | None = None,
+    *,
+    allow_single_family: bool = False,
 ) -> tuple[str, ...]:
-    """Resolve and strictly validate ordered distinct cross-family referees (NEVER allowing writer_family!)."""
-    default_ref = resolve_cross_family_referee(writer_family)
+    """Resolve and strictly validate ordered distinct referees (only allowing writer_family when `allow_single_family=True`)."""
+    default_ref = writer_family if (allow_single_family and referee_families == (writer_family,)) else resolve_cross_family_referee(writer_family)
     if not referee_families:
-        return (default_ref,)
+        return (writer_family,) if allow_single_family else (default_ref,)
     if not isinstance(referee_families, (list, tuple)):
         raise AutopilotError(f"referee_families must be a list or tuple of strings, got {type(referee_families).__name__}")
     out: list[str] = []
@@ -1130,15 +1160,40 @@ def resolve_cross_family_referees(
         fam = raw.strip()
         if not fam or fam not in VALID_MODEL_FAMILIES:
             raise AutopilotError(f"Unsupported referee_family: {raw!r}")
-        if fam == writer_family:
+        if fam == writer_family and not allow_single_family:
             raise AutopilotError(
                 f"Cross-family referee violation: referee_family {fam!r} MUST differ from writer_family {writer_family!r}"
             )
         if fam not in out:
             out.append(fam)
     if not out:
-        return (default_ref,)
+        return (writer_family,) if allow_single_family else (default_ref,)
     return tuple(out)
+
+
+def resolve_workflow_referees(cfg: WorkflowConfig) -> tuple[str, ...]:
+    """Single source of truth resolving referee families for a `WorkflowConfig` (honoring `extra.allow_single_family_referee`)."""
+    return resolve_cross_family_referees(
+        cfg.writer_family,
+        cfg.referee_families,
+        allow_single_family=bool(cfg.extra.get("allow_single_family_referee", False)),
+    )
+
+
+PUBLIC_DEFAULT_MODELS: dict[str, str] = {
+    "claude_scout": "claude-sonnet-4-6",
+    "claude_writer": "claude-sonnet-4-6",
+    "claude_writer_hard": "claude-opus-4-6",
+    "claude_low_risk_referee": "claude-sonnet-4-6",
+    "claude_referee": "claude-opus-4-6",
+    "claude_high_risk_referee": "claude-opus-4-6",
+    "codex_scout": "gpt-5.4",
+    "codex_writer": "gpt-5.4",
+    "codex_referee": "gpt-5.4",
+    "agy_scout": "gemini-2.5-flash",
+    "agy_writer": "gemini-2.5-pro",
+    "agy_referee": "gemini-2.5-pro",
+}
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
