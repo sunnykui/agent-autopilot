@@ -92,18 +92,31 @@ def _find_agy_binary(home: Path | None = None) -> str:
     return str(cands[-1]) if cands else ""
 
 
+def _private_cwd(home: Path | None = None) -> str:
+    """An empty 0700 directory the host-privileged CLIs run from, so they never load project settings/hooks/AGENTS.md from whatever the
+    caller's cwd happens to be (a repo checkout, or a world-writable /tmp)."""
+    d = (home or Path.home()) / ".cache" / "agent-work" / "preflight-cwd"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return str(d)
+
+
 def refresh_cmd_for_family(family: str, home: Path | None = None) -> str:
     """Host-side command that makes the family's CLI rewrite a fresh login file (the sandbox has no refresh token, so the host must)."""
+    cwd = _private_cwd(home)
     if family == "agy":
         agy = _find_agy_binary(home)
-        return f"'{agy}' --print 'Reply with exactly the word OK' --print-timeout 60s --output-format text" if agy else ""
+        return f"cd '{cwd}' && '{agy}' --print 'Reply with exactly the word OK' --print-timeout 60s --output-format text" if agy else ""
     # claude/codex: a one-word prompt through the host CLI makes it refresh its own login file when it has expired (a few tokens).
     exe = shutil.which("claude" if family == "claude" else "codex") if family in ("claude", "codex") else None
     if not exe:
         return ""
     if family == "claude":
-        return f"'{exe}' -p 'Reply with exactly the word OK' </dev/null"
-    return f"cd /tmp && '{exe}' exec --skip-git-repo-check 'Reply with exactly the word OK' </dev/null"
+        return f"cd '{cwd}' && '{exe}' -p 'Reply with exactly the word OK' </dev/null"
+    return f"cd '{cwd}' && '{exe}' exec --skip-git-repo-check 'Reply with exactly the word OK' </dev/null"
 
 
 @contextlib.contextmanager
@@ -144,16 +157,18 @@ def _deferred_until(state_root: Path, family: str) -> float:
 
 
 def _set_deferred(state_root: Path, family: str, until: float) -> None:
-    state = _load_state(state_root)
-    proj = _proj(state, "_hostrefresh")
-    defer = proj.get("defer") if isinstance(proj.get("defer"), dict) else {}
-    defer[family] = until
-    proj["defer"] = defer
-    _save_state(state_root, state)
+    with _state_lock(state_root):
+        state = _load_state(state_root)
+        proj = _proj(state, "_hostrefresh")
+        defer = proj.get("defer") if isinstance(proj.get("defer"), dict) else {}
+        defer[family] = until
+        proj["defer"] = defer
+        _save_state(state_root, state)
 
 
 def refresh_family_login(
-    family: str, home: Path | None, state_root: Path, runner: Runner, now: float, *, min_valid_sec: int = REFEREE_MIN_VALID_SEC
+    family: str, home: Path | None, state_root: Path, runner: Runner, now: float, *, min_valid_sec: int = REFEREE_MIN_VALID_SEC,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
     """Make the host CLI renew a family's login so the sandbox can use it. Returns (usable now, reason).
 
@@ -169,10 +184,15 @@ def refresh_family_login(
     cmd = refresh_cmd_for_family(family, home)
     if not cmd:
         return False, why or "no host refresh command"
+    # The wait for another refresh plus our own refresh can take ~250s: never start that when the tick has less budget than that.
+    if deadline is not None and deadline - time.time() < 2 * 125:
+        return False, f"preflight tick budget too small for a refresh ({why})" if why else "preflight tick budget too small for a refresh"
     with _family_single_flight(state_root, family) as got:
         ok, why = usable()  # someone else may have refreshed while we waited
-        if ok or not got:
-            return ok, why
+        if ok:
+            return True, ""
+        if not got:
+            return False, why or "another refresh is running or the refresh lock is unavailable"
         exp = login_expiry_ts(family, home)
         if exp is not None and time.time() < _deferred_until(state_root, family) and time.time() < exp:
             return False, why or "login about to expire; waiting for it to lapse before refreshing"
@@ -225,6 +245,33 @@ class PreflightVerdict:
     results: list[CheckResult] = field(default_factory=list)
 
 
+@contextlib.contextmanager
+def _state_lock(state_root: Path, timeout_sec: float = 5.0):
+    """Serialize read-modify-write of preflight.json between the dispatcher and the workers (best effort: after the timeout we proceed)."""
+    fd = None
+    try:
+        fd = os.open(str(state_root / f".{STATE_NAME}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.02)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def _load_state(state_root: Path) -> dict[str, Any]:
     try:
         data = json.loads((state_root / STATE_NAME).read_text(encoding="utf-8"))
@@ -252,21 +299,22 @@ def _proj(state: dict[str, Any], project_id: str) -> dict[str, Any]:
 
 def _spend_fix_attempt(state_root: Path, project_id: str, name: str, now: float) -> bool:
     """Record a repair attempt BEFORE it runs (a tick killed mid-repair must still count). False when the hourly budget is used up."""
-    state = _load_state(state_root)
-    proj = _proj(state, project_id)
-    attempts = proj.get("fix_attempts")
-    attempts = attempts if isinstance(attempts, dict) else {}
-    proj["fix_attempts"] = attempts
-    raw = attempts.get(name)
-    tries = [float(t) for t in (raw if isinstance(raw, list) else []) if isinstance(t, (int, float)) and now - float(t) < FIX_WINDOW_SEC]
-    if len(tries) >= MAX_FIX_ATTEMPTS:
+    with _state_lock(state_root):
+        state = _load_state(state_root)
+        proj = _proj(state, project_id)
+        attempts = proj.get("fix_attempts")
+        attempts = attempts if isinstance(attempts, dict) else {}
+        proj["fix_attempts"] = attempts
+        raw = attempts.get(name)
+        tries = [float(t) for t in (raw if isinstance(raw, list) else []) if isinstance(t, (int, float)) and now - float(t) < FIX_WINDOW_SEC]
+        if len(tries) >= MAX_FIX_ATTEMPTS:
+            attempts[name] = tries
+            _save_state(state_root, state)
+            return False
+        tries.append(now)
         attempts[name] = tries
         _save_state(state_root, state)
-        return False
-    tries.append(now)
-    attempts[name] = tries
-    _save_state(state_root, state)
-    return True
+        return True
 
 
 def _checks_from(extra: Mapping[str, Any], *, skip_gh_auth: bool, referee_families: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -327,7 +375,7 @@ def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, ref
         fam = str(chk.get("family") or "")
         if fam:  # in-process credential check, with a host-side refresh (single-flight, one budget per family for the whole host)
             ok0, _ = family_credentials_usable(fam, home, min_valid_sec=REFEREE_MIN_VALID_SEC)
-            ok, why = (True, "") if ok0 else refresh_family_login(fam, home, state_root, runner, now)
+            ok, why = (True, "") if ok0 else refresh_family_login(fam, home, state_root, runner, now, deadline=deadline)
             results.append(CheckResult(name=name, ok=ok, fixed=ok and not ok0, detail="" if ok else why))
             if not ok:
                 hold, last_out = hold or f"waiting_resource:{name}", last_out or why
@@ -342,22 +390,32 @@ def _run_preflight(extra, project_id, state_root, now, runner, skip_gh_auth, ref
         results.append(CheckResult(name=name, ok=ok, fixed=fixed, detail="" if ok else (out.strip()[-200:] or "check failed")))
         if not ok:
             hold, last_out = hold or f"waiting_resource:{name}", last_out or out.strip()[-200:]
-    state = _load_state(state_root)  # re-read: _spend_fix_attempt saved its attempts meanwhile
-    proj = _proj(state, project_id)
-    if hold:
-        proj.pop("all_ok_ts", None)
-        held = proj.get("hold") if isinstance(proj.get("hold"), dict) else {}
-        proj["hold"] = {
-            "reason": hold,
-            "since": held.get("since") if held.get("reason") == hold and isinstance(held.get("since"), (int, float)) else now,
-            "last_output": last_out[:200],
-            "checked_at": now,
-        }
-    else:
-        proj["all_ok_ts"] = now
-        proj["sig"] = sig
-        proj.pop("hold", None)
-    _save_state(state_root, state)
+    with _state_lock(state_root):
+        state = _load_state(state_root)  # re-read: _spend_fix_attempt saved its attempts meanwhile
+        proj = _proj(state, project_id)
+        if hold:
+            proj.pop("all_ok_ts", None)
+            held = proj.get("hold") if isinstance(proj.get("hold"), dict) else {}
+            prev_checked = held.get("checked_at")
+            # The same hold keeps its first moment only while it was being re-confirmed; after a gap (nothing actionable for hours) it is
+            # a NEW hold, so the digest never claims "held for 10 hours" about something that just came back.
+            continuing = (
+                held.get("reason") == hold
+                and isinstance(held.get("since"), (int, float))
+                and isinstance(prev_checked, (int, float))
+                and now - float(prev_checked) <= HOLD_FRESH_SEC
+            )
+            proj["hold"] = {
+                "reason": hold,
+                "since": held["since"] if continuing else now,
+                "last_output": last_out[:200],
+                "checked_at": now,
+            }
+        else:
+            proj["all_ok_ts"] = now
+            proj["sig"] = sig
+            proj.pop("hold", None)
+        _save_state(state_root, state)
     return PreflightVerdict(ok=not hold, hold_reason=hold, results=results)
 
 

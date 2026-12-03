@@ -12918,8 +12918,74 @@ class TestPreflight(unittest.TestCase):
             b.chmod(0o755)
         self.assertIn("/1.10.0/agy", _find_agy_binary(home))
         with unittest.mock.patch("ap_core.preflight.shutil.which", side_effect=lambda n: f"/bin/{n}"):
-            self.assertIn("--skip-git-repo-check", refresh_cmd_for_family("codex"))
-            self.assertTrue(refresh_cmd_for_family("codex").startswith("cd /tmp && "))
+            self.assertIn("--skip-git-repo-check", refresh_cmd_for_family("codex", home))
+            self.assertNotIn("cd /tmp", refresh_cmd_for_family("codex", home))
+
+    def test_host_refresh_commands_run_from_a_private_empty_directory(self) -> None:
+        from ap_core.preflight import refresh_cmd_for_family
+
+        home = self._dir()
+        b = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        b.parent.mkdir(parents=True)
+        b.write_text("#!/bin/sh\n")
+        b.chmod(0o755)
+        with unittest.mock.patch("ap_core.preflight.shutil.which", side_effect=lambda n: f"/bin/{n}"):
+            for fam in ("agy", "claude", "codex"):
+                cmd = refresh_cmd_for_family(fam, home)
+                self.assertTrue(cmd.startswith(f"cd '{home}/.cache/agent-work/preflight-cwd' && "), cmd)
+        d = home / ".cache" / "agent-work" / "preflight-cwd"
+        self.assertEqual(oct(d.stat().st_mode & 0o777), "0o700")
+        self.assertEqual(list(d.iterdir()), [], "the directory stays empty: nothing for a CLI to load")
+
+    def test_concurrent_state_updates_are_not_lost(self) -> None:
+        from ap_core.preflight import _load_state, _spend_fix_attempt
+
+        sroot = self._dir()
+        names = [f"check{i}" for i in range(24)]
+        threads = [threading.Thread(target=_spend_fix_attempt, args=(sroot, "p", n, 100.0)) for n in names]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(_load_state(sroot)["p"]["fix_attempts"]), sorted(names), "every attempt must be recorded")
+
+    def test_a_refresh_is_not_started_when_the_tick_has_no_budget_left(self) -> None:
+        from ap_core.preflight import unavailable_referee_families  # noqa: F401
+        from ap_core.preflight import refresh_family_login
+
+        home, sroot, calls = self._dir(), self._dir(), []
+        b = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        b.parent.mkdir(parents=True)
+        b.write_text("#!/bin/sh\n")
+        b.chmod(0o755)
+        self._agy(home, -5)
+        ok, why = refresh_family_login("agy", home, sroot, lambda c, t: (calls.append(c) or (0, "")), 1.0, deadline=time.time() + 60)
+        self.assertFalse(ok)
+        self.assertIn("budget", why)
+        self.assertEqual(calls, [])
+
+    def test_a_hold_that_comes_back_after_a_gap_starts_a_new_clock_and_a_missing_lock_dir_is_explained(self) -> None:
+        from ap_core.preflight import HOLD_FRESH_SEC, active_holds, refresh_family_login, run_preflight
+
+        sroot = self._dir()
+        failing = lambda c, t: (1, "no login")  # noqa: E731
+        extra = {"preflight_gh_auth": False, "preflight": [{"name": "agy", "check_cmd": "x"}]}
+        run_preflight(extra, project_id="p", state_root=sroot, now=1000.0, runner=failing)
+        run_preflight(extra, project_id="p", state_root=sroot, now=1000.0 + 600, runner=failing)  # re-confirmed: same clock
+        self.assertEqual(active_holds(sroot, now=1000.0 + 610)[0]["since"], 1000.0)
+        later = 1000.0 + 600 + HOLD_FRESH_SEC + 36000  # ten hours of nothing actionable, then the same check fails again
+        run_preflight(extra, project_id="p", state_root=sroot, now=later, runner=failing)
+        self.assertEqual(active_holds(sroot, now=later + 5)[0]["since"], later, "a returning hold is a NEW hold")
+        # the single-flight lock cannot be created (unwritable/missing state dir): the reason says so, no silent no-op
+        home = self._dir()
+        self._agy(home, -5)
+        b = home / ".orca" / "agent-runtimes" / "agy" / "1.5.20" / "agy"
+        b.parent.mkdir(parents=True)
+        b.write_text("#!/bin/sh\n")
+        b.chmod(0o755)
+        ok, why = refresh_family_login("agy", home, self._dir() / "no" / "such" / "dir", failing, 1.0)
+        self.assertFalse(ok)
+        self.assertTrue(why)
 
     def test_every_referee_family_has_a_host_refresh_when_its_cli_exists(self) -> None:
         from ap_core.preflight import refresh_cmd_for_family
@@ -12984,9 +13050,11 @@ class TestPreflight(unittest.TestCase):
             self.assertFalse(v.ok)
             self.assertEqual(v.hold_reason, "waiting_resource:agy_token")
         self.assertEqual(log.count("fix"), MAX_FIX_ATTEMPTS, "the repair must stop after the hourly budget")
-        run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 3 * 3600, runner=runner)  # still held 3 hours later
-        holds = active_holds(sroot, now=10.0 + 3 * 3600 + 5)
+        for k in range(1, 15):  # the dispatcher keeps re-confirming the hold every ~13 minutes for 3 hours
+            run_preflight(extra, project_id="p", state_root=sroot, now=10.0 + 800 * k, runner=runner)
+        holds = active_holds(sroot, now=10.0 + 800 * 14 + 5)
         self.assertEqual(len(holds), 1)
+        self.assertGreater(holds[0]["hours"], 3.0)
         self.assertEqual(holds[0]["project_id"], "p")
         self.assertEqual(holds[0]["since"], 10.0, "'since' keeps the first moment, not the last check")
         self.assertIn("token expired", holds[0]["last_output"])
