@@ -2630,6 +2630,16 @@ class AutopilotDB:
     ) -> None:
         with self.immediate_tx():
             kind = kind or ("non_veto_escalation" if non_veto else "veto")
+            prev = self._conn.execute(
+                "SELECT status, terminal_state, pause_reason_kind, last_error FROM work_units WHERE unit_key = ?", (unit_key,)
+            ).fetchone()
+            already_parked = (
+                prev is not None
+                and prev["status"] == "paused"
+                and prev["terminal_state"] == "needs-human"
+                and prev["pause_reason_kind"] == kind
+                and prev["last_error"] == reason
+            )
             self._conn.execute(
                 """
                 UPDATE work_units
@@ -2645,10 +2655,12 @@ class AutopilotDB:
                 (kind, reason, json.dumps(list(blocked_protected_paths)), now_iso(), now_iso(), unit_key),
             )
             # Every time the owner is asked is counted: the digest shows how often and why, so autonomy is judged on data.
-            self._conn.execute(
-                "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, 'needs_human', ?, ?)",
-                (now_iso(), unit_key, f"{kind}|{reason}"[:400]),
-            )
+            # Re-parking a unit with the same reason (a supervisor retry loop) is the SAME ask, not a new one.
+            if not already_parked:
+                self._conn.execute(
+                    "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, 'needs_human', ?, ?)",
+                    (now_iso(), unit_key, f"{kind}|{reason}"[:400]),
+                )
 
     def set_unit_risk_classes(self, unit_key: str, classes: dict[str, list[str]]) -> None:
         """Record the high-risk classes of the candidate; a non-empty record forbids auto-merge of the unit's PR."""

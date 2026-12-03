@@ -100,13 +100,19 @@ def tier_of_hard_stop(category: str) -> str:
     return HARD_STOP_TIERS.get(category, TIER_AUTO)
 
 
+# A few names exist in BOTH tables on purpose, because the detection differs: touching a protected PATH (migration/prod directories)
+# needs the owner first, while the same word found by the CONTENT scan of an otherwise ordinary change only makes the PR a Draft.
+# Any new overlap must be added here deliberately (the contract test fails otherwise).
+DELIBERATE_TIER_OVERLAP = frozenset({"destructive_data", "prod_change"})
+
+
 def describe_trust_tiers() -> str:
+    by_path = sorted(HARD_STOP_TIERS)
+    by_content = sorted(SCAN_TIERS)
     return (
-        "三档规则：① 自动（agent 自己做完并合并）；② Draft（agent 做完，你有空再合并，不阻塞别的活）："
-        + "、".join(sorted(SCAN_TIERS))
-        + "；③ 先经你批准（只在会不可逆地动线上数据时）："
-        + "、".join(sorted(HARD_STOP_TIERS))
-        + "。"
+        "三档规则：① 自动（agent 自己做完并合并）；"
+        "② Draft（agent 做完，你有空再合并，不阻塞别的活；改动内容命中）：" + "、".join(by_content) + "；"
+        "③ 先经你批准（只在会不可逆地动线上数据时；改到这些受保护路径或状态异常时）：" + "、".join(by_path) + "。"
     )
 
 

@@ -12588,11 +12588,15 @@ class TestTrustTiersAndHumanTouchMetric(unittest.TestCase):
         self.assertEqual(set(hg.HARD_STOP_TIERS), set(hg.HIGH_RISK_CATEGORIES))
         self.assertEqual(set(hg.SCAN_TIERS.values()), {hg.TIER_DRAFT_ONLY})
         self.assertEqual(set(hg.HARD_STOP_TIERS.values()), {hg.TIER_HUMAN_FIRST})
+        # The two tables may only overlap where the detection differs on purpose (protected PATH vs CONTENT scan).
+        self.assertEqual(set(hg.SCAN_TIERS) & set(hg.HARD_STOP_TIERS), set(hg.DELIBERATE_TIER_OVERLAP))
         self.assertEqual(hg.tier_of_hard_stop("harness_or_ci"), hg.TIER_AUTO)  # dropped and worked around, never asked
         self.assertEqual(hg.tier_of_hard_stop("db_migration"), hg.TIER_HUMAN_FIRST)
         text = hg.describe_trust_tiers()
         for name in list(hg.SCAN_TIERS) + list(hg.HARD_STOP_TIERS):
             self.assertIn(name, text)
+        self.assertIn("改动内容命中", text)
+        self.assertIn("受保护路径", text)  # an overlapping name is explained by its detection, not listed twice unexplained
 
     def test_parking_a_unit_for_a_human_is_recorded_as_an_event(self) -> None:
         db = self._db()
@@ -12602,17 +12606,51 @@ class TestTrustTiersAndHumanTouchMetric(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIn("protected paths", rows[0]["detail"])
 
+    def test_re_parking_with_the_same_reason_is_one_ask_not_one_per_tick(self) -> None:
+        db = self._db()
+        db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+        for _ in range(5):  # a supervisor retry loop re-parking the same unit
+            db.mark_unit_needs_human("o/r#1", "Refusing to reclaim locked worktree", non_veto=False)
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM autopilot_events WHERE kind='needs_human'").fetchone()[0], 1)
+        db.mark_unit_needs_human("o/r#1", "a different reason", non_veto=True)  # a genuinely new ask
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM autopilot_events WHERE kind='needs_human'").fetchone()[0], 2)
+        db._conn.execute("UPDATE work_units SET status='queued', terminal_state=NULL WHERE unit_key='o/r#1'")  # resumed, then parked again
+        db.mark_unit_needs_human("o/r#1", "a different reason", non_veto=True)
+        self.assertEqual(db._conn.execute("SELECT COUNT(*) FROM autopilot_events WHERE kind='needs_human'").fetchone()[0], 3)
+
+    def test_real_park_reasons_are_classified_by_anchored_prefix_not_free_text(self) -> None:
+        from ap_core.digest import PLUMBING_CLASSES, classify_intervention as c
+
+        cases = {
+            "non_veto_escalation|Persistent review_rounds_used already reached 3": "评审不收敛",
+            "non_veto_escalation|Decision loop did not converge: x": "评审不收敛",
+            "non_veto_escalation|Out-of-scope edits after 3 rounds: ['src/login.py (x)']": "写手没产出/越界",
+            "non_veto_escalation|Lockfile change requires human approval: ['src/oauth.lock']": "需要你批准的改动",
+            "non_veto_escalation|DoD failed: tokenizer test": "环境/基线",
+            "veto|reconcile_op scope conflict": "系统完整性异常",
+            "veto|pre-network scope conflict": "系统完整性异常",
+            "veto|Refusing to reclaim locked worktree": "环境/基线",
+            "veto|pre_send_pr_conflict": "系统完整性异常",
+            "veto|owner is adding to the issue; paused until they say go": "你主动暂停",
+            "non_veto_escalation|Writer produced no code change: x": "写手没产出/越界",
+            "non_veto_escalation|brand new reason": "其他",
+        }
+        for detail, want in cases.items():
+            self.assertEqual(c(detail), want, detail)
+        self.assertNotIn("你主动暂停", PLUMBING_CLASSES)
+        self.assertNotIn("需要你批准的改动", PLUMBING_CLASSES)
+
     def test_digest_counts_interventions_by_cause_and_separates_system_faults(self) -> None:
         from ap_core import circuit_breaker as cb
         from ap_core.digest import PLUMBING_CLASSES, build_digest, classify_intervention
 
         self.assertEqual(classify_intervention("non_veto_escalation|Exhausted max_review_rounds=3 without reaching 0 defects"), "评审不收敛")
-        self.assertEqual(classify_intervention("non_veto_escalation|Change needs protected paths (human approval)"), "受保护路径/迁移（第三档）")
+        self.assertEqual(classify_intervention("non_veto_escalation|Change needs protected paths (human approval)"), "需要你批准的改动")
         self.assertEqual(classify_intervention("non_veto_escalation|Context intake failed: UNREACHABLE_LINKED_CONTEXT"), "读不到链接/凭据")
         self.assertEqual(classify_intervention("veto|owner is adding to the issue"), "你主动暂停")
         self.assertEqual(classify_intervention("something new"), "其他")
         self.assertIn("评审不收敛", PLUMBING_CLASSES)
-        self.assertNotIn("受保护路径/迁移（第三档）", PLUMBING_CLASSES)
+        self.assertNotIn("需要你批准的改动", PLUMBING_CLASSES)
 
         db = self._db()
         for n, why in enumerate(("Exhausted max_review_rounds=3", "Exhausted max_review_rounds=3", "Change needs protected paths (human approval)"), start=1):
@@ -12624,7 +12662,7 @@ class TestTrustTiersAndHumanTouchMetric(unittest.TestCase):
         self.assertIn("## 人工介入（过去 7 天）", text)
         self.assertIn("共 3 次叫你，其中 2 次是系统自己的毛病", text)
         self.assertIn("评审不收敛：2（系统毛病）", text)
-        self.assertIn("受保护路径/迁移（第三档）：1", text)
+        self.assertIn("需要你批准的改动：1", text)
         self.assertIn("已发 Draft（没停下等你）：1", text)
         self.assertIn("三档规则", text)
 

@@ -8,26 +8,30 @@ import statistics
 from typing import Any, Callable, Mapping
 
 
-# (label, patterns). First match wins. Plumbing classes are bugs of the system, not requests for the owner's judgement:
-# the target is that only "protected" and "decision" ever show up here.
+# The stored detail is "<pause kind>|<reason>". Classes are matched on ANCHORED reason prefixes (never on substrings of free text such
+# as file names), first match wins. Plumbing classes are faults of the system, not requests for the owner's judgement: the target is
+# that only "needs your approval" and "needs your decision" ever show up here.
 _INTERVENTION_CLASSES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("评审不收敛", ("max_review_rounds", "review_rounds_exhausted")),
-    ("受保护路径/迁移（第三档）", ("protected path", "protected_path", "approve-paths")),
-    ("读不到链接/凭据", ("UNREACHABLE", "Context intake", "intake", "login", "authentication", "oauth", "OAuth")),
-    ("环境/基线", ("baseline_red", "token", "sandbox", "preflight", "waiting_resource")),
-    ("验收", ("acceptance", "NO_MERGED_PR", "DEPLOYMENT_NOT_VERIFIED")),
-    ("需要你拍板的需求", ("NEEDS_HUMAN_DECISION", "Clarify", "decision")),
-    ("你主动暂停", ("owner is adding", "veto|")),
+    ("评审不收敛", ("Exhausted max_review_rounds", "Persistent review_rounds_used", "Decision loop did not converge")),
+    ("读不到链接/凭据", ("Context intake failed", "UNREACHABLE_LINKED_CONTEXT")),
+    ("环境/基线", ("baseline_red", "DoD failed", "Refusing to reclaim", "preflight", "waiting_resource")),
+    ("写手没产出/越界", ("Writer produced no code change", "Out-of-scope edits")),
+    ("验收", ("Dev live acceptance", "Dev acceptance failed", "NO_MERGED_PR", "DEPLOYMENT_NOT_VERIFIED")),
+    ("系统完整性异常", ("reconcile_op", "pre-network scope conflict", "pre_send_pr_conflict", "lease", "OID mismatch")),
+    ("需要你批准的改动", ("Change needs protected paths", "Lockfile change requires", "PR exceeds size limit")),
+    ("需要你拍板的需求", ("NEEDS_HUMAN_DECISION", "Clarify requirement")),
 )
-PLUMBING_CLASSES = frozenset({"评审不收敛", "读不到链接/凭据", "环境/基线", "验收"})
+PLUMBING_CLASSES = frozenset({"评审不收敛", "读不到链接/凭据", "环境/基线", "写手没产出/越界", "验收", "系统完整性异常"})
 
 
 def classify_intervention(detail: str) -> str:
-    low = str(detail or "")
-    for label, pats in _INTERVENTION_CLASSES:
-        if any(p.lower() in low.lower() for p in pats):
+    kind, _, reason = str(detail or "").partition("|")
+    reason = reason or kind  # tolerate details stored without a kind prefix
+    for label, prefixes in _INTERVENTION_CLASSES:
+        if any(reason.startswith(p) for p in prefixes):
             return label
-    return "其他"
+    # A veto that none of the system classes explains is the owner pausing a unit on purpose.
+    return "你主动暂停" if kind == "veto" else "其他"
 
 
 def _pr_link(repo: str, num: Any) -> str:
