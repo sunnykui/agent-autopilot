@@ -25,7 +25,7 @@ POLICIES = ("strict", "high_risk_only")
 _SECRET_DIR_RE = re.compile(r"(^|/)(\.ssh|\.aws|certs|certificates|keys|secrets)/")
 _SECRET_FILE_RE = re.compile(r"(^|/)(\.netrc|\.git-credentials|\.pypirc|\.npmrc|\.envrc)$")
 _MIGRATION_RE = re.compile(r"(^|/)(prisma|migrations)(/|$)")
-_PROD_RE = re.compile(r"(^|/)apps/[^/]*prod[^/]*/|(^|/)apps/argocd/|argocd", re.I)
+_PROD_RE = re.compile(r"(^|/)apps/[^/]*prod[^/]*/|(^|/)apps/[^/]+/prod(/|$)|(^|/)apps/argocd/|argocd", re.I)
 _BASENAME_SUFFIX = "(matches case-insensitive global_hard_stop_basenames)"
 _ANCHORED_SUFFIX = "(matches global_hard_stop_anchored)"
 

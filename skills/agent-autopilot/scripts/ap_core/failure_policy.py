@@ -50,7 +50,9 @@ _PERMANENT_MARKERS: tuple[str, ...] = (
     "context_cap_exceeded",
     "no github credential",
     "outside the allowlist",
-    "login",
+    "login wall",
+    "login page is not on the credential origin",
+    "logged-out state",
 )
 
 INTAKE_MAX_TRANSIENT_ATTEMPTS = 4

@@ -11269,8 +11269,13 @@ class TestHumanGatePolicy(unittest.TestCase):
             db = AutopilotDB(base / "autopilot.db")
             try:
                 u = db.get_unit("o/r#1")
-                self.assertEqual((u["status"], u["terminal_state"]), ("done", "done"))  # nothing parked on a person
-                self.assertIn("recorded, issue left open", u["last_error"])
+                # the agent stopped on its own, recoverably: merged_at kept, `resume` returns it to acceptance
+                self.assertEqual((u["status"], u["pause_reason_kind"]), ("paused", "auto_exhausted"))
+                self.assertTrue(u["merged_at"])
+                self.assertEqual(db._conn.execute("SELECT COUNT(*) c FROM autopilot_events WHERE kind='acceptance_failed'").fetchone()["c"], 1)
+                db.resume_non_veto_unit("o/r#1")
+                self.assertEqual(db.get_unit("o/r#1")["status"], "awaiting_dev_acceptance")
+                self.assertEqual(db._conn.execute("SELECT COUNT(*) c FROM autopilot_events WHERE kind='acceptance_failed'").fetchone()["c"], 1)
             finally:
                 db.close()
 
@@ -11890,16 +11895,25 @@ class TestCircuitBreakerAndDigest(unittest.TestCase):
         self.assertEqual(cfg["min_claims"], cb.DEFAULTS["min_claims"])  # bool is not a number
         self.assertEqual(cb.config_from(None), cb.DEFAULTS)
 
-    def test_revert_detection_from_commit_messages(self) -> None:
+    def test_revert_detection_maps_revert_commits_back_to_autopilot_prs_of_any_age(self) -> None:
         from ap_core import circuit_breaker as cb
 
-        sha_a, sha_b = "a" * 40, "b" * 40
-        self.assertEqual(cb.extract_reverted_shas([f'Revert "x"\n\nThis reverts commit {sha_a}.', "ordinary"]), {sha_a})
-        units = [{"repo": "o/r", "pr_number": 1}, {"repo": "o/r", "pr_number": 2}]
-        n = cb.count_recent_reverts(units, lambda repo, num: sha_a if num == 1 else sha_b,
-                                    lambda repo, since: [f"This reverts commit {sha_a}"], "2026-01-01")
-        self.assertEqual(n, 1)
-        self.assertIsNone(cb.count_recent_reverts(units, lambda r, n: "x", lambda r, s: (_ for _ in ()).throw(RuntimeError("gh down")), "s"))
+        sha_old, sha_other = "a" * 40, "b" * 40
+        self.assertEqual(cb.extract_reverted_shas([f'Revert "x"\n\nThis reverts commit {sha_old}.', "ordinary"]), {sha_old})
+        repos = [{"repo": "o/r", "base_ref": "main", "pr_numbers": {7, 8}}]  # PR 7 merged long before the window
+        calls: list[tuple] = []
+
+        def reverted(repo, base, since):
+            calls.append((repo, base, since))
+            return {sha_old, sha_other}, set()
+
+        n = cb.count_recent_reverts(repos, reverted, lambda repo, sha: {7} if sha == sha_old else {999}, "2026-12-01T00:00:00+00:00")
+        self.assertEqual(n, 1)  # only the revert of an AUTOPILOT PR counts, however old that PR is
+        self.assertEqual(calls, [("o/r", "main", "2026-12-01T00:00:00+00:00")])
+        # any failed lookup / exhausted time budget = unknown, never a verdict
+        self.assertIsNone(cb.count_recent_reverts(repos, lambda r, b, s: (_ for _ in ()).throw(RuntimeError("gh down")), lambda r, s: set(), "s"))
+        self.assertIsNone(cb.count_recent_reverts(repos, reverted, lambda r, s: {7}, "s", deadline=time.monotonic() - 1))
+        self.assertEqual(cb.iso_z("2026-12-03T04:18:19.814565+00:00"), "2026-12-03T04:18:19Z")  # '+' would be mangled in a URL
 
     def test_brake_opens_on_bad_quality_holds_until_clean_and_releases_itself(self) -> None:
         from ap_core import circuit_breaker as cb
@@ -12063,6 +12077,338 @@ class TestDigestFiltersToTheOwnersOpenIssues(unittest.TestCase):
         self.assertNotIn("o/r#1", text)
         self.assertNotIn("o/r#3", text)
         self.assertIn("需要你（1）", text)
+
+
+class TestBrakeAndPolicyReviewRound3(unittest.TestCase):
+    """Findings of the third independent review (brake races, unknown reverts, window math, recoverable acceptance, counters)."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.base = Path(self._td.name)
+        (self.base / "state").mkdir()
+        self.sroot = self.base / "state"
+        self._old = os.environ.get("AGENT_AUTOPILOT_STATE_DIR")
+        os.environ["AGENT_AUTOPILOT_STATE_DIR"] = str(self.sroot)
+
+    def tearDown(self) -> None:
+        if self._old is None:
+            os.environ.pop("AGENT_AUTOPILOT_STATE_DIR", None)
+        else:
+            os.environ["AGENT_AUTOPILOT_STATE_DIR"] = self._old
+        self._td.cleanup()
+
+    def _db(self) -> AutopilotDB:
+        cfg = TestHumanGatePolicy()._cfg(self.base)
+        db = AutopilotDB(self.sroot / "autopilot.db")
+        db.upsert_project(cfg)
+        db.ensure_lease_slots("p", ["p:slot-1"], self.base / "locks")
+        return db
+
+    def test_owner_hold_during_a_slow_evaluation_is_never_overwritten(self) -> None:
+        from ap_core import circuit_breaker as cb
+
+        db = self._db()
+        try:
+            cfg = cb.config_from({"circuit_breaker": {"eval_interval_sec": 0}})
+            now = dt.datetime.now(dt.timezone.utc)
+            ctx = cb.begin_evaluation(self.sroot, cfg, now, force=True)  # evaluation starts (the network part would run here)
+            cb.manual_hold("owner freeze", self.sroot)  # the owner acts meanwhile
+            res = cb.commit_evaluation(self.sroot, db._conn, cfg, ctx, reverts=0, now=now)
+            self.assertTrue(res["discarded"])
+            self.assertTrue(cb.is_open(self.sroot))
+            self.assertTrue(cb.read_state(self.sroot)["manual_hold"])
+            self.assertFalse(list(self.sroot.glob("circuit_breaker.json.tmp")))  # writers never share one temp file
+        finally:
+            db.close()
+
+    def test_armed_at_is_persisted_before_history_is_read_and_disabling_releases_only_automatic_state(self) -> None:
+        from ap_core import circuit_breaker as cb
+
+        cfg = cb.config_from({"circuit_breaker": {"eval_interval_sec": 0}})
+        ctx = cb.begin_evaluation(self.sroot, cfg, dt.datetime.now(dt.timezone.utc), force=True)
+        self.assertEqual(cb.read_state(self.sroot)["armed_at"], ctx["armed_at"])  # on disk although no verdict was ever committed
+        st = cb.read_state(self.sroot)
+        st.update({"open": True, "reasons": ["auto"], "manual_hold": False})
+        with cb._state_lock(self.sroot):
+            cb._write_state(st, self.sroot)
+        cb.disable_automatic_state(self.sroot)
+        self.assertFalse(cb.is_open(self.sroot))  # config switched the brake off -> an automatic open state does not stay stuck
+        cb.manual_hold("owner", self.sroot)
+        cb.disable_automatic_state(self.sroot)
+        self.assertTrue(cb.is_open(self.sroot))  # an owner hold survives
+
+    def test_unknown_revert_count_never_releases_an_open_brake_and_never_trips_a_closed_one(self) -> None:
+        from ap_core import circuit_breaker as cb
+
+        db = self._db()
+        try:
+            cfg = cb.config_from({"circuit_breaker": {"eval_interval_sec": 0, "max_reverts": 2}})
+            now = dt.datetime.now(dt.timezone.utc)
+            self.assertEqual(cb.evaluate_and_update(self.sroot, db._conn, cfg, reverts=3, now=now, force=True)["transition"], "opened")
+            r = cb.evaluate_and_update(self.sroot, db._conn, cfg, reverts=None, now=now + dt.timedelta(hours=1), force=True)
+            self.assertIsNone(r["transition"])
+            self.assertTrue(cb.is_open(self.sroot))  # could not look at reverts: stays open
+            self.assertIn("release_blocked", cb.read_state(self.sroot))
+            self.assertEqual(cb.evaluate_and_update(self.sroot, db._conn, cfg, reverts=0, now=now + dt.timedelta(hours=2), force=True)["transition"], "closed")
+            self.assertIsNone(cb.evaluate_and_update(self.sroot, db._conn, cfg, reverts=None, now=now + dt.timedelta(hours=3), force=True)["transition"])
+            self.assertFalse(cb.is_open(self.sroot))
+        finally:
+            db.close()
+
+    def test_window_math_uses_normalised_times_and_excludes_routine_and_delegated_claims(self) -> None:
+        from ap_core import circuit_breaker as cb
+
+        db = self._db()
+        try:
+            now = dt.datetime(2026, 12, 10, 10, 0, 0, 900000, tzinfo=dt.timezone.utc)
+            armed = "2026-12-10T10:00:00.900000+00:00"
+            _insert_claim(db, 1, "o/r#1", None, "2026-12-10T10:00:00Z")  # a fraction of a second BEFORE arming (GitHub-style 'Z')
+            _insert_claim(db, 2, "o/r#2", None, "2026-12-10T10:00:01+00:00")  # after arming
+            _insert_claim(db, 3, "sync-project:routine", None, "2026-12-10T10:00:02+00:00")  # routine: never a heavy run
+            _insert_claim(db, 4, "x:delegated:slot-2", None, "2026-12-10T10:00:02+00:00")  # delegated: never a heavy run
+            m = cb.compute_metrics(db._conn, now + dt.timedelta(minutes=1), 7, armed)
+            self.assertEqual(m["heavy_claims"], 1)
+        finally:
+            db.close()
+
+    def test_acceptance_failures_are_counted_from_events_not_from_last_error(self) -> None:
+        from ap_core import circuit_breaker as cb
+
+        db = self._db()
+        try:
+            for n in (1, 2):
+                db.ensure_work_unit(unit_key=f"o/r#{n}", project_id="p", repo="o/r", issue_number=n)
+                db._conn.execute("UPDATE work_units SET status='awaiting_dev_acceptance', pr_id='P', merged_at=? WHERE unit_key=?",
+                                 (dt.datetime.now(dt.timezone.utc).isoformat(), f"o/r#{n}"))
+            self.assertTrue(db.settle_dev_acceptance("o/r#1", passed=False, note="strict path failure"))  # strict policy path
+            for _ in range(3):
+                db.settle_dev_acceptance_autonomously("o/r#2", note="autonomous path failure")
+            db.resume_non_veto_unit("o/r#2")  # clears last_error: the failure must not vanish from the window
+            m = cb.compute_metrics(db._conn, dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=1), 7, "2000-01-01T00:00:00+00:00")
+            self.assertEqual(m["acceptance_failures"], 2)
+        finally:
+            db.close()
+
+    def test_context_retries_use_their_own_counter_and_recovery_never_touches_vetoed_units(self) -> None:
+        from ap_core import failure_policy as fp
+
+        db = self._db()
+        try:
+            db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+            db._conn.execute("UPDATE work_units SET failure_streak = 2 WHERE unit_key = 'o/r#1'")  # two earlier crashes
+            for _ in range(2):
+                db.retry_or_escalate_transient("o/r#1", "HTTP 502", max_attempts=fp.INTAKE_MAX_TRANSIENT_ATTEMPTS,
+                                               backoff_sec_for_attempt=fp.intake_backoff_sec)
+            u = db.get_unit("o/r#1")
+            self.assertEqual((u["failure_streak"], u["intake_retries"], u["status"]), (2, 2, "queued"))  # crash budget untouched
+            db.reset_intake_retries("o/r#1")
+            self.assertEqual(db.get_unit("o/r#1")["intake_retries"], 0)
+            db.ensure_work_unit(unit_key="o/r#2", project_id="p", repo="o/r", issue_number=2)
+            db._conn.execute("UPDATE work_units SET veto_pending = 1 WHERE unit_key = 'o/r#2'")
+            r = db.auto_recover_or_exhaust("o/r#2", "x", max_cycles=2, backoff_sec_for_cycle=lambda c: 1800)
+            self.assertEqual(r["action"], "skipped")
+            self.assertEqual(db.get_unit("o/r#2")["auto_recovery_cycles"], 0)
+        finally:
+            db.close()
+
+    def test_login_word_in_a_url_does_not_turn_a_503_into_a_permanent_failure(self) -> None:
+        from ap_core import failure_policy as fp
+
+        self.assertTrue(fp.is_transient_intake_failure("UNREACHABLE_LINKED_CONTEXT: https://example.com/login-guide (HTTP Error 503: Service Unavailable)"))
+        self.assertFalse(fp.is_transient_intake_failure("Authenticated page fetch failed: page still shows a logged-out state after login"))
+        self.assertFalse(fp.is_transient_intake_failure("Readable content too short (login wall)"))
+
+    def test_merge_re_reads_the_brake_right_before_sending(self) -> None:
+        import itertools
+
+        from ap_core import circuit_breaker as cb
+        from ap_core.github_flow import reconcile_published_prs_for_project
+        from ap_core.models import PrSnapshot
+
+        env = TestRiskGateAtMergeTime()
+        with tempfile.TemporaryDirectory() as td:
+            base, db, cfg, mg, base_sha, tr, publish = env._env(td)
+            try:
+                res = publish(1, "src/helpers.py")
+                pr = res["pr_id"]
+                tr.prs[pr] = PrSnapshot(**{**tr.prs[pr].__dict__, "is_draft": False, "mergeable": "MERGEABLE", "checks_state": "SUCCESS", "failed_checks": ()})
+                after = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=900)
+                # first read (start of the tick): closed. The owner holds meanwhile: the second read (just before the merge) must win.
+                with unittest.mock.patch.object(cb, "is_open", side_effect=itertools.chain([False], itertools.repeat(True))):
+                    fres = reconcile_published_prs_for_project(
+                        db=db, cfg=cfg, transport=tr, dispatcher_epoch=db.bump_dispatcher_epoch(), dispatcher_lock_held=True,
+                        snapshots_by_unit={"org/r#1": tr.prs[pr]}, managed_gitdir_by_repo={"org/r": (mg, base_sha)}, now=after,
+                    )
+                self.assertEqual(fres["auto_merged_units"], [])
+                self.assertTrue(any(d["reason"] == "circuit_breaker_open" for d in fres["deferred_merges"]))
+            finally:
+                db.close()
+
+    def test_daily_digest_is_keyed_once_retries_failed_delivery_and_manual_runs_do_not_occupy_the_slot(self) -> None:
+        import agent_autopilot as ap
+
+        db = self._db()
+        db.close()
+        early = dt.datetime(2026, 12, 4, 7, 30).astimezone()
+        later = dt.datetime(2026, 12, 4, 9, 0).astimezone()
+        self.assertIsNone(ap._maybe_daily_digest(self.sroot, {}, now_local=early))  # before 08:00 local
+        delivered = {"ok": False}
+        calls: list[str] = []
+
+        def fake_hook(gcfg, path, kind):
+            calls.append(kind)
+            return delivered["ok"]
+
+        with unittest.mock.patch.object(ap, "_run_digest_hook", side_effect=fake_hook), unittest.mock.patch.object(ap, "_load_global_cfg", return_value={}):
+            first = ap._maybe_daily_digest(self.sroot, {}, now_local=later)
+            self.assertFalse(first["delivered"])
+            self.assertFalse((self.sroot / "digests" / "2026-12-04.sent").exists())  # failed delivery leaves no 'sent' marker
+            delivered["ok"] = True
+            second = ap._maybe_daily_digest(self.sroot, {}, now_local=later)  # retried on the next tick
+            self.assertTrue(second["delivered"])
+            self.assertTrue((self.sroot / "digests" / "2026-12-04.sent").exists())
+            self.assertIsNone(ap._maybe_daily_digest(self.sroot, {}, now_local=later))  # once per day
+        self.assertEqual(calls, ["daily", "daily"])
+        args = ap.argparse.Namespace(hours=1)  # a manual run writes to its own file
+        with unittest.mock.patch.object(ap, "load_all_workflows", return_value=[]):
+            ap.cmd_digest(args)
+        self.assertTrue(list((self.sroot / "digests").glob("manual-*.md")))
+
+
+class TestBrakeReviewRound3Part2(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.base = Path(self._td.name)
+        (self.base / "state").mkdir()
+        self.sroot = self.base / "state"
+        self._old = os.environ.get("AGENT_AUTOPILOT_STATE_DIR")
+        os.environ["AGENT_AUTOPILOT_STATE_DIR"] = str(self.sroot)
+
+    def tearDown(self) -> None:
+        if self._old is None:
+            os.environ.pop("AGENT_AUTOPILOT_STATE_DIR", None)
+        else:
+            os.environ["AGENT_AUTOPILOT_STATE_DIR"] = self._old
+        self._td.cleanup()
+
+    def test_github_ui_revert_prs_without_a_sha_are_detected_and_counted_once(self) -> None:
+        from ap_core import circuit_breaker as cb
+
+        msgs = ['Revert "fix: some guard (#274)"\n\nReverts owner/repo#274', "unrelated (#12)"]
+        self.assertEqual(cb.extract_reverted_prs(msgs), {274})
+        repos = [{"repo": "o/r", "base_ref": "main", "pr_numbers": {274, 300}}]
+        # the same PR reverted via a sha AND named directly counts ONCE; a revert of someone else's PR does not count
+        n = cb.count_recent_reverts(repos, lambda r, b, s: ({"c" * 40, "d" * 40}, {274, 999}),
+                                    lambda r, sha: {274} if sha == "c" * 40 else {555}, "s")
+        self.assertEqual(n, 1)
+
+    def test_zero_thresholds_do_not_make_the_brake_always_open_and_worker_crashes_count_as_no_result(self) -> None:
+        from ap_core import circuit_breaker as cb
+
+        cfg = cb.config_from({"circuit_breaker": {"max_reverts": 0, "max_acceptance_failures": 0, "min_claims": 0, "window_days": 0, "max_no_result_rate": 0}})
+        self.assertEqual((cfg["max_reverts"], cfg["max_acceptance_failures"], cfg["min_claims"], cfg["window_days"]),
+                         (cb.DEFAULTS["max_reverts"], cb.DEFAULTS["max_acceptance_failures"], cb.DEFAULTS["min_claims"], cb.DEFAULTS["window_days"]))
+        self.assertEqual(cfg["max_no_result_rate"], 0)  # only the rate may be 0
+        cfg0 = cb.config_from(None)
+        self.assertEqual(cb.evaluate({"window_days": 7, "heavy_claims": 0, "no_result_rate": 0.0, "acceptance_failures": 0}, 0, cfg0), [])
+        db = AutopilotDB(self.sroot / "autopilot.db")
+        try:
+            db.upsert_project(TestHumanGatePolicy()._cfg(self.base))
+            now = dt.datetime.now(dt.timezone.utc)
+            for i, o in enumerate(("succeeded", "failed:killed", "failed:TimeoutError", "failed:needs-human", "failed:RuntimeException")):
+                _insert_claim(db, i + 1, f"o/r#{i}", o, now.isoformat())
+            m = cb.compute_metrics(db._conn, now + dt.timedelta(minutes=1), 7, "2000-01-01T00:00:00+00:00")
+            self.assertEqual((m["heavy_claims"], m["no_result_claims"]), (5, 3))  # killed + two crashes; a normal 'needs-human' end is not a crash
+        finally:
+            db.close()
+
+    def test_maybe_evaluate_breaker_arms_first_treats_gh_failure_as_unknown_and_survives_disabled_config(self) -> None:
+        import agent_autopilot as ap
+        from ap_core import circuit_breaker as cb
+
+        cfg = TestHumanGatePolicy()._cfg(self.base)
+        db = AutopilotDB(self.sroot / "autopilot.db")
+        try:
+            db.upsert_project(cfg)
+            db.ensure_lease_slots("p", ["p:slot-1"], self.base / "locks")
+            db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+            db._conn.execute("UPDATE work_units SET pr_number = 5 WHERE unit_key = 'o/r#1'")
+        finally:
+            db.close()
+        seen: dict[str, object] = {}
+
+        def fake_helpers(env_for_repo):
+            seen["armed_before_gh"] = cb.read_state(self.sroot).get("armed_at")  # must already be on disk when history is read
+
+            def fetch(repo, base, since):
+                raise RuntimeError("gh is down")
+
+            return fetch, (lambda r, s: set())
+
+        with unittest.mock.patch.object(cb, "gh_helpers", side_effect=fake_helpers), unittest.mock.patch.object(
+            ap, "_load_global_cfg", return_value={"circuit_breaker": {"eval_interval_sec": 0}}
+        ), unittest.mock.patch.object(ap, "_resolve_strict_project_gh_transport", side_effect=RuntimeError("no transport")):
+            res = ap._maybe_evaluate_breaker(self.sroot, {"p": cfg})
+        self.assertTrue(seen["armed_before_gh"])
+        self.assertIsNone(res["reverts"])  # lookup failure = unknown, not 0
+        self.assertFalse(res["open"])
+        self.assertIsNone(res["transition"])
+        # switching the brake off in config must also release an AUTOMATIC open state
+        with cb._state_lock(self.sroot):
+            st = cb.read_state(self.sroot)
+            st.update({"open": True, "reasons": ["auto"], "manual_hold": False})
+            cb._write_state(st, self.sroot)
+        with unittest.mock.patch.object(ap, "_load_global_cfg", return_value={"circuit_breaker": {"enabled": False}}):
+            self.assertIsNone(ap._maybe_evaluate_breaker(self.sroot, {"p": cfg}))
+        self.assertFalse(cb.is_open(self.sroot))
+
+    def test_digest_filters_before_capping_and_lists_failed_acceptances(self) -> None:
+        from ap_core import circuit_breaker as cb
+        from ap_core.digest import build_digest
+
+        db = AutopilotDB(self.sroot / "autopilot.db")
+        try:
+            db.upsert_project(TestHumanGatePolicy()._cfg(self.base))
+            db.ensure_lease_slots("p", ["p:slot-1"], self.base / "locks")
+            for n in range(1, 31):  # 29 foreign/closed units parked more recently than the owner's single real one
+                db.ensure_work_unit(unit_key=f"o/r#{n}", project_id="p", repo="o/r", issue_number=n)
+                db.mark_unit_needs_human(f"o/r#{n}", f"reason {n}", non_veto=True)
+            db.record_event("acceptance_failed", "o/r#7", "browser flow broke")
+            text = build_digest(db._conn, dt.datetime.now(dt.timezone.utc), {"open": False}, cb.DEFAULTS, keep_parked=lambda u: u["issue_number"] == 1)
+        finally:
+            db.close()
+        self.assertIn("o/r#1 —", text)  # not pushed out by the cap
+        self.assertIn("需要你（1）", text)
+        self.assertIn("o/r#7 — browser flow broke", text)  # the failed acceptance is named, not just counted
+
+    def test_digest_keep_parked_shows_everything_when_the_login_cannot_be_resolved(self) -> None:
+        import agent_autopilot as ap
+
+        cfg = TestHumanGatePolicy()._cfg(self.base)
+        cfg2 = __import__("dataclasses").replace(cfg, assignee="@me")
+        db = AutopilotDB(self.sroot / "autopilot.db")
+        try:
+            db.upsert_project(cfg2)
+            db.ensure_lease_slots("p", ["p:slot-1"], self.base / "locks")
+            db.ensure_work_unit(unit_key="o/r#1", project_id="p", repo="o/r", issue_number=1)
+            db.mark_unit_needs_human("o/r#1", "needs a decision", non_veto=True)
+        finally:
+            db.close()
+
+        def fake_run(cmd, **kw):
+            if cmd[:3] == ["gh", "issue", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"state": "OPEN", "assignees": [{"login": "someone"}]}), stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="auth failed")  # `gh api user` fails
+
+        with unittest.mock.patch.object(ap.subprocess, "run", side_effect=fake_run), unittest.mock.patch.object(ap, "_load_global_cfg", return_value={}):
+            _, text = ap._write_digest(self.sroot, {"p": cfg2}, name="t.md")
+        self.assertIn("o/r#1", text)  # cannot tell who 'me' is -> show, never hide
+
+    def test_prod_directory_below_apps_is_a_human_gate_class(self) -> None:
+        from ap_core import human_gate as hg
+
+        for p in ("apps/foo/prod/values.yaml", "apps/foo-prod/values.yaml", "apps/argocd/app.yaml"):
+            self.assertEqual(hg.classify_hard_stop_hit(f"{p} (matches global_hard_stop_anchored)"), "prod_change", p)
 
 
 if __name__ == "__main__":

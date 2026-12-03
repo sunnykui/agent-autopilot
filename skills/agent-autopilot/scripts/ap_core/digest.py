@@ -42,15 +42,22 @@ def build_digest(
         for r in conn.execute(
             "SELECT unit_key, project_id, repo, issue_number, pause_reason_kind, last_error FROM work_units "
             "WHERE status = 'paused' AND terminal_state = 'needs-human' AND COALESCE(pause_reason_kind, 'x') <> 'auto_exhausted' "
-            "AND issue_number IS NOT NULL ORDER BY updated_at DESC LIMIT 15"
+            "AND issue_number IS NOT NULL ORDER BY updated_at DESC LIMIT 200"
         ).fetchall()
     ]
     if keep_parked is not None:  # e.g. drop issues that are closed or belong to someone else: they are not the owner's to handle
         parked = [u for u in parked if keep_parked(u)]
+    parked = parked[:15]  # cap AFTER filtering, so closed/foreign rows can never push the owner's own units out
     needs: list[str] = []
     if breaker_state.get("open"):
-        needs.append(f"- 🛑 **自动合并已暂停**：{'；'.join(breaker_state.get('reasons') or ['原因未知'])}。"
-                     "窗口恢复干净后会自动解除；想立刻恢复运行 `agent-autopilot breaker reset`。")
+        why = "；".join(breaker_state.get("reasons") or ["原因未知"])
+        if breaker_state.get("manual_hold"):
+            how = "这是你主动暂停的，不会自动解除；恢复请运行 `agent-autopilot breaker reset`。"
+        elif breaker_state.get("release_blocked"):
+            how = f"现在读不到回滚数据（{breaker_state['release_blocked']}），所以保持暂停；确认没问题后运行 `agent-autopilot breaker reset`。"
+        else:
+            how = "窗口恢复干净后会自动解除；想立刻恢复运行 `agent-autopilot breaker reset`。"
+        needs.append(f"- 🛑 **自动合并已暂停**：{why}。{how}")
     for u in risky:
         try:
             classes = ", ".join(json.loads(u["risk_classes_json"]).keys())
@@ -65,24 +72,33 @@ def build_digest(
 
     # ---- what happened ----
     published = [dict(r) for r in conn.execute(
-        "SELECT unit_key, repo, pr_number FROM work_units WHERE published_at >= ? ORDER BY published_at", (since,)).fetchall()]
+        "SELECT unit_key, repo, pr_number FROM work_units WHERE julianday(published_at) >= julianday(?) ORDER BY published_at", (since,)).fetchall()]
     merged = [dict(r) for r in conn.execute(
-        "SELECT unit_key, repo, pr_number FROM work_units WHERE merged_at >= ? ORDER BY merged_at", (since,)).fetchall()]
-    accept_fail = conn.execute(
-        "SELECT COUNT(*) AS c FROM work_units WHERE last_error LIKE 'Dev acceptance failed after%' AND updated_at >= ?", (since,)).fetchone()["c"]
+        "SELECT unit_key, repo, pr_number FROM work_units WHERE julianday(merged_at) >= julianday(?) ORDER BY merged_at", (since,)).fetchall()]
+    has_events = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='autopilot_events'").fetchone() is not None
+    accept_fail = (
+        conn.execute("SELECT COUNT(*) AS c FROM autopilot_events WHERE kind = 'acceptance_failed' AND julianday(ts) >= julianday(?)", (since,)).fetchone()["c"]
+        if has_events else 0
+    )
     self_stopped = [dict(r) for r in conn.execute(
-        "SELECT unit_key, last_error FROM work_units WHERE pause_reason_kind = 'auto_exhausted' AND status = 'paused' AND updated_at >= ?",
+        "SELECT unit_key, last_error FROM work_units WHERE pause_reason_kind = 'auto_exhausted' AND status = 'paused' AND julianday(updated_at) >= julianday(?)",
         (since,)).fetchall()]
     out.append(f"## 过去 {hours} 小时")
     out.append(f"- 新发布 PR：{len(published)}" + ("".join(f"\n  - {_pr_link(u['repo'], u['pr_number'])} ({u['unit_key']})" for u in published[:10])))
     out.append(f"- 已合并：{len(merged)}" + ("".join(f"\n  - {_pr_link(u['repo'], u['pr_number'])} ({u['unit_key']})" for u in merged[:10])))
     out.append(f"- Dev 验收最终失败（已记录、issue 保持打开）：{accept_fail}")
+    if has_events and accept_fail:
+        for r in conn.execute(
+            "SELECT unit_key, detail FROM autopilot_events WHERE kind = 'acceptance_failed' AND julianday(ts) >= julianday(?) ORDER BY ts DESC LIMIT 5",
+            (since,),
+        ).fetchall():
+            out.append(f"  - {r['unit_key']} — {_short(r['detail'], 90)}")
     out.append(f"- agent 自己判断停下：{len(self_stopped)}" + ("".join(f"\n  - {u['unit_key']} — {_short(u['last_error'], 90)}" for u in self_stopped[:5])))
     out.append("")
 
     # ---- efficiency ----
     runs = [dict(r) for r in conn.execute(
-        "SELECT status, duration_ms, cost_usd, cost_known FROM run_history WHERE completed_at >= ?", (since,)).fetchall()]
+        "SELECT status, duration_ms, cost_usd, cost_known FROM run_history WHERE julianday(completed_at) >= julianday(?)", (since,)).fetchall()]
     ok = sum(1 for r in runs if str(r["status"]) in ("succeeded", "published"))
     durs = [int(r["duration_ms"]) for r in runs if r["duration_ms"]]
     known = [float(r["cost_usd"]) for r in runs if r["cost_known"] and r["cost_usd"] is not None]
