@@ -2988,6 +2988,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     # Phase 2b: Independent zero-token PR follow-up snapshot fetch (NEVER starved by WIP caps, daily caps, or host pressure!)
     pr_followup_snaps: dict[str, dict[str, Any]] = {}
+    pr_followup_closed_issue_states: dict[str, dict[str, str]] = {}
     pr_followup_policy_vers: dict[str, str] = {}
     pr_followup_mg_by_proj: dict[str, dict[str, tuple[Path, str]]] = {}
     db_ro_pr = AutopilotDB(sroot / "autopilot.db", readonly=True)
@@ -3003,6 +3004,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             except AutopilotError:
                 continue
             snaps_p: dict[str, Any] = {}
+            closed_iss_p: dict[str, str] = {}
             mg_p: dict[str, tuple[Path, str]] = {}
             for pu in pub_units:
                 uk_p = str(pu["unit_key"])
@@ -3013,6 +3015,13 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                 sp = tr_pr.fetch_pr_snapshot(rp_p, pr_id_p)
                 if sp is not None:
                     snaps_p[uk_p] = sp
+                    if sp.state == "CLOSED" and sp.pr_id == pr_id_p:
+                        ino_p = int(pu.get("issue_number") or 0)
+                        fetch_ist = getattr(tr_pr, "fetch_issue_state", None)
+                        if ino_p > 0 and callable(fetch_ist):
+                            ist = fetch_ist(rp_p, ino_p)
+                            if ist:
+                                closed_iss_p[uk_p] = str(ist)
                 if (
                     bool(wf.extra.get("auto_merge_pr"))
                     and rp_p not in mg_p
@@ -3031,6 +3040,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                         mg_p[rp_p] = (mg_m, bsha_m)
             if snaps_p:
                 pr_followup_snaps[pid] = snaps_p
+                if closed_iss_p:
+                    pr_followup_closed_issue_states[pid] = closed_iss_p
                 pr_followup_policy_vers[pid] = wf.policy_version
                 if mg_p:
                     pr_followup_mg_by_proj[pid] = mg_p
@@ -3066,6 +3077,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
                         dispatcher_epoch=disp_epoch,
                         dispatcher_lock_held=True,
                         snapshots_by_unit=pr_followup_snaps[pid_pr],
+                        closed_issue_states_by_unit=pr_followup_closed_issue_states.get(pid_pr),
                         managed_gitdir_by_repo=pr_followup_mg_by_proj.get(pid_pr),
                         max_merges=merges_remaining_tick,
                         has_separate_merge_token=has_sep_m,
@@ -3359,15 +3371,18 @@ AUTO_RESUME_MAX_UNITS_PER_TICK = 5
 
 def _github_issue_snapshot(tr: Any, repo: str, issue_number: int) -> dict[str, Any] | None:
     """One cheap call: `{"open": bool, "labels": set[str]}`, or None when GitHub could not be asked (retry next tick)."""
-    p = subprocess.run(
-        ["gh", "issue", "view", str(int(issue_number)), "--repo", repo, "--json", "state,labels"],
-        env=tr._gh_env(),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        p = subprocess.run(
+            ["gh", "issue", "view", str(int(issue_number)), "--repo", repo, "--json", "state,labels"],
+            env=tr._gh_env(),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
     if p.returncode != 0:
         return None
     try:
@@ -3652,6 +3667,37 @@ def _auto_resume_labeled_pauses(sroot: Path, wfs: dict[str, WorkflowConfig]) -> 
     return resumed
 
 
+def _requires_human_approval_email(
+    pause_reason_kind: str | None,
+    reason: str,
+    blocked_protected_paths_json: str | None = None,
+) -> bool:
+    """True only when a `needs-human` pause genuinely awaits human approval or decision.
+
+    Auto-stops (`auto_exhausted`), manually closed PRs (`PR closed without merging`), external
+    branch pushes, transient routine errors, and review-round exhaustion stay in GitHub comments
+    and the daily digest instead of paging the operator with a real-time email.
+    """
+    kind = str(pause_reason_kind or "").strip()
+    if kind == "auto_exhausted":
+        return False
+    if kind in ("veto", "context_unreachable"):
+        return True
+    blocked_raw = str(blocked_protected_paths_json or "").strip()
+    if blocked_raw and blocked_raw not in ("[]", "null"):
+        return True
+    low = str(reason or "").strip().lower()
+    if not low:
+        return False
+    return (
+        low.startswith("needs human decision")
+        or low.startswith("needs_human_decision")
+        or low.startswith("change needs protected paths")
+        or low.startswith("kept as draft for human review")
+        or low.startswith("promotion requires approval")
+    )
+
+
 def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConfig]) -> list[dict[str, str]]:
     """Notify operator ONCE per `(unit_key, reason_hash)` when a unit enters `needs-human`, seeding per-project historical rows."""
     import hashlib
@@ -3671,15 +3717,22 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
     try:
         marks = ",".join("?" for _ in enabled_pids)
         rows = db_ro._conn.execute(
-            f"SELECT unit_key, project_id, repo, issue_number, last_error, pause_reason_kind FROM work_units "
+            f"SELECT unit_key, project_id, repo, issue_number, last_error, pause_reason_kind, blocked_protected_paths_json FROM work_units "
             f"WHERE terminal_state = 'needs-human' AND project_id IN ({marks})",
             tuple(enabled_pids),
         ).fetchall()
     finally:
         db_ro.close()
 
-    def _reason_sig(raw_err: Any) -> str:
+    def _legacy_reason_sig(raw_err: Any) -> str:
         return hashlib.sha256(str(raw_err or "").strip().encode("utf-8")).hexdigest()[:16]
+
+    def _reason_sig(raw_kind: Any, raw_paths: Any, raw_err: Any) -> str:
+        payload = json.dumps(
+            [str(raw_kind or "").strip(), str(raw_paths or "").strip(), str(raw_err or "").strip()],
+            ensure_ascii=False,
+        )
+        return "v2:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     seeded_projects: set[str] = set()
     seen_units: dict[str, str] = {}
@@ -3702,7 +3755,9 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
     if newly_enabled_pids:
         for r in rows:
             if str(r["project_id"]) in newly_enabled_pids:
-                seen_units[str(r["unit_key"])] = _reason_sig(r["last_error"])
+                seen_units[str(r["unit_key"])] = _reason_sig(
+                    r["pause_reason_kind"], r["blocked_protected_paths_json"], r["last_error"]
+                )
         seeded_projects.update(newly_enabled_pids)
         changed = True
 
@@ -3710,20 +3765,38 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
     sent: list[dict[str, str]] = []
     for r in rows:
         uk = str(r["unit_key"])
-        rsig = _reason_sig(r["last_error"])
-        if seen_units.get(uk) in (rsig, "legacy_seeded"):
-            if seen_units.get(uk) == "legacy_seeded":
+        rsig = _reason_sig(r["pause_reason_kind"], r["blocked_protected_paths_json"], r["last_error"])
+        legacy_sig = _legacy_reason_sig(r["last_error"])
+        prev_sig = seen_units.get(uk)
+        if prev_sig in (rsig, "legacy_seeded", legacy_sig):
+            if prev_sig != rsig:
                 seen_units[uk] = rsig
                 changed = True
             continue
-        seen_units[uk] = rsig
-        changed = True
         wf = wfs.get(str(r["project_id"]))
         if wf is None:
             continue
         reason = sanitize_terminal_text(str(r["last_error"] or "Requires human decision"), 360)
         repo_s = str(r["repo"] or "")
         ino = int(r["issue_number"] or 0)
+        env_gh = dict(os.environ)
+        env_gh["GH_PROMPT_DISABLED"] = "1"
+        if (wf.token_file or "").strip():
+            with contextlib.suppress(AutopilotError, OSError):
+                tok_n = read_nonempty_token_file(wf.token_file)
+                if tok_n:
+                    env_gh["GH_TOKEN"] = tok_n
+        if repo_s and ino > 0:
+            class _ProjectGhEnv:
+                def _gh_env(self) -> dict[str, str]:
+                    return dict(env_gh)
+
+            issue_snap = _github_issue_snapshot(_ProjectGhEnv(), repo_s, ino)
+            if issue_snap is not None and not issue_snap["open"]:
+                # Issue is already CLOSED on GitHub (e.g. resolved via another PR); never label, comment, email, or poison dedup ledger.
+                continue
+        seen_units[uk] = rsig
+        changed = True
         if bool(wf.extra.get("notify_needs_human_github")) and repo_s and ino > 0:
             is_auto_stop = str(r["pause_reason_kind"] or "") == "auto_exhausted"
             card_md = (
@@ -3736,8 +3809,6 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
                 f"- **Reason**: `{reason}`\n"
                 f"- **Next Step**: {_resume_hint(r['pause_reason_kind'], uk)}\n"
             )
-            env_gh = dict(os.environ)
-            env_gh["GH_PROMPT_DISABLED"] = "1"
             if not is_auto_stop:  # an agent-made stop is reported as a comment only: nothing is waiting on a human
                 subprocess.run(
                     ["gh", "issue", "edit", str(ino), "--repo", repo_s, "--add-label", "agent:needs-human"],
@@ -3756,7 +3827,11 @@ def _dispatch_needs_human_notifications(sroot: Path, wfs: dict[str, WorkflowConf
                 check=False,
             )
         custom_cmd = str(wf.extra.get("notify_needs_human_cmd") or "").strip()
-        if custom_cmd:
+        if custom_cmd and _requires_human_approval_email(
+            r["pause_reason_kind"],
+            reason,
+            r["blocked_protected_paths_json"],
+        ):
             env_c = dict(os.environ)
             env_c["AP_NOTIFY_UNIT"] = uk
             env_c["AP_NOTIFY_PROJECT"] = wf.project_id

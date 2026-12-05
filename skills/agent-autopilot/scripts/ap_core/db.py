@@ -4825,6 +4825,39 @@ class AutopilotDB:
             )
             return "requeued" if cur.rowcount == 1 else "stale"
 
+    def mark_published_unit_done_if_unchanged(
+        self,
+        unit_key: str,
+        *,
+        expected_candidate_sha: str,
+        expected_pr_id: str,
+    ) -> bool:
+        """Atomically settle a published unit to `done` (e.g. its PR and GitHub issue are both closed)
+        only if no concurrent veto, quarantine, pending external op, PR swap, or new candidate arrived."""
+        ts = now_iso()
+        with self.immediate_tx():
+            scope = self.resolve_unit_scope_and_pending(unit_key, pr_id=expected_pr_id)
+            if scope.any_veto != 0 or scope.pending_cnt != 0:
+                return False
+            cur = self._conn.execute(
+                """
+                UPDATE work_units
+                SET status = 'done',
+                    terminal_state = 'done',
+                    failure_streak = 0,
+                    updated_at = ?
+                WHERE unit_key = ?
+                  AND status = 'published'
+                  AND pr_id = ?
+                  AND current_candidate_sha = ?
+                  AND veto_pending = 0
+                  AND scope_quarantined = 0
+                  AND COALESCE(terminal_state, '') = ''
+                """,
+                (ts, unit_key, expected_pr_id, expected_candidate_sha),
+            )
+            return cur.rowcount == 1
+
     def mark_published_unit_needs_human_if_unchanged(
         self,
         unit_key: str,

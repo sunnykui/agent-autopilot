@@ -1623,6 +1623,26 @@ class LiveGitHubCliTransport:
         finally:
             shutil.rmtree(eph_dir, ignore_errors=True)
 
+    def fetch_issue_state(self, repo: str, issue_number: int) -> str | None:
+        if not repo or int(issue_number) <= 0:
+            return None
+        try:
+            proc = subprocess.run(
+                ["gh", "issue", "view", str(int(issue_number)), "--repo", repo, "--json", "state", "--jq", ".state"],
+                env=self._gh_env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            state = (proc.stdout or "").strip().upper()
+            return state or None
+        except Exception:
+            return None
+
     def fetch_pr_snapshot(self, repo: str, pr_id: str, *, snapshot_seq: int = 0) -> PrSnapshot | None:
         try:
             q = """
@@ -2145,6 +2165,7 @@ class FakeGitHubTransport:
     merge_login: str | None = "autopilot-merger"
     branches: dict[tuple[str, str], str] = field(default_factory=dict)
     prs: dict[str, PrSnapshot] = field(default_factory=dict)
+    issue_states: dict[tuple[str, int], str] = field(default_factory=dict)
     comments: dict[str, list[str]] = field(default_factory=dict)
     labels: dict[str, set[str]] = field(default_factory=dict)
     classic_rules: list[dict[str, Any]] = field(default_factory=list)
@@ -2196,6 +2217,9 @@ class FakeGitHubTransport:
         if callable(self.on_after_push_before_reconcile):
             self.on_after_push_before_reconcile(self)
         return TransportResult(True, remote_receipt_id=f"push:{candidate_sha}")
+
+    def fetch_issue_state(self, repo: str, issue_number: int) -> str | None:
+        return self.issue_states.get((repo, int(issue_number)))
 
     def fetch_pr_snapshot(self, repo: str, pr_id: str, *, snapshot_seq: int = 0) -> PrSnapshot | None:
         snap = self.prs.get(pr_id)
@@ -2355,6 +2379,7 @@ def reconcile_published_prs_for_project(
     dispatcher_epoch: int,
     dispatcher_lock_held: bool,
     snapshots_by_unit: dict[str, PrSnapshot],
+    closed_issue_states_by_unit: dict[str, str] | None = None,
     managed_gitdir_by_repo: dict[str, tuple[Path, str]] | None = None,
     now: dt.datetime | None = None,
     max_merges: int = 1,
@@ -2367,6 +2392,7 @@ def reconcile_published_prs_for_project(
 
     ref_now = now or now_utc()
     merged_units: list[str] = []
+    closed_issue_units: list[str] = []
     auto_merged_units: list[str] = []
     requeued_units: list[str] = []
     escalated_units: list[str] = []
@@ -2428,6 +2454,22 @@ def reconcile_published_prs_for_project(
             continue
 
         if snap.state == "CLOSED":
+            if snap.pr_id != pr_id:
+                continue
+            ino = int(unit.get("issue_number") or 0)
+            issue_state: str | None = None
+            if closed_issue_states_by_unit is not None and uk in closed_issue_states_by_unit:
+                issue_state = closed_issue_states_by_unit[uk]
+            elif ino > 0:
+                fetch_issue_state = getattr(transport, "fetch_issue_state", None)
+                if callable(fetch_issue_state):
+                    issue_state = fetch_issue_state(repo, ino)
+            if str(issue_state or "").upper() == "CLOSED":
+                if db.mark_published_unit_done_if_unchanged(
+                    uk, expected_candidate_sha=cand, expected_pr_id=pr_id
+                ):
+                    closed_issue_units.append(uk)
+                continue
             if db.mark_published_unit_needs_human_if_unchanged(
                 uk, expected_candidate_sha=cand, reason="PR closed without merging"
             ):
@@ -2727,6 +2769,7 @@ def reconcile_published_prs_for_project(
     return {
         "project_id": cfg.project_id,
         "merged_units": merged_units,
+        "closed_issue_units": closed_issue_units,
         "auto_merged_units": auto_merged_units,
         "requeued_units": requeued_units,
         "escalated_units": escalated_units,

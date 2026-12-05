@@ -10346,6 +10346,162 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
             sent2 = ap_cli._dispatch_needs_human_notifications(sroot, {"nh": cfg})
             self.assertEqual(sent2, [])
 
+    def test_needs_human_email_gates_out_non_approval_and_closed_issues(self) -> None:
+        """Real-time email fires ONLY for genuine human approval/decision gates on OPEN issues; closed issues & non-approval stops never spam email."""
+        import shlex
+        from unittest import mock
+        import agent_autopilot as ap_cli
+        from ap_core.github_flow import PrSnapshot, reconcile_published_prs_for_project
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            sroot = base / "state"
+            sroot.mkdir(parents=True)
+            notify_log = base / "notify.log"
+            cfg = WorkflowConfig(
+                project_id="nhgate",
+                kind="issue",
+                enabled=True,
+                repos=("org/nhgate",),
+                workspace_path=str(base),
+                trust_tier="T2",
+                writer_family="codex",
+                write_scope=("src/**",),
+                verify_cmd="true",
+                extra={
+                    "notify_needs_human": True,
+                    "notify_needs_human_cmd": f'printf "%s|%s\\n" "$AP_NOTIFY_UNIT" "$AP_NOTIFY_REASON" >> {shlex.quote(str(notify_log))}',
+                },
+            )
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                db.upsert_project(cfg)
+                # 1) Reconcile closed PR whose issue is ALREADY CLOSED -> marks done, never escalates to needs-human!
+                db.ensure_work_unit(unit_key="org/nhgate#299", project_id="nhgate", repo="org/nhgate", issue_number=299)
+                db._conn.execute(
+                    "UPDATE work_units SET status = 'published', pr_id = 'PR_302', current_candidate_sha = 'abc1234' WHERE unit_key = 'org/nhgate#299'"
+                )
+                # Stale snapshot (mismatched pr_id) MUST NOT mark unit done!
+                db.ensure_work_unit(unit_key="org/nhgate#300", project_id="nhgate", repo="org/nhgate", issue_number=300)
+                db._conn.execute(
+                    "UPDATE work_units SET status = 'published', pr_id = 'PR_NEW', current_candidate_sha = 'def5678' WHERE unit_key = 'org/nhgate#300'"
+                )
+                db._conn.commit()
+                tr_closed = FakeGitHubTransport()
+                fres = reconcile_published_prs_for_project(
+                    db=db,
+                    cfg=cfg,
+                    transport=tr_closed,
+                    dispatcher_epoch=1,
+                    dispatcher_lock_held=True,
+                    closed_issue_states_by_unit={"org/nhgate#299": "CLOSED", "org/nhgate#300": "CLOSED"},
+                    snapshots_by_unit={
+                        "org/nhgate#299": PrSnapshot(
+                            pr_id="PR_302",
+                            number=302,
+                            state="CLOSED",
+                            is_draft=True,
+                            head_ref_oid="abc1234",
+                            head_ref_name="agent/issue-299",
+                            base_ref_name="main",
+                            body="",
+                        ),
+                        "org/nhgate#300": PrSnapshot(
+                            pr_id="PR_OLD",
+                            number=300,
+                            state="CLOSED",
+                            is_draft=True,
+                            head_ref_oid="def5678",
+                            head_ref_name="agent/issue-300",
+                            base_ref_name="main",
+                            body="",
+                        ),
+                    },
+                )
+                self.assertEqual(fres["escalated_units"], [])
+                self.assertEqual(fres["closed_issue_units"], ["org/nhgate#299"])
+                self.assertEqual(db.get_unit("org/nhgate#299")["terminal_state"], "done")
+                self.assertEqual(db.get_unit("org/nhgate#300")["status"], "published")
+
+                # Seed project ledger first with 0 historical units
+                db.close()
+                self.assertEqual(ap_cli._dispatch_needs_human_notifications(sroot, {"nhgate": cfg}), [])
+                db = AutopilotDB(sroot / "autopilot.db")
+
+                # 2) Non-approval cases (MUST NOT send real-time email):
+                db.ensure_work_unit(unit_key="org/nhgate#10", project_id="nhgate", repo="org/nhgate", issue_number=10)
+                db.mark_unit_needs_human("org/nhgate#10", "Stopped after 3 auto-recovery rounds", non_veto=True, kind="auto_exhausted")
+
+                db.ensure_work_unit(unit_key="org/nhgate#11", project_id="nhgate", repo="org/nhgate", issue_number=11)
+                db.mark_unit_needs_human("org/nhgate#11", "PR closed without merging", non_veto=True)
+
+                db.ensure_work_unit(unit_key="org/nhgate#12", project_id="nhgate", repo="org/nhgate", issue_number=12)
+                db.mark_unit_needs_human("org/nhgate#12", "Exhausted max_review_rounds=3 without reaching 0 defects", non_veto=True)
+
+                db.ensure_work_unit(unit_key="org/nhgate#18", project_id="nhgate", repo="org/nhgate", issue_number=18)
+                db.mark_unit_needs_human("org/nhgate#18", "Unit test failed asserting human approval banner text", non_veto=True)
+
+                # 3) Already-CLOSED issue with a genuine approval reason (MUST NOT send email, label, or poison ledger):
+                db.ensure_work_unit(unit_key="org/nhgate#13", project_id="nhgate", repo="org/nhgate", issue_number=13)
+                db.mark_unit_needs_human("org/nhgate#13", "Needs human decision: pick pricing", non_veto=True)
+
+                # 4) Genuine approval/decision gates on OPEN issues (MUST send email):
+                db.ensure_work_unit(unit_key="org/nhgate#14", project_id="nhgate", repo="org/nhgate", issue_number=14)
+                db.mark_unit_needs_human("org/nhgate#14", "Needs human decision: pick A or B", non_veto=True)
+
+                db.ensure_work_unit(unit_key="org/nhgate#15", project_id="nhgate", repo="org/nhgate", issue_number=15)
+                db.mark_unit_needs_human(
+                    "org/nhgate#15",
+                    "Change needs protected paths (human approval): prisma/migrations/001.sql",
+                    non_veto=True,
+                    blocked_protected_paths=["prisma/migrations/001.sql"],
+                )
+
+                db.ensure_work_unit(unit_key="org/nhgate#16", project_id="nhgate", repo="org/nhgate", issue_number=16)
+                db.mark_unit_needs_human("org/nhgate#16", "External design link returned 403", non_veto=True, kind="context_unreachable")
+
+                db.ensure_work_unit(unit_key="org/nhgate#17", project_id="nhgate", repo="org/nhgate", issue_number=17)
+                db.mark_unit_needs_human("org/nhgate#17", "Kept as Draft for human review: PR touches 30 files", non_veto=True)
+            finally:
+                db.close()
+
+            def _fake_snap(_tr: Any, _repo: str, ino: int) -> dict[str, Any]:
+                return {"open": ino != 13, "labels": set()}
+
+            with mock.patch.object(ap_cli, "_github_issue_snapshot", side_effect=_fake_snap):
+                sent = ap_cli._dispatch_needs_human_notifications(sroot, {"nhgate": cfg})
+
+            emailed = [
+                ln.split("|", 1)[0]
+                for ln in (notify_log.read_text(encoding="utf-8").splitlines() if notify_log.exists() else [])
+                if ln.strip()
+            ]
+            self.assertEqual(sorted(emailed), ["org/nhgate#14", "org/nhgate#15", "org/nhgate#16", "org/nhgate#17"])
+            self.assertNotIn("org/nhgate#13", [x["unit_key"] for x in sent])
+
+            # 5) Reopening #13 AND escalating #11 (same last_error -> veto) MUST now fire emails!
+            db = AutopilotDB(sroot / "autopilot.db")
+            try:
+                db._conn.execute(
+                    "UPDATE work_units SET pause_reason_kind = 'veto', veto_pending = 1 WHERE unit_key = 'org/nhgate#11'"
+                )
+                db._conn.commit()
+            finally:
+                db.close()
+
+            with mock.patch.object(ap_cli, "_github_issue_snapshot", return_value={"open": True, "labels": set()}):
+                ap_cli._dispatch_needs_human_notifications(sroot, {"nhgate": cfg})
+
+            emailed2 = [
+                ln.split("|", 1)[0]
+                for ln in notify_log.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(
+                sorted(emailed2),
+                ["org/nhgate#11", "org/nhgate#13", "org/nhgate#14", "org/nhgate#15", "org/nhgate#16", "org/nhgate#17"],
+            )
+
     def test_stranger_repo_cold_start_sop_synthesis_and_bootstrap(self) -> None:
         """Stranger repository with zero SOP gets synthesized Universal Engineering Hard Invariants in WORKFLOW.md + optional repo SOP bootstrap."""
         from ap_core.models import parse_workflow_file
