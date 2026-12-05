@@ -60,6 +60,16 @@ agent-autopilot clear-veto org/my-app#42
 - **Ambiguous Remote Mutation (`unknown_paused`)**: Inspect `agent-autopilot top` (`pending_external_ops`), verify the original sender process has exited and inspect GitHub PR/branch state, then settle via `agent-autopilot resolve-op <op_id> --status succeeded_verified --receipt-id <id>` or `--status not_executed --unsent-proof <reason>`.
 - **Stuck `reclaiming` Lease (`cred_ledger_tracked=2`)**: Indicates frozen cache storage is unmounted or a foreign backup entry was placed inside `runs/claim-<epoch>`. Check `last_error` in `agent-autopilot top`, inspect `~/.cache/agent-work/agent-autopilot/<project>/`, and re-run `agent-autopilot dispatch` once resolved.
 
+## Delegated Thin Guard (`extra.delegated_isolation: thin`, default off)
+
+Runs a `delegated` project's `delegated_cmd` with **no GitHub credential inside**: bwrap with an allowlisted home (model-CLI dirs rebuilt each run from allowlisted config only, host transcripts/state/sockets never visible, copied JSON/TOML config and `~/.claude.json` stripped of MCP servers, project state and key-like entries; package caches copy-on-write; model logins copied in without other logins such as MCP OAuth tokens, and after the run only their token fields are written back, when the account fields are present and unchanged and the host did not refresh that login meanwhile), Landlock TCP limited to `delegated_tcp_ports` (default 22/80/443) plus the broker, `/var` masked, env allowlisted. `gh` and git reach GitHub only through a host broker holding the token: one repository, gh's own flag table (unknown/repeated flags refused), pushes only to `branch_prefix` branches whose `.github` equals the current base, merges only of verified agent PRs pinned with `--match-head-commit`; no PR reviews (an approval would count as the owner's). Only this repository's GitHub URLs are rewritten to the broker; other public GitHub dependencies are fetched directly without credentials.
+
+- `~/.ssh/config` must not use `Include` when `delegated_ssh_hosts` is set (key sharing could not be checked).
+- Keys: `delegated_rw_paths` (extra writable dirs; the workspace is always writable), `delegated_ro_paths`, `delegated_ssh_hosts` (plain Host aliases with explicit HostName; never GitHub; keys must be dedicated: not default `id_*` names, not used by any other Host block, not in this host's `authorized_keys`), `delegated_dispatch_workflows` (workflow files `gh workflow run` may dispatch, on the base or an agent branch), `delegated_tcp_ports`.
+- The workspace must be a repository of its own: a `.git` shared with a worktree outside the guard is refused.
+- Temporary files in `delegated_cmd` belong in `/tmp` (guard-private); `XDG_RUNTIME_DIR` and token-like variables are not passed in.
+- Broker audit: `$STATE/delegated-broker/<project>/audit-<claim>.jsonl`; overlay/private state per slot: `$STATE/delegated-guard/<project>/slot-<n>/`.
+
 ## Universal Execution & Throughput Rules (Cross-Project Lessons)
 
 These rules apply to every onboarded repository regardless of stack:

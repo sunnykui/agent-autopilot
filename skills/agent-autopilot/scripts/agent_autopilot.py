@@ -9,6 +9,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -56,6 +57,7 @@ from ap_core.github_flow import (  # noqa: E402
 from ap_core.models import (  # noqa: E402
     POLICY_MANIFEST,
     AutopilotError,
+    PolicyFreezeError,
     QuotaExhaustedError,
     SandboxError,
     ScopeConflictError,
@@ -85,6 +87,7 @@ from ap_core.host_guard import (  # noqa: E402
 from ap_core.preflight import active_holds, run_preflight  # noqa: E402
 from ap_core.onboard import import_legacy_autopilot_state, inspect_repo_prod_cd_risk, onboard_project  # noqa: E402
 from ap_core.routine_flow import delegated_precheck_cooldown_active, probe_project_zero_token  # noqa: E402
+from ap_core import delegated_guard  # noqa: E402
 from ap_core.sandbox import (  # noqa: E402
     AllowlistConnectProxyServer,
     ToolExecServer,
@@ -1883,6 +1886,15 @@ def _submit_issue_worker_nonblocking(
     raise AutopilotError(f"All free lease slots flock-busy for {cfg.project_id}: {last_slot_err}")
 
 
+def _delegated_guard_json(cfg: WorkflowConfig) -> str:
+    """`extra.delegated_isolation: thin` -> frozen guard settings for delegated-exec ("" keeps the unguarded legacy run)."""
+    try:
+        settings = delegated_guard.guard_settings_from_cfg(cfg)
+    except PolicyFreezeError as exc:
+        raise AutopilotError(f"Delegated guard misconfigured for {cfg.project_id}: {exc}") from exc
+    return settings.to_json() if settings is not None else ""
+
+
 def _delegated_multi_slot_enabled(cfg: WorkflowConfig) -> bool:
     """Opt-in flag proving the delegated runner supports atomic multi-slot claiming (`extra.delegated_multi_slot: true`)."""
     return cfg.extra.get("delegated_multi_slot") is True
@@ -1925,6 +1937,7 @@ def _submit_delegated_worker_nonblocking(
     if not ordered_free_slots:
         raise AutopilotError(f"All lease slots busy for {cfg.project_id}: {slot_pool}")
 
+    guard_json = _delegated_guard_json(cfg)
     is_dedicated = bool(cfg.token_file and cfg.token_file.strip())
     tpath = str(Path(cfg.token_file.strip()).expanduser().resolve()) if is_dedicated else ""
     d_cmd = cfg.delegated_cmd or f"python3 {Path(cfg.workspace_path) / 'scripts/autopilot_run.py'}"
@@ -1998,6 +2011,7 @@ def _submit_delegated_worker_nonblocking(
                             tpath,
                             "--cmd",
                             d_cmd,
+                            *(["--guard-json", guard_json] if guard_json else []),
                         ],
                         flock_fds=slot_fds,
                         wait=False,
@@ -2342,6 +2356,51 @@ def cmd_routine_exec(args: argparse.Namespace) -> int:
         db.close()
 
 
+def _run_delegated_under_guard(
+    *,
+    guard_json: str,
+    shell_cmd: str,
+    env: dict[str, str],
+    token: str,
+    run_dir_raw: str,
+    project_id: str,
+    claim_epoch: int,
+    state_root: Path,
+) -> subprocess.CompletedProcess[bytes]:
+    """The delegated command inside the thin guard; GitHub only through a host-side broker holding the token (ap_core.delegated_guard)."""
+    settings = delegated_guard.GuardSettings.from_json(guard_json)
+    if not run_dir_raw:
+        raise AutopilotError("delegated guard needs the claim's run_dir")
+    real_gh = shutil.which("gh", path="/usr/local/bin:/usr/bin:/bin")
+    if not real_gh:
+        raise AutopilotError("delegated guard needs the gh CLI on the host")
+    bdir = ensure_secure_dir(state_root / "delegated-broker" / project_id, 0o700)
+    broker = delegated_guard.Broker(
+        settings=settings,
+        token=token,
+        real_gh=real_gh,
+        mirror=bdir / "mirror.git",
+        audit_path=bdir / f"audit-{claim_epoch}.jsonl",
+    )
+    slot = re.sub(r"[^A-Za-z0-9_-]", "_", str(env.get("AP_DELEGATED_SLOT") or "1"))[:32]
+    # Per slot: an overlayfs upper dir must not back two mounts at once.
+    gdir = ensure_secure_dir(state_root / "delegated-guard" / project_id / f"slot-{slot}", 0o700)
+    broker.start()
+    plan: delegated_guard.GuardPlan | None = None
+    try:
+        plan = delegated_guard.build_delegated_bwrap(
+            settings=settings, shell_cmd=shell_cmd, run_dir=Path(run_dir_raw), broker_url=broker.base_url,
+            broker_port=broker.port, state_dir=gdir, base_env=env,
+        )
+        return subprocess.run(plan.argv, env=plan.env, check=False)
+    except (delegated_guard.GuardError, OSError) as exc:
+        raise AutopilotError(f"delegated guard: {exc}") from exc
+    finally:
+        broker.stop()
+        if plan is not None:
+            delegated_guard.discard_plan(plan, report=lambda msg: print(msg, file=sys.stderr, flush=True))
+
+
 def cmd_delegated_exec(args: argparse.Namespace) -> int:
     sroot = default_state_root()
     db = AutopilotDB(sroot / "autopilot.db")
@@ -2396,7 +2455,14 @@ def cmd_delegated_exec(args: argparse.Namespace) -> int:
             telemetry_path = Path(run_dir_raw) / "delegated-telemetry.json"
             env["AUTOPILOT_TELEMETRY_OUT"] = str(telemetry_path)
     shell_cmd = args.delegated_shell_cmd if hasattr(args, "delegated_shell_cmd") else args.cmd
-    proc = subprocess.run(["/bin/bash", "-lc", shell_cmd], env=env, check=False)
+    guard_json = str(getattr(args, "guard_json", "") or "").strip()
+    if guard_json:
+        proc = _run_delegated_under_guard(
+            guard_json=guard_json, shell_cmd=shell_cmd, env=env, token=tok, run_dir_raw=run_dir_raw,
+            project_id=str(cl["project_id"]), claim_epoch=int(args.claim_epoch), state_root=sroot,
+        )
+    else:
+        proc = subprocess.run(["/bin/bash", "-lc", shell_cmd], env=env, check=False)
     db2 = AutopilotDB(sroot / "autopilot.db")
     try:
         cl2 = db2.get_claim(int(args.claim_epoch))
@@ -4641,6 +4707,7 @@ def build_parser() -> argparse.ArgumentParser:
     de.add_argument("--claim-epoch", required=True)
     de.add_argument("--token-file", default="")
     de.add_argument("--cmd", dest="delegated_shell_cmd", required=True)
+    de.add_argument("--guard-json", dest="guard_json", default="")
 
     re_p = sub.add_parser("routine-exec", help=argparse.SUPPRESS)
     re_p.add_argument("--project", required=True)
