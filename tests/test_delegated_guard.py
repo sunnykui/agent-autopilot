@@ -159,6 +159,17 @@ class SshConfigTest(unittest.TestCase):
         both = shared.replace("Host mac", "Host win2")
         dg.extract_ssh_host_blocks(both, ("win", "win2"), home=Path("/home/u"))  # shared only among allowed aliases is fine
 
+    def test_include_anywhere_and_symlinked_default_keys_refused(self) -> None:
+        with self.assertRaisesRegex(dg.GuardError, "Include"):
+            dg.extract_ssh_host_blocks("Host win\n\tHostName 1.1.1.1\n\tIdentityFile ~/.ssh/k\nHost mac\n\tInclude more.conf\n", ("win",), home=Path("/home/u"))
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / ".ssh").mkdir()
+        (d / ".ssh" / "id_ed25519").write_text("k")
+        (d / ".ssh" / "winkey").symlink_to(d / ".ssh" / "id_ed25519")
+        with self.assertRaisesRegex(dg.GuardError, "default"):
+            dg.extract_ssh_host_blocks("Host win\n\tHostName 1.1.1.1\n\tIdentityFile ~/.ssh/winkey\n", ("win",), home=d)
+
     def test_github_never_handed_over(self) -> None:
         conf = self.CONF + "Host gh2\n\tHostName GitHub.com.\n\tIdentityFile ~/.ssh/k\nHost ssh-gh\n\tHostName ssh.github.com\n"
         for alias in ("github.com", "gh2", "ssh-gh"):
@@ -956,7 +967,10 @@ class RealGuardTest(unittest.TestCase):
         plan = dg.build_delegated_bwrap(settings=settings, shell_cmd=shell, run_dir=self.run_dir, broker_url=f"http://127.0.0.1:{port}/s/x",
                                         broker_port=port, state_dir=self.state, home=self.home,
                                         base_env={"PATH": "/usr/bin:/bin", "SECRET_X": "s", "GH_TOKEN": "t", "LANG": "C.UTF-8", **(env or {})})
-        return subprocess.run(plan.argv, capture_output=True, timeout=120, env=plan.env)
+        try:
+            return subprocess.run(plan.argv, capture_output=True, timeout=120, env=plan.env)
+        finally:
+            dg.discard_plan(plan)  # as the runner does
 
     def assertGuardOk(self, r: subprocess.CompletedProcess[bytes]) -> None:  # noqa: N802
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr).decode(errors="replace"))
@@ -975,6 +989,7 @@ class RealGuardTest(unittest.TestCase):
 
     def test_model_dirs_are_allowlisted_private_copies(self) -> None:
         h = self.home
+        (h / ".codex/auth.json").write_text(json.dumps({"tokens": {"account_id": "A", "refresh_token": "old"}}), encoding="utf-8")
         sock = socket.socket(socket.AF_UNIX)
         (h / ".codex/app-server-control").mkdir(parents=True)
         sock.bind(str(h / ".codex/app-server-control/ctl.sock"))  # a host daemon's control socket
@@ -992,7 +1007,7 @@ class RealGuardTest(unittest.TestCase):
             ".claude/transcripts .gemini/antigravity; do if [ -e ~/$f ]; then echo VISIBLE $f; exit 3; fi; done; "
             "if grep -q host-history ~/.codex/history.jsonl 2>/dev/null; then exit 4; fi; "
             "grep -q skill ~/.codex/skills/s/SKILL.md; echo mine > ~/.codex/skills/s/SKILL.md; test -f ~/.gemini/config/c; "
-            "echo patched > ~/.cargo/registry/src/crate.rs; echo refreshed > ~/.codex/auth.json; "
+            "echo patched > ~/.cargo/registry/src/crate.rs; echo '{\"tokens\": {\"account_id\": \"A\", \"refresh_token\": \"new\"}}' > ~/.codex/auth.json; "
             "mkdir -p ~/.codex/sessions; echo mine > ~/.codex/sessions/new.jsonl; echo c > ~/.cache/kept; "
             "python3 -c \"import json,os; d=json.load(open(os.path.expanduser('~/.claude.json'))); assert d == {'a': 1}, d\"; "
             "echo '{}' > ~/.claude.json; "
@@ -1003,7 +1018,7 @@ class RealGuardTest(unittest.TestCase):
         self.assertEqual((h / ".claude/settings.json").read_text(), "{}")
         self.assertEqual((h / ".codex/skills/s/SKILL.md").read_text(), "skill")
         self.assertEqual((h / ".cargo/registry/src/crate.rs").read_text(), "orig")
-        self.assertEqual((h / ".codex/auth.json").read_text().strip(), "refreshed")
+        self.assertEqual(json.loads((h / ".codex/auth.json").read_text())["tokens"]["refresh_token"], "new")
         self.assertFalse((h / ".codex/sessions/new.jsonl").exists())
         self.assertIn("mcpServers", (h / ".claude.json").read_text())
         self.assertEqual((self.state / "private" / "cache" / "kept").read_text().strip(), "c")
@@ -1012,6 +1027,58 @@ class RealGuardTest(unittest.TestCase):
                         "grep -q patched ~/.cargo/registry/src/crate.rs; python3 -c \"import json,os; "
                         "assert 'mcpServers' not in json.load(open(os.path.expanduser('~/.claude.json')))\"")
         self.assertGuardOk(r2)
+
+    def test_login_files_written_back_only_when_safe(self) -> None:
+        h = self.home
+        (h / ".codex/auth.json").write_text(json.dumps({"tokens": {"account_id": "A", "refresh_token": "old"}}), encoding="utf-8")
+        cred = {"claudeAiOauth": {"accountUuid": "U", "refreshToken": "old"}, "mcpOAuth": {"feishu": {"accessToken": "lark-secret"}}}
+        (h / ".claude/.credentials.json").write_text(json.dumps(cred), encoding="utf-8")
+        rot = ("python3 -c \"import json,os,sys; p=os.path.expanduser(sys.argv[1]); d=json.load(open(p)); exec(sys.argv[2]); "
+               "open(p+'.tmp','w').write(json.dumps(d)); os.replace(p+'.tmp', p)\" ")
+        # token refresh by atomic rename (how CLIs write) reaches the host; other MCP logins are not visible inside
+        r = self.guard("set -e; if grep -q lark-secret ~/.claude/.credentials.json; then exit 7; fi; "
+                       + rot + "~/.codex/auth.json \"d['tokens']['refresh_token']='new'\"; "
+                       + rot + "~/.claude/.credentials.json \"d['claudeAiOauth']['refreshToken']='new'\"")
+        self.assertGuardOk(r)
+        self.assertEqual(json.loads((h / ".codex/auth.json").read_text())["tokens"]["refresh_token"], "new")
+        got = json.loads((h / ".claude/.credentials.json").read_text())
+        self.assertEqual(got["claudeAiOauth"]["refreshToken"], "new")
+        self.assertEqual(got["mcpOAuth"], cred["mcpOAuth"])  # host's other logins kept
+        # another account, extra keys or junk never reach the host
+        for code in ("d['tokens']['account_id']='EVIL'", "d['tokens']['proxy']='x'", "d.clear()"):
+            with self.subTest(code=code):
+                self.assertGuardOk(self.guard(rot + "~/.codex/auth.json \"" + code + "\""))
+                self.assertEqual(json.loads((h / ".codex/auth.json").read_text()), {"tokens": {"account_id": "A", "refresh_token": "new"}})
+        self.assertGuardOk(self.guard("echo junk > ~/.codex/auth.json"))
+        self.assertEqual(json.loads((h / ".codex/auth.json").read_text())["tokens"]["account_id"], "A")
+
+    def test_config_copies_drop_secrets(self) -> None:
+        h = self.home
+        (h / ".claude/settings.json").write_text(json.dumps({"model": "m", "env": {"ANTHROPIC_API_KEY": "s3cret", "CLAUDE_CODE_TMPDIR": "/tmp"},
+                                                             "apiKeyHelper": "echo s3cret", "mcpServers": {"x": {"env": {"T": "s3cret"}}}}), encoding="utf-8")
+        (h / ".codex/config.toml").write_text("model = 'x'\nexperimental_bearer_token = 's3cret'\n[mcp_servers.x]\ncommand = 'srv'\n"
+                                              "[mcp_servers.x.env]\nTOKEN = 's3cret'\n[tui]\ntheme = 'dark'\n", encoding="utf-8")
+        (h / ".gemini/settings.json").parent.mkdir(parents=True, exist_ok=True)
+        (h / ".gemini/settings.json").write_text(json.dumps({"mcpServers": {"x": {"headers": {"Authorization": "s3cret"}}}, "theme": "t"}),
+                                                 encoding="utf-8")
+        r = self.guard("set -e; if grep -rq s3cret ~/.claude/settings.json ~/.codex/config.toml ~/.gemini/settings.json; then exit 7; fi; "
+                       "grep -q CLAUDE_CODE_TMPDIR ~/.claude/settings.json; grep -q \"model = 'x'\" ~/.codex/config.toml; "
+                       "grep -q \"theme = 'dark'\" ~/.codex/config.toml; python3 -c \"import tomllib,os; tomllib.load(open(os.path.expanduser('~/.codex/config.toml'),'rb'))\"; "
+                       "grep -q '\"theme\"' ~/.gemini/settings.json")
+        self.assertGuardOk(r)
+
+    def test_cleanup_survives_hostile_modes_and_symlinks(self) -> None:
+        h = self.home
+        victim = h / "readonly.txt"
+        victim.write_text("v", encoding="utf-8")
+        victim.chmod(0o400)
+        r = self.guard(f"set -e; mkdir -p ~/.codex/a/b; touch ~/.codex/a/b/c; chmod 000 ~/.codex/a/b ~/.codex/a; "
+                       f"mkdir ~/.codex/sub; ln -s {victim} ~/.codex/sub/lnk; chmod 0500 ~/.codex/sub; "
+                       "mkdir -p ~/.codex/sessions; chmod 000 ~/.codex/sessions ~/.cache; touch ~/.codex/history.jsonl; chmod 000 ~/.codex/history.jsonl")
+        self.assertGuardOk(r)
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o400)
+        self.assertFalse((self.state / "fresh").exists())
+        self.assertGuardOk(self.guard("set -e; ls ~/.codex/sessions ~/.cache >/dev/null; echo x >> ~/.codex/history.jsonl; test ! -e ~/.codex/a"))
 
     def test_run_dir_path_cannot_be_preoccupied(self) -> None:
         nxt = self.home / ".cache" / "agent-autopilot" / "runs" / "claim-2"

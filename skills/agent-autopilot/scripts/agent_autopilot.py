@@ -2393,7 +2393,7 @@ def _run_delegated_under_guard(
             broker_port=broker.port, state_dir=gdir, base_env=env,
         )
         return subprocess.run(plan.argv, env=plan.env, check=False)
-    except delegated_guard.GuardError as exc:
+    except (delegated_guard.GuardError, OSError) as exc:
         raise AutopilotError(f"delegated guard: {exc}") from exc
     finally:
         broker.stop()

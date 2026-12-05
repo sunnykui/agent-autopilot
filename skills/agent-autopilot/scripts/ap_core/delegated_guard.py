@@ -37,6 +37,7 @@ import contextlib
 import dataclasses
 import fcntl
 import gzip
+import hashlib
 import hmac
 import http.client
 import http.server
@@ -46,6 +47,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -86,12 +88,20 @@ MODEL_CONFIG_DIRS: tuple[str, ...] = (
     ".codex/skills", ".codex/plugins", ".codex/packages", ".codex/prompts", ".codex/rules", ".claude/skills", ".claude/plugins",
     ".claude/agents", ".claude/commands", ".claude/output-styles", ".gemini/config", ".gemini/extensions", ".gemini/commands",
 )
-# Login files bound writable (a refresh-token rotation inside must reach the host's copy).
-HOME_LOGIN_RW: tuple[str, ...] = (".codex/auth.json", ".claude/.credentials.json", ".gemini/oauth_creds.json",
-                                  ".gemini/jetski-standalone-oauth-token")
-# ~/.claude.json is regenerated from the host's copy every run without these keys (MCP servers with their env, per-project
-# state, repo paths, anything key- or token-like).
-_CLAUDE_JSON_DROP = re.compile(r"(?i)mcp|^projects$|repopath|apikey|api_key|token|secret|password|credential|^env$")
+# Model logins: copied in (only the listed top-level keys, None = all), written back after the run only if the JSON keeps
+# its shape, the identity fields are unchanged and the host copy was not changed meanwhile (a refresh-token rotation inside
+# must reach the host; a different account or extra fields must not). Other logins in the same file (Claude's MCP OAuth
+# tokens) never enter the guard.
+HOME_LOGINS: dict[str, tuple[tuple[str, ...] | None, tuple[tuple[str, ...], ...]]] = {
+    ".codex/auth.json": (None, (("tokens", "account_id"),)),
+    ".claude/.credentials.json": (("claudeAiOauth",), (("claudeAiOauth", "accountUuid"), ("claudeAiOauth", "organizationUuid"))),
+    ".gemini/oauth_creds.json": (None, ()),
+    ".gemini/jetski-standalone-oauth-token": (None, (("id_token_email",),)),
+}
+# ~/.claude.json is regenerated from the host's copy every run without these top-level keys (MCP servers, per-project state,
+# repo paths); every copied JSON/TOML config additionally loses key-, token- and helper-like entries at any depth.
+_CLAUDE_JSON_DROP = re.compile(r"(?i)mcp|^projects$|repopath")
+_SECRET_KEY = re.compile(r"(?i)token|secret|passw|credential|api_?key|bearer|authorization|cookie|helper|private_?key|awsauth|^mcp|headers")
 # Per-project private replacements for host-private history inside the overlays (dirs, then files).
 HOME_PRIVATE_DIRS: tuple[str, ...] = (".codex/sessions", ".codex/archived_sessions", ".claude/projects", ".claude/todos",
                                       ".claude/shell-snapshots", ".claude/file-history", ".gemini/tmp")
@@ -248,7 +258,9 @@ def extract_ssh_host_blocks(config_text: str, hosts: tuple[str, ...], *, home: P
             for n in names:
                 blocks.setdefault(n, current)
             continue
-        if key in ("include", "match") and current is None:
+        if key == "include":
+            raise GuardError("~/.ssh/config uses Include; the guard can only check keys in a single plain config file")
+        if key == "match" and current is None:
             raise GuardError(f"~/.ssh/config uses top-level {parts[0]!r}; the guard copies plain Host blocks only")
         if current is not None:
             current.append(line)
@@ -281,7 +293,7 @@ def extract_ssh_host_blocks(config_text: str, hosts: tuple[str, ...], *, home: P
                 p = (home / v[2:]) if v.startswith("~/") else Path(v)
                 if "%" in v or not p.is_absolute():
                     raise GuardError(f"SSH alias {h!r}: IdentityFile {v!r} must be a plain absolute or ~/ path")
-                if re.fullmatch(r"id_(rsa|dsa|ecdsa|ecdsa_sk|ed25519|ed25519_sk|xmss)", p.name):
+                if any(re.fullmatch(r"id_(rsa|dsa|ecdsa|ecdsa_sk|ed25519|ed25519_sk|xmss)", n) for n in (p.name, p.resolve().name)):
                     raise GuardError(f"SSH alias {h!r}: {p.name} is a default key name ssh offers to every host; use a dedicated key")
                 if str(p) not in keys:
                     keys.append(str(p))
@@ -1250,33 +1262,171 @@ class Broker:
 
 
 @dataclasses.dataclass(frozen=True)
+class LoginCopy:
+    host: Path
+    copy: Path
+    host_sha256: str
+    seeded: str  # the JSON written into the guard
+    identity: tuple[tuple[str, ...], ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class GuardPlan:
     argv: list[str]
     env: dict[str, str]
-    scratch: tuple[Path, ...] = ()  # host-only per-run dirs; remove with discard_plan() after the run
+    scratch: tuple[Path, ...] = ()  # host-only per-run dirs; discard_plan() after the run
+    logins: tuple[LoginCopy, ...] = ()
 
 
 def _rmtree(path: Path) -> None:
-    """rm -rf that also handles overlayfs work dirs (left mode 000 by the kernel)."""
-    def onexc(_fn: Any, p: str, _exc: BaseException) -> None:
-        with contextlib.suppress(OSError):
-            os.chmod(p, 0o700)
-            parent = os.path.dirname(p)
-            os.chmod(parent, 0o700)
-            if os.path.isdir(p) and not os.path.islink(p):
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                os.unlink(p)
-    if path.is_symlink() or path.is_file():
-        path.unlink()
-    elif path.exists():
-        shutil.rmtree(path, onexc=onexc)
+    """rm -rf of a tree the guard could shape (modes 000/0500, symlinks, deep nesting; overlay work dirs are left 000 by the
+    kernel). Only call it when nothing inside the guard runs any more. Never follows symlinks; raises if anything remains."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(path)
+        return
+    stack = [str(path)]
+    while stack:
+        d = stack.pop()
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        os.chmod(d, 0o700)  # a real directory per lstat: no symlink is followed
+        with os.scandir(d) as it:
+            stack.extend(e.path for e in it if e.is_dir(follow_symlinks=False))
+    shutil.rmtree(path)
+
+
+def _dig(d: Any, path: tuple[str, ...]) -> Any:
+    for k in path:
+        d = d.get(k) if isinstance(d, dict) else None
+    return d
+
+
+def _same_shape(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if set(a) != set(b):
+        return False
+    return all(not isinstance(a[k], dict) or (isinstance(b[k], dict) and set(a[k]) == set(b[k])) for k in a)
+
+
+def sync_logins(plan: GuardPlan, lock_path: Path | None = None) -> list[str]:
+    """Write refreshed model logins back to the host (see HOME_LOGINS). Returns what was written back."""
+    done: list[str] = []
+    for lg in plan.logins:
+        try:
+            fd = os.open(lg.copy, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as fh:
+                if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    continue
+                raw = fh.read(1_000_000)
+            new = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        old = json.loads(lg.seeded)
+        if not isinstance(new, dict) or new == old or not _same_shape(old, new):
+            continue
+        if any(_dig(new, p) != _dig(old, p) for p in lg.identity):
+            continue
+        lock = lock_path or lg.host.parent / f".{lg.host.name}.ap-guard.lock"
+        try:
+            with open(lock, "a+b") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                cur = lg.host.read_bytes()
+                if hashlib.sha256(cur).hexdigest() != lg.host_sha256:
+                    continue  # the host (or another slot) refreshed meanwhile: keep the host's
+                merged = json.loads(cur)
+                merged.update(new)
+                tmp = lg.host.with_name(f".{lg.host.name}.ap-guard.tmp")
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    os.fchmod(fh.fileno(), stat.S_IMODE(lg.host.stat().st_mode))
+                    json.dump(merged, fh, indent=2)
+                os.replace(tmp, lg.host)
+                done.append(str(lg.host))
+        except (OSError, ValueError):
+            continue
+    return done
 
 
 def discard_plan(plan: GuardPlan) -> None:
+    """After the run: write back refreshed logins, then remove the per-run scratch."""
+    with contextlib.suppress(Exception):
+        sync_logins(plan)
     for p in plan.scratch:
         with contextlib.suppress(OSError):
             _rmtree(p)
+
+
+def _scrub_json(obj: Any, parent: str = "") -> Any:
+    if isinstance(obj, dict):
+        return {k: _scrub_json(v, k) for k, v in obj.items()
+                if not (_SECRET_KEY.search(k) or (parent.lower() == "env" and _ENV_SECRET.search(k)))}
+    if isinstance(obj, list):
+        return [_scrub_json(v, parent) for v in obj]
+    return obj
+
+
+def _toml_scalar(v: Any) -> str | None:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    return None
+
+
+def _scrub_toml(text: str) -> str:
+    """Drop MCP server tables, env/header tables and key-like entries from a TOML config; fall back to top-level scalars."""
+    import tomllib
+    out: list[str] = []
+    skip = False
+    pending_drop = False
+    for line in text.splitlines(keepends=True):
+        st = line.strip()
+        hm = re.match(r"\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$", st)
+        if hm:
+            name = hm.group(1).replace('"', "").replace("'", "")
+            skip = bool(name.startswith("mcp_servers") or re.search(r"(^|\.)(env|http_headers|env_http_headers)$", name)
+                        or _SECRET_KEY.search(name))
+            pending_drop = False
+            if not skip:
+                out.append(line)
+            continue
+        if skip:
+            continue
+        km = re.match(r"([A-Za-z0-9_\-\"'.]+)\s*=", st)
+        if km:
+            key = km.group(1).strip("\"'")
+            pending_drop = bool(_SECRET_KEY.search(key) or key.lower() in ("env", "http_headers", "env_http_headers"))
+        if not pending_drop:
+            out.append(line)
+    res = "".join(out)
+    try:
+        tomllib.loads(res)
+        return res
+    except tomllib.TOMLDecodeError:
+        pass
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return ""
+    return "".join(f"{k} = {sv}\n" for k, v in data.items() if not _SECRET_KEY.search(k) and (sv := _toml_scalar(v)) is not None)
+
+
+def _write_config_copy(src: Path, dst: Path) -> None:
+    raw = src.read_text(encoding="utf-8", errors="replace")
+    if src.suffix == ".json":
+        try:
+            raw = json.dumps(_scrub_json(json.loads(raw)), indent=2)
+        except ValueError:
+            raw = "{}"
+    elif src.suffix == ".toml":
+        raw = _scrub_toml(raw)
+    dst.write_text(raw, encoding="utf-8")
+    dst.chmod(0o600)
 
 
 def _binaries(name: str) -> list[Path]:
@@ -1341,6 +1491,7 @@ def _overlay(argv: list[str], lower: Path, root: Path, name: str) -> None:
     work = root / "overlay" / name / "work"
     upper.mkdir(parents=True, exist_ok=True, mode=0o700)
     work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    upper.chmod(0o700)  # a run may chmod the overlay root (copied up to the upper dir)
     argv += ["--overlay-src", str(lower), "--overlay", str(upper), str(work), str(lower)]
 
 
@@ -1402,11 +1553,15 @@ def build_delegated_bwrap(
     priv = state_dir / "private"
     cache = priv / "cache"
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    cache.chmod(0o700)  # persistent and writable inside: undo a previous run's chmod
     argv += ["--bind", str(cache), str(hhome / ".cache")]
     # The run dir usually sits under ~/.cache: a fresh tmpfs over its top component there, so a run cannot leave files in the
     # private cache where a later run's dir gets mounted.
     if _within(run_dir.resolve(), hhome / ".cache") and run_dir.resolve() != hhome / ".cache":
-        argv += ["--tmpfs", str(hhome / ".cache" / run_dir.resolve().relative_to(hhome / ".cache").parts[0])]
+        top_c = run_dir.resolve().relative_to(hhome / ".cache").parts[0]
+        if (cache / top_c).is_symlink() or ((cache / top_c).exists() and not (cache / top_c).is_dir()):
+            (cache / top_c).unlink()
+        argv += ["--tmpfs", str(hhome / ".cache" / top_c)]
     for rel in HOME_OVERLAYS:
         p = hhome / rel
         if p.is_dir() and not p.is_symlink():
@@ -1416,9 +1571,12 @@ def build_delegated_bwrap(
                     mp.unlink()
             _overlay(argv, p, state_dir, rel.replace("/", "_"))
     fresh = state_dir / "fresh"
-    if fresh.exists() or fresh.is_symlink():
+    try:
         _rmtree(fresh)
-    fresh.mkdir(mode=0o700)
+        fresh.mkdir(mode=0o700)
+    except OSError as exc:
+        raise GuardError(f"cannot reset the per-run dir {fresh}: {exc}") from exc
+    logins: list[LoginCopy] = []
     for top in MODEL_DIRS:
         hd = hhome / top
         if not hd.is_dir() or hd.is_symlink():
@@ -1431,8 +1589,24 @@ def build_delegated_bwrap(
                 continue
             if src.is_symlink() and not any(_within(src.resolve(), hhome / m) for m in MODEL_DIRS):
                 continue
-            shutil.copyfile(src, fresh / "home" / rel)
+            _write_config_copy(src, fresh / "home" / rel)
+        for rel, (keep, ident) in HOME_LOGINS.items():
+            src = hhome / rel
+            if not rel.startswith(top + "/") or not src.is_file() or src.is_symlink():
+                continue
+            try:
+                raw = src.read_bytes()
+                data = json.loads(raw)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            view = {k: v for k, v in data.items() if keep is None or k in keep}
+            seeded_login = json.dumps(view)
+            (fresh / "home" / rel).write_text(seeded_login, encoding="utf-8")
             (fresh / "home" / rel).chmod(0o600)
+            logins.append(LoginCopy(host=src, copy=fresh / "home" / rel, host_sha256=hashlib.sha256(raw).hexdigest(),
+                                    seeded=seeded_login, identity=ident))
         argv += ["--bind", str(fd), str(hd)]
         for rel in MODEL_CONFIG_DIRS:
             src = hhome / rel
@@ -1442,16 +1616,14 @@ def build_delegated_bwrap(
         if (hhome / rel.split("/", 1)[0]).is_dir():
             d = priv / rel.replace("/", "_")
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            d.chmod(0o700)
             argv += ["--bind", str(d), str(hhome / rel)]
     for rel in HOME_PRIVATE_FILES:
         if (hhome / rel.split("/", 1)[0]).is_dir():
             f = priv / rel.replace("/", "_")
             f.touch(mode=0o600, exist_ok=True)
+            f.chmod(0o600)
             argv += ["--bind", str(f), str(hhome / rel)]
-    for rel in HOME_LOGIN_RW:
-        p = hhome / rel
-        if p.is_file() and not p.is_symlink():
-            argv += ["--bind", str(p), str(p)]
     cj = hhome / ".claude.json"
     if cj.is_file() and not cj.is_symlink():
         try:
@@ -1461,7 +1633,7 @@ def build_delegated_bwrap(
         if not isinstance(data, dict):
             data = {}
         seeded = fresh / "claude.json"
-        seeded.write_text(json.dumps({k: v for k, v in data.items() if not _CLAUDE_JSON_DROP.search(k)}), encoding="utf-8")
+        seeded.write_text(json.dumps(_scrub_json({k: v for k, v in data.items() if not _CLAUDE_JSON_DROP.search(k)})), encoding="utf-8")
         seeded.chmod(0o600)
         argv += ["--bind", str(seeded), str(cj)]
     for p in settings.rw_paths:
@@ -1518,4 +1690,4 @@ def build_delegated_bwrap(
     ports = ",".join(str(p) for p in sorted({*settings.tcp_ports, broker_port}))
     argv += ["--", "/run/ap-guard/landlock_guard", "--ports", ports, "--", "/bin/bash", "-lc", shell_cmd]
     # bwrap itself gets a minimal environment; the guarded command's comes from --setenv above.
-    return GuardPlan(argv=argv, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}, scratch=(side, fresh))
+    return GuardPlan(argv=argv, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}, scratch=(side, fresh), logins=tuple(logins))
