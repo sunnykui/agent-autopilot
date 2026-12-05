@@ -43,6 +43,7 @@ import http.client
 import http.server
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -1328,27 +1329,39 @@ def _set_path(d: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
     d[path[-1]] = value
 
 
-def _login_changes(lg: LoginCopy, new: Any) -> dict[tuple[str, ...], Any]:
+def _login_changes(lg: LoginCopy, new: Any) -> tuple[dict[tuple[str, ...], Any], str]:
+    """(token fields to write back, reason when refused)."""
     old = json.loads(lg.seeded)
-    ids = [_dig(old, p) for p in lg.spec.identity]
-    if not isinstance(new, dict) or not ids or all(x is None for x in ids):
-        return {}
-    if any(_dig(new, p) != _dig(old, p) for p in lg.spec.identity):
-        return {}  # another account
+    if not isinstance(new, dict):
+        return {}, "not a JSON object"
     out: dict[tuple[str, ...], Any] = {}
     for p in lg.spec.tokens:
         nv, ov = _dig(new, p), _dig(old, p)
         if nv == ov or isinstance(nv, bool) or not isinstance(nv, (str, int, float)):
             continue
+        if isinstance(nv, float) and not math.isfinite(nv):
+            continue
         if ov is not None and type(nv) is not type(ov):
             continue
         out[p] = nv
-    return out
+    if not out:
+        return {}, ""
+    ids = [_dig(old, p) for p in lg.spec.identity]
+    if not ids or all(x is None for x in ids):
+        return {}, "the host copy has no account field to check the refreshed tokens against"
+    if any(_dig(new, p) != _dig(old, p) for p in lg.spec.identity):
+        return {}, "account fields differ from the host copy"
+    return out, ""
 
 
-def sync_logins(plan: GuardPlan) -> list[str]:
-    """Write refreshed model login tokens back to the host (see HOME_LOGINS). Returns the host files written."""
+def sync_logins(plan: GuardPlan, report: Callable[[str], None] | None = None) -> list[str]:
+    """Write refreshed model login tokens back to the host (see HOME_LOGINS). Returns the host files written; every refused
+    write-back of changed tokens is reported (the host may need a fresh login if the provider rotated its refresh token)."""
     done: list[str] = []
+
+    def refuse(lg: LoginCopy, why: str) -> None:
+        if report:
+            report(f"delegated guard: refreshed login {lg.host} not written back: {why}")
     for lg in plan.logins:
         try:
             # O_NONBLOCK: the guard may have replaced the copy with a FIFO; O_NOFOLLOW: or with a symlink.
@@ -1357,10 +1370,12 @@ def sync_logins(plan: GuardPlan) -> list[str]:
                 if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                     continue
                 raw = fh.read(1_000_000)
-            changes = _login_changes(lg, json.loads(raw))
+            changes, why = _login_changes(lg, json.loads(raw))
         except (OSError, ValueError):
             continue
         if not changes:
+            if why:
+                refuse(lg, why)
             continue
         old = json.loads(lg.seeded)
         try:
@@ -1368,24 +1383,26 @@ def sync_logins(plan: GuardPlan) -> list[str]:
                 fcntl.flock(lk, fcntl.LOCK_EX)
                 cur = json.loads(lg.host.read_bytes())
                 if not isinstance(cur, dict) or any(_dig(cur, p) != _dig(old, p) for p in (*lg.spec.identity, *lg.spec.tokens)):
-                    continue  # the host (or another slot) refreshed this login meanwhile: keep the host's
+                    refuse(lg, "the host copy was refreshed meanwhile (kept the host's)")
+                    continue
                 for p, v in changes.items():
                     _set_path(cur, p, v)
                 tmp = lg.host.with_name(f".{lg.host.name}.ap-guard.tmp")
                 with open(tmp, "w", encoding="utf-8") as fh:
                     os.fchmod(fh.fileno(), stat.S_IMODE(lg.host.stat().st_mode))
-                    json.dump(cur, fh, indent=2)
+                    json.dump(cur, fh, indent=2, allow_nan=False)
                 os.replace(tmp, lg.host)
                 done.append(str(lg.host))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            refuse(lg, f"write failed: {exc}")
             continue
     return done
 
 
-def discard_plan(plan: GuardPlan) -> None:
+def discard_plan(plan: GuardPlan, report: Callable[[str], None] | None = None) -> None:
     """After the run: write back refreshed logins, then remove the per-run scratch."""
     with contextlib.suppress(Exception):
-        sync_logins(plan)
+        sync_logins(plan, report)
     for p in plan.scratch:
         with contextlib.suppress(Exception):
             _rmtree(p)

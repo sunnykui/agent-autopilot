@@ -2398,7 +2398,7 @@ def _run_delegated_under_guard(
     finally:
         broker.stop()
         if plan is not None:
-            delegated_guard.discard_plan(plan)
+            delegated_guard.discard_plan(plan, report=lambda msg: print(msg, file=sys.stderr, flush=True))
 
 
 def cmd_delegated_exec(args: argparse.Namespace) -> int:

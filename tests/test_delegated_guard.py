@@ -14,7 +14,6 @@ import sys
 import tempfile
 import threading
 from typing import Any
-import threading
 import unittest
 from pathlib import Path
 
@@ -1079,6 +1078,12 @@ class RealGuardTest(unittest.TestCase):
         self.assertEqual(got["auth_mode"], "chatgpt")
         self.assertEqual(got["tokens"]["refresh_token"], "r1")
         self.assertNotIn("extra", got["tokens"])
+        # non-finite numbers never reach the host file (strict JSON parsers would reject it)
+        (h / ".codex/auth.json").write_text(json.dumps({"tokens": {"account_id": "A", "refresh_token": "r1"}}), encoding="utf-8")
+        self.assertGuardOk(self.guard(rot + "~/.codex/auth.json \"d['last_refresh']=float('nan'); d['tokens']['refresh_token']='r2'\""))
+        raw = (h / ".codex/auth.json").read_text()
+        self.assertNotIn("NaN", raw)
+        self.assertEqual(json.loads(raw)["tokens"]["refresh_token"], "r2")
         # without an identity field in the host copy nothing is written back
         (h / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": {"refreshToken": "r0"}}), encoding="utf-8")
         self.assertGuardOk(self.guard(rot + "~/.claude/.credentials.json \"d['claudeAiOauth']['refreshToken']='evil'\""))
@@ -1100,6 +1105,18 @@ class RealGuardTest(unittest.TestCase):
             (h / ".claude/.credentials.json").write_text(json.dumps(d), encoding="utf-8")
         self.assertGuardOk(self.guard(rot + "~/.claude/.credentials.json \"d['claudeAiOauth']['refreshToken']='r2'\"", between=host_refreshes_claude))
         self.assertEqual(json.loads((h / ".claude/.credentials.json").read_text())["claudeAiOauth"]["refreshToken"], "host")
+
+    def test_refused_login_write_back_is_reported(self) -> None:
+        (self.home / ".codex/auth.json").write_text(json.dumps({"tokens": {"account_id": "A", "refresh_token": "r0"}}), encoding="utf-8")
+        settings = dg.GuardSettings(repo=REPO, branch_prefix="agent/", base_ref="main", rw_paths=(str(self.ws),), ssh_hosts=())
+        plan = dg.build_delegated_bwrap(settings=settings, shell_cmd="true", run_dir=self.run_dir, broker_url="http://127.0.0.1:9/s/x",
+                                        broker_port=9, state_dir=self.state, home=self.home, base_env={"PATH": "/usr/bin:/bin"})
+        lg = plan.logins[0]
+        lg.copy.write_text(json.dumps({"tokens": {"account_id": "OTHER", "refresh_token": "r1"}}), encoding="utf-8")
+        notes: list[str] = []
+        self.assertEqual(dg.sync_logins(plan, report=notes.append), [])
+        dg.discard_plan(plan)
+        self.assertTrue(any("auth.json" in n and "not written back" in n for n in notes), notes)
 
     def test_hostile_login_copy_or_deep_tree_cannot_hang_or_crash_cleanup(self) -> None:
         (self.home / ".codex/auth.json").write_text(json.dumps({"tokens": {"account_id": "A", "refresh_token": "r0"}}), encoding="utf-8")
