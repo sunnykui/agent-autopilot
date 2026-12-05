@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import http.server
 import json
 import os
@@ -110,6 +111,14 @@ class GuardSettingsTest(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(PolicyFreezeError):
                 dg.guard_settings_from_cfg(_cfg({"delegated_isolation": "thin", **extra}))
 
+    def test_base_ref_normalized(self) -> None:
+        cfg = _cfg({"delegated_isolation": "thin"})
+        s = dg.guard_settings_from_cfg(dataclasses.replace(cfg, authorized_base_ref="refs/heads/main"))
+        assert s is not None
+        self.assertEqual(s.base_ref, "main")
+        with self.assertRaises(PolicyFreezeError):
+            dg.guard_settings_from_cfg(dataclasses.replace(cfg, authorized_base_ref="ma in"))
+
     def test_single_repo_required(self) -> None:
         cfg = WorkflowConfig(
             project_id="p", kind="delegated", enabled=True, repos=("a/b", "c/d"), workspace_path="/w", extra={"delegated_isolation": "thin"}
@@ -139,6 +148,16 @@ class SshConfigTest(unittest.TestCase):
             dg.extract_ssh_host_blocks("Include other\nHost win\n\tHostName x\n", ("win",), home=Path("/home/u"))
         with self.assertRaises(dg.GuardError):
             dg.extract_ssh_host_blocks("Host win\n\tProxyCommand nc %h %p\n", ("win",), home=Path("/home/u"))
+
+    def test_keys_shared_with_other_hosts_or_default_names_refused(self) -> None:
+        shared = "Host win\n\tHostName 1.1.1.1\n\tIdentityFile ~/.ssh/k\nHost mac\n\tHostName 2.2.2.2\n\tIdentityFile ~/.ssh/k\n"
+        with self.assertRaisesRegex(dg.GuardError, "also used"):
+            dg.extract_ssh_host_blocks(shared, ("win",), home=Path("/home/u"))
+        dflt = "Host win\n\tHostName 1.1.1.1\n\tIdentityFile ~/.ssh/id_ed25519\n"
+        with self.assertRaisesRegex(dg.GuardError, "default"):
+            dg.extract_ssh_host_blocks(dflt, ("win",), home=Path("/home/u"))
+        both = shared.replace("Host mac", "Host win2")
+        dg.extract_ssh_host_blocks(both, ("win", "win2"), home=Path("/home/u"))  # shared only among allowed aliases is fine
 
     def test_github_never_handed_over(self) -> None:
         conf = self.CONF + "Host gh2\n\tHostName GitHub.com.\n\tIdentityFile ~/.ssh/k\nHost ssh-gh\n\tHostName ssh.github.com\n"
@@ -344,6 +363,10 @@ class GhPolicyTest(unittest.TestCase):
                 self.blocked(["api", "graphql", "-f", "query=" + bad, "-f", "id=x"])
         self.blocked(["api", "graphql", "-f", "query=" + q, "-f", "id=x", "-f", "other=1"])
         self.blocked(["api", "graphql", "-F", "query=@@@APF0@@", "-f", "id=x"])
+
+    def test_reviews_cannot_be_submitted_as_the_owner(self) -> None:
+        self.blocked(["api", "repos/acme/widget/pulls/99/reviews", "-f", "event=APPROVE"])
+        self.blocked(["api", "-X", "POST", "repos/acme/widget/pulls/99/reviews/1/events", "-f", "event=APPROVE"])
 
     def test_merge_verdict(self) -> None:
         good = {"headRefName": "agent/7-x", "baseRefName": "main", "isCrossRepository": False, "changedFiles": 1}
@@ -754,6 +777,14 @@ class RealGitThroughBrokerTest(unittest.TestCase):
         self.g("push", "-q", "origin", "--delete", "agent/1-x")
         self.assertNotIn("refs/heads/agent/1-x", self.upstream_refs())
 
+    def test_large_push_with_probe_and_chunked_body(self) -> None:
+        # Above http.postBuffer git first POSTs a bare flush ("0000") probe, then streams the pack chunked.
+        self.g("checkout", "-q", "-b", "agent/3-big")
+        self.commit({"src/big.bin": os.urandom(1_500_000).hex()})
+        r = self.g("-c", "http.postBuffer=65536", "push", "origin", "agent/3-big", check=False)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("refs/heads/agent/3-big", self.upstream_refs())
+
     def test_workflow_change_refused_with_reason(self) -> None:
         self.g("checkout", "-q", "-b", "agent/2-x")
         self.commit({".github/workflows/ci.yml": "on: pull_request\n"})
@@ -942,25 +973,62 @@ class RealGuardTest(unittest.TestCase):
         )
         self.assertGuardOk(r)
 
-    def test_overlays_keep_host_files_unchanged_but_logins_shared(self) -> None:
+    def test_model_dirs_are_allowlisted_private_copies(self) -> None:
+        h = self.home
+        sock = socket.socket(socket.AF_UNIX)
+        (h / ".codex/app-server-control").mkdir(parents=True)
+        sock.bind(str(h / ".codex/app-server-control/ctl.sock"))  # a host daemon's control socket
+        self.addCleanup(sock.close)
+        for rel, content in {".codex/shell_snapshots/s.sh": "export GH_TOKEN=x", ".codex/state_5.sqlite": "db", ".codex/log/l": "x",
+                             ".claude/transcripts/t": "x", ".gemini/antigravity/brain/t.jsonl": "x", ".codex/skills/s/SKILL.md": "skill",
+                             ".gemini/config/c": "cfg"}.items():
+            (h / rel).parent.mkdir(parents=True, exist_ok=True)
+            (h / rel).write_text(content, encoding="utf-8")
+        (h / ".claude.json").write_text(json.dumps({"a": 1, "mcpServers": {"m": {"env": {"K": "secret"}}}, "projects": {"/p": {}},
+                                                    "githubRepoPaths": {"x": ["/p"]}}), encoding="utf-8")
         r = self.guard(
             "set -e; grep -q \"model = 'x'\" ~/.codex/config.toml; echo evil > ~/.codex/config.toml; echo hook > ~/.claude/settings.json; "
+            "for f in .codex/shell_snapshots .codex/state_5.sqlite .codex/log .codex/app-server-control .codex/sessions/host-session.jsonl "
+            ".claude/transcripts .gemini/antigravity; do if [ -e ~/$f ]; then echo VISIBLE $f; exit 3; fi; done; "
+            "if grep -q host-history ~/.codex/history.jsonl 2>/dev/null; then exit 4; fi; "
+            "grep -q skill ~/.codex/skills/s/SKILL.md; echo mine > ~/.codex/skills/s/SKILL.md; test -f ~/.gemini/config/c; "
             "echo patched > ~/.cargo/registry/src/crate.rs; echo refreshed > ~/.codex/auth.json; "
-            "if [ -e ~/.codex/sessions/host-session.jsonl ]; then exit 3; fi; if grep -q host-history ~/.codex/history.jsonl; then exit 4; fi; "
-            "echo mine > ~/.codex/sessions/new.jsonl; echo c > ~/.cache/kept; grep -q '\"a\":1' ~/.claude.json; echo '{}' > ~/.claude.json"
+            "mkdir -p ~/.codex/sessions; echo mine > ~/.codex/sessions/new.jsonl; echo c > ~/.cache/kept; "
+            "python3 -c \"import json,os; d=json.load(open(os.path.expanduser('~/.claude.json'))); assert d == {'a': 1}, d\"; "
+            "echo '{}' > ~/.claude.json; "
+            "if find ~ /tmp /run /var /dev -type s 2>/dev/null | grep -q .; then find ~ /tmp /run /var /dev -type s; exit 5; fi"
         )
         self.assertGuardOk(r)
-        h = self.home
         self.assertEqual((h / ".codex/config.toml").read_text(), "model = 'x'\n")
         self.assertEqual((h / ".claude/settings.json").read_text(), "{}")
+        self.assertEqual((h / ".codex/skills/s/SKILL.md").read_text(), "skill")
         self.assertEqual((h / ".cargo/registry/src/crate.rs").read_text(), "orig")
         self.assertEqual((h / ".codex/auth.json").read_text().strip(), "refreshed")
         self.assertFalse((h / ".codex/sessions/new.jsonl").exists())
-        self.assertEqual((h / ".claude.json").read_text(), '{"a":1}')
-        self.assertTrue(list(self.state.glob("private/*sessions*/new.jsonl")))
+        self.assertIn("mcpServers", (h / ".claude.json").read_text())
         self.assertEqual((self.state / "private" / "cache" / "kept").read_text().strip(), "c")
-        r2 = self.guard("set -e; grep -q evil ~/.codex/config.toml; grep -q patched ~/.cargo/registry/src/crate.rs")  # persists per project
+        # next run: host config files are fresh again (nothing persists into them), private history and caches persist
+        r2 = self.guard("set -e; grep -q \"model = 'x'\" ~/.codex/config.toml; grep -q mine ~/.codex/sessions/new.jsonl; "
+                        "grep -q patched ~/.cargo/registry/src/crate.rs; python3 -c \"import json,os; "
+                        "assert 'mcpServers' not in json.load(open(os.path.expanduser('~/.claude.json')))\"")
         self.assertGuardOk(r2)
+
+    def test_run_dir_path_cannot_be_preoccupied(self) -> None:
+        nxt = self.home / ".cache" / "agent-autopilot" / "runs" / "claim-2"
+        self.run_dir = self.home / ".cache" / "agent-autopilot" / "runs" / "claim-1"
+        r = self.guard(f"set -e; echo junk > {nxt}")
+        self.assertGuardOk(r)
+        self.run_dir = nxt
+        self.assertGuardOk(self.guard(f"echo ok > {nxt / 'telemetry.json'}"))
+        self.assertEqual((nxt / "telemetry.json").read_text().strip(), "ok")
+
+    def test_only_this_repo_is_rewritten_to_the_broker(self) -> None:
+        r = self.guard("set -e; git config --get-regexp '^url\\..*insteadof$' > " + str(self.ws / "urls"))
+        self.assertGuardOk(r)
+        urls = (self.ws / "urls").read_text().splitlines()
+        self.assertEqual(len(urls), 3)
+        for line in urls:
+            self.assertTrue(line.endswith("acme/widget"), line)
 
     def test_tcp_only_to_allowed_ports_and_no_abstract_unix(self) -> None:
         allowed, other = socket.socket(), socket.socket()

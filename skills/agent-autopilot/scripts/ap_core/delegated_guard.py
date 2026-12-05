@@ -71,10 +71,27 @@ HOME_RO_ALLOW: tuple[str, ...] = (
     ".local/bin", ".local/share/uv", ".local/share/claude", ".local/share/agent-autopilot/routines", ".orca/agent-runtimes", ".config/orca-managed-agy-path.sh", ".config/antigravity",
     ".antigravity-hub-server",
 )
-# Copy-on-write: the guard sees the host content, its writes go to a per-project upper dir.
-HOME_OVERLAYS: tuple[str, ...] = (".codex", ".claude", ".gemini", ".npm", ".local/share/pnpm", ".cargo/registry", ".cargo/git", ".cache/node")
-# Login files bound writable on top of the overlays (a refresh-token rotation inside must reach the host's copy).
-HOME_LOGIN_RW: tuple[str, ...] = (".codex/auth.json", ".claude/.credentials.json")
+# Copy-on-write package caches: the guard sees the host content, its writes go to a per-slot upper dir that persists.
+HOME_OVERLAYS: tuple[str, ...] = (".npm", ".local/share/pnpm", ".cargo/registry", ".cargo/git", ".cache/node")
+# Model CLI homes are NOT shown as a whole (they hold host session transcripts, shell snapshots with exported secrets, state
+# databases and daemon control sockets). Each run gets a fresh dir with only the allowlisted config: files copied, dirs as
+# copy-on-write overlays whose writes are discarded after the run. History lives in the per-slot private dirs below.
+MODEL_DIRS: tuple[str, ...] = (".codex", ".claude", ".gemini")
+MODEL_CONFIG_FILES: tuple[str, ...] = (
+    ".codex/config.toml", ".codex/AGENTS.md", ".codex/AGENTS.override.md", ".codex/hooks.json", ".codex/models_cache.json",
+    ".codex/version.json", ".codex/installation_id", ".claude/settings.json", ".claude/CLAUDE.md", ".claude/keybindings.json",
+    ".gemini/settings.json", ".gemini/GEMINI.md",
+)
+MODEL_CONFIG_DIRS: tuple[str, ...] = (
+    ".codex/skills", ".codex/plugins", ".codex/packages", ".codex/prompts", ".codex/rules", ".claude/skills", ".claude/plugins",
+    ".claude/agents", ".claude/commands", ".claude/output-styles", ".gemini/config", ".gemini/extensions", ".gemini/commands",
+)
+# Login files bound writable (a refresh-token rotation inside must reach the host's copy).
+HOME_LOGIN_RW: tuple[str, ...] = (".codex/auth.json", ".claude/.credentials.json", ".gemini/oauth_creds.json",
+                                  ".gemini/jetski-standalone-oauth-token")
+# ~/.claude.json is regenerated from the host's copy every run without these keys (MCP servers with their env, per-project
+# state, repo paths, anything key- or token-like).
+_CLAUDE_JSON_DROP = re.compile(r"(?i)mcp|^projects$|repopath|apikey|api_key|token|secret|password|credential|^env$")
 # Per-project private replacements for host-private history inside the overlays (dirs, then files).
 HOME_PRIVATE_DIRS: tuple[str, ...] = (".codex/sessions", ".codex/archived_sessions", ".claude/projects", ".claude/todos",
                                       ".claude/shell-snapshots", ".claude/file-history", ".gemini/tmp")
@@ -185,11 +202,14 @@ def guard_settings_from_cfg(cfg: WorkflowConfig, *, home: Path | None = None) ->
     ports = cfg.extra.get("delegated_tcp_ports") or list(_DEFAULT_PORTS)
     if not isinstance(ports, list) or not all(isinstance(p, int) and not isinstance(p, bool) and 0 < p < 65536 for p in ports):
         raise PolicyFreezeError(f"{src}: extra.delegated_tcp_ports must be a list of TCP ports, got {ports!r}")
+    base = (cfg.authorized_base_ref or "main").removeprefix("refs/heads/")
+    if not valid_branch(base):
+        raise PolicyFreezeError(f"{src}: authorized_base_ref {cfg.authorized_base_ref!r} must be a plain branch name")
     prefix = cfg.branch_prefix or "agent/"
     if not prefix.endswith("/") or len(prefix) < 2 or not valid_branch(prefix.rstrip("/")):
         raise PolicyFreezeError(f"{src}: branch_prefix {prefix!r} must be a plain branch name ending with '/'")
     return GuardSettings(
-        repo=cfg.repos[0], branch_prefix=prefix, base_ref=cfg.authorized_base_ref or "main", rw_paths=tuple(rw),
+        repo=cfg.repos[0], branch_prefix=prefix, base_ref=base, rw_paths=tuple(rw),
         ssh_hosts=tuple(dict.fromkeys(hosts_raw)), dispatch_workflows=tuple(dict.fromkeys(wfs)),
         tcp_ports=tuple(sorted(set(ports))), ro_paths=tuple(dict.fromkeys(ro)),
     )
@@ -234,6 +254,7 @@ def extract_ssh_host_blocks(config_text: str, hosts: tuple[str, ...], *, home: P
             current.append(line)
     out: list[str] = []
     keys: list[str] = []
+    key_owner: dict[str, str] = {}
     for h in hosts:
         if _is_github_host(h):
             raise GuardError("GitHub is reachable only through the broker; its SSH alias cannot be handed to the guard")
@@ -260,11 +281,38 @@ def extract_ssh_host_blocks(config_text: str, hosts: tuple[str, ...], *, home: P
                 p = (home / v[2:]) if v.startswith("~/") else Path(v)
                 if "%" in v or not p.is_absolute():
                     raise GuardError(f"SSH alias {h!r}: IdentityFile {v!r} must be a plain absolute or ~/ path")
+                if re.fullmatch(r"id_(rsa|dsa|ecdsa|ecdsa_sk|ed25519|ed25519_sk|xmss)", p.name):
+                    raise GuardError(f"SSH alias {h!r}: {p.name} is a default key name ssh offers to every host; use a dedicated key")
                 if str(p) not in keys:
                     keys.append(str(p))
+                    key_owner[str(p)] = h
         if not has_hostname:
             raise GuardError(f"SSH alias {h!r} needs an explicit HostName")
         out.extend(blk)
+    # A handed-over key must be dedicated to the allowed aliases: the same key on another Host (or a top-level/`Host *` default)
+    # would carry the guard's access there too.
+    allowed = set(hosts)
+    others: list[tuple[str, list[str]]] = []
+    seen: set[int] = set()
+    top: list[str] = []
+    for line in config_text.splitlines():
+        if re.split(r"[\s=]+", line.strip(), maxsplit=1)[0].lower() == "host":
+            break
+        top.append(line)
+    others.append(("(top level)", top))
+    for name, blk in blocks.items():
+        if id(blk) in seen or name in allowed:
+            continue
+        seen.add(id(blk))
+        others.append((name, blk))
+    for name, blk in others:
+        for line in blk:
+            parts = re.split(r"[\s=]+", line.strip(), maxsplit=1)
+            if parts[0].lower() == "identityfile" and len(parts) == 2:
+                v = parts[1].strip().strip('"')
+                p = str((home / v[2:]) if v.startswith("~/") else Path(v))
+                if p in key_owner:
+                    raise GuardError(f"SSH key {p} of alias {key_owner[p]!r} is also used by Host {name}; give the alias a dedicated key")
     return "\n".join(out) + "\n", tuple(keys)
 
 
@@ -356,7 +404,7 @@ _BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,200}")
 # The release flow reads one issue comment by GraphQL node id; nothing else in GraphQL is reachable from the guard.
 _GRAPHQL_NODE_IDENTS = {"query", "ID", "node", "id", "on", "IssueComment", "fullDatabaseId", "url", "issue", "author", "login",
                         "authorAssociation", "body", "createdAt", "lastEditedAt", "updatedAt"}
-# Non-GET REST calls under repos/<repo>/ the delegated flow may make. Merge (only via checked `gh pr merge`), refs, contents,
+# Non-GET REST calls under repos/<repo>/ the delegated flow may make. Reviews (an APPROVE would count as the owner's), merge (only via checked `gh pr merge`), refs, contents,
 # secrets, hooks, keys, collaborators, settings and workflow dispatch (only via checked `gh workflow run`) are not here.
 _API_MUTATIONS: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
     (frozenset(m), re.compile(p))
@@ -369,7 +417,6 @@ _API_MUTATIONS: tuple[tuple[frozenset[str], re.Pattern[str]], ...] = tuple(
         ({"DELETE"}, r"issues/\d+/labels(/[^/]+)?"),
         ({"POST", "DELETE"}, r"issues/\d+/assignees"),
         ({"POST"}, r"pulls/\d+/comments"),
-        ({"POST"}, r"pulls/\d+/reviews"),
         ({"POST", "DELETE"}, r"pulls/\d+/requested_reviewers"),
     )
 )
@@ -1145,6 +1192,10 @@ class Broker:
                 body = gzip.GzipFile(fileobj=io.BytesIO(body)).read(_MAX_BODY + 1)
                 if len(body) > _MAX_BODY:
                     raise Blocked("request too large")
+            if body == b"0000":
+                # Above http.postBuffer git first sends a bare flush to probe auth; it updates nothing.
+                self._forward(h, method, f"/{self.settings.repo}.git/{op}", body, drop_encoding=True)
+                return
             ups, caps, _ = parse_receive_pack_request(body)
             try:
                 lock_path = self.mirror.parent / f".{self.mirror.name}.lock"
@@ -1202,6 +1253,30 @@ class Broker:
 class GuardPlan:
     argv: list[str]
     env: dict[str, str]
+    scratch: tuple[Path, ...] = ()  # host-only per-run dirs; remove with discard_plan() after the run
+
+
+def _rmtree(path: Path) -> None:
+    """rm -rf that also handles overlayfs work dirs (left mode 000 by the kernel)."""
+    def onexc(_fn: Any, p: str, _exc: BaseException) -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(p, 0o700)
+            parent = os.path.dirname(p)
+            os.chmod(parent, 0o700)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.unlink(p)
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path, onexc=onexc)
+
+
+def discard_plan(plan: GuardPlan) -> None:
+    for p in plan.scratch:
+        with contextlib.suppress(OSError):
+            _rmtree(p)
 
 
 def _binaries(name: str) -> list[Path]:
@@ -1300,8 +1375,11 @@ def build_delegated_bwrap(
     argv: list[str] = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
                        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]
     for rp in ("/run/systemd/resolve", "/run/resolvconf", "/run/NetworkManager"):
-        if Path(rp).exists():
-            argv += ["--ro-bind", rp, rp]
+        # Only the resolver files: these dirs also hold daemon sockets (systemd-resolved's varlink API).
+        with contextlib.suppress(OSError):
+            for f in sorted(Path(rp).iterdir()):
+                if f.is_file() and not f.is_symlink():
+                    argv += ["--ro-bind", str(f), str(f)]
     # /var holds user-readable private data outside home (crash dumps of the owner's processes, the user journal, spool, backups):
     # a fresh tmpfs with only package state and caches bound back.
     argv += ["--tmpfs", "/var"]
@@ -1325,10 +1403,41 @@ def build_delegated_bwrap(
     cache = priv / "cache"
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     argv += ["--bind", str(cache), str(hhome / ".cache")]
+    # The run dir usually sits under ~/.cache: a fresh tmpfs over its top component there, so a run cannot leave files in the
+    # private cache where a later run's dir gets mounted.
+    if _within(run_dir.resolve(), hhome / ".cache") and run_dir.resolve() != hhome / ".cache":
+        argv += ["--tmpfs", str(hhome / ".cache" / run_dir.resolve().relative_to(hhome / ".cache").parts[0])]
     for rel in HOME_OVERLAYS:
         p = hhome / rel
         if p.is_dir() and not p.is_symlink():
+            if rel.startswith(".cache/"):
+                mp = cache / rel.removeprefix(".cache/")
+                if mp.is_symlink() or (mp.exists() and not mp.is_dir()):
+                    mp.unlink()
             _overlay(argv, p, state_dir, rel.replace("/", "_"))
+    fresh = state_dir / "fresh"
+    if fresh.exists() or fresh.is_symlink():
+        _rmtree(fresh)
+    fresh.mkdir(mode=0o700)
+    for top in MODEL_DIRS:
+        hd = hhome / top
+        if not hd.is_dir() or hd.is_symlink():
+            continue
+        fd = fresh / "home" / top
+        fd.mkdir(parents=True, mode=0o700)
+        for rel in MODEL_CONFIG_FILES:
+            src = hhome / rel
+            if not rel.startswith(top + "/") or not src.is_file():
+                continue
+            if src.is_symlink() and not any(_within(src.resolve(), hhome / m) for m in MODEL_DIRS):
+                continue
+            shutil.copyfile(src, fresh / "home" / rel)
+            (fresh / "home" / rel).chmod(0o600)
+        argv += ["--bind", str(fd), str(hd)]
+        for rel in MODEL_CONFIG_DIRS:
+            src = hhome / rel
+            if rel.startswith(top + "/") and src.is_dir() and not src.is_symlink():
+                _overlay(argv, src, fresh, rel.replace("/", "_"))
     for rel in HOME_PRIVATE_DIRS:
         if (hhome / rel.split("/", 1)[0]).is_dir():
             d = priv / rel.replace("/", "_")
@@ -1344,11 +1453,16 @@ def build_delegated_bwrap(
         if p.is_file() and not p.is_symlink():
             argv += ["--bind", str(p), str(p)]
     cj = hhome / ".claude.json"
-    if cj.is_file():
-        seeded = priv / "claude.json"
-        if not seeded.exists():
-            shutil.copyfile(cj, seeded)
-            seeded.chmod(0o600)
+    if cj.is_file() and not cj.is_symlink():
+        try:
+            data = json.loads(cj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        seeded = fresh / "claude.json"
+        seeded.write_text(json.dumps({k: v for k, v in data.items() if not _CLAUDE_JSON_DROP.search(k)}), encoding="utf-8")
+        seeded.chmod(0o600)
         argv += ["--bind", str(seeded), str(cj)]
     for p in settings.rw_paths:
         argv += ["--bind", p, p]
@@ -1388,13 +1502,14 @@ def build_delegated_bwrap(
         "AP_GH_BROKER": broker_url,
         "GIT_TERMINAL_PROMPT": "0",
         "GH_PROMPT_DISABLED": "1",
+        # Only this repo goes through the broker; other GitHub URLs (public dependencies) are fetched directly, anonymously.
         "GIT_CONFIG_COUNT": "3",
-        "GIT_CONFIG_KEY_0": f"url.{git_base}.insteadOf",
-        "GIT_CONFIG_VALUE_0": "https://github.com/",
-        "GIT_CONFIG_KEY_1": f"url.{git_base}.insteadOf",
-        "GIT_CONFIG_VALUE_1": "git@github.com:",
-        "GIT_CONFIG_KEY_2": f"url.{git_base}.insteadOf",
-        "GIT_CONFIG_VALUE_2": "ssh://git@github.com/",
+        "GIT_CONFIG_KEY_0": f"url.{git_base}{settings.repo}.insteadOf",
+        "GIT_CONFIG_VALUE_0": f"https://github.com/{settings.repo}",
+        "GIT_CONFIG_KEY_1": f"url.{git_base}{settings.repo}.insteadOf",
+        "GIT_CONFIG_VALUE_1": f"git@github.com:{settings.repo}",
+        "GIT_CONFIG_KEY_2": f"url.{git_base}{settings.repo}.insteadOf",
+        "GIT_CONFIG_VALUE_2": f"ssh://git@github.com/{settings.repo}",
     })
     argv += ["--clearenv"]
     for k, v in env.items():
@@ -1403,4 +1518,4 @@ def build_delegated_bwrap(
     ports = ",".join(str(p) for p in sorted({*settings.tcp_ports, broker_port}))
     argv += ["--", "/run/ap-guard/landlock_guard", "--ports", ports, "--", "/bin/bash", "-lc", shell_cmd]
     # bwrap itself gets a minimal environment; the guarded command's comes from --setenv above.
-    return GuardPlan(argv=argv, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"})
+    return GuardPlan(argv=argv, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}, scratch=(side, fresh))

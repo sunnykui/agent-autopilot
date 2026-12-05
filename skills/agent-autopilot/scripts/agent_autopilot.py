@@ -2386,6 +2386,7 @@ def _run_delegated_under_guard(
     # Per slot: an overlayfs upper dir must not back two mounts at once.
     gdir = ensure_secure_dir(state_root / "delegated-guard" / project_id / f"slot-{slot}", 0o700)
     broker.start()
+    plan: delegated_guard.GuardPlan | None = None
     try:
         plan = delegated_guard.build_delegated_bwrap(
             settings=settings, shell_cmd=shell_cmd, run_dir=Path(run_dir_raw), broker_url=broker.base_url,
@@ -2396,6 +2397,8 @@ def _run_delegated_under_guard(
         raise AutopilotError(f"delegated guard: {exc}") from exc
     finally:
         broker.stop()
+        if plan is not None:
+            delegated_guard.discard_plan(plan)
 
 
 def cmd_delegated_exec(args: argparse.Namespace) -> int:
