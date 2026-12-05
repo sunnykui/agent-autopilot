@@ -86,22 +86,36 @@ MODEL_CONFIG_FILES: tuple[str, ...] = (
 )
 MODEL_CONFIG_DIRS: tuple[str, ...] = (
     ".codex/skills", ".codex/plugins", ".codex/packages", ".codex/prompts", ".codex/rules", ".claude/skills", ".claude/plugins",
-    ".claude/agents", ".claude/commands", ".claude/output-styles", ".gemini/config", ".gemini/extensions", ".gemini/commands",
+    ".claude/agents", ".claude/commands", ".claude/output-styles", ".gemini/config", ".gemini/commands",
 )
-# Model logins: copied in (only the listed top-level keys, None = all), written back after the run only if the JSON keeps
-# its shape, the identity fields are unchanged and the host copy was not changed meanwhile (a refresh-token rotation inside
-# must reach the host; a different account or extra fields must not). Other logins in the same file (Claude's MCP OAuth
-# tokens) never enter the guard.
-HOME_LOGINS: dict[str, tuple[tuple[str, ...] | None, tuple[tuple[str, ...], ...]]] = {
-    ".codex/auth.json": (None, (("tokens", "account_id"),)),
-    ".claude/.credentials.json": (("claudeAiOauth",), (("claudeAiOauth", "accountUuid"), ("claudeAiOauth", "organizationUuid"))),
-    ".gemini/oauth_creds.json": (None, ()),
-    ".gemini/jetski-standalone-oauth-token": (None, (("id_token_email",),)),
+# Model logins: copied in (only `keep` top-level keys, None = all). After the run ONLY the `tokens` fields are written back
+# to the host (a refresh-token rotation inside must reach it), and only if the identity fields are present and unchanged and
+# the host's copy of this login was not refreshed meanwhile. Everything else (API keys, auth mode, other logins in the same
+# file such as Claude's MCP OAuth tokens) stays the host's. A file without identity fields is never written back.
+@dataclasses.dataclass(frozen=True)
+class LoginSpec:
+    keep: tuple[str, ...] | None
+    identity: tuple[tuple[str, ...], ...]
+    tokens: tuple[tuple[str, ...], ...]
+
+
+HOME_LOGINS: dict[str, LoginSpec] = {
+    ".codex/auth.json": LoginSpec(None, (("tokens", "account_id"),),
+                                  (("tokens", "access_token"), ("tokens", "id_token"), ("tokens", "refresh_token"), ("last_refresh",))),
+    ".claude/.credentials.json": LoginSpec(("claudeAiOauth",), (("claudeAiOauth", "accountUuid"), ("claudeAiOauth", "organizationUuid")),
+                                           tuple(("claudeAiOauth", k) for k in ("accessToken", "refreshToken", "expiresAt",
+                                                                                "refreshTokenExpiresAt"))),
+    ".gemini/oauth_creds.json": LoginSpec(None, (), ()),
+    ".gemini/jetski-standalone-oauth-token": LoginSpec(None, (("id_token_email",),),
+                                                       tuple(("token", k) for k in ("access_token", "refresh_token", "expiry", "expires_in"))),
 }
 # ~/.claude.json is regenerated from the host's copy every run without these top-level keys (MCP servers, per-project state,
 # repo paths); every copied JSON/TOML config additionally loses key-, token- and helper-like entries at any depth.
 _CLAUDE_JSON_DROP = re.compile(r"(?i)mcp|^projects$|repopath")
-_SECRET_KEY = re.compile(r"(?i)token|secret|passw|credential|api_?key|bearer|authorization|cookie|helper|private_?key|awsauth|^mcp|headers")
+_SECRET_KEY = re.compile(r"(?i)token|secret|passw|credential|api_?key|bearer|authorization|cookie|helper|private_?key|awsauth|mcp|headers")
+# Whole tables dropped from copied configs at any depth (env injection into tools).
+_CONFIG_DROP_TABLES = {"env", "set", "shell_environment_policy", "http_headers", "env_http_headers"}
+_CONFIG_ENV_KEEP = re.compile(r"(CLAUDE_CODE_|ENABLE_|DISABLE_|MAX_|BASH_)[A-Z0-9_]*")
 # Per-project private replacements for host-private history inside the overlays (dirs, then files).
 HOME_PRIVATE_DIRS: tuple[str, ...] = (".codex/sessions", ".codex/archived_sessions", ".claude/projects", ".claude/todos",
                                       ".claude/shell-snapshots", ".claude/file-history", ".gemini/tmp")
@@ -297,7 +311,7 @@ def extract_ssh_host_blocks(config_text: str, hosts: tuple[str, ...], *, home: P
                     raise GuardError(f"SSH alias {h!r}: {p.name} is a default key name ssh offers to every host; use a dedicated key")
                 if str(p) not in keys:
                     keys.append(str(p))
-                    key_owner[str(p)] = h
+                key_owner.setdefault(str(p.resolve()), h)
         if not has_hostname:
             raise GuardError(f"SSH alias {h!r} needs an explicit HostName")
         out.extend(blk)
@@ -322,7 +336,7 @@ def extract_ssh_host_blocks(config_text: str, hosts: tuple[str, ...], *, home: P
             parts = re.split(r"[\s=]+", line.strip(), maxsplit=1)
             if parts[0].lower() == "identityfile" and len(parts) == 2:
                 v = parts[1].strip().strip('"')
-                p = str((home / v[2:]) if v.startswith("~/") else Path(v))
+                p = str(((home / v[2:]) if v.startswith("~/") else Path(v)).resolve())
                 if p in key_owner:
                     raise GuardError(f"SSH key {p} of alias {key_owner[p]!r} is also used by Host {name}; give the alias a dedicated key")
     return "\n".join(out) + "\n", tuple(keys)
@@ -1265,9 +1279,8 @@ class Broker:
 class LoginCopy:
     host: Path
     copy: Path
-    host_sha256: str
     seeded: str  # the JSON written into the guard
-    identity: tuple[tuple[str, ...], ...]
+    spec: LoginSpec
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1306,43 +1319,62 @@ def _dig(d: Any, path: tuple[str, ...]) -> Any:
     return d
 
 
-def _same_shape(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    if set(a) != set(b):
-        return False
-    return all(not isinstance(a[k], dict) or (isinstance(b[k], dict) and set(a[k]) == set(b[k])) for k in a)
+def _set_path(d: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    for k in path[:-1]:
+        nxt = d.get(k)
+        if not isinstance(nxt, dict):
+            nxt = d[k] = {}
+        d = nxt
+    d[path[-1]] = value
 
 
-def sync_logins(plan: GuardPlan, lock_path: Path | None = None) -> list[str]:
-    """Write refreshed model logins back to the host (see HOME_LOGINS). Returns what was written back."""
+def _login_changes(lg: LoginCopy, new: Any) -> dict[tuple[str, ...], Any]:
+    old = json.loads(lg.seeded)
+    ids = [_dig(old, p) for p in lg.spec.identity]
+    if not isinstance(new, dict) or not ids or all(x is None for x in ids):
+        return {}
+    if any(_dig(new, p) != _dig(old, p) for p in lg.spec.identity):
+        return {}  # another account
+    out: dict[tuple[str, ...], Any] = {}
+    for p in lg.spec.tokens:
+        nv, ov = _dig(new, p), _dig(old, p)
+        if nv == ov or isinstance(nv, bool) or not isinstance(nv, (str, int, float)):
+            continue
+        if ov is not None and type(nv) is not type(ov):
+            continue
+        out[p] = nv
+    return out
+
+
+def sync_logins(plan: GuardPlan) -> list[str]:
+    """Write refreshed model login tokens back to the host (see HOME_LOGINS). Returns the host files written."""
     done: list[str] = []
     for lg in plan.logins:
         try:
-            fd = os.open(lg.copy, os.O_RDONLY | os.O_NOFOLLOW)
+            # O_NONBLOCK: the guard may have replaced the copy with a FIFO; O_NOFOLLOW: or with a symlink.
+            fd = os.open(lg.copy, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as fh:
                 if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                     continue
                 raw = fh.read(1_000_000)
-            new = json.loads(raw)
+            changes = _login_changes(lg, json.loads(raw))
         except (OSError, ValueError):
             continue
+        if not changes:
+            continue
         old = json.loads(lg.seeded)
-        if not isinstance(new, dict) or new == old or not _same_shape(old, new):
-            continue
-        if any(_dig(new, p) != _dig(old, p) for p in lg.identity):
-            continue
-        lock = lock_path or lg.host.parent / f".{lg.host.name}.ap-guard.lock"
         try:
-            with open(lock, "a+b") as lk:
+            with open(lg.host.parent / f".{lg.host.name}.ap-guard.lock", "a+b") as lk:
                 fcntl.flock(lk, fcntl.LOCK_EX)
-                cur = lg.host.read_bytes()
-                if hashlib.sha256(cur).hexdigest() != lg.host_sha256:
-                    continue  # the host (or another slot) refreshed meanwhile: keep the host's
-                merged = json.loads(cur)
-                merged.update(new)
+                cur = json.loads(lg.host.read_bytes())
+                if not isinstance(cur, dict) or any(_dig(cur, p) != _dig(old, p) for p in (*lg.spec.identity, *lg.spec.tokens)):
+                    continue  # the host (or another slot) refreshed this login meanwhile: keep the host's
+                for p, v in changes.items():
+                    _set_path(cur, p, v)
                 tmp = lg.host.with_name(f".{lg.host.name}.ap-guard.tmp")
                 with open(tmp, "w", encoding="utf-8") as fh:
                     os.fchmod(fh.fileno(), stat.S_IMODE(lg.host.stat().st_mode))
-                    json.dump(merged, fh, indent=2)
+                    json.dump(cur, fh, indent=2)
                 os.replace(tmp, lg.host)
                 done.append(str(lg.host))
         except (OSError, ValueError):
@@ -1355,65 +1387,60 @@ def discard_plan(plan: GuardPlan) -> None:
     with contextlib.suppress(Exception):
         sync_logins(plan)
     for p in plan.scratch:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(Exception):
             _rmtree(p)
 
 
 def _scrub_json(obj: Any, parent: str = "") -> Any:
     if isinstance(obj, dict):
+        if parent.lower() == "env":  # tool environment: only known behaviour switches, never secrets or connection strings
+            return {k: v for k, v in obj.items() if _CONFIG_ENV_KEEP.fullmatch(k) and not _ENV_SECRET.search(k) and not isinstance(v, (dict, list))}
         return {k: _scrub_json(v, k) for k, v in obj.items()
-                if not (_SECRET_KEY.search(k) or (parent.lower() == "env" and _ENV_SECRET.search(k)))}
+                if not (_SECRET_KEY.search(k) or (k.lower() in _CONFIG_DROP_TABLES and not (k.lower() == "env" and isinstance(v, dict))))}
     if isinstance(obj, list):
         return [_scrub_json(v, parent) for v in obj]
     return obj
 
 
-def _toml_scalar(v: Any) -> str | None:
+def _toml_key(k: str) -> str:
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else json.dumps(k, ensure_ascii=False)
+
+
+def _toml_value(v: Any) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
     if isinstance(v, (int, float)):
         return repr(v)
     if isinstance(v, str):
-        return json.dumps(v)
-    return None
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ", ".join(f"{_toml_key(k)} = {_toml_value(x)}" for k, x in v.items()) + "}"
+    return v.isoformat()  # date/time/datetime
+
+
+def _toml_dump(d: dict[str, Any], prefix: tuple[str, ...] = ()) -> str:
+    out = [f"{_toml_key(k)} = {_toml_value(v)}\n" for k, v in d.items() if not isinstance(v, dict)]
+    for k, v in d.items():
+        if isinstance(v, dict):
+            path = (*prefix, k)
+            out.append("\n[" + ".".join(_toml_key(x) for x in path) + "]\n")
+            out.append(_toml_dump(v, path))
+    return "".join(out)
 
 
 def _scrub_toml(text: str) -> str:
-    """Drop MCP server tables, env/header tables and key-like entries from a TOML config; fall back to top-level scalars."""
+    """Parse, drop MCP server tables, env/header tables and key-like entries at any depth, write back. Unparsable -> empty."""
     import tomllib
-    out: list[str] = []
-    skip = False
-    pending_drop = False
-    for line in text.splitlines(keepends=True):
-        st = line.strip()
-        hm = re.match(r"\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$", st)
-        if hm:
-            name = hm.group(1).replace('"', "").replace("'", "")
-            skip = bool(name.startswith("mcp_servers") or re.search(r"(^|\.)(env|http_headers|env_http_headers)$", name)
-                        or _SECRET_KEY.search(name))
-            pending_drop = False
-            if not skip:
-                out.append(line)
-            continue
-        if skip:
-            continue
-        km = re.match(r"([A-Za-z0-9_\-\"'.]+)\s*=", st)
-        if km:
-            key = km.group(1).strip("\"'")
-            pending_drop = bool(_SECRET_KEY.search(key) or key.lower() in ("env", "http_headers", "env_http_headers"))
-        if not pending_drop:
-            out.append(line)
-    res = "".join(out)
     try:
-        tomllib.loads(res)
-        return res
-    except tomllib.TOMLDecodeError:
+        data = _scrub_json(tomllib.loads(text))
+        out = _toml_dump(data)
+        if tomllib.loads(out) == data:
+            return out
+    except (tomllib.TOMLDecodeError, ValueError, TypeError, AttributeError):
         pass
-    try:
-        data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError:
-        return ""
-    return "".join(f"{k} = {sv}\n" for k, v in data.items() if not _SECRET_KEY.search(k) and (sv := _toml_scalar(v)) is not None)
+    return ""
 
 
 def _write_config_copy(src: Path, dst: Path) -> None:
@@ -1590,7 +1617,7 @@ def build_delegated_bwrap(
             if src.is_symlink() and not any(_within(src.resolve(), hhome / m) for m in MODEL_DIRS):
                 continue
             _write_config_copy(src, fresh / "home" / rel)
-        for rel, (keep, ident) in HOME_LOGINS.items():
+        for rel, spec in HOME_LOGINS.items():
             src = hhome / rel
             if not rel.startswith(top + "/") or not src.is_file() or src.is_symlink():
                 continue
@@ -1601,12 +1628,11 @@ def build_delegated_bwrap(
                 continue
             if not isinstance(data, dict):
                 continue
-            view = {k: v for k, v in data.items() if keep is None or k in keep}
+            view = {k: v for k, v in data.items() if spec.keep is None or k in spec.keep}
             seeded_login = json.dumps(view)
             (fresh / "home" / rel).write_text(seeded_login, encoding="utf-8")
             (fresh / "home" / rel).chmod(0o600)
-            logins.append(LoginCopy(host=src, copy=fresh / "home" / rel, host_sha256=hashlib.sha256(raw).hexdigest(),
-                                    seeded=seeded_login, identity=ident))
+            logins.append(LoginCopy(host=src, copy=fresh / "home" / rel, seeded=seeded_login, spec=spec))
         argv += ["--bind", str(fd), str(hd)]
         for rel in MODEL_CONFIG_DIRS:
             src = hhome / rel

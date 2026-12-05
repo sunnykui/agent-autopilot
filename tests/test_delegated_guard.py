@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+from typing import Any
+import threading
 import unittest
 from pathlib import Path
 
@@ -169,6 +171,11 @@ class SshConfigTest(unittest.TestCase):
         (d / ".ssh" / "winkey").symlink_to(d / ".ssh" / "id_ed25519")
         with self.assertRaisesRegex(dg.GuardError, "default"):
             dg.extract_ssh_host_blocks("Host win\n\tHostName 1.1.1.1\n\tIdentityFile ~/.ssh/winkey\n", ("win",), home=d)
+        (d / ".ssh" / "k").write_text("k")
+        (d / ".ssh" / "k-alias").symlink_to(d / ".ssh" / "k")
+        with self.assertRaisesRegex(dg.GuardError, "also used"):
+            dg.extract_ssh_host_blocks("Host win\n\tHostName 1.1.1.1\n\tIdentityFile ~/.ssh/k\nHost mac\n\tHostName 2.2.2.2\n"
+                                       "\tIdentityFile ~/.ssh/k-alias\n", ("win",), home=d)
 
     def test_github_never_handed_over(self) -> None:
         conf = self.CONF + "Host gh2\n\tHostName GitHub.com.\n\tIdentityFile ~/.ssh/k\nHost ssh-gh\n\tHostName ssh.github.com\n"
@@ -961,16 +968,22 @@ class RealGuardTest(unittest.TestCase):
         self.run_dir = self.tmp / "runs" / "r1"
 
     def guard(self, shell: str, *, port: int = 9, ssh: tuple[str, ...] = (), env: dict[str, str] | None = None,
-              tcp: tuple[int, ...] = (22, 80, 443)) -> subprocess.CompletedProcess[bytes]:
+              tcp: tuple[int, ...] = (22, 80, 443), between: Any = None) -> subprocess.CompletedProcess[bytes]:
         settings = dg.GuardSettings(repo=REPO, branch_prefix="agent/", base_ref="main", rw_paths=(str(self.ws),), ssh_hosts=ssh,
                                     tcp_ports=tcp)
         plan = dg.build_delegated_bwrap(settings=settings, shell_cmd=shell, run_dir=self.run_dir, broker_url=f"http://127.0.0.1:{port}/s/x",
                                         broker_port=port, state_dir=self.state, home=self.home,
                                         base_env={"PATH": "/usr/bin:/bin", "SECRET_X": "s", "GH_TOKEN": "t", "LANG": "C.UTF-8", **(env or {})})
         try:
-            return subprocess.run(plan.argv, capture_output=True, timeout=120, env=plan.env)
+            r = subprocess.run(plan.argv, capture_output=True, timeout=120, env=plan.env)
+            if between:
+                between()
+            return r
         finally:
-            dg.discard_plan(plan)  # as the runner does
+            t = threading.Thread(target=dg.discard_plan, args=(plan,), daemon=True)  # as the runner does; must never hang
+            t.start()
+            t.join(60)
+            self.assertFalse(t.is_alive(), "discard_plan hung")
 
     def assertGuardOk(self, r: subprocess.CompletedProcess[bytes]) -> None:  # noqa: N802
         self.assertEqual(r.returncode, 0, (r.stdout + r.stderr).decode(errors="replace"))
@@ -1002,7 +1015,7 @@ class RealGuardTest(unittest.TestCase):
         (h / ".claude.json").write_text(json.dumps({"a": 1, "mcpServers": {"m": {"env": {"K": "secret"}}}, "projects": {"/p": {}},
                                                     "githubRepoPaths": {"x": ["/p"]}}), encoding="utf-8")
         r = self.guard(
-            "set -e; grep -q \"model = 'x'\" ~/.codex/config.toml; echo evil > ~/.codex/config.toml; echo hook > ~/.claude/settings.json; "
+            "set -e; python3 -c \"import tomllib,os; assert tomllib.load(open(os.path.expanduser('~/.codex/config.toml'),'rb'))['model'] == 'x'\"; echo evil > ~/.codex/config.toml; echo hook > ~/.claude/settings.json; "
             "for f in .codex/shell_snapshots .codex/state_5.sqlite .codex/log .codex/app-server-control .codex/sessions/host-session.jsonl "
             ".claude/transcripts .gemini/antigravity; do if [ -e ~/$f ]; then echo VISIBLE $f; exit 3; fi; done; "
             "if grep -q host-history ~/.codex/history.jsonl 2>/dev/null; then exit 4; fi; "
@@ -1023,7 +1036,7 @@ class RealGuardTest(unittest.TestCase):
         self.assertIn("mcpServers", (h / ".claude.json").read_text())
         self.assertEqual((self.state / "private" / "cache" / "kept").read_text().strip(), "c")
         # next run: host config files are fresh again (nothing persists into them), private history and caches persist
-        r2 = self.guard("set -e; grep -q \"model = 'x'\" ~/.codex/config.toml; grep -q mine ~/.codex/sessions/new.jsonl; "
+        r2 = self.guard("set -e; grep -q 'model = \"x\"' ~/.codex/config.toml; grep -q mine ~/.codex/sessions/new.jsonl; "
                         "grep -q patched ~/.cargo/registry/src/crate.rs; python3 -c \"import json,os; "
                         "assert 'mcpServers' not in json.load(open(os.path.expanduser('~/.claude.json')))\"")
         self.assertGuardOk(r2)
@@ -1052,18 +1065,65 @@ class RealGuardTest(unittest.TestCase):
         self.assertGuardOk(self.guard("echo junk > ~/.codex/auth.json"))
         self.assertEqual(json.loads((h / ".codex/auth.json").read_text())["tokens"]["account_id"], "A")
 
+    def test_login_write_back_takes_only_token_fields(self) -> None:
+        h = self.home
+        codex = {"auth_mode": "chatgpt", "OPENAI_API_KEY": None, "tokens": {"account_id": "A", "refresh_token": "r0", "access_token": "a0"}}
+        (h / ".codex/auth.json").write_text(json.dumps(codex), encoding="utf-8")
+        rot = ("python3 -c \"import json,os,sys; p=os.path.expanduser(sys.argv[1]); d=json.load(open(p)); exec(sys.argv[2]); "
+               "open(p+'.tmp','w').write(json.dumps(d)); os.replace(p+'.tmp', p)\" ")
+        # an API key or other account fields never reach the host; token fields do (and extra keys are just ignored)
+        self.assertGuardOk(self.guard(rot + "~/.codex/auth.json \"d['OPENAI_API_KEY']='sk-evil'; d['auth_mode']='apikey'; "
+                                            "d['tokens']['refresh_token']='r1'; d['last_refresh']='now'; d['tokens']['extra']=1\""))
+        got = json.loads((h / ".codex/auth.json").read_text())
+        self.assertIsNone(got["OPENAI_API_KEY"])
+        self.assertEqual(got["auth_mode"], "chatgpt")
+        self.assertEqual(got["tokens"]["refresh_token"], "r1")
+        self.assertNotIn("extra", got["tokens"])
+        # without an identity field in the host copy nothing is written back
+        (h / ".claude/.credentials.json").write_text(json.dumps({"claudeAiOauth": {"refreshToken": "r0"}}), encoding="utf-8")
+        self.assertGuardOk(self.guard(rot + "~/.claude/.credentials.json \"d['claudeAiOauth']['refreshToken']='evil'\""))
+        self.assertEqual(json.loads((h / ".claude/.credentials.json").read_text())["claudeAiOauth"]["refreshToken"], "r0")
+        # the host refreshing ANOTHER login in the same file meanwhile does not drop the rotated token
+        cred = {"claudeAiOauth": {"accountUuid": "U", "refreshToken": "r0"}, "mcpOAuth": {"feishu": {"accessToken": "m0"}}}
+        (h / ".claude/.credentials.json").write_text(json.dumps(cred), encoding="utf-8")
+
+        def host_refreshes_mcp() -> None:
+            (h / ".claude/.credentials.json").write_text(json.dumps({**cred, "mcpOAuth": {"feishu": {"accessToken": "m1"}}}), encoding="utf-8")
+        self.assertGuardOk(self.guard(rot + "~/.claude/.credentials.json \"d['claudeAiOauth']['refreshToken']='r1'\"", between=host_refreshes_mcp))
+        got = json.loads((h / ".claude/.credentials.json").read_text())
+        self.assertEqual((got["claudeAiOauth"]["refreshToken"], got["mcpOAuth"]["feishu"]["accessToken"]), ("r1", "m1"))
+
+        # but the host refreshing the SAME login meanwhile wins
+        def host_refreshes_claude() -> None:
+            d = json.loads((h / ".claude/.credentials.json").read_text())
+            d["claudeAiOauth"]["refreshToken"] = "host"
+            (h / ".claude/.credentials.json").write_text(json.dumps(d), encoding="utf-8")
+        self.assertGuardOk(self.guard(rot + "~/.claude/.credentials.json \"d['claudeAiOauth']['refreshToken']='r2'\"", between=host_refreshes_claude))
+        self.assertEqual(json.loads((h / ".claude/.credentials.json").read_text())["claudeAiOauth"]["refreshToken"], "host")
+
+    def test_hostile_login_copy_or_deep_tree_cannot_hang_or_crash_cleanup(self) -> None:
+        (self.home / ".codex/auth.json").write_text(json.dumps({"tokens": {"account_id": "A", "refresh_token": "r0"}}), encoding="utf-8")
+        r = self.guard("set -e; rm -f ~/.codex/auth.json; mkfifo ~/.codex/auth.json; "
+                       "python3 -c \"import os; os.chdir(os.path.expanduser('~/.codex')); [os.mkdir('d') or os.chdir('d') for _ in range(1100)]\"")
+        self.assertGuardOk(r)
+        self.assertFalse((self.state / "fresh").exists())
+        self.assertEqual(json.loads((self.home / ".codex/auth.json").read_text())["tokens"]["refresh_token"], "r0")
+
     def test_config_copies_drop_secrets(self) -> None:
         h = self.home
         (h / ".claude/settings.json").write_text(json.dumps({"model": "m", "env": {"ANTHROPIC_API_KEY": "s3cret", "CLAUDE_CODE_TMPDIR": "/tmp"},
                                                              "apiKeyHelper": "echo s3cret", "mcpServers": {"x": {"env": {"T": "s3cret"}}}}), encoding="utf-8")
-        (h / ".codex/config.toml").write_text("model = 'x'\nexperimental_bearer_token = 's3cret'\n[mcp_servers.x]\ncommand = 'srv'\n"
-                                              "[mcp_servers.x.env]\nTOKEN = 's3cret'\n[tui]\ntheme = 'dark'\n", encoding="utf-8")
+        (h / ".codex/config.toml").write_text("model = 'x'\nexperimental_bearer_token = 's3cret'\n\"my api_key\" = 's3cret'\n"
+                                              "[mcp_servers.x]\ncommand = 'srv'\n[mcp_servers.x.env]\nTOKEN = 's3cret'\n"
+                                              "[profiles.work.mcp_servers.y]\nurl = 'https://u:s3cret@h'\n[shell_environment_policy.set]\nDB = 's3cret'\n"
+                                              "[projects.\"/p q\"]\ntrust_level = 'trusted'\nenv.DATABASE_URL = 's3cret'\n[tui]\ntheme = 'dark'\n", encoding="utf-8")
         (h / ".gemini/settings.json").parent.mkdir(parents=True, exist_ok=True)
         (h / ".gemini/settings.json").write_text(json.dumps({"mcpServers": {"x": {"headers": {"Authorization": "s3cret"}}}, "theme": "t"}),
                                                  encoding="utf-8")
         r = self.guard("set -e; if grep -rq s3cret ~/.claude/settings.json ~/.codex/config.toml ~/.gemini/settings.json; then exit 7; fi; "
-                       "grep -q CLAUDE_CODE_TMPDIR ~/.claude/settings.json; grep -q \"model = 'x'\" ~/.codex/config.toml; "
-                       "grep -q \"theme = 'dark'\" ~/.codex/config.toml; python3 -c \"import tomllib,os; tomllib.load(open(os.path.expanduser('~/.codex/config.toml'),'rb'))\"; "
+                       "grep -q CLAUDE_CODE_TMPDIR ~/.claude/settings.json; "
+                       "python3 -c \"import tomllib,os; d=tomllib.load(open(os.path.expanduser('~/.codex/config.toml'),'rb')); "
+                       "assert d['tui']['theme'] == 'dark' and d['projects']['/p q']['trust_level'] == 'trusted', d\"; "
                        "grep -q '\"theme\"' ~/.gemini/settings.json")
         self.assertGuardOk(r)
 
