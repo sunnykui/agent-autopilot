@@ -1138,7 +1138,9 @@ class Delivery:
         release = (
             "It lifts by itself."
             if reason == "migration"
-            else f"To lift it: autopilot delivery release --config <host file> {cfg.repo} {target.name} {reason}"
+            else "To lift it, approve it: autopilot approve ask --config <host file> release "
+            f"{cfg.repo} {target.name} {reason}, sign the text it prints on your own device (ssh-keygen -Y sign "
+            "-n autopilot-approval), then: autopilot approve give --config <host file> ID < signature"
         )
         self._notify(
             f"{cfg.repo}:{target.name}:freeze:{reason}:{int(_float(entry.get('since')))}",
@@ -1167,9 +1169,25 @@ class Delivery:
             },
         )
 
-    def release(self, repo: str, target: str, reason: str, *, adopt: bool = False) -> str:
+    def release_subject(self, repo: str, target: str, reason: str, *, adopt: bool = False) -> str:
+        """What the owner's approval to lift a freeze binds (SPEC §6.3): the head of the base branch now, and
+        for ``adopt`` also the digest the target declares now."""
+        cfg = self.repos[repo]
+        if target not in [t.name for t in cfg.targets]:
+            raise KeyError(f"{repo} has no target {target}")
+        freezes = self._freezes(target_id(repo, target))
+        if reason not in freezes:
+            raise KeyError(f"{target} is not frozen for {reason!r} (frozen for: {sorted(freezes) or 'nothing'})")
+        main = self.mirrors(repo).resolve(f"refs/heads/{cfg.base_branch}")
+        if not adopt:
+            return main
+        declared = cfg.driver.observe(target).declared
+        return f"{main} {declared.digest if declared is not None else 'nothing'}"
+
+    def release(self, repo: str, target: str, reason: str, *, adopt: bool = False, subject: str | None = None) -> str:
         """The owner lifts a freeze (recorded as their action). ``adopt``: accept what the target declares now
-        as the gate's own record (after someone else deployed)."""
+        as the gate's own record (after someone else deployed). ``subject``: what the owner approved; the
+        release happens only if that still holds."""
         cfg = self.repos[repo]
         chosen = next((t for t in cfg.targets if t.name == target), None)
         if chosen is None:
@@ -1179,6 +1197,8 @@ class Delivery:
             raise KeyError(
                 f"{target} is not frozen for {reason!r} (frozen for: {sorted(self._freezes(tid)) or 'nothing'})"
             )
+        if subject is not None and self.release_subject(repo, target, reason, adopt=adopt) != subject:
+            raise KeyError("things moved since the approval was asked for (base branch or declared version); ask again")
         main = self.mirrors(repo).resolve(f"refs/heads/{cfg.base_branch}")
         self.ledger.record(
             EventKind.HUMAN_ACTION,
@@ -1239,9 +1259,12 @@ class Delivery:
                     return str(version["sha"])
         return ""
 
-    def request(self, repo: str, target: str, reason: str, *, adopt: bool = False) -> None:
-        """The owner asks to lift a freeze. Recorded now, applied by the scheduler on its next pass, so the
-        ledger keeps a single writer of delivery state."""
+    def request(
+        self, repo: str, target: str, reason: str, *, adopt: bool = False, subject: str | None = None,
+        approval: str = "",
+    ) -> None:  # fmt: skip
+        """The owner's approved request to lift a freeze. Recorded now, applied by the scheduler on its next
+        pass (if ``subject`` still holds then), so the ledger keeps a single writer of delivery state."""
         cfg = self.repos[repo]
         if target not in [t.name for t in cfg.targets]:
             raise KeyError(f"{repo} has no target {target}")
@@ -1255,6 +1278,8 @@ class Delivery:
                 "target": target,
                 "reason": reason,
                 "adopt": adopt,
+                "subject": subject,
+                "approval": approval,
             },
         )
 
@@ -1281,6 +1306,7 @@ class Delivery:
                     str(payload["target"]),
                     str(payload["reason"]),
                     adopt=bool(payload.get("adopt")),
+                    subject=None if payload.get("subject") is None else str(payload.get("subject")),
                 )
             except Exception as error:  # noqa: BLE001 - told to the owner; the next request is not held up
                 note = f"not applied: {type(error).__name__}: {error}"[:500]

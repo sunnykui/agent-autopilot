@@ -413,6 +413,39 @@ class DeliveryTest(unittest.TestCase):
         self.assertNotIn("prod", [t for t, _ in self.targets.writes])
         self.assertTrue(any("waits for production checks" in n.title for n in self.notifier.sent))
 
+    def test_an_approved_release_applies_only_while_what_was_approved_still_holds(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hotfix", 7)
+        self.passes(1)
+        approved = self.delivery.release_subject(REPO, "dev", "outside", adopt=True)
+        self.assertTrue(approved.endswith(" hotfix"))
+        self.targets.targets["dev"] = TargetVersion("hotfix-2", 8)  # it changed again after the owner looked
+        self.delivery.request(REPO, "dev", "outside", adopt=True, subject=approved, approval="r1")
+        self.passes(1)
+        self.assertIn("outside", self.freezes("dev"))
+        self.assertTrue(any("moved since the approval" in n.body for n in self.notifier.sent))
+        current = self.delivery.release_subject(REPO, "dev", "outside", adopt=True)
+        self.delivery.request(REPO, "dev", "outside", adopt=True, subject=current, approval="r2")
+        self.passes(1)
+        self.assertNotIn("outside", self.freezes("dev"))
+
+    def test_the_freeze_notice_names_a_real_approval_command(self) -> None:
+        import shlex
+
+        from autopilot.__main__ import parser
+
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hotfix", 7)
+        self.passes(1)
+        body = next(n.body for n in self.notifier.sent if "frozen (outside)" in n.title)
+        asked = body.split("approve it: ", 1)[1].split(", sign")[0].replace("<host file>", "h.toml")
+        args = parser().parse_args(shlex.split(asked)[1:])
+        self.assertEqual(
+            (args.action, args.what, args.repo, args.target, args.reason), ("ask", "release", REPO, "dev", "outside")
+        )
+
     def test_an_old_owner_request_never_lifts_a_later_freeze(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})
         self.deliver_fully()

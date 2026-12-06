@@ -1,0 +1,359 @@
+"""The owner's view: one daily report, a weekly global patrol, and notices merged into the report (SPEC §3, §7).
+
+* ``Digest`` stands in front of the real notification channel. Every notice is kept in the ledger once
+  per cause; an urgent one (anything at the production stage) goes out at once, the others wait for the
+  daily report, merged by ticket.
+* The daily report puts first what has waited for the owner longer than ``pin_days`` (it stays safe and
+  is not approved by default, and nobody is nagged twice), then everything else that waits for the
+  owner with the one command that moves it, intake stopped by the per-repository allowance, what was
+  finished, the notices since the last report, and the week's numbers.
+* The weekly patrol adds up the segment times of the tickets finished that week, names the largest one
+  or two and their recurring causes, proposes one improvement for the largest with the number it should
+  move and by how much, and checks earlier proposals against the same number. It also names reviewers
+  whose last ten verdicts were all passes or all rejections (SPEC §5.3).
+"""
+
+from __future__ import annotations
+
+import statistics
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from autopilot.gate.flow import TicketFlow, approve_hint
+from autopilot.gate.retro import RETRO
+from autopilot.kernel.interfaces import Notice, Notifier
+from autopilot.kernel.ledger import Event, EventKind, Ledger
+from autopilot.kernel.states import State
+
+NOTICE = "notice"
+REPORTS = "reports"
+WEEK = 7 * 86400
+DAY = 86400
+EXPECTED_GAIN = 0.25  # a proposal says it cuts its number by a quarter; below that it did not help
+MIN_TICKETS = 3  # fewer finished tickets than this: no conclusion either way
+STREAK = 10
+
+
+@dataclass
+class Digest:
+    """A notifier that keeps every notice once in the ledger and sends only urgent ones right away."""
+
+    ledger: Ledger
+    inner: Notifier
+    name: str = "digest"
+    _seen: set[str] | None = field(default=None, repr=False)
+
+    def notify(self, notice: Notice) -> None:
+        if self._seen is None:
+            self._seen = {str(e.payload.get("key")) for e in _notices(self.ledger)}
+        if notice.dedupe_key in self._seen:
+            return
+        if notice.urgent:
+            self.inner.notify(notice)  # sent before it is recorded: a crash between repeats it, never loses it
+        self.ledger.record(
+            EventKind.GATE_DECISION, None,
+            {"gate": NOTICE, "key": notice.dedupe_key, "title": notice.title, "body": notice.body[:2000],
+             "urgent": notice.urgent},
+        )  # fmt: skip
+        self._seen.add(notice.dedupe_key)
+
+
+def _notices(ledger: Ledger) -> list[Event]:
+    return [e for e in ledger.events(kind=EventKind.GATE_DECISION) if e.payload.get("gate") == NOTICE]
+
+
+@dataclass
+class Reports:
+    ledger: Ledger
+    flow: TicketFlow
+    channel: Notifier  # the real channel, not the digest
+    clock: Callable[[], float] = time.time
+    delivery: Any = None
+    pin_days: int = 3
+    hour: int = 9  # local hour after which the day's report goes out
+    weekday: int = 0  # the patrol runs with the report of this day (0 = Monday)
+
+    def run_once(self) -> None:
+        """Send the daily report (and on the patrol day the weekly patrol) once, after ``hour``."""
+        now = self.clock()
+        local = time.localtime(now)
+        if local.tm_hour < self.hour:
+            return
+        day = time.strftime("%Y-%m-%d", local)
+        sent = self.ledger.facts(REPORTS)
+        if sent.get("daily") != day:
+            upto = self._last_seq()  # taken first: what happens while the report is written goes in the next one
+            self.channel.notify(Notice(f"daily:{day}", f"autopilot daily report {day}", self.daily(), False))
+            self.ledger.record(EventKind.FACT, REPORTS, {"daily": day, "daily_seq": upto})
+        if local.tm_wday == self.weekday and sent.get("weekly") != day:
+            body = self.weekly(record=True)
+            self.channel.notify(Notice(f"weekly:{day}", f"autopilot weekly patrol {day}", body, False))
+            self.ledger.record(EventKind.FACT, REPORTS, {"weekly": day})
+
+    # -- the daily report ----------------------------------------------------
+
+    def daily(self) -> str:
+        now = self.clock()
+        since_seq = _int(self.ledger.facts(REPORTS).get("daily_seq"))
+        pinned, waiting = self._waiting(now)
+        lines = [f"autopilot daily report {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}"]
+        if pinned:
+            lines += ["", f"== Waiting for you more than {self.pin_days} days (kept safe, not approved)"]
+            lines += pinned
+        lines += ["", "== Waiting for you"] + (waiting or ["- nothing"])
+        stopped = self._intake_stopped()
+        if stopped:
+            lines += ["", "== Not taking new tickets"] + stopped
+        lines += ["", "== Finished since the last report"] + (self._finished(since_seq) or ["- nothing"])
+        lines += ["", "== Notices since the last report"] + (self._notices_since(since_seq) or ["- none"])
+        lines += ["", "== The last 7 days"] + self._numbers(now)
+        return "\n".join(lines) + "\n"
+
+    def _waiting(self, now: float) -> tuple[list[str], list[str]]:
+        pinned: list[str] = []
+        waiting: list[str] = []
+        for ticket in self.ledger.tickets(State.WAITING_HUMAN, State.EXHAUSTED):
+            current = self.ledger.ticket(ticket)
+            moved = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[-1]
+            why = str(moved.payload.get("reason", ""))[:300]
+            wants = self.ledger.facts(ticket).get("needs_approval")
+            if current.state is State.WAITING_HUMAN and isinstance(wants, dict):
+                hint = approve_hint("merge", ticket)
+            else:
+                hint = approve_hint("resume", ticket)
+            line = f"- {ticket} [{current.state.value}, {_age(now - moved.ts)}]: {why}\n  {hint}"
+            (pinned if now - moved.ts > self.pin_days * DAY else waiting).append(line)
+        for row in self.delivery.status() if self.delivery is not None else []:
+            for reason, entry in (row.get("freezes") or {}).items():
+                since = float(entry.get("since") or now)
+                how = (
+                    "lifts by itself once each environment records the migration"
+                    if reason == "migration"
+                    else approve_hint("release", row["repo"], row["target"], reason)
+                )
+                line = (
+                    f"- {row['repo']} {row['target']} frozen ({reason}, {_age(now - since)}): "
+                    f"{str(entry.get('why', ''))[:300]}\n  {how}"
+                )
+                (pinned if now - since > self.pin_days * DAY else waiting).append(line)
+        return pinned, waiting
+
+    def _intake_stopped(self) -> list[str]:
+        out = []
+        for cfg in self.flow.repos.values():
+            limit = (cfg.limits or self.flow.limits).max_published_open
+            count = self.ledger.published_open(cfg.repo)
+            if count >= limit:
+                out.append(f"- {cfg.repo}: {count} pushed tickets are not closed yet (allowance {limit})")
+        return out
+
+    def _finished(self, since_seq: int) -> list[str]:
+        out = []
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            if event.seq <= since_seq or event.payload.get("to") not in ("closed", "released", "exhausted"):
+                continue
+            ticket = str(event.ticket_id)
+            first = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[0]
+            out.append(f"- {ticket} {event.payload.get('to')} after {_age(event.ts - first.ts)}")
+        return out
+
+    def _notices_since(self, since_seq: int) -> list[str]:
+        grouped: dict[str, list[str]] = defaultdict(list)
+        for event in _notices(self.ledger):
+            if event.seq <= since_seq:
+                continue
+            title = str(event.payload.get("title", ""))
+            subject, _, rest = title.partition(": ")
+            mark = "(sent at once) " if event.payload.get("urgent") else ""
+            first = str(event.payload.get("body", "")).splitlines()[0:1]
+            grouped[subject].append(f"  {mark}{rest or title}: {(first[0] if first else '')[:240]}")
+        return [line for subject, items in grouped.items() for line in [f"- {subject}", *items]]
+
+    def _numbers(self, now: float) -> list[str]:
+        durations = [d for _, d in self._closed_within(now - WEEK, now)]
+        actions = self._owner_actions(now - WEEK)
+        cost = sum(_number(e.payload.get("usd")) for e in self.ledger.events(kind=EventKind.COST) if e.ts >= now - WEEK)
+        lines = [f"- tickets closed: {len(durations)}"]
+        if durations:
+            lines.append(f"- issue to production verified: median {_age(statistics.median(durations))}, "
+                         f"P90 {_age(_p90(durations))}")  # fmt: skip
+        lines.append(f"- owner actions: {actions} (goal: at most 2 a week)")
+        lines.append(f"- model cost: {cost:.2f} USD")
+        return lines
+
+    def _closed_within(self, start: float, end: float) -> list[tuple[str, float]]:
+        out = []
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            if event.payload.get("to") == "closed" and start <= event.ts <= end:
+                first = self.ledger.events(kind=EventKind.TICKET, ticket_id=event.ticket_id)[0]
+                out.append((str(event.ticket_id), event.ts - first.ts))
+        return out
+
+    def _owner_actions(self, start: float) -> int:
+        """Signed approvals, plus pull requests the owner merged by hand (SPEC §2)."""
+        approvals = sum(
+            1 for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)
+            if e.ts >= start and e.payload.get("action") == "approval"
+        )  # fmt: skip
+        merged_by_hand = sum(
+            1 for e in self.ledger.events(kind=EventKind.TICKET)
+            if e.ts >= start and e.payload.get("to") == "merged" and e.payload.get("by_owner")
+        )  # fmt: skip
+        return approvals + merged_by_hand
+
+    def _last_seq(self) -> int:
+        events = self.ledger.events()
+        return events[-1].seq if events else 0
+
+    # -- the weekly patrol ---------------------------------------------------
+
+    def weekly(self, *, record: bool = False) -> str:
+        now = self.clock()
+        tickets = self._week_segments(now - WEEK, now)
+        lines = [f"autopilot weekly patrol {time.strftime('%Y-%m-%d', time.localtime(now))}",
+                 f"tickets finished in the last 7 days: {len(tickets)}"]  # fmt: skip
+        totals: Counter[str] = Counter()
+        for segments in tickets.values():
+            totals.update(segments)
+        whole = sum(totals.values())
+        proposal: dict[str, Any] | None = None
+        if whole > 0:
+            lines += ["", "== Where the time went"]
+            for name, seconds in totals.most_common():
+                lines.append(f"- {name}: {_age(seconds)} ({seconds / whole:.0%})")
+            biggest = [name for name, _ in totals.most_common(2)]
+            causes = self._causes(set(tickets), now - WEEK)
+            lines += ["", "== Recurring causes"] + (causes or ["- none recorded"])
+            proposal = self._propose(biggest[0], tickets, now, causes)
+            lines += ["", "== Proposal (the largest segment only)", f"- {proposal['text']}",
+                      f"  measured by: median {proposal['segment']} time per ticket, now "
+                      f"{_age(proposal['baseline'])}; expected: down {EXPECTED_GAIN:.0%} or more"]  # fmt: skip
+        checked = self._recheck(now)
+        if checked:
+            lines += ["", "== Earlier proposals, same measure"] + checked
+        streaks = self._reviewer_streaks()
+        if streaks:
+            lines += ["", "== Reviewers to look at (SPEC §5.3)"] + streaks
+        if record and proposal is not None:
+            earlier = self.ledger.facts("patrol").get("proposals")
+            kept = list(earlier) if isinstance(earlier, list) else []
+            self.ledger.record(EventKind.FACT, "patrol", {"proposals": [*kept, proposal][-20:]})
+        return "\n".join(lines) + "\n"
+
+    def _week_segments(self, start: float, end: float) -> dict[str, dict[str, float]]:
+        """Segment seconds of each ticket finished in the window: the retrospective's numbers, plus the time
+        from merge to production verified (delivery)."""
+        out: dict[str, dict[str, float]] = {}
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            if event.payload.get("to") not in ("closed", "exhausted", "released") or not start <= event.ts <= end:
+                continue
+            ticket = str(event.ticket_id)
+            retro = self.ledger.facts(ticket).get(RETRO)
+            seconds = retro.get("seconds") if isinstance(retro, dict) else None
+            segments = {str(k): float(v) for k, v in (seconds or {}).items() if isinstance(v, (int, float))}
+            merged = [e.ts for e in self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)
+                      if e.payload.get("to") == "merged"]  # fmt: skip
+            if merged and event.payload.get("to") == "closed":
+                segments["deliver"] = event.ts - merged[-1]
+            out[ticket] = segments
+        return out
+
+    def _causes(self, tickets: set[str], start: float) -> list[str]:
+        waits: Counter[str] = Counter()
+        rework: Counter[str] = Counter()
+        defects: Counter[str] = Counter()
+        for ticket in tickets:
+            for event in self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket):
+                if event.payload.get("to") in ("waiting_human", "waiting_resource"):
+                    waits[_cause(str(event.payload.get("reason", "")))] += 1
+            retro = self.ledger.facts(ticket).get(RETRO)
+            if isinstance(retro, dict):
+                rework.update({str(k): int(v) for k, v in (retro.get("rework") or {}).items() if int(v) > 0})
+                defects.update({str(k): int(v) for k, v in (retro.get("defect_categories") or {}).items()})
+        out = [f"- waited on: {reason} ({n}x)" for reason, n in waits.most_common(3) if n > 1]
+        out += [f"- sent back by: {reason} ({n}x)" for reason, n in rework.most_common(3) if n > 1]
+        out += [f"- review findings: {category} ({n}x)" for category, n in defects.most_common(3) if n > 1]
+        return out
+
+    def _propose(
+        self, segment: str, tickets: Mapping[str, Mapping[str, float]], now: float, causes: Sequence[str]
+    ) -> dict[str, Any]:
+        values = [t.get(segment, 0.0) for t in tickets.values()]
+        cause = next((c[2:] for c in causes), "no single cause stood out")
+        text = {
+            "waiting": f"cut the most common wait ({cause}): make the resource it waits for available sooner",
+            "review": f"cut review rework ({cause}): add a report-only checklist item for the most common finding",
+            "write": f"shorten writing ({cause}): hand the writer the repository's lessons and feature map first",
+            "ci": "shorten CI: look at the slowest required check of these tickets",
+            "tests": "shorten the gate's test runs: look at the slowest test files of these tickets",
+            "deliver": f"shorten merge to production verified ({cause}): look at convergence and verification time",
+        }.get(segment, f"look at {segment}")
+        return {"segment": segment, "text": text, "baseline": statistics.median(values) if values else 0.0,
+                "made_at": now, "tickets": len(values)}  # fmt: skip
+
+    def _recheck(self, now: float) -> list[str]:
+        earlier = self.ledger.facts("patrol").get("proposals")
+        out = []
+        for proposal in earlier if isinstance(earlier, list) else []:
+            if not isinstance(proposal, dict) or now - float(proposal.get("made_at", now)) < WEEK:
+                continue
+            segment, baseline = str(proposal.get("segment")), float(proposal.get("baseline") or 0)
+            after = [t.get(segment, 0.0) for t in self._week_segments(float(proposal["made_at"]), now).values()]
+            if len(after) < MIN_TICKETS:
+                verdict = f"too few tickets since ({len(after)}); no conclusion yet"
+            elif statistics.median(after) <= baseline * (1 - EXPECTED_GAIN):
+                verdict = f"helped: median {segment} {_age(baseline)} -> {_age(statistics.median(after))}; keep it"
+            else:
+                verdict = (f"did not help: median {segment} {_age(baseline)} -> {_age(statistics.median(after))};"
+                           " take it back")  # fmt: skip
+            out.append(f"- {proposal.get('text')}: {verdict}")
+        return out
+
+    def _reviewer_streaks(self) -> list[str]:
+        verdicts: dict[str, list[str]] = defaultdict(list)
+        for event in self.ledger.events(kind=EventKind.EVIDENCE):
+            if event.payload.get("kind") == "review" and event.payload.get("family"):
+                verdicts[str(event.payload["family"])].append(str(event.payload.get("verdict")))
+        out = []
+        for family, seen in sorted(verdicts.items()):
+            last = seen[-STREAK:]
+            if len(last) == STREAK and len(set(last)) == 1:
+                kind = "passed" if last[0] == "pass" else "rejected"
+                out.append(f"- {family}: the last {STREAK} reviews all {kind}; check whether it still judges")
+        return out
+
+
+def _cause(reason: str) -> str:
+    """A wait reason without its particulars (numbers, hashes, quoted text), so equal causes group."""
+    words = []
+    for word in reason.split()[:8]:
+        if any(ch.isdigit() for ch in word) or word.startswith(("'", '"', "#")):
+            words.append("…")
+        else:
+            words.append(word.strip(":,."))
+    return " ".join(words) or "unspecified"
+
+
+def _age(seconds: float) -> str:
+    seconds = max(0.0, seconds)
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} min"
+    if seconds < 2 * DAY:
+        return f"{seconds / 3600:.1f} h"
+    return f"{seconds / DAY:.1f} days"
+
+
+def _p90(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))]
+
+
+def _number(value: object) -> float:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def _int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0

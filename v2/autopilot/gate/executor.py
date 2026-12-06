@@ -15,6 +15,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
+from autopilot.gate.approvals import RULES
 from autopilot.gate.mirror import (
     EXECUTABLE,
     REGULAR,
@@ -30,6 +31,7 @@ from autopilot.gate.text import closing_keyword
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
 PATCH_GATE = "patch_gate"
+APPROVAL = "approval"  # evidence family = category: fail = the owner must approve this head, pass = approved
 
 
 class Reason(enum.Enum):
@@ -157,10 +159,15 @@ class WriteExecutor:
             clock,
         )
 
-    def accept_patch(self, ticket_id: str, base_sha: str, patch: bytes, message: str) -> Candidate:
-        """Check and commit a patch. Raises ``PatchRejected``; either outcome is logged."""
+    def accept_patch(
+        self, ticket_id: str, base_sha: str, patch: bytes, message: str, *, allow_protected: bool = False
+    ) -> Candidate:
+        """Check and commit a patch. Raises ``PatchRejected``; either outcome is logged.
+
+        ``allow_protected``: a change to the rules (protected paths) is committed too, but marked as needing
+        the owner's signed approval; the broker neither pushes nor merges it before that (SPEC §3)."""
         try:
-            candidate = self._accept(ticket_id, base_sha, patch, message)
+            candidate = self._accept(ticket_id, base_sha, patch, message, allow_protected=allow_protected)
         except PatchRejected as rejected:
             self._ledger.record(
                 EventKind.GATE_DECISION,
@@ -178,9 +185,17 @@ class WriteExecutor:
         self._ledger.record_evidence(
             ticket_id, PATCH_GATE, candidate.head_sha, Verdict.PASS, detail={"base_sha": base_sha}
         )
+        protected = [path for path in candidate.paths if is_protected(path, self._rules.protected)]
+        if protected:
+            self._ledger.record_evidence(
+                ticket_id, APPROVAL, candidate.head_sha, Verdict.FAIL, family=RULES,
+                detail={"paths": [printable(path) for path in protected[:50]]},
+            )  # fmt: skip
         return candidate
 
-    def _accept(self, ticket_id: str, base_sha: str, patch: bytes, message: str) -> Candidate:
+    def _accept(
+        self, ticket_id: str, base_sha: str, patch: bytes, message: str, *, allow_protected: bool = False
+    ) -> Candidate:
         rules = self._rules
         if not patch.strip():
             raise PatchRejected(Reason.EMPTY, detail="no changes")
@@ -207,16 +222,16 @@ class WriteExecutor:
         huge = [c.path for c in changes if sizes.get(c.new_blob, 0) > rules.max_file_bytes]
         if huge:
             raise PatchRejected(Reason.TOO_LARGE, huge, f"a file is larger than {rules.max_file_bytes} bytes")
-        self._check_paths(changes)
+        self._check_paths(changes, allow_protected=allow_protected)
         self._check_links(base, tree, changes)
         self._check_secrets(changes)
         head = self._mirror.commit(tree, base, message, self._identity, when=int(self._clock()))
         return Candidate(ticket_id, base, head, tuple(change.path for change in changes))
 
-    def _check_paths(self, changes: Sequence[Change]) -> None:
+    def _check_paths(self, changes: Sequence[Change], *, allow_protected: bool = False) -> None:
         rules = self._rules
         protected = [c.path for c in changes if is_protected(c.path, rules.protected)]
-        if protected:
+        if protected and not allow_protected:
             raise PatchRejected(Reason.PROTECTED_PATH, protected)
         bad_mode = [c.path for c in changes if c.status != "D" and c.new_mode not in (REGULAR, EXECUTABLE, SYMLINK)]
         if bad_mode:

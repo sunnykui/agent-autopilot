@@ -13,8 +13,9 @@ import fnmatch
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
+from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
-from autopilot.gate.executor import Candidate, PatchRejected, Reason, WriteExecutor, is_protected
+from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.retro import RETRO, learn, lessons_for
 from autopilot.gate.retro import numbers as retro_numbers
@@ -106,6 +107,7 @@ class Step(enum.Enum):
     REWORK = "rework"
     WAITING = "waiting"
     EXHAUSTED = "exhausted"
+    APPROVED = "approved"  # the owner's signed approval sent a waiting ticket on
     AGAIN = "again"  # internal: back to the writer within the same pass
 
 
@@ -129,9 +131,19 @@ class ResumeError(Exception):
     """The ticket is not paused for the owner."""
 
 
+def approve_hint(action: str, *args: str) -> str:
+    """The one place the approval command is spelled; a contract test checks the command exists."""
+    words = " ".join(f"'{a}'" if "#" in a or " " in a else a for a in args)
+    return (
+        f"To approve: autopilot approve ask --config <host file> {action} {words}, sign the text it prints "
+        "on your own device (ssh-keygen -Y sign -n autopilot-approval), then: autopilot approve give "
+        "--config <host file> ID < signature"
+    )
+
+
 def resume_hint(ticket: str) -> str:
-    """The one place the resume command is spelled; a contract test checks the command exists."""
-    return f"To send it back to work: autopilot ticket resume --config <host file> '{ticket}'"
+    """How the owner sends a paused ticket back to work: a signed approval (SPEC §3)."""
+    return approve_hint("resume", ticket)
 
 
 @dataclass(frozen=True)
@@ -174,15 +186,20 @@ class TicketFlow:
         done: list[tuple[str, Step]] = []
         self.broker.reconcile()
         self._wake_due()
+        # First: what the owner approved or merged goes on in this same pass.
+        for ticket in self.ledger.tickets(State.WAITING_HUMAN):
+            if self._held(ticket):
+                continue
+            if self._approved(ticket):
+                done.append((ticket, self._guarded(ticket, self._carry_on)))
+            elif self.ledger.facts(ticket).get("migration"):
+                done.append((ticket, self._guarded(ticket, self._owner_merged)))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
                 done.append((ticket, self._guarded(ticket, self.settle)))
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
             if not self._held(ticket):
                 done.append((ticket, self._guarded(ticket, self.work)))
-        for ticket in self.ledger.tickets(State.WAITING_HUMAN):
-            if self.ledger.facts(ticket).get("migration") and not self._held(ticket):
-                done.append((ticket, self._guarded(ticket, self._owner_merged)))
         self._retrospect_one()
         for repo in self.repos.values():
             try:
@@ -278,10 +295,6 @@ class TicketFlow:
                 self.ledger.create_ticket(ticket, cfg.repo)
             # Recorded (again) even for a known eligible ticket: a crash may have come between the two writes.
             self._fact(ticket, issue=issue.number, title=issue.title, body=issue.body, kind=_kind(issue))
-            owner_said_go = _int(self.ledger.facts(ticket).get("owner_resumes")) > 0
-            if not owner_said_go and any(_mentions(issue, pattern) for pattern in cfg.protected):
-                self._wait_human(ticket, "the ticket asks for a change to a protected path")
-                return ticket
             try:
                 self.ledger.move_ticket(ticket, State.CLAIMED, reason="assigned", slot_limit=self.limits.slots)
             except SlotsFull:
@@ -388,14 +401,12 @@ class TicketFlow:
         executor = self.executors(cfg.repo)
         number = int(str(facts["issue"]))
         try:
+            # A change to the rules goes all the way through tests and reviews, then waits for the owner's
+            # signed approval before anything leaves the host (SPEC §3, second kind).
             candidate = executor.accept_patch(
-                ticket, start, patch, f"autopilot: change for issue {number}\n\nRefs #{number}"
+                ticket, start, patch, f"autopilot: change for issue {number}\n\nRefs #{number}", allow_protected=True
             )
         except PatchRejected as rejected:
-            if rejected.reason is Reason.PROTECTED_PATH:
-                return self._wait_human(
-                    ticket, f"the change touches protected paths: {', '.join(rejected.paths)[:300]}"
-                )
             self._fact(
                 ticket, feedback=[f"The gate refused the change ({rejected.reason.value}): {rejected}"], hints=[]
             )
@@ -426,6 +437,12 @@ class TicketFlow:
         step = self._review(ticket, cfg, base, head, required, writer_family)
         if step is not None:
             return step
+        if self._needs_approval(ticket, head, RULES):
+            protected = [p for p in paths if is_protected(p, cfg.protected)]
+            return self._wait_approval(ticket, RULES, head, (
+                f"the change touches the rules ({', '.join(protected[:5])}); it passed the tests and "
+                f"{required} independent reviews and waits for your signed approval before it is pushed"
+            ))  # fmt: skip
         return self._publish(ticket, cfg, Candidate(ticket, base, head, tuple(paths)), required, writer_family)
 
     def _review(self, ticket: str, cfg: RepoConfig, base: str, head: str, required: int, family: str) -> Step | None:
@@ -534,13 +551,17 @@ class TicketFlow:
         base = str(facts["base"])
         paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
         migrations = [p for p in paths if any(p.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)]
-        if migrations:
+        if migrations and (APPROVAL, IRREVERSIBLE) not in self.ledger.latest_evidence(ticket, head):
+            self.ledger.record_evidence(
+                ticket, APPROVAL, head, Verdict.FAIL, family=IRREVERSIBLE, detail={"paths": migrations[:20]}
+            )
+        if migrations and self._needs_approval(ticket, head, IRREVERSIBLE):
             # First version (SPEC §6.4): the system runs no migration that needs approval, anywhere.
             self._fact(ticket, migration=migrations[:20])
-            return self._wait_human(ticket, (
+            return self._wait_approval(ticket, IRREVERSIBLE, head, (
                 f"pull request #{number} changes the database migrations {', '.join(migrations[:5])}: it passed "
-                "every check, but migrations are merged and applied by the owner. Merge it and apply the "
-                "migration in each environment; automatic deployment waits until each environment records it."
+                "every check and waits for your signed approval to merge (or merge it yourself). Then apply the "
+                "migration in each environment; automatic deployment waits until each environment records it"
             ))  # fmt: skip
         if self.merge_hold(cfg.repo):
             return Step.PENDING  # delivery holds merges (a failed release is being withdrawn): SPEC §6.2
@@ -602,7 +623,7 @@ class TicketFlow:
     # -- helpers ------------------------------------------------------------
 
     def _required_families(self, paths: Sequence[str], cfg: RepoConfig) -> int:
-        if is_high_risk(paths, cfg.high_risk_dirs):
+        if is_high_risk(paths, cfg.high_risk_dirs) or any(is_protected(p, cfg.protected) for p in paths):
             return (cfg.limits_high_risk or self._lim(cfg)).review_families_high_risk
         return self._lim(cfg).review_families
 
@@ -649,6 +670,13 @@ class TicketFlow:
         self.ledger.move_ticket(ticket, State.WAITING_RESOURCE, reason=why, wake=wake)
         return Step.WAITING
 
+    def resume_subject(self, ticket: str) -> str:
+        """What an approval to resume ``ticket`` binds: its paused state and the candidate it holds."""
+        current = self.ledger.ticket(ticket)
+        if current.state not in (State.WAITING_HUMAN, State.EXHAUSTED):
+            raise ApprovalError(f"{ticket} is {current.state.value}, not waiting for the owner")
+        return f"{current.state.value}:{self.ledger.facts(ticket).get('head') or '-'}"
+
     def resume(self, ticket: str, *, fresh: bool = False) -> State:
         """The owner sends a paused ticket back to work (SPEC §5 rule 11: every pause has a way back).
 
@@ -678,6 +706,64 @@ class TicketFlow:
             self._fact(ticket, owner_resumes=resumes, writer_failures=0, reviewer_faults=0, feedback=[], hints=[])
         return target
 
+    # -- the owner's approvals (SPEC §3) -------------------------------------
+
+    def _needs_approval(self, ticket: str, head: str, category: str) -> bool:
+        verdict = self.ledger.latest_evidence(ticket, head).get((APPROVAL, category))
+        return verdict is not None and verdict is not Verdict.PASS
+
+    def _wait_approval(self, ticket: str, category: str, head: str, why: str) -> Step:
+        self._fact(ticket, needs_approval={"category": category, "head": head})
+        self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"approval:{ticket}")
+        self._notify(ticket, f"approval:{category}:{head[:12]}", f"{why.rstrip('.')}. {approve_hint('merge', ticket)}",
+                     urgent=False)  # fmt: skip
+        return Step.WAITING
+
+    def merge_subject(self, ticket: str) -> tuple[str, str, str, str]:
+        """What a merge approval for ``ticket`` binds: (category, repo, branch merged into, head)."""
+        current = self.ledger.ticket(ticket)
+        wanted = self.ledger.facts(ticket).get("needs_approval")
+        if current.state is not State.WAITING_HUMAN or not isinstance(wanted, dict):
+            raise ApprovalError(f"{ticket} does not wait for an approval to merge")
+        category, head = str(wanted.get("category")), str(wanted.get("head"))
+        if not self._needs_approval(ticket, head, category):
+            raise ApprovalError(f"{ticket}: {head[:12]} needs no approval now")
+        cfg = self.repos[self.ledger.ticket_repo(ticket)]
+        return category, cfg.repo, cfg.base_branch, head
+
+    def grant(self, request: Request) -> None:
+        """Record the owner's signed approval of one head (called after the signature was checked, before it
+        is used up). The scheduler carries the ticket on: the ledger keeps one writer of ticket moves."""
+        if request.action != "merge":
+            raise ApprovalError(f"not a merge approval: {request.action}")
+        category, repo, branch, head = self.merge_subject(request.ticket)
+        if (category, repo, branch, head) != (request.category, request.repo, request.target, request.subject):
+            raise ApprovalError(f"{request.ticket} has moved on since the approval was asked for; ask again")
+        self.ledger.record_evidence(
+            request.ticket, APPROVAL, head, Verdict.PASS, family=category, detail={"approval": request.id}
+        )
+
+    def _approved(self, ticket: str) -> bool:
+        wanted = self.ledger.facts(ticket).get("needs_approval")
+        if not isinstance(wanted, dict):
+            return False
+        head, category = str(wanted.get("head")), str(wanted.get("category"))
+        return self.ledger.latest_evidence(ticket, head).get((APPROVAL, category)) is Verdict.PASS
+
+    def _carry_on(self, ticket: str) -> Step:
+        """An approved ticket goes back to where it waited (also after a crash between approval and move)."""
+        current = self.ledger.ticket(ticket)
+        target = current.resume_to
+        if target is None:
+            return Step.IDLE
+        try:
+            self.ledger.move_ticket(ticket, target, reason="approved by the owner", by_owner=True,
+                                    slot_limit=self.limits.slots)  # fmt: skip
+        except SlotsFull:
+            return Step.PENDING
+        self._fact(ticket, needs_approval=None)
+        return Step.APPROVED
+
     def _wait_human(self, ticket: str, why: str) -> Step:
         self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}")
         self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=False)
@@ -698,11 +784,6 @@ _PROOF_FIRST = ("fix", "feature", "refactor")  # when labels disagree, the kind 
 def _kind(issue: Issue) -> str:
     kinds = {KIND_LABELS[label.lower()] for label in issue.labels if label.lower() in KIND_LABELS}
     return next((k for k in _PROOF_FIRST if k in kinds), "fix")
-
-
-def _mentions(issue: Issue, pattern: str) -> bool:
-    prefix = pattern.removesuffix("/**").removesuffix("**")
-    return bool(prefix) and prefix in f"{issue.title}\n{issue.body}" and is_protected(prefix, (pattern,))
 
 
 def _int(value: object) -> int:

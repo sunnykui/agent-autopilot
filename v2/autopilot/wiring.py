@@ -11,6 +11,8 @@ so nothing outside the plugins imports a plugin (SPEC §4.4)::
     isolation = { plugin = "autopilot.plugins.isolation_launcher:LauncherIsolation",
                   command = ["sudo", "-n", "/usr/local/libexec/autopilot-launch"] }
     notifier = { plugin = "autopilot.plugins.notify_log:LogNotifier", path = "/var/lib/ap2/gate/notices.log" }
+    approvals = { signers = "/etc/autopilot/owner_signers" }   # the owner's public keys (ssh allowed_signers)
+    report = { hour = 9, pin_days = 3, weekday = 0 }           # daily report after 09:00; patrol on Mondays
 
     [team]
     writer = "claude"
@@ -33,11 +35,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from autopilot.gate.approvals import Approvals
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
 from autopilot.gate.executor import PatchRules, WriteExecutor
 from autopilot.gate.flow import Limits, RepoConfig, TicketFlow
 from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.report import Digest, Reports
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
 from autopilot.gate.verify import Environment, RoomVerifier
@@ -88,6 +92,8 @@ class Gate:
     refresh: Callable[[], None] = lambda: None  # re-read what may change between passes (repository policies)
     reviewers: tuple[AgentAdapter, ...] = ()  # the configured reviewers, for the review exam
     delivery: Delivery | None = None  # repositories with a [repos."x".delivery] table
+    approvals: Approvals | None = None  # the owner's signed approvals (SPEC §3)
+    reports: Reports | None = None  # the daily report and the weekly patrol
 
 
 def build(path: Path) -> Gate:
@@ -123,7 +129,8 @@ def build(path: Path) -> Gate:
 
     forge: Forge = _plugin(gate, "forge", mirrors=lambda repo: mirror(repo).git_dir)
     rooms: IsolationBackend = _plugin(gate, "isolation")
-    notifier: Notifier = _plugin(gate, "notifier")
+    channel: Notifier = _plugin(gate, "notifier")
+    notifier: Notifier = Digest(ledger, channel)  # urgent notices at once, the rest in the daily report
     author = _table(gate, "author", "gate")
     identity = Identity(str(author.get("name", "autopilot")), str(author.get("email", "autopilot@example.invalid")))
 
@@ -280,7 +287,15 @@ def build(path: Path) -> Gate:
             notifier.notify(Notice(f"{name}:policy:{normal.proposed_digest}", f"{name}: policy needs the owner",
                                    body, normal.paused))  # fmt: skip
 
-    return Gate(flow, ledger, rooms, refresh, tuple(reviewers), delivery)
+    approval = _table(gate, "approvals", "gate")
+    signers = Path(str(approval["signers"])) if "signers" in approval else None
+    report = _table(gate, "report", "gate")
+    reports = Reports(
+        ledger, flow, channel, clock=_now, delivery=delivery,
+        pin_days=int(report.get("pin_days", 3)), hour=int(report.get("hour", 9)),
+        weekday=int(report.get("weekday", 0)),
+    )  # fmt: skip
+    return Gate(flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports)
 
 
 POLICY_PATH = ".autopilot/policy.toml"

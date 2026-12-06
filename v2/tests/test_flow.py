@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import tempfile
@@ -9,9 +10,20 @@ import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autopilot.gate.broker import Broker
-from autopilot.gate.executor import PatchRules, WriteExecutor
-from autopilot.gate.flow import Limits, RepoConfig, ResumeError, Step, TicketFlow, is_high_risk, resume_hint
+from autopilot.gate.approvals import ApprovalError, Approvals
+from autopilot.gate.approve import ask, give
+from autopilot.gate.broker import Broker, Refused, ReviewPolicy, branch_of
+from autopilot.gate.executor import Candidate, PatchRules, WriteExecutor
+from autopilot.gate.flow import (
+    Limits,
+    RepoConfig,
+    ResumeError,
+    Step,
+    TicketFlow,
+    approve_hint,
+    is_high_risk,
+    resume_hint,
+)
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
@@ -28,7 +40,7 @@ from autopilot.kernel.interfaces import (
     TaskPackage,
     Usage,
 )
-from autopilot.kernel.ledger import Ledger
+from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeAgent, FakeForge, FakeNotifier
 from autopilot.plugins.isolation_local import LocalIsolation
@@ -41,6 +53,9 @@ FIX = (
     "printf '    def test_two(self):\\n        self.assertEqual(add(2, 2), 4)\\n' >> test_calc.py"
 )
 PASS = json.dumps({"verdict": "pass", "findings": []})
+SIGNATURE = (
+    b"-----BEGIN SSH SIGNATURE-----\nstand-in; the verifier is replaced in these tests\n-----END SSH SIGNATURE-----\n"
+)
 FAIL = json.dumps({"verdict": "fail", "findings": [{"severity": "high", "path": "calc.py", "message": "wrong"}]})
 
 
@@ -157,13 +172,85 @@ class FlowTest(unittest.TestCase):
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertEqual(self.forge.writes, [])
         self.assertEqual(len(self.notifier.sent), 1)
+        self.assertIn("autopilot approve ask --config <host file> merge 'o/r#1'", self.notifier.sent[0].body)
 
-    def test_a_ticket_that_asks_for_a_protected_change_is_not_started(self) -> None:
+    def rule_change(self) -> tuple[TicketFlow, str]:
+        """A change to the rules, tested and reviewed by two families, waiting for the owner's approval."""
+        self.writer.script = FIX + " && echo 'python3 -m unittest' >> ../repo/.autopilot/verify"
+        flow = self.flow()
+        flow.review_agents = [self.review_agent, ScriptedReviewer("fam-third", [PASS], name="second")]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        return flow, self.head_of("o/r#1")
+
+    def test_a_rule_change_is_pushed_and_merged_only_with_the_owners_signed_approval(self) -> None:
+        flow, head = self.rule_change()
+        ticket = "o/r#1"
+        self.assertEqual(self.ledger.review_families_passed(ticket, head), {"other-family", "fam-third"})
+        self.assertEqual(self.forge.writes, [])
+        candidate = Candidate(ticket, str(self.ledger.facts(ticket)["base"]), head, (".autopilot/verify",))
+        with self.assertRaisesRegex(Refused, "signed approval"):  # nothing leaves the host before it
+            flow.broker.push(REPO, branch_of(ticket), candidate, ReviewPolicy(2, "writer-family"), generation=1)
+        self.assertEqual(flow.run_once(), [])  # waiting: the scheduler does not touch it
+        gate = self.gate(flow)
+        request = ask(gate, argparse.Namespace(what="merge", ticket=ticket))
+        self.assertEqual((request.category, request.subject, request.target), ("rules", head, "main"))
+        self.assertIn(f"subject: {head}", request.text())
+        give(gate, request.id, SIGNATURE)
+        self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.PUBLISHED)])
+        self.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+        with self.assertRaisesRegex(ApprovalError, "used already"):
+            give(gate, request.id, SIGNATURE)
+
+    def test_an_approval_does_not_carry_over_to_another_head(self) -> None:
+        flow, head = self.rule_change()
+        gate = self.gate(flow)
+        request = ask(gate, argparse.Namespace(what="merge", ticket="o/r#1"))
+        # The owner sends it back to work first; the writer makes a new candidate, which waits again.
+        resume = ask(gate, argparse.Namespace(what="resume", ticket="o/r#1", fresh=True))
+        give(gate, resume.id, SIGNATURE)
+        self.writer.script = FIX.replace("a + b", "b + a") + " && echo '# again' >> ../repo/.autopilot/verify"
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertNotEqual(self.head_of("o/r#1"), head)
+        with self.assertRaisesRegex(ApprovalError, "moved on"):
+            give(gate, request.id, SIGNATURE)
+        self.assertEqual(self.forge.writes, [])
+
+    def test_a_bad_signature_approves_nothing(self) -> None:
+        flow, _ = self.rule_change()
+        gate = self.gate(flow, verify=lambda signers, text, signature: False)
+        request = ask(gate, argparse.Namespace(what="merge", ticket="o/r#1"))
+        with self.assertRaisesRegex(ApprovalError, "does not match"):
+            give(gate, request.id, SIGNATURE)
+        self.assertEqual(flow.run_once(), [])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+
+    def test_an_approved_ticket_moves_on_even_after_a_crash_before_the_move(self) -> None:
+        flow, head = self.rule_change()
+        gate = self.gate(flow)
+        request = ask(gate, argparse.Namespace(what="merge", ticket="o/r#1"))
+        give(gate, request.id, SIGNATURE)  # the approval is recorded; the move is the scheduler's
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertEqual(flow.run_once()[0], ("o/r#1", Step.APPROVED))
+
+    def gate(self, flow: TicketFlow, verify: object = None) -> argparse.Namespace:
+        signers = Path(tempfile.mkdtemp()) / "owner_signers"
+        signers.write_text("owner ssh-ed25519 AAAA\n")
+        signers.chmod(0o644)
+        signers.parent.chmod(0o755)
+        approvals = Approvals(
+            self.ledger, signers, clock=lambda: self.now[0],
+            verify=verify or (lambda signers, text, signature: True),  # type: ignore[arg-type]
+        )  # fmt: skip
+        return argparse.Namespace(flow=flow, ledger=self.ledger, approvals=approvals, delivery=None)
+
+    def test_a_ticket_that_asks_for_a_protected_change_is_worked_on_and_waits_before_pushing(self) -> None:
         self.forge.open_issues[REPO] = []
-        self.issue(2, "CI is slow", "Please change .github/ci.yml to cache pip")
-        self.assertEqual(self.flow().run_once(), [("o/r#2", Step.IDLE)])
-        self.assertIs(self.ledger.ticket("o/r#2").state, State.WAITING_HUMAN)
-        self.assertEqual(self.writer.started, [])
+        self.issue(2, "verify more", "Please change .autopilot/verify to also run the tests")
+        self.writer.script = FIX + " && echo 'python3 -m unittest' >> ../repo/.autopilot/verify"
+        self.assertEqual(self.flow().run_once(), [("o/r#2", Step.WAITING)])
+        self.assertEqual(len(self.writer.started), 1)
+        self.assertEqual(self.forge.writes, [])
 
     def test_weak_tests_never_publish_and_the_ticket_is_exhausted(self) -> None:
         # A fix without a proving test, edited a little differently every time.
@@ -183,7 +270,7 @@ class FlowTest(unittest.TestCase):
         flow = self.flow()
         flow.run_once()
         self.assertEqual(len(self.notifier.sent), 1)
-        self.assertIn("autopilot ticket resume", self.notifier.sent[0].body)
+        self.assertIn("autopilot approve ask --config <host file> resume 'o/r#1'", self.notifier.sent[0].body)
         self.assertIs(flow.resume("o/r#1"), State.RUNNING)
         self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])  # the writer still changes nothing
         self.assertEqual(len(self.notifier.sent), 2)
@@ -330,6 +417,28 @@ class FlowTest(unittest.TestCase):
         self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
         self.assertTrue(second.seen)
 
+    def test_a_migration_is_merged_by_the_gate_once_the_owner_signs(self) -> None:
+        self.writer.script = FIX + " && mkdir -p migrations && echo 'DROP TABLE t;' > migrations/0001.sql"
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", migration_dirs=("migrations",))  # type: ignore[index]
+        flow.review_agents = [self.review_agent, ScriptedReviewer("fam-third", [PASS], name="second")]  # high risk
+        flow.run_once()
+        ticket = "o/r#1"
+        head = self.head_of(ticket)
+        self.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(ticket, Step.WAITING)])
+        self.assertEqual(flow.run_once(), [(ticket, Step.IDLE)])  # the owner has neither signed nor merged
+        number = int(str(self.ledger.facts(ticket)["pull"]))
+        with self.assertRaisesRegex(Refused, "irreversible"):
+            flow.broker.merge(REPO, number, "main", ReviewPolicy(2, "writer-family"), ticket_id=ticket, generation=1)
+        gate = self.gate(flow)
+        request = ask(gate, argparse.Namespace(what="merge", ticket=ticket))
+        self.assertEqual((request.category, request.subject), ("irreversible", head))
+        give(gate, request.id, SIGNATURE)
+        self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.MERGED)])
+        actions = [e.payload["action"] for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)]
+        self.assertEqual(actions.count("approval"), 1)
+
     def test_a_migration_waits_for_the_owner_and_goes_on_once_they_merge_it(self) -> None:
         # SPEC §6.4, first version: the system merges no migration; the owner merges and applies it.
         self.writer.script = FIX + " && mkdir -p migrations && echo 'ALTER TABLE t ADD c INT;' > migrations/0001.sql"
@@ -395,10 +504,15 @@ class FlowTest(unittest.TestCase):
 
         from autopilot.__main__ import parser
 
-        words = shlex.split(resume_hint("o/r#1").split(": ", 1)[1].replace("<host file>", "h.toml"))
-        self.assertEqual(words[0], "autopilot")
-        args = parser().parse_args(words[1:])
-        self.assertEqual((args.command, args.action, args.ticket), ("ticket", "resume", "o/r#1"))
+        for hint, what in ((resume_hint("o/r#1"), "resume"), (approve_hint("merge", "o/r#1"), "merge")):
+            asked = hint.split(": ", 1)[1].split(", sign")[0].replace("<host file>", "h.toml")
+            words = shlex.split(asked)
+            self.assertEqual(words[0], "autopilot")
+            args = parser().parse_args(words[1:])
+            self.assertEqual((args.command, args.action, args.what, args.ticket), ("approve", "ask", what, "o/r#1"))
+            given = hint.rsplit("then: ", 1)[1].replace("<host file>", "h.toml").split(" < ")[0]
+            args = parser().parse_args(shlex.split(given)[1:])
+            self.assertEqual((args.command, args.action, args.id), ("approve", "give", "ID"))
 
     def test_failed_ci_sends_the_ticket_back(self) -> None:
         flow = self.flow()
@@ -418,6 +532,7 @@ class FlowTest(unittest.TestCase):
         flow.repos = {REPO: RepoConfig(REPO, assignee="me", require_label="autopilot")}
         self.assertEqual(flow.intake(flow.repos[REPO]), "o/r#4")
         self.assertIsNone(flow.intake(flow.repos[REPO]))  # the one slot is taken
+
 
 class RiskTest(unittest.TestCase):
     def test_high_risk_by_directory_segment_and_build_files(self) -> None:

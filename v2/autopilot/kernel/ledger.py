@@ -206,6 +206,18 @@ class Ledger:
         with self._tx():
             return self._append(kind, ticket_id, payload, attempt_id)
 
+    def spend_once(self, token: str, ticket_id: str | None, payload: Payload) -> bool:
+        """Use ``token`` up: true (and ``payload`` recorded as the owner's action) the first time only, also
+        when two processes try at once."""
+        with self._tx():
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (f"spent:{token}", str(self._clock()))
+            )
+            if cur.rowcount != 1:
+                return False
+            self._append(EventKind.HUMAN_ACTION, ticket_id, payload)
+            return True
+
     def events(self, *, kind: EventKind | None = None, ticket_id: str | None = None) -> list[Event]:
         sql = "SELECT seq, ts, kind, ticket_id, attempt_id, payload FROM events"
         where, args = [], []

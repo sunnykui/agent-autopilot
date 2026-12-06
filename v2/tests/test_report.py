@@ -1,0 +1,141 @@
+"""The daily report, the weekly patrol, and notices held for the report (SPEC §3, §7)."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from autopilot.gate.flow import Limits, RepoConfig
+from autopilot.gate.report import DAY, WEEK, Digest, Reports
+from autopilot.gate.retro import RETRO
+from autopilot.kernel.interfaces import Notice
+from autopilot.kernel.ledger import EventKind, Ledger, Verdict
+from autopilot.kernel.states import State
+from autopilot.plugins.fakes import FakeNotifier
+
+REPO = "o/r"
+os.environ["TZ"] = "UTC"
+time.tzset()
+MONDAY_10 = 1_796_637_600.0  # 2026-12-07 10:00 UTC, a Monday
+
+
+class Frozen:
+    def __init__(self, freezes: dict[str, Any]) -> None:
+        self.freezes = freezes
+
+    def status(self) -> list[dict[str, Any]]:
+        return [{"repo": REPO, "target": "prod", "freezes": self.freezes}, {"repo": REPO, "holds": ""}]
+
+
+class ReportTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now = [MONDAY_10 - 10 * DAY]
+        self.ledger = Ledger(Path(tmp.name) / "ledger.db", clock=lambda: self.now[0])
+        self.addCleanup(self.ledger.close)
+        self.channel = FakeNotifier()
+        self.flow = SimpleNamespace(repos={REPO: RepoConfig(REPO, assignee="me")}, limits=Limits(max_published_open=1))
+        self.reports = Reports(self.ledger, self.flow, self.channel, clock=lambda: self.now[0])  # type: ignore[arg-type]
+
+    def ticket(self, number: int, *path: State, reason: str = "") -> str:
+        name = f"{REPO}#{number}"
+        self.ledger.create_ticket(name, REPO)
+        for state in path:
+            self.now[0] += 600
+            wake = f"owner:{name}" if state is State.WAITING_HUMAN else None
+            self.ledger.move_ticket(name, state, reason=reason or state.value, wake=wake, slot_limit=9)
+        return name
+
+    def closed(self, number: int, seconds: dict[str, float]) -> str:
+        name = self.ticket(number, State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED, State.MERGED)
+        self.now[0] += 1800
+        for state in (State.DEPLOYED, State.VERIFIED, State.CLOSED):
+            self.ledger.move_ticket(name, state, reason=state.value, slot_limit=9)
+        self.ledger.record(EventKind.FACT, name, {RETRO: {"seconds": seconds, "rework": {"review": 2}}})
+        return name
+
+    def test_urgent_notices_go_out_at_once_and_the_rest_wait_for_the_report(self) -> None:
+        digest = Digest(self.ledger, self.channel)
+        digest.notify(Notice("a", f"{REPO}#1: waiting_human", "the writer found nothing to change", False))
+        digest.notify(Notice("b", f"{REPO}: prod frozen (outside)", "someone changed prod", True))
+        digest.notify(Notice("b", f"{REPO}: prod frozen (outside)", "someone changed prod", True))
+        self.assertEqual([n.dedupe_key for n in self.channel.sent], ["b"])
+        again = Digest(self.ledger, self.channel)  # after a restart the same cause is still known
+        again.notify(Notice("a", "x", "y", False))
+        report = self.reports.daily()
+        self.assertIn(f"- {REPO}#1\n  waiting_human: the writer found nothing to change", report)
+        self.assertIn("(sent at once) prod frozen (outside)", report)
+        self.assertEqual(report.count("the writer found nothing"), 1)
+
+    def test_what_waits_for_the_owner_comes_with_its_command_and_old_waits_are_pinned(self) -> None:
+        old = self.ticket(1, State.CLAIMED, State.RUNNING, State.WAITING_HUMAN, reason="writer found nothing")
+        self.now[0] += 4 * DAY
+        new = self.ticket(2, State.CLAIMED, State.RUNNING, State.WAITING_HUMAN, reason="tests keep failing")
+        self.reports.delivery = Frozen({"outside": {"why": "prod changed by hand", "since": self.now[0] - DAY}})
+        report = self.reports.daily()
+        pinned, rest = report.split("== Waiting for you\n")
+        self.assertIn(f"{old} [waiting_human", pinned)
+        self.assertNotIn(new, pinned)
+        self.assertIn(f"{new} [waiting_human", rest)
+        self.assertIn(f"autopilot approve ask --config <host file> resume '{new}'", rest)
+        self.assertIn("approve ask --config <host file> release o/r prod outside", rest)
+
+    def test_intake_stopped_by_the_allowance_is_listed_apart(self) -> None:
+        self.ticket(1, State.CLAIMED, State.RUNNING, State.PUBLISHED)
+        self.assertIn("== Not taking new tickets\n- o/r: 1 pushed tickets", self.reports.daily())
+
+    def test_the_report_goes_out_once_a_day_after_its_hour(self) -> None:
+        self.now[0] = MONDAY_10 - 2 * 3600  # 08:00
+        self.reports.run_once()
+        self.assertEqual(self.channel.sent, [])
+        self.now[0] = MONDAY_10
+        self.reports.run_once()
+        self.reports.run_once()
+        self.assertEqual([n.dedupe_key for n in self.channel.sent], ["daily:2026-12-07", "weekly:2026-12-07"])
+        self.now[0] += DAY
+        self.reports.run_once()
+        self.assertEqual(self.channel.sent[-1].dedupe_key, "daily:2026-12-08")
+        self.assertEqual(len(self.channel.sent), 3)  # no patrol on Tuesday
+
+    def test_finished_work_and_owner_actions_are_counted(self) -> None:
+        self.closed(1, {"write": 600})
+        self.ledger.spend_once("approval:x", None, {"action": "approval"})
+        report = self.reports.daily()
+        self.assertIn(f"- {REPO}#1 closed after", report)
+        self.assertIn("- tickets closed: 1", report)
+        self.assertIn("- owner actions: 1 (goal: at most 2 a week)", report)
+
+    def test_the_patrol_names_the_largest_segment_and_checks_its_proposal_a_week_later(self) -> None:
+        self.now[0] = MONDAY_10 - 3 * DAY
+        for n in range(3):
+            self.closed(n + 1, {"write": 300, "review": 3000, "waiting": 100})
+        self.now[0] = MONDAY_10
+        first = self.reports.weekly(record=True)
+        self.assertIn("- review: ", first)
+        self.assertIn("cut review rework (sent back by: review (6x))", first)
+        self.assertIn("now 50 min; expected: down 25% or more", first)
+        self.now[0] = MONDAY_10 + WEEK - 2 * DAY
+        for n in range(3):
+            self.closed(n + 10, {"write": 300, "review": 2900, "waiting": 100})
+        self.now[0] = MONDAY_10 + WEEK
+        second = self.reports.weekly(record=True)
+        self.assertIn("did not help: median review 50 min -> 48 min; take it back", second)
+
+    def test_a_reviewer_that_always_says_the_same_is_named(self) -> None:
+        name = self.ticket(1, State.CLAIMED)
+        for n in range(10):
+            self.ledger.record_evidence(name, "review", f"{n:040x}", Verdict.PASS, family="lenient")
+        self.ledger.record_evidence(name, "review", "f" * 40, Verdict.FAIL, family="fair")
+        report = self.reports.weekly()
+        self.assertIn("- lenient: the last 10 reviews all passed", report)
+        self.assertNotIn("fair", report)
+
+
+if __name__ == "__main__":
+    unittest.main()

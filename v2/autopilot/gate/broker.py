@@ -19,7 +19,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from autopilot.gate.executor import PATCH_GATE, Candidate
+from autopilot.gate.approvals import RULES
+from autopilot.gate.executor import APPROVAL, PATCH_GATE, Candidate
 from autopilot.gate.text import closing_keyword, marker_of, with_marker
 from autopilot.kernel.interfaces import Forge, ForgeRejected, ForgeTemporaryError, PullRequest
 from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, Verdict
@@ -98,6 +99,18 @@ class Broker:
                 f" has: {sorted(passed) or 'none'}"
             )
 
+    def _require_approved(self, ticket_id: str, head_sha: str, categories: tuple[str, ...] | None = None) -> None:
+        """A head marked as needing the owner's approval (of ``categories``; ``None``: any) goes nowhere until
+        the owner's signed approval of exactly that head is recorded (SPEC §3)."""
+        evidence = self._ledger.latest_evidence(ticket_id, head_sha)
+        waiting = sorted(
+            str(family)
+            for (kind, family), verdict in evidence.items()
+            if kind == APPROVAL and verdict is not Verdict.PASS and (categories is None or family in categories)
+        )
+        if waiting:
+            raise Refused(f"{head_sha} needs the owner's signed approval ({', '.join(waiting)})")
+
     def _require_repo(self, ticket_id: str, repo: str) -> None:
         if self._ledger.ticket_repo(ticket_id) != repo:
             raise Refused(f"ticket {ticket_id} does not belong to {repo}")
@@ -123,6 +136,8 @@ class Broker:
         self._require_target(candidate.ticket_id, repo, branch)
         self._require_reviews(candidate.ticket_id, candidate.head_sha, policy)
         self._require_passed(candidate.ticket_id, candidate.head_sha, (TEST_VALIDITY,))
+        # A rule change is not even pushed unapproved: CI on the branch would already run changed workflows.
+        self._require_approved(candidate.ticket_id, candidate.head_sha, (RULES,))
         current = self._forge.branch_head(repo, branch)
         if current == candidate.head_sha:
             return
@@ -233,6 +248,7 @@ class Broker:
         head = pull.head_sha
         self._require_reviews(ticket_id, head, policy)
         self._require_passed(ticket_id, head, (CHECKS, TEST_VALIDITY, RUN_RECORD))
+        self._require_approved(ticket_id, head)
         op_id = self._ledger.prepare_intent(
             "merge",
             f"{repo}#{number}",

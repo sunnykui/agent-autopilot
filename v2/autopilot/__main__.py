@@ -42,25 +42,41 @@ def parser() -> argparse.ArgumentParser:
     ticket = commands.add_parser("ticket", help="see and steer tickets").add_subparsers(dest="action", required=True)
     listing = ticket.add_parser("list", help="every ticket with its state and what it waits for")
     listing.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
-    resume = ticket.add_parser("resume", help="send a ticket that waits for the owner back to work")
-    resume.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
-    resume.add_argument("ticket", help="ticket id, for example owner/name#12")
-    resume.add_argument("--fresh", action="store_true", help="drop the current candidate and start from the base")
     delivery = commands.add_parser("delivery", help="see and steer deployment").add_subparsers(
         dest="action", required=True
     )
     status = delivery.add_parser("status", help="what each target runs, has verified, and why it is frozen")
     status.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    report = commands.add_parser("report", help="the daily report (and, with --weekly, the global patrol)")
+    report.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    report.add_argument("--weekly", action="store_true", help="the weekly global patrol instead")
+    approve = commands.add_parser("approve", help="the owner's signed approvals (SPEC §3)").add_subparsers(
+        dest="action", required=True
+    )
+    listed = approve.add_parser("list", help="approval requests not used and not expired")
+    listed.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    give = approve.add_parser("give", help="hand back a request signed on your own device (signature on stdin)")
+    give.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    give.add_argument("id", help="the request id printed by approve ask")
+    asking = approve.add_parser("ask", help="print the text to sign for one approval")
+    asking.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    ask = asking.add_subparsers(dest="what", required=True)
     for name, text in (
-        ("release", "lift a freeze of a target"),
+        ("merge", "merge a ticket's pull request that changes the rules or needs a migration"),
+        ("resume", "send a ticket that waits for the owner back to work"),
+        ("release", "lift a freeze of a deployment target"),
         ("adopt", "accept the version a target declares now (someone else deployed it)"),
     ):
-        sub = delivery.add_parser(name, help=text)
-        sub.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
-        sub.add_argument("repo", help="repository, for example owner/name")
-        sub.add_argument("target", help="target name, for example prod")
+        sub = ask.add_parser(name, help=text)
+        if name in ("merge", "resume"):
+            sub.add_argument("ticket", help="ticket id, for example owner/name#12")
+        else:
+            sub.add_argument("repo", help="repository, for example owner/name")
+            sub.add_argument("target", help="target name, for example prod")
         if name == "release":
             sub.add_argument("reason", help="the freeze to lift, as shown by delivery status")
+        if name == "resume":
+            sub.add_argument("--fresh", action="store_true", help="drop the current candidate; start from the base")
     return parser
 
 
@@ -69,11 +85,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "exam":
         return _exam(args.config, args.questions, args.out, args.agents, args.parallel)
     if args.command == "ticket":
-        return _ticket(args.config, args.action, getattr(args, "ticket", ""), fresh=getattr(args, "fresh", False))
+        return _tickets(args.config)
     if args.command == "run":
         return _run(args.config, once=args.once, interval=args.interval)
     if args.command == "delivery":
         return _delivery(args)
+    if args.command == "approve":
+        return _approve(args)
+    if args.command == "report":
+        return _report(args.config, weekly=args.weekly)
     try:
         if args.action == "describe":
             print("\n".join(BUILTIN.describe()))
@@ -121,29 +141,62 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
         if gate.delivery is not None:
             gate.delivery.run_once()
+        if gate.reports is not None:
+            try:
+                gate.reports.run_once()
+            except Exception as error:  # noqa: BLE001 - a report that cannot be written never stops the gate
+                print(f"report: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         if once:
             return 0
         time.sleep(interval)
 
 
-def _ticket(config: Path, action: str, ticket: str, *, fresh: bool) -> int:
-    from autopilot.gate.flow import ResumeError
-    from autopilot.kernel.ledger import LedgerError
-    from autopilot.kernel.states import TransitionError
+def _tickets(config: Path) -> int:
     from autopilot.wiring import build
 
     gate = build(config)
-    if action == "list":
-        for name in gate.ledger.tickets():
-            current = gate.ledger.ticket(name)
-            print(f"{name}\t{current.state.value}\t{current.wake or ''}")
-        return 0
+    for name in gate.ledger.tickets():
+        current = gate.ledger.ticket(name)
+        print(f"{name}\t{current.state.value}\t{current.wake or ''}")
+    return 0
+
+
+def _approve(args: argparse.Namespace) -> int:
+    """Ask for, or hand back, one signed approval. Nothing changes before a good signature comes back."""
+    from autopilot.gate.approvals import ApprovalError
+    from autopilot.gate.approve import ask, give
+    from autopilot.wiring import build
+
+    gate = build(args.config)
+    assert gate.approvals is not None
     try:
-        target = gate.flow.resume(ticket, fresh=fresh)
-    except (ResumeError, TransitionError, LedgerError) as error:
-        print(f"cannot resume: {error}", file=sys.stderr)
+        if args.action == "list":
+            for request in gate.approvals.open_requests():
+                print(f"{request.id}\t{request.action}\t{request.repo}\t{request.target}\t{request.ticket}")
+            return 0
+        if args.action == "ask":
+            request = ask(gate, args)
+            sys.stdout.write(request.text())
+            print(
+                f"\nSign the text above on your own device (ssh-keygen -Y sign -f <your key> -n autopilot-approval"
+                f" < request.txt > request.sig), then: autopilot approve give --config <host file> {request.id}"
+                " < request.sig   (valid for one hour, once)",
+                file=sys.stderr,
+            )
+            return 0
+        print(give(gate, args.id, sys.stdin.buffer.read()))
+        return 0
+    except (ApprovalError, KeyError) as error:
+        print(f"not approved: {error}", file=sys.stderr)
         return 1
-    print(f"{ticket} goes back to {target.value}; the next pass picks it up")
+
+
+def _report(config: Path, *, weekly: bool) -> int:
+    from autopilot.wiring import build
+
+    gate = build(config)
+    assert gate.reports is not None
+    print(gate.reports.weekly() if weekly else gate.reports.daily())
     return 0
 
 
@@ -156,16 +209,7 @@ def _delivery(args: argparse.Namespace) -> int:
     if gate.delivery is None:
         print("no repository in this host file delivers", file=sys.stderr)
         return 1
-    if args.action == "status":
-        print(json.dumps(gate.delivery.status(), indent=1, default=str))
-        return 0
-    reason = "outside" if args.action == "adopt" else args.reason
-    try:
-        gate.delivery.request(args.repo, args.target, reason, adopt=args.action == "adopt")
-    except KeyError as error:
-        print(f"cannot: {error}", file=sys.stderr)
-        return 1
-    print(f"recorded; the next pass applies it ({args.repo} {args.target}: {reason})")
+    print(json.dumps(gate.delivery.status(), indent=1, default=str))
     return 0
 
 
