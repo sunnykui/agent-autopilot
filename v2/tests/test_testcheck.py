@@ -101,6 +101,18 @@ class CheckerTest(unittest.TestCase):
         verdict, why = self.verdict({"calc.py": calc, "test_mul.py": test}, kind="feature")
         self.assertIs(verdict, Verdict.PASS, why)
 
+    def test_a_crash_on_the_base_that_the_fix_removes_is_proof(self) -> None:
+        # Found on the testbed: the new test raises ZeroDivisionError on the base (an error, not an assertion).
+        calc = CALC + "\ndef mean(v):\n    return sum(v) / len(v)\n"
+        fixed = CALC + "\ndef mean(v):\n    return sum(v) / len(v) if v else 0.0\n"
+        test = "import unittest\nfrom calc import mean\n\nclass E(unittest.TestCase):\n    def test_empty(self):\n        self.assertEqual(mean([]), 0.0)\n"
+        (self.work / "calc.py").write_text(calc)
+        git(self.work, "commit", "-q", "-am", "mean")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        verdict, why = self.verdict({"calc.py": fixed, "test_mean.py": test})
+        self.assertIs(verdict, Verdict.PASS, why)
+
     def test_refactor_needs_no_new_failing_test_but_keeps_everything(self) -> None:
         verdict, why = self.verdict({"calc.py": "def add(a, b):\n    result = a - b\n    return result\n"}, "refactor")
         self.assertIs(verdict, Verdict.PASS, why)

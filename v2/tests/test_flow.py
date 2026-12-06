@@ -11,7 +11,7 @@ from pathlib import Path
 
 from autopilot.gate.broker import Broker
 from autopilot.gate.executor import PatchRules, WriteExecutor
-from autopilot.gate.flow import Limits, RepoConfig, Step, TicketFlow
+from autopilot.gate.flow import Limits, RepoConfig, ResumeError, Step, TicketFlow, resume_hint
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
@@ -173,6 +173,44 @@ class FlowTest(unittest.TestCase):
         self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
         self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+
+    def test_the_owner_resumes_a_waiting_ticket_and_a_new_pause_is_news_again(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        flow = self.flow()
+        flow.run_once()
+        self.assertEqual(len(self.notifier.sent), 1)
+        self.assertIn("autopilot ticket resume", self.notifier.sent[0].body)
+        self.assertIs(flow.resume("o/r#1"), State.RUNNING)
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])  # the writer still changes nothing
+        self.assertEqual(len(self.notifier.sent), 2)
+        flow.resume("o/r#1")
+        self.writer.script = FIX
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+
+    def test_the_owner_gives_an_exhausted_ticket_more_rounds(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && date +%N >> notes.txt"
+        flow = self.flow(rounds_on_resume=1)
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.EXHAUSTED)])
+        self.assertIs(flow.resume("o/r#1"), State.RUNNING)
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.EXHAUSTED)])
+        self.assertEqual(len(self.writer.started), 4 + 2)  # max_writer_runs, then 2 per granted round
+        self.assertEqual(len(self.notifier.sent), 2)
+
+    def test_only_a_paused_ticket_can_be_resumed(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        with self.assertRaises(ResumeError):
+            flow.resume("o/r#1")  # published, not waiting
+
+    def test_the_resume_hint_names_a_real_command(self) -> None:
+        import shlex
+
+        from autopilot.__main__ import parser
+
+        words = shlex.split(resume_hint("o/r#1").split(": ", 1)[1].replace("<host file>", "h.toml"))
+        self.assertEqual(words[0], "autopilot")
+        args = parser().parse_args(words[1:])
+        self.assertEqual((args.command, args.action, args.ticket), ("ticket", "resume", "o/r#1"))
 
     def test_failed_ci_sends_the_ticket_back(self) -> None:
         flow = self.flow()

@@ -11,7 +11,7 @@ from autopilot.kernel.options import BUILTIN
 from autopilot.settings import Selection, effective, read_toml, validate_host, validate_policy
 
 
-def main(argv: list[str] | None = None) -> int:
+def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="autopilot")
     commands = parser.add_subparsers(dest="command", required=True)  # config | run
     config = commands.add_parser("config", help="inspect configuration").add_subparsers(dest="action", required=True)
@@ -32,7 +32,19 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     run.add_argument("--once", action="store_true", help="one pass, then exit")
     run.add_argument("--interval", type=int, default=300, help="seconds between passes")
-    args = parser.parse_args(argv)
+    ticket = commands.add_parser("ticket", help="see and steer tickets").add_subparsers(dest="action", required=True)
+    listing = ticket.add_parser("list", help="every ticket with its state and what it waits for")
+    listing.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    resume = ticket.add_parser("resume", help="send a ticket that waits for the owner back to work")
+    resume.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    resume.add_argument("ticket", help="ticket id, for example owner/name#12")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    if args.command == "ticket":
+        return _ticket(args.config, args.action, getattr(args, "ticket", ""))
     if args.command == "run":
         return _run(args.config, once=args.once, interval=args.interval)
     try:
@@ -78,6 +90,27 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         if once:
             return 0
         time.sleep(interval)
+
+
+def _ticket(config: Path, action: str, ticket: str) -> int:
+    from autopilot.gate.flow import ResumeError
+    from autopilot.kernel.ledger import LedgerError
+    from autopilot.kernel.states import TransitionError
+    from autopilot.wiring import build
+
+    gate = build(config)
+    if action == "list":
+        for name in gate.ledger.tickets():
+            current = gate.ledger.ticket(name)
+            print(f"{name}\t{current.state.value}\t{current.wake or ''}")
+        return 0
+    try:
+        target = gate.flow.resume(ticket)
+    except (ResumeError, TransitionError, LedgerError) as error:
+        print(f"cannot resume: {error}", file=sys.stderr)
+        return 1
+    print(f"{ticket} goes back to {target.value}; the next pass picks it up")
+    return 0
 
 
 def _clean_rooms(rooms: object, ledger: object) -> None:

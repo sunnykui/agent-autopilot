@@ -600,6 +600,22 @@ class FlowTest(GateCase):
         self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.assertEqual(self.forge.branch_head(REPO, "agent/t1"), candidate.head_sha)
 
+    def test_interpreter_caches_never_enter_the_patch(self) -> None:
+        # Found on the testbed: the writer ran the tests and __pycache__/*.pyc rode along into the change.
+        rooms = LocalIsolation()
+        work = rooms.open(Role.WORK)
+        self.addCleanup(work.close)
+        baseline = stage_workspace(work, self.mirror.snapshot(self.base, max_bytes=10**6))
+        edit = (
+            "cd repo && echo \"print('three')\" > app.py && mkdir -p __pycache__ sub/__pycache__ .pytest_cache"
+            " && echo x > __pycache__/app.cpython-312.pyc && echo x > sub/__pycache__/m.pyc && echo x > stray.pyc"
+            " && echo x > .pytest_cache/v && git -c user.name=x -c user.email=x@invalid add -f __pycache__"
+            " && git -c user.name=x -c user.email=x@invalid commit -qm cache"
+        )
+        self.assertEqual(work.run(["sh", "-c", edit], timeout_seconds=30).exit_code, 0)
+        candidate = self.executor.accept_patch("t1", self.base, collect_patch(work, baseline), "change app")
+        self.assertEqual(sorted(candidate.paths), ["app.py"])
+
     def test_writer_cannot_smuggle_protected_changes_or_history(self) -> None:
         rooms = LocalIsolation()
         work = rooms.open(Role.WORK)

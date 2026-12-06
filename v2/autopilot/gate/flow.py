@@ -94,6 +94,15 @@ class RepoConfig:
     protected: tuple[str, ...] = (".github/**", ".autopilot/**")
 
 
+class ResumeError(Exception):
+    """The ticket is not paused for the owner."""
+
+
+def resume_hint(ticket: str) -> str:
+    """The one place the resume command is spelled; a contract test checks the command exists."""
+    return f"To send it back to work: autopilot ticket resume --config <host file> '{ticket}'"
+
+
 @dataclass(frozen=True)
 class Limits:
     slots: int = 1
@@ -102,6 +111,7 @@ class Limits:
     review_families_high_risk: int = 2
     max_rounds: int = 6
     max_writer_runs: int = 10
+    rounds_on_resume: int = 3
     work_timeout: int = 3600
     resource_wait_seconds: int = 1800
 
@@ -201,12 +211,14 @@ class TicketFlow:
             self._fact(ticket, base=base)
         while True:
             facts = self.ledger.facts(ticket)
+            extra = _int(facts.get("owner_resumes")) * self.limits.rounds_on_resume
             if (
-                self._rounds(ticket) >= self.limits.max_rounds
-                or _int(facts.get("writer_runs")) >= self.limits.max_writer_runs
+                self._rounds(ticket) >= self.limits.max_rounds + extra
+                or _int(facts.get("writer_runs")) >= self.limits.max_writer_runs + 2 * extra
             ):
                 self.ledger.move_ticket(ticket, State.EXHAUSTED, reason="review rounds or writer runs used up")
-                self._notify(ticket, "exhausted", "used up its review rounds; needs the owner", urgent=False)
+                self._notify(ticket, "exhausted", f"used up its review rounds or writer runs. {resume_hint(ticket)}",
+                             urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
             step = self._write(ticket, cfg, facts)
             if step is Step.AGAIN:
@@ -446,13 +458,35 @@ class TicketFlow:
         self.ledger.move_ticket(ticket, State.WAITING_RESOURCE, reason=why, wake=wake)
         return Step.WAITING
 
+    def resume(self, ticket: str) -> State:
+        """The owner sends a paused ticket back to work (SPEC §5 rule 11: every pause has a way back).
+
+        A ticket waiting for the owner goes back to where it waited, one that used up its budget goes back to
+        work. Each resume grants ``review.rounds_on_resume`` more review rounds (and twice as many writer
+        runs) and starts the writer's failure count over.
+        """
+        current = self.ledger.ticket(ticket)
+        if current.state is State.WAITING_HUMAN:
+            target = current.resume_to
+        elif current.state is State.EXHAUSTED:
+            target = State.RUNNING
+        else:
+            raise ResumeError(f"{ticket} is {current.state.value}, not waiting for the owner")
+        assert target is not None
+        resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
+        self.ledger.move_ticket(ticket, target, reason="owner resumed", by_owner=True, slot_limit=self.limits.slots)
+        self._fact(ticket, owner_resumes=resumes, writer_failures=0)
+        return target
+
     def _wait_human(self, ticket: str, why: str) -> Step:
         self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}")
-        self._notify(ticket, "waiting_human", why, urgent=False)
+        self._notify(ticket, "waiting_human", f"{why}. {resume_hint(ticket)}", urgent=False)
         return Step.WAITING
 
     def _notify(self, ticket: str, cause: str, text: str, *, urgent: bool) -> None:
-        self.notifier.notify(Notice(f"{ticket}:{cause}", f"{ticket}: {cause}", text, urgent))
+        # One notice per cause per pause: after the owner resumes, the same cause is news again.
+        resumes = _int(self.ledger.facts(ticket).get("owner_resumes"))
+        self.notifier.notify(Notice(f"{ticket}:{cause}:{resumes}", f"{ticket}: {cause}", text, urgent))
 
     def _fact(self, ticket: str, **values: object) -> None:
         self.ledger.record(EventKind.FACT, ticket, values)

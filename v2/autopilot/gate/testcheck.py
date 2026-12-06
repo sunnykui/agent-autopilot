@@ -159,8 +159,9 @@ def judge(
     for test in targets:
         own = mixed.results.get(test)
         whole_module = mixed.results.get(f"module:{module_of(test)}")
-        # On the base the new test must fail by assertion, or because what it tests does not exist yet.
-        if (own is not None and own[0] in (FAILED, MISSING)) or (
+        # On the base the new test must fail: by assertion, by the crash the change removes, or because what it
+        # tests does not exist yet. The same test code passes on the candidate, so the change is what made it pass.
+        if (own is not None and own[0] in (FAILED, ERROR, MISSING)) or (
             own is None and whole_module is not None and whole_module[0] == MISSING
         ):
             proving.append(test)

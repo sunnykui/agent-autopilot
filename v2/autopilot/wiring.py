@@ -165,6 +165,7 @@ def build(path: Path) -> Gate:
         review_families=number(host, "review.families"),
         review_families_high_risk=number(host, "review.families_high_risk"),
         max_rounds=number(host, "review.max_rounds"),
+        rounds_on_resume=number(host, "review.rounds_on_resume"),
         work_timeout=number(host, "work.timeout_seconds"),
     )
     broker = Broker(

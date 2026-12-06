@@ -23,8 +23,14 @@ _BASELINE = (
 )
 # Everything the writer changed, including new and deleted files, as one binary-safe patch.
 # Compared against the baseline the gate remembers, not against whatever the writer's HEAD is now:
-# commits the writer made on its own are part of the change.
-_PATCH = f'cd {REPO_DIR} && git add -A -f && git diff --cached --binary --no-color --no-ext-diff "$1" --'
+# commits the writer made on its own are part of the change. Files the repository ignores stay out, and
+# interpreter caches stay out even when committed or not ignored (running the tests leaves them behind).
+# Leaving a file out cannot smuggle anything in: the patch gate still checks everything the patch holds.
+CACHE_PATTERNS = ("**/__pycache__/**", "**/*.py[cod]", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**")
+_EXCLUDE = " ".join(f"':(glob,exclude){p}'" for p in CACHE_PATTERNS)
+_PATCH = (
+    f"cd {REPO_DIR} && git add -A && git diff --cached --binary --no-color --no-ext-diff \"$1\" -- . {_EXCLUDE}"
+)
 _COMMIT_ID = re.compile(r"^[0-9a-f]{40,64}$")
 
 
