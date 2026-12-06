@@ -200,6 +200,7 @@ def build(path: Path) -> Gate:
         ledger=ledger, forge=forge, broker=broker, rooms=rooms, mirrors=mirror, executors=executor,
         checkers=checker, reviewers=reviewer, writer=writer, review_agents=reviewers, repos=repos,
         notifier=notifier, clock=_now, limits=limits,
+        retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
 

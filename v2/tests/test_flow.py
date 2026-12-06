@@ -289,6 +289,29 @@ class FlowTest(unittest.TestCase):
         flow.repos[REPO] = RepoConfig(REPO, assignee="me", paused="no owner-confirmed policy yet")  # type: ignore[index]
         self.assertEqual(flow.run_once(), [])
 
+    def test_after_rework_the_retrospective_leaves_a_lesson_the_next_writer_sees(self) -> None:
+        self.review_agent.answers = [FAIL, PASS]
+        lesson = json.dumps({"lessons": [{"category": "correctness", "text": "Check the sign of arithmetic."}]})
+        teacher = ScriptedReviewer("fam-other", [lesson], name="teacher")
+        flow = self.flow()
+        flow.retro_agent = teacher
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        flow.run_once()  # merged
+        flow.run_once()  # retrospective
+        figures = self.ledger.facts(ticket)["retro"]
+        assert isinstance(figures, dict)
+        self.assertEqual((figures["outcome"], figures["review_rounds"], figures["rework"]["review"]), ("merged", 2, 1))
+        self.assertEqual(figures["defect_categories"], {"other": 1})
+        self.assertIn('"review_rounds": 2', teacher.seen[0].instructions)
+        self.assertNotIn("wrong", teacher.seen[0].instructions)  # the reviewer's own words never reach it
+        self.issue(2, "next")
+        self.writer.script = FIX
+        flow.run_once()
+        hints = "\n".join(self.writer.started[-1].hints)
+        self.assertIn("[correctness] whole repository: Check the sign of arithmetic.", hints)
+
     def test_only_a_paused_ticket_can_be_resumed(self) -> None:
         flow = self.flow()
         flow.run_once()

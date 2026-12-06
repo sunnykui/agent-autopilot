@@ -11,11 +11,13 @@ from __future__ import annotations
 import enum
 import fnmatch
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import Candidate, PatchRejected, Reason, WriteExecutor, is_protected
 from autopilot.gate.mirror import Mirror
+from autopilot.gate.retro import RETRO, learn, lessons_for
+from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import Outcome as ReviewOutcome
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import collect_patch, stage_workspace
@@ -156,6 +158,8 @@ class TicketFlow:
     notifier: Notifier
     clock: Callable[[], float]
     limits: Limits = field(default_factory=Limits)
+    retro_agent: AgentAdapter | None = None  # asks for lessons after rework (SPEC §7); None: numbers only
+    retro_seconds: int = 300
 
     # -- scheduler ----------------------------------------------------------
 
@@ -168,6 +172,7 @@ class TicketFlow:
             done.append((ticket, self._guarded(ticket, self.settle)))
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
             done.append((ticket, self._guarded(ticket, self.work)))
+        self._retrospect_one()
         for repo in self.repos.values():
             try:
                 claimed = self.intake(repo)
@@ -178,6 +183,26 @@ class TicketFlow:
             if claimed is not None:
                 done.append((claimed, self._guarded(claimed, self.work)))
         return done
+
+    def _retrospect_one(self) -> None:
+        """At most one retrospective per pass, for a finished ticket that has none yet. It never fails the pass."""
+        for ticket in self.ledger.tickets(State.MERGED, State.EXHAUSTED, State.RELEASED):
+            facts = self.ledger.facts(ticket)
+            if RETRO in facts:
+                continue
+            try:
+                paths: list[str] = []
+                if facts.get("head") and facts.get("base"):
+                    mirror = self.mirrors(self.ledger.ticket_repo(ticket))
+                    paths = [c.path for c in mirror.changes(str(facts["base"]), mirror.tree_of(str(facts["head"])))]
+                figures = retro_numbers(self.ledger, ticket, paths)
+                if self.retro_agent is None:
+                    self._fact(ticket, **{RETRO: asdict(figures)})
+                else:
+                    learn(figures, self.retro_agent, self.rooms, self.ledger, seconds=self.retro_seconds)
+            except Exception as error:  # noqa: BLE001 - learning is best effort; the ticket is already done
+                self._fact(ticket, **{RETRO: {"error": f"{type(error).__name__}: {error}"[:300]}})
+            return
 
     def _guarded(self, ticket: str, step: Callable[[str], Step]) -> Step:
         """One ticket's fault stays with that ticket: it waits (for a resource or the owner), the pass goes on."""
@@ -297,6 +322,10 @@ class TicketFlow:
             instructions = "Your previous attempt was not accepted. Fix all of this, every instance:\n- " + "\n- ".join(
                 feedback
             )
+        earlier = lessons_for(self.ledger, cfg.repo)
+        learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in earlier]
+        if learned:
+            hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
         task = TaskPackage(
             ticket,
             WRITER_PROMPT.format(title=_one_line(str(facts.get("title", ""))), instructions=instructions),
@@ -563,6 +592,7 @@ class TicketFlow:
         if fresh and target is not State.RUNNING:
             raise ResumeError(f"{ticket} waits at {target.value}; only work in progress can start again")
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
+        self.ledger.record(EventKind.HUMAN_ACTION, ticket, {"action": "resume", "fresh": fresh})
         self.ledger.move_ticket(ticket, target, reason="owner resumed", by_owner=True, slot_limit=self.limits.slots)
         if fresh:
             self._fact(ticket, owner_resumes=resumes, writer_failures=0, reviewer_faults=0, head="", base="",

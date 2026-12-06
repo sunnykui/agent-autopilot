@@ -33,13 +33,25 @@ The change under review (base {base} -> candidate {head}):
 {diff}
 {fence}
 
-Check, in this order: does the change do what the ticket asks; is it correct (edge cases, errors,
-concurrency, data invariants); do the tests really test the change (assertions that would fail
-without it); does it touch anything outside the ticket's scope; any security problem.
-Report every instance of a problem class, not just the first.
+Check, in this order: does the change do what the ticket asks; is it correct for the inputs the
+program will really get (errors, concurrency, data invariants); do the tests really test the change
+(assertions that would fail without it); does it touch anything outside the ticket's scope; any
+security problem. Report every instance of a problem class, not just the first.
+
+Judge the change against the ticket and the conventions of the code around it. Severity:
+- high: for realistic inputs the change does not do what the ticket asks, breaks existing behaviour,
+  loses or corrupts data, or opens a security hole.
+- medium: a real defect a careful maintainer would not merge: a wrong result for a realistic input,
+  an error that is hidden, tests that would pass without the change, complexity the ticket does not
+  need that makes the code harder to maintain.
+- low: everything else, including inputs outside what the ticket and the surrounding code handle
+  (extreme or special float values, values near type limits) unless the ticket is about them,
+  style, naming and alternatives.
+Every high or medium finding names a concrete input or scenario and what goes wrong.
 
 End your answer with exactly one JSON object and nothing after it:
-{{"verdict": "pass" | "fail", "findings": [{{"severity": "high" | "medium" | "low", "path": "...", "message": "..."}}]}}
+{{"verdict": "pass" | "fail", "findings": [{{"severity": "high" | "medium" | "low",
+  "category": {categories}, "path": "...", "message": "..."}}]}}
 Use "fail" if there is any high or medium finding.
 """
 
@@ -55,6 +67,7 @@ class Finding:
     severity: str
     path: str
     message: str
+    category: str = "other"
 
 
 @dataclass(frozen=True)
@@ -66,6 +79,8 @@ class ReviewResult:
 
 
 SEVERITIES = frozenset({"high", "medium", "low"})
+# What a finding is about. The retrospective learns from these, never from the reviewer's own words.
+CATEGORIES = ("correctness", "tests", "scope", "edge_cases", "complexity", "security", "other")
 
 
 def fence_for(text: str) -> str:
@@ -107,7 +122,8 @@ def _verdict_of(value: object) -> tuple[str, tuple[Finding, ...]] | None:
         severity, path, message = item["severity"], item["path"], item["message"]
         if severity not in SEVERITIES or not isinstance(path, str) or not isinstance(message, str):
             return None
-        findings.append(Finding(severity, path, message[:2000]))
+        category = item.get("category", "other")
+        findings.append(Finding(severity, path, message[:2000], category if category in CATEGORIES else "other"))
     if verdict == "fail" and not any(f.severity in BLOCKING for f in findings):
         return None  # a rejection with nothing blocking gives the writer nothing to act on
     return verdict, tuple(findings)
@@ -133,6 +149,7 @@ class Reviewer:
             head=head[:12],
             diff=diff,
             fence=fence_for(diff),
+            categories=" | ".join(f'"{c}"' for c in CATEGORIES),
         )
         room = self.rooms.open(Role.REVIEW)
         try:
