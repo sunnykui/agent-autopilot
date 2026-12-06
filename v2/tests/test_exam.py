@@ -89,6 +89,7 @@ class SittingTest(unittest.TestCase):
                 ("q-defect", bad, "defect", '[answer]\npath = "app.py"\n'),
                 ("q-control", fine, "control", ""),
                 ("q-docs", docs, "control", ""),
+                ("q-broken", "0" * 40, "control", ""),  # a commit that does not exist
             ):
                 parent = base if name != "q-docs" else fine
                 (questions / f"{name}.toml").write_text(
@@ -99,6 +100,9 @@ class SittingTest(unittest.TestCase):
         self.assertEqual((result["found"], result["defects"]), (1, 1))
         self.assertEqual((result["false_positives"], result["controls"]), (1, 2))
         self.assertEqual(result["false_positive_rate"], 0.5)
+        # Found in review: one broken question used to end the whole exam with nothing written.
+        self.assertEqual(result["faults"], 1)
+        self.assertEqual(result["other_defect"], 0)
 
 
 if __name__ == "__main__":

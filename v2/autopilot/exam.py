@@ -143,6 +143,7 @@ def summary(marks: Sequence[Mark]) -> dict[str, dict[str, object]]:
             "false_positive_rate": round(false_positives / len(controls), 3) if controls else None,
             "found": found, "defects": len(defects), "false_positives": false_positives,
             "controls": len(controls), "wrong_place": sum(1 for m in defects if m.outcome == "wrong_place"),
+            "other_defect": sum(1 for m in defects if m.outcome == "other_defect"),
             "faults": sum(1 for m in mine if m.outcome == "fault"),
         }  # fmt: skip
     return out
