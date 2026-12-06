@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import subprocess
 import tempfile
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autopilot.gate.approvals import ApprovalError, Approvals, approve_hint
+from autopilot.gate.approvals import ApprovalError, Approvals, Request, approve_hint
 from autopilot.gate.approve import apply, ask, give
 from autopilot.gate.broker import Broker, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import Candidate, PatchRules, WriteExecutor
@@ -32,6 +33,7 @@ from autopilot.kernel.interfaces import (
     Budget,
     CheckState,
     EndReason,
+    ForgeRejected,
     Issue,
     PullRequest,
     Role,
@@ -305,6 +307,124 @@ class FlowTest(unittest.TestCase):
         flow._wait_human("o/r#1", "something else")
         self.assertEqual(flow.run_once(), [])  # stays with the owner
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+
+    def test_a_held_ticket_given_to_someone_else_stays_held(self) -> None:
+        # Found in review: holds were read from the issues assigned to the owner only.
+        flow = self.flow()
+        flow.run_once()
+        self.forge.checks[(REPO, self.head_of("o/r#1"))] = CheckState.PASSED
+        issue = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = Issue(issue.number, issue.title, issue.body, issue.labels | {"autopilot-hold"},
+                                                frozenset({"someone-else"}))  # fmt: skip
+        self.assertEqual(flow.run_once(), [])
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+
+    def test_a_hold_label_from_someone_without_write_access_is_ignored(self) -> None:
+        # SPEC §3: tightening labels count only from accounts with write access to the repository.
+        self.forge.open_issues[REPO] = []
+        self.issue(2, "add() subtracts", labels=frozenset({"autopilot-hold"}))
+        self.issue(3, "add() subtracts too", labels=frozenset({"autopilot-hold"}))
+        self.forge.labelled_by.update({2: "visitor", 3: "owner"})
+        self.forge.readers = {"visitor"}
+        flow = self.flow()
+        self.assertEqual([t for t, _ in flow.run_once()], ["o/r#2"])  # #3 stays held
+        self.assertTrue(flow._issue_held(REPO, 3))
+        self.assertFalse(flow._issue_held(REPO, 2))
+
+    def test_labels_that_cannot_be_read_hold_the_repository_without_stopping_the_gate(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        self.forge.checks[(REPO, self.head_of("o/r#1"))] = CheckState.PASSED
+        self.forge.label_error = ForgeRejected("401 bad credentials")
+        self.assertEqual(flow.run_once(), [])
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        self.forge.label_error = None
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.MERGED)])
+
+    def test_a_crash_part_way_through_a_fresh_resume_leaves_nothing_half_done(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && echo junk > junk.txt"
+        flow = self.flow()
+        flow.run_once()
+        head = self.ledger.facts("o/r#1")["head"]
+        self.assertTrue(head)
+        append = self.ledger._append
+
+        def crash(kind, ticket, payload, attempt_id=None):  # type: ignore[no-untyped-def]
+            if payload.get("action") == "resume":
+                raise SystemExit("crash")
+            return append(kind, ticket, payload, attempt_id)
+
+        self.ledger._append = crash  # type: ignore[method-assign]
+        with self.assertRaises(SystemExit):
+            flow.resume("o/r#1", fresh=True, approval="x")
+        self.ledger._append = append  # type: ignore[method-assign]
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)  # not moved without the rest
+        self.assertEqual(self.ledger.facts("o/r#1")["head"], head)
+        flow.resume("o/r#1", fresh=True, approval="x")
+        self.assertEqual(self.ledger.facts("o/r#1")["head"], "")
+
+    def test_an_approval_that_cannot_be_applied_is_closed_with_a_notice_and_the_rest_go_on(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        flow = self.flow()
+        flow.run_once()
+        gate = self.gate(flow)
+        # Used under an older version that let the gate merge migrations: no longer applied.
+        legacy = Request("old1", "irreversible", "merge", REPO, "main", "a" * 40, "o/r#1", "merge", "n", 0)
+        gate.approvals.spend(legacy)
+        give(gate, ask(gate, argparse.Namespace(what="resume", ticket="o/r#1", fresh=False)).id, SIGNATURE)
+        notes = apply(gate)
+        self.assertEqual(len(notes), 2)
+        self.assertIn("no longer applied", notes[0])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.RUNNING)
+        self.assertIn("approval:old1:applied", [n.dedupe_key for n in self.notifier.sent])
+        self.assertEqual(apply(gate), [])
+
+    def test_the_owner_hears_how_an_approval_went_even_if_the_gate_stops_right_after(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        flow = self.flow()
+        flow.run_once()
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="resume", ticket="o/r#1", fresh=False)).id, SIGNATURE)
+        gate.approvals.mark_applied = lambda request, note: (_ for _ in ()).throw(SystemExit("crash"))
+        with self.assertRaises(SystemExit):
+            apply(gate)
+        self.assertTrue(any(n.dedupe_key.endswith(":applied") for n in self.notifier.sent))
+
+    def test_a_passing_trouble_keeps_the_approval_and_a_long_one_is_reported_once(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        flow = self.flow()
+        flow.run_once()
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="resume", ticket="o/r#1", fresh=False)).id, SIGNATURE)
+        resume = flow.resume
+        flow.resume = lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))  # type: ignore[method-assign]
+        self.assertEqual(apply(gate), [])  # kept, not wasted
+        self.now[0] += 3 * 3600
+        apply(gate)
+        apply(gate)
+        self.assertEqual(sum(n.dedupe_key.endswith(":stuck") for n in self.notifier.sent), 1)
+        flow.resume = resume  # type: ignore[method-assign]
+        self.assertEqual(len(apply(gate)), 1)
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.RUNNING)
+
+    def test_a_notice_that_cannot_be_sent_does_not_block_the_other_approvals(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        flow = self.flow()
+        flow.run_once()
+        gate = self.gate(flow)
+        gate.approvals.spend(Request("old1", "irreversible", "merge", REPO, "main", "a" * 40, "o/r#1", "m", "n", 0))
+        give(gate, ask(gate, argparse.Namespace(what="resume", ticket="o/r#1", fresh=False)).id, SIGNATURE)
+        notify = self.notifier.notify
+
+        def flaky(notice):  # type: ignore[no-untyped-def]
+            if "old1" in notice.dedupe_key:
+                raise OSError("channel down")
+            return notify(notice)
+
+        self.notifier.notify = flaky  # type: ignore[method-assign]
+        self.assertEqual(len(apply(gate)), 1)  # the resume went through; the other is told next pass
+        self.notifier.notify = notify  # type: ignore[method-assign]
+        self.assertEqual(len(apply(gate)), 1)
 
     def gate(self, flow: TicketFlow, verify: object = None) -> argparse.Namespace:
         signers = Path(tempfile.mkdtemp()) / "owner_signers"

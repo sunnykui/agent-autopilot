@@ -226,6 +226,9 @@ class FakeForge:
     bodies: dict[tuple[str, int], str] = field(default_factory=dict)
     notes: dict[tuple[str, int], list[str]] = field(default_factory=dict)
     open_issues: dict[str, list[Issue]] = field(default_factory=dict)
+    label_error: Exception | None = None  # what reading issues and labels raises, when set
+    labelled_by: dict[int, str] = field(default_factory=dict)  # issue number -> who added its labels
+    readers: set[str] = field(default_factory=set)  # accounts without write access
     checks: dict[tuple[str, str], CheckState] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)  # repo -> a local git dir standing in for the remote
     closed_issues: set[tuple[str, int]] = field(default_factory=set)
@@ -261,7 +264,15 @@ class FakeForge:
         return head.stdout.decode().strip()
 
     def issues(self, repo: str, *, assignee: str) -> Sequence[Issue]:
+        if self.label_error is not None:
+            raise self.label_error
         return tuple(i for i in self.open_issues.get(repo, []) if assignee in i.assignees)
+
+    def held(self, repo: str, number: int, label: str) -> bool:
+        if self.label_error is not None:
+            raise self.label_error
+        issue = next((i for i in self.open_issues.get(repo, []) if i.number == number), None)
+        return issue is not None and label in issue.labels and self.labelled_by.get(number, "") not in self.readers
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         return self.checks.get((repo, sha), CheckState.PENDING)

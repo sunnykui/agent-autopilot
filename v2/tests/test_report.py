@@ -165,6 +165,15 @@ class ReportTest(unittest.TestCase):
         weekly = [n.dedupe_key for n in self.channel.sent if n.dedupe_key.startswith("weekly:")]
         self.assertEqual(weekly, ["weekly:2026-12-07", "weekly:2026-12-16"])
 
+    def test_a_patrol_day_missed_by_less_than_eight_days_is_caught_up(self) -> None:
+        self.now[0] = MONDAY_10 + 12 * 3600  # Monday 22:00
+        self.reports.run_once()
+        self.now[0] = MONDAY_10 + WEEK + DAY - 2 * 3600  # down all next Monday, back Tuesday 08:00 ... 
+        self.now[0] += 3 * 3600  # ... and past the report hour
+        self.reports.run_once()
+        weekly = [n.dedupe_key for n in self.channel.sent if n.dedupe_key.startswith("weekly:")]
+        self.assertEqual(weekly, ["weekly:2026-12-07", "weekly:2026-12-15"])
+
     def test_a_reviewer_that_always_says_the_same_is_named(self) -> None:
         name = self.ticket(1, State.CLAIMED)
         for n in range(10):

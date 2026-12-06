@@ -170,7 +170,7 @@ class TicketFlow:
     retro_agent: AgentAdapter | None = None  # asks for lessons after rework (SPEC §7); None: numbers only
     retro_seconds: int = 300
     merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
-    _holds: dict[str, frozenset[int] | None] = field(default_factory=dict, repr=False)
+    _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
 
     # -- scheduler ----------------------------------------------------------
 
@@ -211,16 +211,17 @@ class TicketFlow:
         return cfg is None or bool(cfg.hold) or self._label_held(cfg, ticket)
 
     def _label_held(self, cfg: RepoConfig, ticket: str) -> bool:
-        """The owner paused this ticket with the hold label on its issue (SPEC §3: labels only tighten). Read
-        once per pass; when the labels cannot be read, every ticket of the repository waits for this pass."""
-        if cfg.repo not in self._holds:
+        return self._issue_held(cfg.repo, _int(self.ledger.facts(ticket).get("issue")))
+
+    def _issue_held(self, repo: str, number: int) -> bool:
+        """The hold label is on this issue, put there by someone with write access (SPEC §3: labels only
+        tighten, and only theirs count). Read once per pass; when it cannot be told, the ticket waits."""
+        if (repo, number) not in self._holds:
             try:
-                issues = self.forge.issues(cfg.repo, assignee=cfg.assignee)
-                self._holds[cfg.repo] = frozenset(i.number for i in issues if HOLD_LABEL in i.labels)
-            except ForgeTemporaryError:
-                self._holds[cfg.repo] = None
-        held = self._holds[cfg.repo]
-        return held is None or _int(self.ledger.facts(ticket).get("issue")) in held
+                self._holds[(repo, number)] = self.forge.held(repo, number, HOLD_LABEL)
+            except Exception:  # noqa: BLE001 - not knowing means held, for this ticket only
+                self._holds[(repo, number)] = True
+        return self._holds[(repo, number)]
 
     def _retrospect_one(self) -> None:
         """At most one retrospective per pass, for a finished ticket that has none yet. It never fails the pass."""
@@ -285,12 +286,12 @@ class TicketFlow:
             return None
         try:
             issues = sorted(self.forge.issues(cfg.repo, assignee=cfg.assignee), key=lambda i: i.number)
-        except ForgeTemporaryError:
+        except (ForgeTemporaryError, ForgeRejected):  # this repository takes nothing this pass; the rest go on
             return None
         for issue in issues:
             if cfg.require_label and cfg.require_label not in issue.labels:
                 continue
-            if HOLD_LABEL in issue.labels:
+            if HOLD_LABEL in issue.labels and self._issue_held(cfg.repo, issue.number):
                 continue
             ticket = f"{cfg.repo}#{issue.number}"
             try:
@@ -712,14 +713,17 @@ class TicketFlow:
         if fresh and target is not State.RUNNING:
             raise ResumeError(f"{ticket} waits at {target.value}; only work in progress can start again")
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
-        # Moved first: with every slot taken nothing is recorded, and the approval is applied once one frees.
-        self.ledger.move_ticket(ticket, target, reason="owner resumed", by_owner=True, slot_limit=self.limits.slots)
-        self.ledger.record(EventKind.HUMAN_ACTION, ticket, {"action": "resume", "fresh": fresh, "approval": approval})
+        reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "reviewer_faults": 0,
+                                    "feedback": [], "hints": []}  # fmt: skip
         if fresh:
-            self._fact(ticket, owner_resumes=resumes, writer_failures=0, reviewer_faults=0, head="", base="",
-                       feedback=[], hints=[])  # fmt: skip
-        else:
-            self._fact(ticket, owner_resumes=resumes, writer_failures=0, reviewer_faults=0, feedback=[], hints=[])
+            reset.update(head="", base="")
+        # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
+        # and a crash never leaves the ticket moved with the candidate the owner asked to drop.
+        self.ledger.move_ticket(
+            ticket, target, reason="owner resumed", by_owner=True, slot_limit=self.limits.slots,
+            along=[(EventKind.HUMAN_ACTION, {"action": "resume", "fresh": fresh, "approval": approval}),
+                   (EventKind.FACT, reset)],
+        )  # fmt: skip
         return target
 
     # -- the owner's approvals (SPEC §3) -------------------------------------

@@ -52,7 +52,7 @@ from autopilot.kernel.interfaces import (
     TargetVersion,
     VerifyResult,
 )
-from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, LedgerError, Verdict
+from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, LedgerError, Payload, Verdict
 from autopilot.kernel.states import State, TransitionError
 
 DELIVER = "deliver"
@@ -1148,46 +1148,43 @@ class Delivery:
             reason != "migration",
         )
 
-    def _unfreeze(self, cfg: DeliveryConfig, target: Target, reason: str, why: str) -> None:
+    def _unfreeze(
+        self, cfg: DeliveryConfig, target: Target, reason: str, why: str, *, receipt: Payload | None = None
+    ) -> None:
+        """Lift one freeze; ``receipt`` (the owner's release) is recorded in the same transaction, so the
+        freeze is never gone without it."""
         tid = target_id(cfg.repo, target.name)
         freezes = dict(self._freezes(tid))
-        entry = freezes.pop(reason, None)
-        if entry is None:
-            return
-        self._save(tid, freezes=freezes)
-        self.ledger.record(
-            EventKind.GATE_DECISION,
-            None,
-            {
-                "gate": DELIVER,
-                "repo": cfg.repo,
-                "target": target.name,
-                "decision": "unfreeze",
-                "reason": reason,
-                "note": why,
-            },
-        )
+        events: list[tuple[EventKind, str | None, Payload]] = []
+        if freezes.pop(reason, None) is not None:
+            decision = {"gate": DELIVER, "repo": cfg.repo, "target": target.name, "decision": "unfreeze",
+                        "reason": reason, "note": why}  # fmt: skip
+            events += [(EventKind.FACT, tid, {"freezes": freezes}), (EventKind.GATE_DECISION, None, decision)]
+        if receipt is not None:
+            events.append((EventKind.HUMAN_ACTION, None, receipt))
+        if events:
+            self.ledger.record_all(events)
 
     def release_subject(self, repo: str, target: str, reason: str, *, adopt: bool = False) -> str:
         """What the owner's approval to lift a freeze binds (SPEC §6.3): this freeze (when it began), the head
         of the base branch now, and for ``adopt`` the exact version the target declares now."""
         return self._release_view(repo, target, reason, adopt=adopt)[0]
 
-    def _release_view(self, repo: str, target: str, reason: str, *, adopt: bool) -> tuple[str, Any]:
-        """The subject and the one observation of the target it was made from."""
+    def _release_view(self, repo: str, target: str, reason: str, *, adopt: bool) -> tuple[str, Any, str]:
+        """The subject, the one observation of the target it was made from, and the head of the base branch."""
         cfg = self.repos[repo]
         if target not in [t.name for t in cfg.targets]:
             raise KeyError(f"{repo} has no target {target}")
         freezes = self._freezes(target_id(repo, target))
         if reason not in freezes:
             raise KeyError(f"{target} is not frozen for {reason!r} (frozen for: {sorted(freezes) or 'nothing'})")
-        since = int(_float(freezes[reason].get("since")))
+        since = repr(_float(freezes[reason].get("since")))  # whole: a freeze within the same second differs
         main = self.mirrors(repo).resolve(f"refs/heads/{cfg.base_branch}")
         declared = cfg.driver.observe(target).declared
         if not adopt:
-            return f"{since} {main}", declared
+            return f"{since} {main}", declared, main
         version = "nothing" if declared is None else f"{declared.digest}@{declared.release_generation}"
-        return f"{since} {main} {version}", declared
+        return f"{since} {main} {version}", declared, main
 
     def release(
         self, repo: str, target: str, reason: str, *, adopt: bool = False, subject: str | None = None,
@@ -1206,23 +1203,9 @@ class Delivery:
                 f"{target} is not frozen for {reason!r} (frozen for: {sorted(self._freezes(tid)) or 'nothing'})"
             )
         # One observation of the target: what is checked against the approval is what gets adopted.
-        now, declared = self._release_view(repo, target, reason, adopt=adopt)
+        now, declared, main = self._release_view(repo, target, reason, adopt=adopt)
         if subject is not None and now != subject:
             raise KeyError("things moved since the approval was asked for (freeze, base branch or declared version)")
-        main = self.mirrors(repo).resolve(f"refs/heads/{cfg.base_branch}")
-        self.ledger.record(
-            EventKind.HUMAN_ACTION,
-            None,
-            {
-                "action": "delivery_release",
-                "repo": repo,
-                "target": target,
-                "reason": reason,
-                "adopt": adopt,
-                "main": main,
-                "approval": approval,
-            },
-        )
         for intent in self.ledger.unresolved_intents():
             if (
                 intent.kind == DELIVER
@@ -1255,7 +1238,9 @@ class Delivery:
         self._save(tid, failed=[])
         if reason == "rollbacks":  # the rollbacks the owner has seen do not freeze the target again
             self._save(tid, rollbacks_lifted=max(self._recent_rollbacks(cfg, chosen), default=0.0))
-        self._unfreeze(cfg, chosen, reason, "released by the owner")
+        receipt = {"action": "delivery_release", "repo": repo, "target": target, "reason": reason, "adopt": adopt,
+                   "main": main, "approval": approval}  # fmt: skip
+        self._unfreeze(cfg, chosen, reason, "released by the owner", receipt=receipt)
         return f"{repo} {target}: {reason} lifted"
 
     def _sha_of(self, cfg: DeliveryConfig, digest: str) -> str:

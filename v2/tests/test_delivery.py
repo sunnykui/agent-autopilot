@@ -436,12 +436,35 @@ class DeliveryTest(unittest.TestCase):
         self.passes(1)
         approved = self.delivery.release_subject(REPO, "dev", "outside")
         self.delivery.release(REPO, "dev", "outside")  # lifted some other way
-        self.now[0] += 60
-        self.targets.targets["dev"] = TargetVersion("hotfix", 9)  # and frozen again, same reason, same main
-        self.passes(1)
+        self.targets.targets["dev"] = TargetVersion("hotfix", 9)  # and frozen again, same reason, same main,
+        self.passes(1, step=0.25)  # within the same second (found in review)
         self.assertIn("outside", self.freezes("dev"))
         with self.assertRaisesRegex(KeyError, "moved since the approval"):
             self.delivery.release(REPO, "dev", "outside", subject=approved)
+
+    def test_a_crash_while_lifting_a_freeze_leaves_the_approval_to_be_applied_again(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hotfix", 7)
+        self.passes(1)
+        approved = self.delivery.release_subject(REPO, "dev", "outside", adopt=True)
+        append = self.ledger._append
+
+        def crash(kind, ticket, payload, attempt_id=None):  # type: ignore[no-untyped-def]
+            if payload.get("action") == "delivery_release":  # the gate stops as the receipt is written
+                raise SystemExit("crash")
+            return append(kind, ticket, payload, attempt_id)
+
+        self.ledger._append = crash  # type: ignore[method-assign]
+        with self.assertRaises(SystemExit):
+            self.delivery.release(REPO, "dev", "outside", adopt=True, subject=approved, approval="r1")
+        self.ledger._append = append  # type: ignore[method-assign]
+        self.assertIn("outside", self.freezes("dev"))  # never lifted without the receipt
+        released = [e for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)
+                    if e.payload.get("action") == "delivery_release"]  # fmt: skip
+        self.assertEqual(released, [])  # nothing says it was done: applying it again finishes it
+        self.delivery.release(REPO, "dev", "outside", adopt=True, subject=approved, approval="r1")
+        self.assertNotIn("outside", self.freezes("dev"))
 
     def test_adopting_uses_the_one_observation_it_checked(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})

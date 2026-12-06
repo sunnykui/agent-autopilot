@@ -19,7 +19,7 @@ import json
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -206,6 +206,14 @@ class Ledger:
         with self._tx():
             return self._append(kind, ticket_id, payload, attempt_id)
 
+    def record_all(self, events: Sequence[tuple[EventKind, str | None, Payload]]) -> None:
+        """Append several plain events in one transaction: all of them or none."""
+        if any(kind in _OWN_METHOD_KINDS for kind, _, _ in events):
+            raise LedgerError("only plain events are recorded together")
+        with self._tx():
+            for kind, ticket_id, payload in events:
+                self._append(kind, ticket_id, payload)
+
     def spend_once(self, token: str, ticket_id: str | None, payload: Payload) -> bool:
         """Use ``token`` up: true (and ``payload`` recorded as the owner's action) the first time only, also
         when two processes try at once."""
@@ -276,14 +284,20 @@ class Ledger:
         wake: str | None = None,
         by_owner: bool = False,
         slot_limit: int | None = None,
+        along: Sequence[tuple[EventKind, Payload]] = (),
     ) -> TicketState:
         """Apply one state transition and log it. Raises ``TransitionError`` if not allowed.
+
+        ``along`` are plain events recorded in the same transaction (a move and what it means are then
+        never half written).
 
         A move that takes an execution slot (claiming, resuming a waiting
         ticket, rework, an owner-restored round) needs ``slot_limit`` and is
         refused with ``SlotsFull`` when no slot is free. The check and the move
         happen in one transaction.
         """
+        if any(kind in _OWN_METHOD_KINDS for kind, _ in along):
+            raise LedgerError("only plain events go along with a move")
         with self._tx():
             before = self.ticket(ticket_id)
             after = transition(before, target, wake=wake, by_owner=by_owner)
@@ -316,6 +330,8 @@ class Ledger:
                     ticket_id,
                 ),
             )
+            for kind, payload in along:
+                self._append(kind, ticket_id, payload)
         return after
 
     def slots_in_use(self) -> int:

@@ -241,6 +241,30 @@ class GitHubForge:
             )
         return tuple(out)
 
+    def held(self, repo: str, number: int, label: str) -> bool:
+        repo = _repo(repo)
+        issue = self._get(f"/repos/{repo}/issues/{int(number)}")
+        if not isinstance(issue, dict):
+            raise ForgeTemporaryError(f"no issue #{number}")
+        if label not in _names(issue.get("labels"), "name"):
+            return False
+        events = self._get_all(f"/repos/{repo}/issues/{int(number)}/events")
+        if len(events) >= _PAGES * 100:
+            raise ForgeTemporaryError(f"too many events on #{number} to tell who added {label}")
+        actor = ""
+        for event in events:  # oldest first: the last one that added the label counts
+            if (
+                isinstance(event, dict)
+                and event.get("event") == "labeled"
+                and (event.get("label") or {}).get("name") == label
+            ):
+                actor = str((event.get("actor") or {}).get("login") or "")
+        if not actor:
+            raise ForgeTemporaryError(f"cannot tell who added {label} to #{number}")
+        who = urllib.parse.quote(actor, safe="")
+        access = self._get(f"/repos/{repo}/collaborators/{who}/permission")
+        return isinstance(access, dict) and access.get("permission") in ("admin", "write")
+
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         repo = _repo(repo)
         if not _SHA.match(sha):

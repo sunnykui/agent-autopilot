@@ -429,6 +429,11 @@ class Forge(Protocol):
         """Open issues (not pull requests) assigned to ``assignee``."""
         ...
 
+    def held(self, repo: str, number: int, label: str) -> bool:
+        """Issue ``number`` (open or closed, whoever it is assigned to) carries ``label``, last added by an
+        account with write access to ``repo`` (SPEC §3: only they may tighten). Raises when it cannot tell."""
+        ...
+
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         """The checks ``base_branch`` requires, as reported for commit ``sha``."""
         ...

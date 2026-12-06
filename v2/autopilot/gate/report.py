@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import datetime
 import statistics
 import time
 from collections import Counter, defaultdict
@@ -95,9 +96,9 @@ class Reports:
             body = self.daily(upto=upto)
             self.channel.notify(Notice(f"daily:{day}", f"autopilot daily report {day}", body, False))
             self.ledger.record(EventKind.FACT, REPORTS, {"daily": day, "daily_seq": upto})
-        last = sent.get("weekly_at")
-        overdue = isinstance(last, (int, float)) and now - float(last) >= WEEK + DAY  # the patrol day was missed
-        if sent.get("weekly") != day and (local.tm_wday == self.weekday or overdue):
+        # Due once a patrol day (at or before today) has passed without a patrol: a missed day is caught up.
+        patrol_day = (datetime.date.fromisoformat(day) - datetime.timedelta((local.tm_wday - self.weekday) % 7))
+        if str(sent.get("weekly") or "") < patrol_day.isoformat():
             body = self.weekly(record=True, period=day)
             self.channel.notify(Notice(f"weekly:{day}", f"autopilot weekly patrol {day}", body, False))
             self.ledger.record(EventKind.FACT, REPORTS, {"weekly": day, "weekly_at": now})

@@ -16,8 +16,18 @@ from autopilot.gate.approvals import RULES, UNCONVERGED, ApprovalError, Approval
 from autopilot.gate.executor import APPROVAL
 from autopilot.gate.flow import ResumeError
 from autopilot.kernel.interfaces import Notice
-from autopilot.kernel.ledger import EventKind, LedgerError, SlotsFull
+from autopilot.kernel.ledger import EventKind, LedgerError, SlotsFull, StaleGeneration
 from autopilot.kernel.states import TransitionError
+
+STUCK_SECONDS = 3600  # an approval still not applied this long after its request expired is reported once
+
+
+# What the thing approved is (gone, moved on, not allowed): the approval is closed and the owner told. Anything
+# else (a busy database, the code host or a mirror failing for a while, no free slot) is tried again.
+def _final(error: Exception) -> bool:
+    if isinstance(error, (SlotsFull, StaleGeneration)):
+        return False
+    return isinstance(error, (ApprovalError, KeyError, ResumeError, TransitionError, LedgerError))
 
 
 def ask(gate: Any, args: argparse.Namespace) -> Request:
@@ -68,15 +78,30 @@ def apply(gate: Any) -> list[str]:
     for request in approvals.unapplied():
         try:
             note = _apply(gate, request)
-        except SlotsFull:
-            continue  # applied once a slot is free
-        except (ApprovalError, KeyError, ResumeError, TransitionError, LedgerError) as error:
-            note = f"approval {request.id} was used but could not be applied: {error}"
-        approvals.mark_applied(request, note)
-        gate.flow.notifier.notify(Notice(f"approval:{request.id}:applied", f"{request.repo}: approval applied",
-                                         note, False))  # fmt: skip
+        except Exception as error:  # noqa: BLE001 - one approval never blocks the others
+            if not _final(error):  # a passing trouble: tried again next pass
+                if not isinstance(error, SlotsFull) and approvals.clock() > request.expires + STUCK_SECONDS:
+                    why = f"approval {request.id} ({request.action}) keeps failing: {type(error).__name__}: {error}"
+                    _tell(gate, f"approval:{request.id}:stuck", request.repo, "approval not applied yet", why)
+                continue
+            note = f"approval {request.id} was used but could not be applied: {error}; ask again"
+        # Told first (stored once under the approval's key), then marked: a crash in between only tells twice.
+        if not _tell(gate, f"approval:{request.id}:applied", request.repo, "approval applied", note):
+            continue
+        try:
+            approvals.mark_applied(request, note)
+        except Exception:  # noqa: BLE001 - applying again finds the effect recorded and only marks it
+            continue
         notes.append(note)
     return notes
+
+
+def _tell(gate: Any, key: str, repo: str, title: str, body: str) -> bool:
+    try:
+        gate.flow.notifier.notify(Notice(key, f"{repo}: {title}", body, False))
+    except Exception:  # noqa: BLE001 - not marked: told and marked on a later pass
+        return False
+    return True
 
 
 def _current(gate: Any, request: Request) -> str:
@@ -101,7 +126,8 @@ def _apply(gate: Any, request: Request) -> str:
             for e in ledger.events(kind=EventKind.EVIDENCE, ticket_id=request.ticket)
         ):
             return f"approved: {request.ticket} goes on"
-        assert request.category == RULES
+        if request.category != RULES:  # e.g. used under an older version that let the gate merge migrations
+            raise ApprovalError(f"a {request.category} approval to merge is no longer applied by the gate")
         gate.flow.grant(request)
         return f"approved: {request.ticket} at {request.subject[:12]} is pushed and merged once CI passes"
     if request.action in ("resume", "resume-fresh"):
