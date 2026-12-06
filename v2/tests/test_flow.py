@@ -11,7 +11,7 @@ from pathlib import Path
 
 from autopilot.gate.broker import Broker
 from autopilot.gate.executor import PatchRules, WriteExecutor
-from autopilot.gate.flow import Limits, RepoConfig, ResumeError, Step, TicketFlow, resume_hint
+from autopilot.gate.flow import Limits, RepoConfig, ResumeError, Step, TicketFlow, is_high_risk, resume_hint
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
@@ -22,6 +22,7 @@ from autopilot.kernel.interfaces import (
     CheckState,
     EndReason,
     Issue,
+    Role,
     Sandbox,
     TaskPackage,
     Usage,
@@ -221,6 +222,68 @@ class FlowTest(unittest.TestCase):
         paths = {c.path for c in self.mirror.changes(self.mirror.tree_of(base), self.mirror.tree_of(head))}
         self.assertEqual(paths, {"calc.py", "test_calc.py"})
 
+    def test_a_merge_whose_answer_was_lost_is_found_and_recorded(self) -> None:
+        # Found in review: an enqueued ticket was never looked at again.
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        self.forge.fail_next(after_effect=True)  # the merge happens, the answer is lost
+        self.assertEqual(flow.run_once(), [(ticket, Step.PENDING)])
+        self.assertIs(self.ledger.ticket(ticket).state, State.ENQUEUED)
+        self.now[0] += 3600
+        self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+
+    def test_a_merge_that_never_left_is_sent_again(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        self.forge.fail_next(after_effect=False)  # nothing happens on the code host
+        flow.run_once()
+        self.now[0] += 3600
+        steps = [flow.run_once(), flow.run_once()]
+        self.assertIn([(ticket, Step.MERGED)], steps)
+        self.assertEqual(sum(1 for w in self.forge.writes if w.startswith("merge")), 1)
+
+    def test_an_eligible_ticket_left_by_a_crash_is_claimed(self) -> None:
+        self.ledger.create_ticket("o/r#1", REPO)  # the gate stopped right after creating it
+        self.assertEqual(self.flow().run_once(), [("o/r#1", Step.PUBLISHED)])
+
+    def test_a_woken_ticket_finishes_judging_without_the_writer(self) -> None:
+        # Found in review: after a wait during judging, the writer was asked again and changed nothing.
+        flow = self.flow()
+        busy = self.rooms.open(Role.EXEC)  # the execution room is taken
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        busy.close()
+        runs = len(self.writer.started)
+        self.now[0] += 3600
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(self.writer.started), runs)
+
+    def test_a_fault_in_one_ticket_does_not_stop_the_pass(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        self.issue(2, "second")
+        original = flow.settle
+
+        def broken(ticket: str) -> Step:
+            raise RuntimeError("surprise")
+
+        flow.settle = broken  # type: ignore[method-assign]
+        steps = dict(flow.run_once())
+        flow.settle = original  # type: ignore[method-assign]
+        self.assertIs(steps["o/r#1"], Step.WAITING)
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertIn("o/r#2", steps)
+
+    def test_mixed_labels_take_the_kind_that_needs_proof(self) -> None:
+        from autopilot.gate.flow import _kind
+
+        self.assertEqual(_kind(Issue(1, "t", "", frozenset({"bug", "chore"}), frozenset())), "fix")
+        self.assertEqual(_kind(Issue(1, "t", "", frozenset({"feature", "chore"}), frozenset())), "feature")
+        self.assertEqual(_kind(Issue(1, "t", "", frozenset({"chore"}), frozenset())), "refactor")
+
     def test_only_a_paused_ticket_can_be_resumed(self) -> None:
         flow = self.flow()
         flow.run_once()
@@ -255,6 +318,17 @@ class FlowTest(unittest.TestCase):
         flow.repos = {REPO: RepoConfig(REPO, assignee="me", require_label="autopilot")}
         self.assertEqual(flow.intake(flow.repos[REPO]), "o/r#4")
         self.assertIsNone(flow.intake(flow.repos[REPO]))  # the one slot is taken
+
+class RiskTest(unittest.TestCase):
+    def test_high_risk_by_directory_segment_and_build_files(self) -> None:
+        # Found in review: only file names were matched, so billing/charge.py needed one family.
+        dirs = ("auth", "billing")
+        for path in ("billing/charge.py", "app/Auth/session.py", "pyproject.toml", "sub/requirements-dev.txt"):
+            with self.subTest(path=path):
+                self.assertTrue(is_high_risk([path], dirs))
+        for path in ("app/views.py", "authors/list.py", "docs/auth.md"):
+            with self.subTest(path=path):
+                self.assertFalse(is_high_risk([path], dirs))
 
 
 if __name__ == "__main__":

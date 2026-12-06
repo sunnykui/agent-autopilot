@@ -4,14 +4,15 @@
 
 ## 现在在哪
 
-实施顺序（SPEC §9）第 1、2、3 步完成，下一步是第 4 步（适配器、验收与审查、调度器、单级复盘、考卷）。
+实施顺序（SPEC §9）第 1、2、3 步完成。第 4 步的三条过关标准里，“测试仓库上从 issue 到合并全自动”和“新增一个 CLI 只靠配置接入”已达成（证据见“第 4 步”一节）；还差审查员考卷数字和单级复盘。
 
 | 步骤 | 状态 | 依据 |
 |---|---|---|
 | 1 规格确认 + 三方评审 | 完成 | SPEC v1.0；评审记录 `reviews/round-9*` |
 | 2 经验吸收收尾 + v1 基线导出 | 完成 | [`V1_LESSONS_TRIAGE.md`](V1_LESSONS_TRIAGE.md)、[`METRICS.md`](METRICS.md) |
 | 3 内核与接口骨架、各系统身份、写执行器与 broker | 完成（过关探测全过，见下） | 见下表 |
-| 4–8 | 未开始 | |
+| 4 适配器、验收与审查、调度器、复盘、考卷 | 进行中：两条过关标准已达成，差考卷与复盘 | 见“第 4 步” |
+| 5–8 | 未开始 | |
 
 第 3 步的过关标准（SPEC §9）与证据，都是在运行机上用真实系统用户、真实启动器跑出来的：
 
@@ -47,6 +48,32 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 ```
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
+
+## 第 4 步（2026-12-06）
+
+**过关证据：测试仓库上从 issue 到合并全自动。** 公开测试仓库 `sunnykui/autopilot-v2-testbed`，issue #4（`mean([])` 抛 `ZeroDivisionError`，分配给主人、带 `autopilot` 标签）。闸门以 `ap2-gate` 身份跑 `autopilot run --config /etc/autopilot/host.toml --once`：
+
+| 环节 | 结果（账本事件） |
+|---|---|
+| 认领 | 按分配人和标签认领，记下基线 `fd78bbc` |
+| 写手（Claude，工作间） | 改 `calc.py` 并加 `test_mean_empty`；补丁门通过 |
+| 本机测试核验（执行间，三次运行） | 通过；`test_mean_empty` 在基线上失败、在候选上通过 |
+| 审查（Codex，审查间） | 无缺陷，换家族审查满足 |
+| 推送、开 PR | 各一次，经意图记录；PR #5 正文以 `Refs #4` 结尾，只改两个文件 |
+| CI + 运行记录 | CI `test` 绿；`.autopilot/verify`（取自基线）输出 `verify: ok` |
+| 合并 | 闸门锁定 head 与目标分支后合并，merge commit `b8809e3`；issue 按两阶段关单保持打开 |
+
+最后一次尝试从恢复到合并 107 秒；写手共花 0.88 美元（7 次运行，前 6 次耗在下面三个缺陷上，成功那次 0.13 美元），审查约 7.2 万 token。
+
+**真实运行抓到并已修的缺陷**（各有先红后绿的测试）：
+
+- 测试核验只把“断言失败”和“名字不存在”当作证明，新测试在基线上抛异常（正是要修的崩溃）不算。改为失败、出错、缺名字都算：同一份测试代码在候选上通过，说明是改动让它通过的。
+- 写手跑测试留下的 `__pycache__/*.pyc` 被一起收进补丁。改为：尊重仓库的忽略规则（不再 `git add -f`），解释器缓存一律排除在补丁外，写手自己提交的也排除。
+- 等主人的工单没有回头路（违反 SPEC §5 第 11 条）。新增 `autopilot ticket list` 和 `autopilot ticket resume [--fresh]`：恢复先按现行规则复核现有候选再找写手，`--fresh` 丢掉候选从最新主干重来；每次恢复再给 `review.rounds_on_resume` 轮；通知里的恢复命令只有一个来源，契约测试保证命令真实存在；恢复后同一原因再暂停会重新通知。
+
+**其余已完成**：Claude、Codex 两家适配器真实探测 13/13；第三个 CLI（Cursor）只靠配置接入 7/7；GitHub 插件真实探测 18/18；网关接线 `wiring.py` 按宿主机配置文件按名加载插件（只许 `autopilot.plugins.*`）；日志通知插件。
+
+宿主机配置 `/etc/autopilot/host.toml`（不入库，示例在 `wiring.py` 文档串）。手动跑一轮：`sudo -u ap2-gate python3 -I -c 'import sys; sys.path.insert(0,"/opt/ap2/app"); from autopilot.__main__ import main; sys.exit(main(sys.argv[1:]))' run --config /etc/autopilot/host.toml --once`。
 
 ## 闸门一侧的代码（2026-12-06）
 
@@ -126,15 +153,13 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 ## 下一步
 
-第 4 步（SPEC §9）：适配器、验收与审查、调度器、单级复盘、考卷。过关标准：测试仓库上从 issue 到合并全自动；审查员有考卷数字；新增一个 CLI 只靠配置接入成功一次。顺序：
+第 4 步剩下的：
 
-1. 真实 GitHub 的代码托管插件（实现 `Forge` 接口）+ 一个专用测试仓库。
-2. 编码 agent 的声明式适配器（Claude、Codex 各一份配置）+ 适配器一致性测试。
-3. 流程环节与调度器：轮询、认领、零 token 预检、执行槽、等待与唤醒、崩溃后先对账。
-4. 取证间的测试核验（闸门侧定范围，产出 `test_validity` 证据）与审查间（产出 `review` 证据）。
-5. 单级复盘与审查考卷。
+1. 两家独立对抗审查本轮新代码（流程、测试核验、审查、GitHub 插件、接线），修完。
+2. 审查考卷：一组已知缺陷的补丁，量出每个审查员的检出率和误报率。
+3. 单级复盘：每单结束写一条机器可读复盘（耗时、花费、各环节失败原因），下一单的写手提示能读到相关的条目。
 
-工作量重估（按第 3 步的实际速度）：第 4 步约是第 3 步的 1.5 倍；其中调度器和测试核验各占三分之一。第 5–7 步依赖真实环境（Dev、生产验证），到时再估。
+第 5–7 步依赖真实环境（Dev、生产验证），到时再估。
 
 ## 没做的
 

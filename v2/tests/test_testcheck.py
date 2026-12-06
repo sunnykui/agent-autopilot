@@ -113,6 +113,36 @@ class CheckerTest(unittest.TestCase):
         verdict, why = self.verdict({"calc.py": fixed, "test_mean.py": test})
         self.assertIs(verdict, Verdict.PASS, why)
 
+    def test_a_new_module_tested_from_a_test_package_counts_as_proof(self) -> None:
+        # Found in review: a failed import inside a package was keyed by its last name only.
+        calc = CALC + "\ndef mul(a, b):\n    return a * b\n"
+        test = "import unittest\nfrom calc import mul\n\nclass M(unittest.TestCase):\n    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+        files = {"calc.py": calc, "tests/__init__.py": "", "tests/test_mul.py": test}
+        (self.work / "tests").mkdir()
+        verdict, why = self.verdict(files, kind="feature")
+        self.assertIs(verdict, Verdict.PASS, why)
+
+    def test_class_fixtures_run(self) -> None:
+        # Found in review: tests were run one by one, so setUpClass never ran.
+        fix = "def add(a, b):\n    return a + b\n"
+        broken = TESTS.replace("class T(unittest.TestCase):\n", "class T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        raise RuntimeError('fixture')\n")
+        broken += "    def test_two(self):\n        self.assertEqual(add(2, 2), 4)\n"
+        verdict, why = self.verdict({"calc.py": fix, "test_calc.py": broken})
+        self.assertIs(verdict, Verdict.FAIL, why)
+        self.assertIn("setUpClass", why)
+
+    def test_a_new_test_helper_is_there_on_the_base_too(self) -> None:
+        # Found in review: only test files were laid over the base, so a test whose new helper was missing
+        # failed to import there and that alone passed for proof.
+        helper = "VALUE = 4\n"
+        test = "import unittest\nfrom tests.helpers import VALUE\n\nclass H(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(VALUE, 4)\n"
+        (self.work / "tests").mkdir()
+        files = {"calc.py": "def add(a, b):\n    return a + b\n", "tests/__init__.py": "", "tests/helpers.py": helper,
+                 "tests/test_h.py": test}  # fmt: skip
+        verdict, why = self.verdict(files)
+        self.assertIs(verdict, Verdict.FAIL, why)
+        self.assertIn("no new or changed test fails on the base", why)
+
     def test_refactor_needs_no_new_failing_test_but_keeps_everything(self) -> None:
         verdict, why = self.verdict({"calc.py": "def add(a, b):\n    result = a - b\n    return result\n"}, "refactor")
         self.assertIs(verdict, Verdict.PASS, why)

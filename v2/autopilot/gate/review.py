@@ -29,9 +29,9 @@ Ticket: {title}
 
 The change under review (base {base} -> candidate {head}):
 
-```diff
+{fence}diff
 {diff}
-```
+{fence}
 
 Check, in this order: does the change do what the ticket asks; is it correct (edge cases, errors,
 concurrency, data invariants); do the tests really test the change (assertions that would fail
@@ -65,21 +65,52 @@ class ReviewResult:
     note: str = ""
 
 
+SEVERITIES = frozenset({"high", "medium", "low"})
+
+
+def fence_for(text: str) -> str:
+    """A code fence longer than any run of backticks in ``text``, so the text cannot close it."""
+    longest = max((len(m.group()) for m in re.finditer(r"`+", text)), default=0)
+    return "`" * max(3, longest + 1)
+
+
 def parse_verdict(text: str) -> tuple[str, tuple[Finding, ...]] | None:
-    """The last JSON object with a verdict, or ``None`` if there is none."""
-    for start in [m.start() for m in re.finditer(r"\{", text)][::-1]:
+    """The JSON object that ends the answer, if it follows the schema exactly; otherwise ``None``.
+
+    Only the very end counts: an example verdict quoted earlier, or a verdict followed by more text,
+    is not a verdict. A malformed object is a reviewer fault, never a pass.
+    """
+    tail = text.rstrip()
+    if tail.endswith("```"):
+        tail = tail[:-3].rstrip()
+    for start in [m.start() for m in re.finditer(r"\{", tail)][::-1]:
         try:
-            value, _ = json.JSONDecoder().raw_decode(text[start:])
+            value, end = json.JSONDecoder().raw_decode(tail, start)
         except json.JSONDecodeError:
             continue
-        if isinstance(value, dict) and value.get("verdict") in ("pass", "fail"):
-            findings = []
-            for item in value.get("findings", []) if isinstance(value.get("findings"), list) else []:
-                if isinstance(item, dict):
-                    severity = str(item.get("severity", "")).lower()
-                    findings.append(Finding(severity, str(item.get("path", "")), str(item.get("message", ""))[:2000]))
-            return str(value["verdict"]), tuple(findings)
+        if end != len(tail):
+            continue
+        return _verdict_of(value)
     return None
+
+
+def _verdict_of(value: object) -> tuple[str, tuple[Finding, ...]] | None:
+    if not isinstance(value, dict) or set(value) != {"verdict", "findings"}:
+        return None
+    verdict, items = value["verdict"], value["findings"]
+    if verdict not in ("pass", "fail") or not isinstance(items, list):
+        return None
+    findings = []
+    for item in items:
+        if not isinstance(item, dict) or not {"severity", "path", "message"} <= set(item):
+            return None
+        severity, path, message = item["severity"], item["path"], item["message"]
+        if severity not in SEVERITIES or not isinstance(path, str) or not isinstance(message, str):
+            return None
+        findings.append(Finding(severity, path, message[:2000]))
+    if verdict == "fail" and not any(f.severity in BLOCKING for f in findings):
+        return None  # a rejection with nothing blocking gives the writer nothing to act on
+    return verdict, tuple(findings)
 
 
 @dataclass
@@ -95,11 +126,13 @@ class Reviewer:
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str
     ) -> ReviewResult:
         family = agent.capabilities().family
+        diff = self.mirror.diff(base, head, max_bytes=self.max_diff_bytes)
         prompt = PROMPT.format(
             title=title.replace("\n", " ")[:300],
             base=base[:12],
             head=head[:12],
-            diff=self.mirror.diff(base, head, max_bytes=self.max_diff_bytes),
+            diff=diff,
+            fence=fence_for(diff),
         )
         room = self.rooms.open(Role.REVIEW)
         try:

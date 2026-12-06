@@ -52,10 +52,20 @@ class Response:
 Transport = Callable[[str, str, Mapping[str, str], bytes | None], Response]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirects are answered, not followed: following one would carry the token to wherever it points."""
+
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def urllib_transport(method: str, url: str, headers: Mapping[str, str], data: bytes | None) -> Response:
     request = urllib.request.Request(url, data=data, method=method, headers=dict(headers))
     try:
-        with urllib.request.urlopen(request, timeout=_TIMEOUT) as reply:  # noqa: S310 - fixed https base
+        with _OPENER.open(request, timeout=_TIMEOUT) as reply:  # noqa: S310 - fixed https base
             raw = reply.read()
             return Response(reply.status, json.loads(raw) if raw else None, dict(reply.headers))
     except urllib.error.HTTPError as error:
@@ -109,6 +119,9 @@ class GitHubForge:
         reply = self._call("GET", path)
         if reply.status in (404, 422):  # 422: GitHub's answer for an unknown commit
             return None
+        if reply.status in (301, 302, 307, 308, 401, 403):
+            # Moved, or not allowed: waiting will not fix it, the owner has to look.
+            raise ForgeRejected(f"GET {path.split('?')[0]}: {reply.status}")
         if reply.status != 200:
             raise ForgeTemporaryError(f"GET {path.split('?')[0]}: {reply.status}")
         return reply.body
@@ -122,6 +135,16 @@ class GitHubForge:
                 break
             out += body
             if len(body) < 100:
+                break
+        return out
+
+    def _get_pages(self, path: str, key: str) -> list[dict[str, object]]:
+        """Every item of a paged object answer such as ``{"check_runs": [...]}``."""
+        out: list[dict[str, object]] = []
+        for page in range(1, _PAGES + 1):
+            items = _list_of(self._get(f"{path}?per_page=100&page={page}"), key)
+            out += items
+            if len(items) < 100:
                 break
         return out
 
@@ -231,14 +254,15 @@ class GitHubForge:
         if not required:
             return CheckState.NONE_REQUIRED
         seen: dict[str, str] = {}
-        for run in _list_of(self._get(f"/repos/{repo}/commits/{sha}/check-runs?per_page=100"), "check_runs"):
+        for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"):
             name = str(run.get("name", ""))
             if run.get("status") != "completed":
                 seen.setdefault(name, "pending")
             else:
-                ok = run.get("conclusion") in ("success", "neutral", "skipped")
+                # A skipped required job did not test this head, so it is not green.
+                ok = run.get("conclusion") in ("success", "neutral")
                 seen[name] = "passed" if ok and seen.get(name) != "failed" else "failed"
-        for status in _list_of(self._get(f"/repos/{repo}/commits/{sha}/status"), "statuses"):
+        for status in self._get_pages(f"/repos/{repo}/commits/{sha}/status", "statuses"):
             state = status.get("state")
             verdict = {"success": "passed", "pending": "pending"}.get(str(state), "failed")
             seen.setdefault(str(status.get("context", "")), verdict)

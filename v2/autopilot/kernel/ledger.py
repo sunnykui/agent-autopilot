@@ -162,6 +162,7 @@ class Ledger:
         clock: Callable[[], float] = time.time,
         new_id: Callable[[], str] = lambda: uuid.uuid4().hex,
     ) -> None:
+        self.path = Path(path)
         self._clock = clock
         self._new_id = new_id
         self._db = sqlite3.connect(str(path), isolation_level=None)

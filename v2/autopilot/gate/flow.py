@@ -27,6 +27,7 @@ from autopilot.kernel.interfaces import (
     CheckState,
     EndReason,
     Forge,
+    ForgeRejected,
     ForgeTemporaryError,
     IsolationBackend,
     IsolationError,
@@ -38,15 +39,35 @@ from autopilot.kernel.interfaces import (
     SandboxBusy,
     TaskPackage,
 )
-from autopilot.kernel.ledger import EventKind, Ledger, LedgerError, SlotsFull, Verdict
-from autopilot.kernel.states import State
+from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, LedgerError, SlotsFull, Verdict
+from autopilot.kernel.options import HIGH_RISK_DIRS
+from autopilot.kernel.states import State, TransitionError
 
 CHECKS = "checks"
 HIGH_RISK_PATHS = (
     "setup.py", "setup.cfg", "pyproject.toml", "requirements*.txt", "package.json", "*lock*", "Makefile",
     "Dockerfile", "*.toml", "*.cfg", "*.ini", "conftest.py", "tox.ini", "noxfile.py",
 )  # fmt: skip
+
+
+def is_high_risk(paths: Sequence[str], dirs: Sequence[str]) -> bool:
+    """High risk by mechanical rules only (SPEC §5 rule 14): a build, dependency or test-configuration file,
+    or any path running through a directory the configuration names (``paths.high_risk_dirs``)."""
+    wanted = {d.lower() for d in dirs}
+    for path in paths:
+        *folders, name = path.split("/")
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in HIGH_RISK_PATHS):
+            return True
+        if any(folder.lower() in wanted for folder in folders):
+            return True
+    return False
+
+
+MAX_REVIEWER_FAULTS = 3
 KIND_LABELS: Mapping[str, str] = {
+    "bug": "fix",
+    "bugfix": "fix",
+    "fix": "fix",
     "enhancement": "feature",
     "feature": "feature",
     "refactor": "refactor",
@@ -92,6 +113,7 @@ class RepoConfig:
     base_branch: str = "main"
     require_label: str = ""
     protected: tuple[str, ...] = (".github/**", ".autopilot/**")
+    high_risk_dirs: tuple[str, ...] = HIGH_RISK_DIRS
 
 
 class ResumeError(Exception):
@@ -140,15 +162,38 @@ class TicketFlow:
         done: list[tuple[str, Step]] = []
         self.broker.reconcile()
         self._wake_due()
-        for ticket in self.ledger.tickets(State.PUBLISHED):
-            done.append((ticket, self.settle(ticket)))
+        for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
+            done.append((ticket, self._guarded(ticket, self.settle)))
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
-            done.append((ticket, self.work(ticket)))
+            done.append((ticket, self._guarded(ticket, self.work)))
         for repo in self.repos.values():
-            claimed = self.intake(repo)
+            try:
+                claimed = self.intake(repo)
+            except Exception as error:  # noqa: BLE001 - one repository's trouble does not stop the others
+                self.notifier.notify(Notice(f"{repo.repo}:intake:{type(error).__name__}", f"{repo.repo}: intake fails",
+                                            f"{type(error).__name__}: {error}"[:300], False))  # fmt: skip
+                continue
             if claimed is not None:
-                done.append((claimed, self.work(claimed)))
+                done.append((claimed, self._guarded(claimed, self.work)))
         return done
+
+    def _guarded(self, ticket: str, step: Callable[[str], Step]) -> Step:
+        """One ticket's fault stays with that ticket: it waits (for a resource or the owner), the pass goes on."""
+        try:
+            return step(ticket)
+        except ForgeTemporaryError as error:
+            busy = f"code host: {error}"[:300]
+            return self._try_wait(ticket, lambda: self._wait_resource(ticket, busy))
+        except Exception as error:  # noqa: BLE001 - any other fault is a bug or a surprise: the owner looks
+            why = f"unexpected {type(error).__name__}: {error}"[:300]
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "fault", "note": why})
+            return self._try_wait(ticket, lambda: self._wait_human(ticket, why))
+
+    def _try_wait(self, ticket: str, wait: Callable[[], Step]) -> Step:
+        try:
+            return wait()
+        except (TransitionError, LedgerError):
+            return Step.IDLE  # already waiting or finished; nothing more to do this pass
 
     def _wake_due(self) -> None:
         now = self.clock()
@@ -176,13 +221,17 @@ class TicketFlow:
                 continue
             ticket = f"{cfg.repo}#{issue.number}"
             try:
-                self.ledger.ticket(ticket)
-                continue  # already known
+                known = self.ledger.ticket(ticket).state
             except LedgerError:
-                pass
-            self.ledger.create_ticket(ticket, cfg.repo)
+                known = None
+            if known is not None and known is not State.ELIGIBLE:
+                continue  # already being handled
+            if known is None:
+                self.ledger.create_ticket(ticket, cfg.repo)
+            # Recorded (again) even for a known eligible ticket: a crash may have come between the two writes.
             self._fact(ticket, issue=issue.number, title=issue.title, body=issue.body, kind=_kind(issue))
-            if any(_mentions(issue, pattern) for pattern in cfg.protected):
+            owner_said_go = _int(self.ledger.facts(ticket).get("owner_resumes")) > 0
+            if not owner_said_go and any(_mentions(issue, pattern) for pattern in cfg.protected):
                 self._wait_human(ticket, "the ticket asks for a change to a protected path")
                 return ticket
             try:
@@ -220,12 +269,10 @@ class TicketFlow:
                 self._notify(ticket, "exhausted", f"used up its review rounds or writer runs. {resume_hint(ticket)}",
                              urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
-            if facts.get("rejudge"):
-                # Resumed by the owner: judge the candidate as it stands before asking the writer for more.
-                self._fact(ticket, rejudge=False)
-                step = None
-            else:
-                step = self._write(ticket, cfg, facts)
+            # A candidate nobody has objected to yet is judged to the end (after a wait, a crash or the
+            # owner's resume) instead of asking the writer to change work that may already be right.
+            pending = facts.get("head") and not _texts(facts.get("feedback"))
+            step = None if pending else self._write(ticket, cfg, facts)
             if step is Step.AGAIN:
                 continue
             if step is not None:
@@ -300,7 +347,8 @@ class TicketFlow:
                 ticket, feedback=[f"The gate refused the change ({rejected.reason.value}): {rejected}"], hints=[]
             )
             return Step.AGAIN
-        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[])
+        # A new candidate is progress: earlier failures of the writer no longer count against it.
+        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0)
         return None
 
     def _judge(self, ticket: str, cfg: RepoConfig) -> Step | None:
@@ -310,16 +358,17 @@ class TicketFlow:
         base, head = str(facts["base"]), str(facts["head"])
         mirror = self.mirrors(cfg.repo)
         paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
-        try:
-            judgement = self.checkers(cfg.repo).check(ticket, base, head, paths, str(facts.get("kind", "fix")))
-        except SandboxBusy:
-            return self._wait_resource(ticket, "execution room busy", seconds=300)
-        except IsolationError as error:
-            return self._retry_or_human(ticket, facts, f"test runs failed: {error}")
-        if judgement.verdict is not Verdict.PASS:
-            self._fact(ticket, feedback=list(judgement.reasons), hints=[])
-            return Step.AGAIN
-        required = self._required_families(paths)
+        if self.ledger.latest_evidence(ticket, head).get(("test_validity", None)) is not Verdict.PASS:
+            try:
+                judgement = self.checkers(cfg.repo).check(ticket, base, head, paths, str(facts.get("kind", "fix")))
+            except SandboxBusy:
+                return self._wait_resource(ticket, "execution room busy", seconds=300)
+            except IsolationError as error:
+                return self._retry_or_human(ticket, facts, f"test runs failed: {error}")
+            if judgement.verdict is not Verdict.PASS:
+                self._fact(ticket, feedback=list(judgement.reasons), hints=[])
+                return Step.AGAIN
+        required = self._required_families(paths, cfg)
         writer_family = self.writer.capabilities().family
         findings: list[str] = []
         for agent in self._pick_reviewers(required, writer_family):
@@ -333,8 +382,10 @@ class TicketFlow:
                     result = reviewer.review(agent, ticket, base, head, title, body)
             except (LoginUnavailable, SandboxBusy) as error:
                 return self._wait_resource(ticket, f"reviewer {agent.name}: {error}")
+            except IsolationError as error:
+                return self._reviewer_fault(ticket, f"reviewer {agent.name}: room failed: {error}")
             if result.outcome is ReviewOutcome.REVIEWER_FAULT:
-                return self._wait_resource(ticket, f"reviewer {agent.name} keeps failing")
+                return self._reviewer_fault(ticket, f"reviewer {agent.name} keeps failing: {result.note}")
             if result.outcome is ReviewOutcome.DEFECTS:
                 findings += [f"[{f.severity}] {f.path}: {f.message}" for f in result.findings if f.severity != "low"]
         if findings:
@@ -379,13 +430,25 @@ class TicketFlow:
         facts = self.ledger.facts(ticket)
         cfg = self.repos[self.ledger.ticket_repo(ticket)]
         number, head = int(str(facts["pull"])), str(facts["head"])
+        state = self.ledger.ticket(ticket).state
+        merging = [i for i in self.ledger.unresolved_intents() if i.ticket_id == ticket and i.kind == "merge"]
+        if any(i.status is IntentStatus.NEEDS_HUMAN for i in merging):
+            return self._wait_human(ticket, f"the outcome of merging #{number} could not be determined")
+        if merging:
+            return Step.PENDING  # reconciliation settles it first
         try:
             pull = self.forge.pull_request(cfg.repo, number)
+            if state is State.ENQUEUED and pull is not None and pull.merged and pull.head_sha == head:
+                # The merge went through but the gate stopped before recording it.
+                self.ledger.move_ticket(ticket, State.MERGED, reason=f"merged #{number} (found on the code host)")
+                return Step.MERGED
             if pull is None or pull.merged or pull.head_sha != head:
                 return self._wait_human(ticket, f"pull request #{number} changed outside the gate")
             checks = self.forge.check_state(cfg.repo, head, cfg.base_branch)
         except ForgeTemporaryError:
             return Step.PENDING
+        except ForgeRejected as error:
+            return self._wait_human(ticket, f"the code host refused a read: {error}")
         if checks is CheckState.PENDING:
             return Step.PENDING
         if checks is CheckState.NONE_REQUIRED:
@@ -404,7 +467,8 @@ class TicketFlow:
                 return self._rework(
                     ticket, ["Running the application's main flow (.autopilot/verify) failed on your change."]
                 )
-        self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
+        if state is State.PUBLISHED:
+            self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
         policy = ReviewPolicy(int(str(facts["review_families"])), str(facts["writer_family"]))
         try:
             self.broker.merge(
@@ -427,9 +491,9 @@ class TicketFlow:
 
     # -- helpers ------------------------------------------------------------
 
-    def _required_families(self, paths: Sequence[str]) -> int:
-        risky = any(fnmatch.fnmatchcase(p.rsplit("/", 1)[-1], pattern) for p in paths for pattern in HIGH_RISK_PATHS)
-        return self.limits.review_families_high_risk if risky else self.limits.review_families
+    def _required_families(self, paths: Sequence[str], cfg: RepoConfig) -> int:
+        return self.limits.review_families_high_risk if is_high_risk(paths, cfg.high_risk_dirs) else (
+            self.limits.review_families)  # fmt: skip
 
     def _pick_reviewers(self, required: int, writer_family: str) -> list[AgentAdapter]:
         """Other families first; the writer's own family only as a further, fresh session (SPEC §5.1)."""
@@ -450,6 +514,14 @@ class TicketFlow:
         heads = {e.payload.get("head_sha") for e in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket)
                  if e.payload.get("kind") == "review"}  # fmt: skip
         return len(heads)
+
+    def _reviewer_fault(self, ticket: str, why: str) -> Step:
+        """A reviewer that cannot give a verdict: wait and try later, but not forever."""
+        faults = _int(self.ledger.facts(ticket).get("reviewer_faults")) + 1
+        self._fact(ticket, reviewer_faults=faults)
+        if faults >= MAX_REVIEWER_FAULTS:
+            return self._wait_human(ticket, why[:300])
+        return self._wait_resource(ticket, why[:300])
 
     def _retry_or_human(self, ticket: str, facts: Mapping[str, object], why: str) -> Step:
         failures = int(str(facts.get("writer_failures", 0))) + 1
@@ -485,10 +557,10 @@ class TicketFlow:
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
         self.ledger.move_ticket(ticket, target, reason="owner resumed", by_owner=True, slot_limit=self.limits.slots)
         if fresh:
-            self._fact(ticket, owner_resumes=resumes, writer_failures=0, head="", base="", feedback=[], hints=[],
-                       rejudge=False)  # fmt: skip
+            self._fact(ticket, owner_resumes=resumes, writer_failures=0, reviewer_faults=0, head="", base="",
+                       feedback=[], hints=[])  # fmt: skip
         else:
-            self._fact(ticket, owner_resumes=resumes, writer_failures=0, rejudge=target is State.RUNNING)
+            self._fact(ticket, owner_resumes=resumes, writer_failures=0, reviewer_faults=0, feedback=[], hints=[])
         return target
 
     def _wait_human(self, ticket: str, why: str) -> Step:
@@ -505,11 +577,12 @@ class TicketFlow:
         self.ledger.record(EventKind.FACT, ticket, values)
 
 
+_PROOF_FIRST = ("fix", "feature", "refactor")  # when labels disagree, the kind that demands proof wins
+
+
 def _kind(issue: Issue) -> str:
-    for label in sorted(issue.labels):
-        if label.lower() in KIND_LABELS:
-            return KIND_LABELS[label.lower()]
-    return "fix"
+    kinds = {KIND_LABELS[label.lower()] for label in issue.labels if label.lower() in KIND_LABELS}
+    return next((k for k in _PROOF_FIRST if k in kinds), "fix")
 
 
 def _mentions(issue: Issue, pattern: str) -> bool:

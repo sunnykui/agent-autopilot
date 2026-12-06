@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import tempfile
 import unittest
@@ -24,6 +25,9 @@ class Stub:
     def __call__(self, method: str, url: str, headers: Mapping[str, str], data: bytes | None) -> Response:
         self.calls.append((method, url, headers, data))
         path = url.removeprefix("https://api.github.com").split("&per_page")[0].split("?per_page")[0]
+        page = re.search(r"[?&]page=(\d+)", url)
+        if page and (method, f"{path}#page{page.group(1)}") in self.routes:
+            return self.routes[(method, f"{path}#page{page.group(1)}")]
         return self.routes.get((method, path), Response(404, {"message": "Not Found"}, {}))
 
 
@@ -129,6 +133,25 @@ class GitHubTest(unittest.TestCase):
         for routes, expected in cases:
             with self.subTest(expected=expected):
                 self.assertIs(self.forge(routes)[0].check_state("o/r", SHA, "main"), expected)
+
+    def test_required_check_on_a_later_page_and_skipped_checks(self) -> None:
+        base = "/repos/o/r"
+        protection = ("GET", f"{base}/branches/main/protection/required_status_checks")
+        runs = f"{base}/commits/{SHA}/check-runs"
+        filler = [{"name": f"matrix-{i}", "status": "completed", "conclusion": "success"} for i in range(100)]
+        paged = {
+            protection: Response(200, {"contexts": ["ci"]}, {}),
+            ("GET", f"{runs}#page1"): Response(200, {"total_count": 101, "check_runs": filler}, {}),
+            ("GET", f"{runs}#page2"): Response(200, {"total_count": 101, "check_runs": [
+                {"name": "ci", "status": "completed", "conclusion": "success"}]}, {}),
+        }  # fmt: skip
+        self.assertIs(self.forge(paged)[0].check_state("o/r", SHA, "main"), CheckState.PASSED)
+        # A required job that was skipped did not test this head.
+        skipped = {
+            protection: Response(200, {"contexts": ["ci"]}, {}),
+            ("GET", runs): Response(200, {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "skipped"}]}, {}),
+        }  # fmt: skip
+        self.assertIs(self.forge(skipped)[0].check_state("o/r", SHA, "main"), CheckState.FAILED)
 
     def test_token_never_on_a_command_line(self) -> None:
         # A stand-in git records its arguments and whether the token arrived another way.

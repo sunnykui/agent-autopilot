@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+from typing import IO
 
 from autopilot.kernel.config import ConfigError
 from autopilot.kernel.options import BUILTIN
@@ -84,7 +85,11 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
     from autopilot.wiring import build
 
     gate = build(config)
-    _clean_rooms(gate.rooms, gate.ledger)
+    lock = _hold_lock(gate.ledger.path)
+    if lock is None:
+        print("another gate is running on this ledger; not starting a second one", file=sys.stderr)
+        return 75
+    _clean_rooms(gate.rooms, gate.ledger)  # safe only now: no other scheduler can own a room
     while True:
         for ticket, step in gate.flow.run_once():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
@@ -112,6 +117,19 @@ def _ticket(config: Path, action: str, ticket: str, *, fresh: bool) -> int:
         return 1
     print(f"{ticket} goes back to {target.value}; the next pass picks it up")
     return 0
+
+
+def _hold_lock(ledger_path: Path) -> IO[str] | None:
+    """One scheduler per ledger: an exclusive lock held for the life of the process."""
+    import fcntl
+
+    handle = open(f"{ledger_path}.lock", "a")  # noqa: SIM115 - held until the process exits
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        handle.close()
+        return None
+    return handle
 
 
 def _clean_rooms(rooms: object, ledger: object) -> None:

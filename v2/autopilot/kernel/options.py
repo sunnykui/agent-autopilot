@@ -15,6 +15,9 @@ from autopilot.kernel.config import ANY_LAYER, Kind, Option, Schema, Stricter
 
 RISK_CLASSES = ("normal", "high")
 
+HIGH_RISK_DIRS = ("auth", "authn", "authz", "oauth", "login", "session", "sessions", "permissions", "acl", "billing",
+                  "payment", "payments", "invoice", "invoices", "security", "crypto", "secrets", "migrations")
+
 BUILTIN = Schema(
     (
         # -- intake -----------------------------------------------------------
@@ -126,10 +129,20 @@ BUILTIN = Schema(
             settable_in=ANY_LAYER,
         ),
         Option(
+            "paths.high_risk_dirs",
+            Kind.STR_LIST,
+            HIGH_RISK_DIRS,
+            "Directory names that make a ticket high-risk (two families review it) when any changed path runs"
+            " through one of them; matched per path segment, ignoring case. Repositories may add their own.",
+            stricter=Stricter.SUPERSET,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
             "patch.max_bytes",
             Kind.INT,
-            2_000_000,
-            "Largest patch the gate accepts from the workspace.",
+            400_000,
+            "Largest patch the gate accepts from the workspace. Every reviewer reads the whole change, so this also"
+            " bounds what a review must take in.",
             minimum=10_000,
             maximum=50_000_000,
             stricter=Stricter.LOWER,

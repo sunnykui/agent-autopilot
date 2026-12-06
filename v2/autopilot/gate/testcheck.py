@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.rooms import REPO_DIR, stage_snapshot
-from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role
+from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, SandboxBusy
 from autopilot.kernel.ledger import Ledger, Verdict
 
 TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
@@ -47,37 +47,34 @@ MISSING = (ImportError, AttributeError, NameError)
 results = {}
 def kind_of(err):
     return "missing" if issubclass(err[0], MISSING) else "error"
+FAILED_IMPORT = "unittest.loader._FailedTest."
+def key_of(test):
+    name = test.id()
+    # A module that could not be imported, keyed by its full dotted name.
+    return "module:" + name.split(FAILED_IMPORT, 1)[1] if name.startswith(FAILED_IMPORT) else name
+def record(test, value):
+    key = key_of(test)
+    if key.startswith("module:"):
+        err = getattr(test, "_exception", None)
+        value = ["missing" if isinstance(err, MISSING) else "error", f"{type(err).__name__}: {err}"[:300]]
+    if results.get(key, ["passed"])[0] == "passed":  # a failure already recorded for the test is never undone
+        results[key] = value
 class Result(unittest.TestResult):
-    def addSuccess(self, test): results[test.id()] = ["passed", ""]
-    def addFailure(self, test, err): results[test.id()] = ["failed", str(err[1])[:300]]
-    def addError(self, test, err): results[test.id()] = [kind_of(err), f"{err[0].__name__}: {err[1]}"[:300]]
-    def addSkip(self, test, reason): results[test.id()] = ["skipped", str(reason)[:300]]
-    def addExpectedFailure(self, test, err): results[test.id()] = ["skipped", "expected failure"]
-    def addUnexpectedSuccess(self, test): results[test.id()] = ["failed", "unexpected success"]
+    def addSuccess(self, test): record(test, ["passed", ""])
+    def addFailure(self, test, err): record(test, ["failed", str(err[1])[:300]])
+    def addError(self, test, err): record(test, [kind_of(err), f"{err[0].__name__}: {err[1]}"[:300]])
+    def addSkip(self, test, reason): record(test, ["skipped", str(reason)[:300]])
+    def addExpectedFailure(self, test, err): record(test, ["skipped", "expected failure"])
+    def addUnexpectedSuccess(self, test): record(test, ["failed", "unexpected success"])
     def addSubTest(self, test, sub, err):
         if err is not None:
             failed = issubclass(err[0], test.failureException)
-            results[test.id()] = ["failed" if failed else kind_of(err), str(err[1])[:300]]
-def walk(suite):
-    for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            yield from walk(item)
-        else:
-            yield item
+            record(test, ["failed" if failed else kind_of(err), str(err[1])[:300]])
 try:
     suite = unittest.TestLoader().discover(root, pattern=pattern, top_level_dir=root)
-    for test in walk(suite):
-        name = test.id()
-        if name.startswith("unittest.loader._FailedTest."):
-            module = name.rsplit(".", 1)[1]
-            err = getattr(test, "_exception", None)
-            kind = "missing" if isinstance(err, MISSING) else "error"
-            results["module:" + module] = [kind, f"{type(err).__name__}: {err}"[:300]]
-            continue
-        result = Result()
-        test.run(result)
-        if name in results and results[name][0] == "passed" and result.failures + result.errors:
-            results[name] = ["failed", "a subtest failed"]
+    # The suite runs as unittest runs it, so class and module fixtures run too; a fixture that fails is
+    # reported under its own name ("setUpClass (module.Class)") and counts as a failing entry.
+    suite.run(Result())
 except BaseException as error:
     results["discovery"] = ["error", f"{type(error).__name__}: {error}"[:300]]
 os.write(report_fd, ("\n" + nonce + json.dumps(results) + nonce + "\n").encode())
@@ -121,6 +118,18 @@ def module_file(module: str) -> str:
 def test_paths(paths: Sequence[str], pattern: str) -> list[str]:
     """Changed paths that are test files under the discovery pattern."""
     return [p for p in paths if p.endswith(".py") and fnmatch.fnmatchcase(posixpath.basename(p), pattern)]
+
+
+TEST_DIRS = frozenset({"test", "tests", "testing"})
+
+
+def test_support_paths(paths: Sequence[str], pattern: str) -> list[str]:
+    """What goes over the base for the mixed run: test files plus everything else in test directories
+    (helpers, package markers, fixtures), so a test fails there only because of the code it tests.
+    A new helper outside a test directory is not carried over; reviewers see it."""
+    tests = set(test_paths(paths, pattern))
+    return [p for p in paths if p in tests or any(part in TEST_DIRS for part in p.split("/")[:-1])
+            or posixpath.basename(p) == "conftest.py"]  # fmt: skip
 
 
 def judge(
@@ -224,7 +233,10 @@ class TestChecker:
         try:
             base_run = self._run(self.mirror.tree_of(base))
             candidate_run = self._run(self.mirror.tree_of(head))
-            mixed_run = self._run(self.mirror.overlay(base, head, changed)) if changed else base_run
+            support = test_support_paths(paths, self.rules.pattern)
+            mixed_run = self._run(self.mirror.overlay(base, head, support)) if changed else base_run
+        except SandboxBusy:
+            raise  # a busy room means "wait", not "broken"
         except IsolationError as error:
             raise IsolationError(f"test runs could not be done: {error}") from error
         judgement = judge(base_run, candidate_run, mixed_run, changed, kind, self.rules)

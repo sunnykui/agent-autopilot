@@ -132,6 +132,7 @@ def build(path: Path) -> Gate:
             base_branch=str(values["repo.base_branch"]),
             require_label=str(values["intake.label"]) if values["intake.require_label"] else "",
             protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
+            high_risk_dirs=tuple(str(d) for d in _strings(values["paths.high_risk_dirs"])),
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
@@ -157,7 +158,11 @@ def build(path: Path) -> Gate:
         return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size)
 
     def reviewer(repo: str) -> Reviewer:
-        return Reviewer(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo], "review.timeout_seconds"))
+        return Reviewer(
+            mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo], "review.timeout_seconds"),
+            # The review diff carries more context than the patch; any accepted patch must fit.
+            max_diff_bytes=2 * number(per_repo[repo], "patch.max_bytes"),
+        )  # fmt: skip
 
     limits = Limits(
         slots=number(host, "slots.max"),
@@ -185,3 +190,7 @@ def _now() -> float:
     import time
 
     return time.time()
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    return tuple(str(v) for v in value) if isinstance(value, tuple) else ()
