@@ -114,6 +114,8 @@ class RepoConfig:
     require_label: str = ""
     protected: tuple[str, ...] = (".github/**", ".autopilot/**")
     high_risk_dirs: tuple[str, ...] = HIGH_RISK_DIRS
+    limits: Limits | None = None  # this repository's limits (host and its policy); None: the flow's own
+    paused: str = ""  # why the repository takes no new tickets (for example, an unconfirmed policy)
 
 
 class ResumeError(Exception):
@@ -210,7 +212,9 @@ class TicketFlow:
         """Claim the oldest eligible issue, if a slot and the per-repository allowance are free (no model call)."""
         if self.ledger.slots_in_use() >= self.limits.slots:
             return None
-        if self.ledger.published_open(cfg.repo) >= self.limits.max_published_open:
+        if cfg.paused:
+            return None
+        if self.ledger.published_open(cfg.repo) >= self._lim(cfg).max_published_open:
             return None
         try:
             issues = sorted(self.forge.issues(cfg.repo, assignee=cfg.assignee), key=lambda i: i.number)
@@ -260,10 +264,11 @@ class TicketFlow:
             self._fact(ticket, base=base)
         while True:
             facts = self.ledger.facts(ticket)
-            extra = _int(facts.get("owner_resumes")) * self.limits.rounds_on_resume
+            limits = self._lim(cfg)
+            extra = _int(facts.get("owner_resumes")) * limits.rounds_on_resume
             if (
-                self._rounds(ticket) >= self.limits.max_rounds + extra
-                or _int(facts.get("writer_runs")) >= self.limits.max_writer_runs + 2 * extra
+                self._rounds(ticket) >= limits.max_rounds + extra
+                or _int(facts.get("writer_runs")) >= limits.max_writer_runs + 2 * extra
             ):
                 self.ledger.move_ticket(ticket, State.EXHAUSTED, reason="review rounds or writer runs used up")
                 self._notify(ticket, "exhausted", f"used up its review rounds or writer runs. {resume_hint(ticket)}",
@@ -304,7 +309,7 @@ class TicketFlow:
             return self._wait_resource(ticket, "no work room free", seconds=300)
         try:
             baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=200_000_000))
-            result = self.writer.run(room, task, Budget(self.limits.work_timeout))
+            result = self.writer.run(room, task, Budget(self._lim(cfg).work_timeout))
             patch = collect_patch(room, baseline) if result.end_reason is EndReason.COMPLETED else b""
         except LoginUnavailable as error:
             return self._wait_resource(ticket, f"model login: {error}")
@@ -492,8 +497,11 @@ class TicketFlow:
     # -- helpers ------------------------------------------------------------
 
     def _required_families(self, paths: Sequence[str], cfg: RepoConfig) -> int:
-        return self.limits.review_families_high_risk if is_high_risk(paths, cfg.high_risk_dirs) else (
-            self.limits.review_families)  # fmt: skip
+        limits = self._lim(cfg)
+        return limits.review_families_high_risk if is_high_risk(paths, cfg.high_risk_dirs) else limits.review_families
+
+    def _lim(self, cfg: RepoConfig) -> Limits:
+        return cfg.limits or self.limits
 
     def _pick_reviewers(self, required: int, writer_family: str) -> list[AgentAdapter]:
         """Other families first; the writer's own family only as a further, fresh session (SPEC §5.1)."""

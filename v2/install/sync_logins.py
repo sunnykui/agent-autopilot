@@ -52,22 +52,24 @@ def expiry_of(data, spec):
     return value / 1000 if unit == "ms" else float(value)
 
 
-def long_lived(node, handed=None):
-    """True if a refresh token that is more than what is handed out anyway is left in ``node``.
+def long_lived(node, handed=None, *, renewing_access_ok=False):
+    """True if a refresh token is left in ``node``.
 
-    Some services issue the same token as access and refresh token; handing that one
-    out gives nothing beyond the access token, so it does not count.
+    Some services issue one token as both access and refresh token: whoever holds the access token can
+    renew it. That is only accepted when the login spec says so explicitly
+    (``"allow_renewing_access_token": true``); the room can then renew, and a renewal may replace the
+    owner's own login.
     """
     if handed is None:
-        handed = set(_strings(node, lambda key: not _is_refresh(key)))
+        handed = set(_strings(node, lambda key: not _is_refresh(key))) if renewing_access_ok else set()
     if isinstance(node, dict):
         return any(
             (_is_refresh(key) and isinstance(value, str) and value != "" and value not in handed)
-            or long_lived(value, handed)
+            or long_lived(value, handed, renewing_access_ok=renewing_access_ok)
             for key, value in node.items()
         )
     if isinstance(node, list):
-        return any(long_lived(item, handed) for item in node)
+        return any(long_lived(item, handed, renewing_access_ok=renewing_access_ok) for item in node)
     return False
 
 
@@ -149,7 +151,7 @@ def main():
                             del node[path[-1]]
                         else:
                             node[path[-1]] = ""
-            if long_lived(kept):
+            if long_lived(kept, renewing_access_ok=login.get("allow_renewing_access_token") is True):
                 raise ValueError("a refresh token would be handed out; list it under drop or blank")
             expires_at = expiry_of(data, login["expiry"])
             # One file, replaced atomically: the login and its expiry always belong together.

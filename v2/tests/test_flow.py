@@ -284,6 +284,11 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(_kind(Issue(1, "t", "", frozenset({"feature", "chore"}), frozenset())), "feature")
         self.assertEqual(_kind(Issue(1, "t", "", frozenset({"chore"}), frozenset())), "refactor")
 
+    def test_a_paused_repository_takes_no_new_ticket(self) -> None:
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", paused="no owner-confirmed policy yet")  # type: ignore[index]
+        self.assertEqual(flow.run_once(), [])
+
     def test_only_a_paused_ticket_can_be_resumed(self) -> None:
         flow = self.flow()
         flow.run_once()

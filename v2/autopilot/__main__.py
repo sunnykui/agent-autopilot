@@ -91,6 +91,7 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         return 75
     _clean_rooms(gate.rooms, gate.ledger)  # safe only now: no other scheduler can own a room
     while True:
+        gate.refresh()
         for ticket, step in gate.flow.run_once():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
         if once:

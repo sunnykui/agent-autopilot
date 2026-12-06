@@ -58,6 +58,10 @@ for name, login in spec.items():
         if not all(isinstance(p, list) and p and all(isinstance(k, str) for k in p) for p in paths):
             sys.exit(f"{name}: {action} must be a list of key paths")
         sync[name][action] = paths
+    if "allow_renewing_access_token" in login:
+        if not isinstance(login["allow_renewing_access_token"], bool):
+            sys.exit(f"{name}: allow_renewing_access_token must be true or false")
+        sync[name]["allow_renewing_access_token"] = login["allow_renewing_access_token"]
     handoff[name] = {"dest": dest, "roles": login["roles"]}
 json.dump({"custodian_user": f"{prefix}-custodian", "seeds_dir": seeds, "logins": sync},
           open(f"{out}/logins.json", "w"), indent=2)

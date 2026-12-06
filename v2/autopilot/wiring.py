@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import importlib
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,14 +35,15 @@ from typing import Any
 from autopilot.gate.broker import Broker
 from autopilot.gate.executor import PatchRules, WriteExecutor
 from autopilot.gate.flow import Limits, RepoConfig, TicketFlow
-from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
-from autopilot.kernel.config import ConfigError, Value
-from autopilot.kernel.interfaces import AgentAdapter, Forge, IsolationBackend, Notifier
+from autopilot.kernel.config import ConfigError, LayerInput, Value
+from autopilot.kernel.interfaces import AgentAdapter, Forge, ForgeTemporaryError, IsolationBackend, Notice, Notifier
 from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.options import BUILTIN
-from autopilot.settings import Selection, host_layers, validate_host
+from autopilot.kernel.policy import PolicyDecision, decide
+from autopilot.settings import Selection, host_layers, policy_values, read_toml, validate_host, validate_policy
 
 BUILT_IN_PROTECTED = (".github/**", ".autopilot/**")
 _AGENT_PLUGIN = "autopilot.plugins.agent_cli"
@@ -81,6 +82,7 @@ class Gate:
     flow: TicketFlow
     ledger: Ledger
     rooms: IsolationBackend
+    refresh: Callable[[], None] = lambda: None  # re-read what may change between passes (repository policies)
 
 
 def build(path: Path) -> Gate:
@@ -122,25 +124,40 @@ def build(path: Path) -> Gate:
 
     repos: dict[str, RepoConfig] = {}
     per_repo: dict[str, Mapping[str, Value]] = {}
-    for name in _table(raw, "repos", ""):
-        values = BUILTIN.resolve(host_layers(raw, name, Selection(), str(path))).values
-        per_repo[name] = values
+    base_layers = {name: host_layers(raw, name, Selection(), str(path)) for name in _table(raw, "repos", "")}
+
+    def number(values: Mapping[str, Value], key: str) -> int:
+        value = values[key]
+        assert isinstance(value, int)
+        return value
+
+    def configure(name: str, values: Mapping[str, Value], paused: str = "") -> None:
+        """Make ``values`` (host layers, plus the repository's policy where it applies) this repo's config."""
         extra = values["paths.protected_extra"]
+        per_repo[name] = values
         repos[name] = RepoConfig(
             repo=name,
             assignee=str(values["intake.assignee"]),
             base_branch=str(values["repo.base_branch"]),
             require_label=str(values["intake.label"]) if values["intake.require_label"] else "",
             protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
-            high_risk_dirs=tuple(str(d) for d in _strings(values["paths.high_risk_dirs"])),
+            high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
+            limits=Limits(
+                slots=number(host, "slots.max"),
+                max_published_open=number(values, "repo.max_published_open"),
+                review_families=number(values, "review.families"),
+                review_families_high_risk=number(values, "review.families_high_risk"),
+                max_rounds=number(values, "review.max_rounds"),
+                rounds_on_resume=number(values, "review.rounds_on_resume"),
+                work_timeout=number(values, "work.timeout_seconds"),
+            ),
+            paused=paused,
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
 
-    def number(values: Mapping[str, Value], key: str) -> int:
-        value = values[key]
-        assert isinstance(value, int)
-        return value
+    for name, layers in base_layers.items():
+        configure(name, BUILTIN.resolve(layers).values)
 
     def executor(repo: str) -> WriteExecutor:
         values = per_repo[repo]
@@ -183,7 +200,62 @@ def build(path: Path) -> Gate:
         checkers=checker, reviewers=reviewer, writer=writer, review_agents=reviewers, repos=repos,
         notifier=notifier, clock=_now, limits=limits,
     )  # fmt: skip
-    return Gate(flow, ledger, rooms)
+    confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
+
+    def refresh() -> None:
+        """Read each repository's policy from the tip of its base branch (SPEC §4.3): tightening applies at
+        once, loosening waits for the owner's confirmed copy, and an unconfirmed or unreadable policy pauses
+        intake for that repository."""
+        for name, layers in base_layers.items():
+            try:
+                tip = forge.fetch(name, repos[name].base_branch, mirror(name).git_dir)
+            except ForgeTemporaryError:
+                continue  # keep the last known configuration
+            try:
+                decision = _policy_decision(mirror(name), tip, layers, confirmed_dir, name)
+            except (ConfigError, ValueError, GitError) as error:
+                why = f"the repository policy cannot be used: {error}"[:300]
+                configure(name, BUILTIN.resolve(layers).values, paused=why)
+                notifier.notify(Notice(f"{name}:policy:unusable:{tip}", f"{name}: intake paused", why, True))
+                continue
+            if decision is None:
+                configure(name, BUILTIN.resolve(layers).values)
+                continue
+            configure(name, decision.effective, paused="; ".join(decision.reasons) if decision.paused else "")
+            if decision.needs_owner:
+                where = confirmed_dir / _policy_file(name) if confirmed_dir else "(no [gate] policies directory)"
+                body = (
+                    f"{'; '.join(decision.reasons) or 'looser values wait: ' + ', '.join(decision.pending)}. "
+                    f"To confirm, save {POLICY_PATH} as it is on {repos[name].base_branch} (version "
+                    f"{decision.proposed_digest[:12]}) to {where}."
+                )
+                notifier.notify(Notice(f"{name}:policy:{decision.proposed_digest}", f"{name}: policy needs the owner",
+                                       body, decision.paused))  # fmt: skip
+
+    return Gate(flow, ledger, rooms, refresh)
+
+
+POLICY_PATH = ".autopilot/policy.toml"
+POLICY_MAX_BYTES = 64_000
+
+
+def _policy_file(repo: str) -> str:
+    return repo.replace("/", "__") + ".toml"
+
+
+def _policy_decision(
+    mirror: Mirror, tip: str, layers: list[LayerInput], confirmed_dir: Path | None, repo: str
+) -> PolicyDecision | None:
+    """``None`` when the repository has no policy file."""
+    blob = mirror.file_blob(tip, POLICY_PATH)
+    if blob is None:
+        return None
+    proposed = tomllib.loads(mirror.blob(blob, max_bytes=POLICY_MAX_BYTES).decode("utf-8"))
+    validate_policy(BUILTIN, proposed, "repo policy")
+    confirmed = None
+    if confirmed_dir is not None and (confirmed_dir / _policy_file(repo)).is_file():
+        confirmed = policy_values(read_toml(confirmed_dir / _policy_file(repo)), Selection(), "repo policy (confirmed)")
+    return decide(BUILTIN, layers, confirmed, policy_values(proposed, Selection(), "repo policy"))
 
 
 def _now() -> float:
