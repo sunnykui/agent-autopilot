@@ -125,13 +125,28 @@ def _evidence(
         rework["patch_gate"] += failed
 
 
+_SAFE_SCOPE = re.compile(r"[A-Za-z0-9._/-]{1,120}")
+# Lessons are plain sentences: no markup, links or line breaks that could pass for instructions or data.
+_PLAIN = re.compile(r"[^\x00-\x1f`<>{}\[\]\\|]*")
+_LINK = re.compile(r"(?i)https?://|www\.")
+
+
 def scope_of(paths: Sequence[str]) -> str:
-    """The deepest directory every changed path lies in ("" for the repository root)."""
+    """The deepest directory every changed path lies in ("" for the repository root, or for a directory
+    name that is not plain: paths come from the writer and end up in later prompts)."""
     folders = [posixpath.dirname(p) for p in paths if p]
-    if not folders:
+    if not folders or not all(folders):
         return ""
-    common = posixpath.commonpath(folders) if all(folders) else ""
-    return common
+    common = posixpath.commonpath(folders)
+    return common if _SAFE_SCOPE.fullmatch(common) else ""
+
+
+def plain_sentence(text: str) -> str:
+    """The lesson text if it is one plain sentence within the limit, else ""."""
+    words = " ".join(text.split())
+    if not words or len(words) > LESSON_CHARS or not _PLAIN.fullmatch(words) or _LINK.search(words):
+        return ""
+    return words
 
 
 PROMPT = """You help an automated coding pipeline learn from one finished ticket. Below are facts the
@@ -173,7 +188,7 @@ def parse_lessons(text: str, scope: str, source: str) -> list[Lesson]:
             if not isinstance(item, dict) or not isinstance(item.get("text"), str):
                 continue
             category = item.get("category")
-            words = " ".join(item["text"].split())[:LESSON_CHARS]
+            words = plain_sentence(item["text"])
             if words:
                 out.append(Lesson(category if category in CATEGORIES else "other", scope, words, source))
         return out
@@ -184,8 +199,8 @@ def learn(
     numbers_: Numbers, agent: AgentAdapter, rooms: IsolationBackend, ledger: Ledger, *, seconds: int
 ) -> list[Lesson]:
     """Ask a model for lessons (only after rework) and store them; the numbers are stored either way."""
-    ledger.record(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})
     if not numbers_.needed_rework:
+        ledger.record(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})
         return []  # SPEC §7: a ticket without rework keeps only its numbers
     facts = {k: v for k, v in asdict(numbers_).items() if k not in ("ticket", "repo", "paths")}
     prompt = PROMPT.format(
@@ -200,11 +215,13 @@ def learn(
         room.close()
     ledger.record(EventKind.COST, numbers_.ticket, {"stage": RETRO, "agent": agent.name,
                   "tokens": result.usage.total_tokens, "usd": result.usage.cost_usd})  # fmt: skip
-    if result.end_reason is not EndReason.COMPLETED:
-        return []
-    lessons = parse_lessons(result.final_text, scope_of(numbers_.paths), numbers_.ticket)
+    lessons = []
+    if result.end_reason is EndReason.COMPLETED:
+        lessons = parse_lessons(result.final_text, scope_of(numbers_.paths), numbers_.ticket)
     for lesson in lessons:
         ledger.record(EventKind.FACT, None, {LESSON: {**asdict(lesson), "repo": numbers_.repo}})
+    # Recorded last: a failure before this point leaves the ticket to be tried again.
+    ledger.record(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})
     return lessons
 
 

@@ -20,6 +20,8 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 [tool.ruff.lint.per-file-ignores]
 # Probe scripts read better with one probe per line.
 "install/probe_*.py" = ["E501"]
+# The exam seed is code-as-data: its snippets keep their own line lengths.
+"install/exam_seed.py" = ["E501"]
 "tests/*.py" = ["SIM115"]
 # Canned code-host answers read better one per line.
 "tests/test_forge_github.py" = ["SIM115", "E501"]

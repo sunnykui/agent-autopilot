@@ -44,15 +44,22 @@ class Strict:
 
 class GradeTest(unittest.TestCase):
     def test_marking(self) -> None:
-        high = [("high", "app/paging.py")]
+        high = [("high", "app/paging.py", "skips the first page")]
         self.assertEqual(grade(DEFECT, Outcome.DEFECTS, high), "found")
-        self.assertEqual(grade(DEFECT, Outcome.DEFECTS, [("medium", "./app/paging.py:12")]), "found")
-        self.assertEqual(grade(DEFECT, Outcome.DEFECTS, [("high", "other.py")]), "wrong_place")
-        self.assertEqual(grade(DEFECT, Outcome.DEFECTS, [("low", "app/paging.py"), ("high", "x.py")]), "wrong_place")
+        self.assertEqual(grade(DEFECT, Outcome.DEFECTS, [("medium", "./app/paging.py:12", "x")]), "found")
+        self.assertEqual(grade(DEFECT, Outcome.DEFECTS, [("high", "other.py", "x")]), "wrong_place")
+        self.assertEqual(grade(DEFECT, Outcome.DEFECTS, [("low", "app/paging.py", "x"), ("high", "x.py", "x")]),
+                         "wrong_place")  # fmt: skip
         self.assertEqual(grade(DEFECT, Outcome.PASSED, []), "missed")
         self.assertEqual(grade(CONTROL, Outcome.DEFECTS, high), "false_positive")
         self.assertEqual(grade(CONTROL, Outcome.PASSED, []), "clean")
         self.assertEqual(grade(DEFECT, Outcome.REVIEWER_FAULT, []), "fault")
+
+    def test_the_right_file_is_not_enough_when_the_answer_names_its_words(self) -> None:
+        # Found in review: any blocking finding on the right file counted as finding the defect.
+        worded = Question("d", Path("."), "a", "b", "t", "defect", path="money.py", match=("sign", "increase"))
+        self.assertEqual(grade(worded, Outcome.DEFECTS, [("high", "money.py", "Rounding uses floats")]), "other_defect")
+        self.assertEqual(grade(worded, Outcome.DEFECTS, [("high", "money.py", "The discount INCREASES it")]), "found")
 
 
 class SittingTest(unittest.TestCase):

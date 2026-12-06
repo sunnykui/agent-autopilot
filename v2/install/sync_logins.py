@@ -26,6 +26,7 @@ access token's expiry is: a number in seconds or milliseconds, or a JWT whose
 """
 
 import base64
+import copy
 import json
 import math
 import os
@@ -71,6 +72,36 @@ def long_lived(node, handed=None, *, renewing_access_ok=False):
     if isinstance(node, list):
         return any(long_lived(item, handed, renewing_access_ok=renewing_access_ok) for item in node)
     return False
+
+
+def prepare(data, login):
+    """What is handed out: the allow-listed keys with drop and blank applied, on a copy of ``data``.
+
+    Refused when any string that is handed out is also a refresh token in the original login: a
+    token that renews itself stays renewable whatever field it is copied from. The spec may accept
+    that explicitly with ``allow_renewing_access_token`` (only for tokens that are also the access
+    token, never a separate refresh token).
+    """
+    kept = copy.deepcopy({key: data[key] for key in login["keep"] if key in data})
+    if not kept:
+        raise ValueError("none of the allow-listed keys is present")
+    for action in ("drop", "blank"):
+        for path in login.get(action, []):
+            node = kept
+            for key in path[:-1]:
+                node = node.get(key) if isinstance(node, dict) else None
+            if isinstance(node, dict) and path[-1] in node:
+                if action == "drop":
+                    del node[path[-1]]
+                else:
+                    node[path[-1]] = ""
+    opted_in = login.get("allow_renewing_access_token") is True
+    if long_lived(kept, renewing_access_ok=opted_in):
+        raise ValueError("a refresh token would be handed out; list it under drop or blank")
+    refresh_values = {v for v in _strings(data, _is_refresh) if v}
+    if not opted_in and refresh_values & set(_strings(kept, lambda key: True)):
+        raise ValueError("a handed-out value is also a refresh token, so it can renew itself")
+    return kept
 
 
 def _is_refresh(key):
@@ -138,21 +169,7 @@ def main():
     for name, login in sorted(cfg["logins"].items()):
         try:
             data = read_source(login["source"])
-            kept = {key: data[key] for key in login["keep"] if key in data}
-            if not kept:
-                raise ValueError("none of the allow-listed keys is present")
-            for action in ("drop", "blank"):
-                for path in login.get(action, []):
-                    node = kept
-                    for key in path[:-1]:
-                        node = node.get(key) if isinstance(node, dict) else None
-                    if isinstance(node, dict) and path[-1] in node:
-                        if action == "drop":
-                            del node[path[-1]]
-                        else:
-                            node[path[-1]] = ""
-            if long_lived(kept, renewing_access_ok=login.get("allow_renewing_access_token") is True):
-                raise ValueError("a refresh token would be handed out; list it under drop or blank")
+            kept = prepare(data, login)
             expires_at = expiry_of(data, login["expiry"])
             # One file, replaced atomically: the login and its expiry always belong together.
             write_as(user, cfg["seeds_dir"], f"{name}.json", json.dumps({"expires_at": expires_at, "login": kept}))

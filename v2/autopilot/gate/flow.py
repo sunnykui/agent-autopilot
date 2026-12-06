@@ -66,6 +66,7 @@ def is_high_risk(paths: Sequence[str], dirs: Sequence[str]) -> bool:
 
 
 MAX_REVIEWER_FAULTS = 3
+MAX_RETRO_TRIES = 3
 KIND_LABELS: Mapping[str, str] = {
     "bug": "fix",
     "bugfix": "fix",
@@ -118,6 +119,8 @@ class RepoConfig:
     high_risk_dirs: tuple[str, ...] = HIGH_RISK_DIRS
     limits: Limits | None = None  # this repository's limits (host and its policy); None: the flow's own
     paused: str = ""  # why the repository takes no new tickets (for example, an unconfirmed policy)
+    hold: str = ""  # why nothing at all moves in the repository (its policy is not known): no work, push or merge
+    limits_high_risk: Limits | None = None  # limits resolved for high-risk tickets (risk overrides)
 
 
 class ResumeError(Exception):
@@ -169,9 +172,11 @@ class TicketFlow:
         self.broker.reconcile()
         self._wake_due()
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
-            done.append((ticket, self._guarded(ticket, self.settle)))
+            if not self._held(ticket):
+                done.append((ticket, self._guarded(ticket, self.settle)))
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
-            done.append((ticket, self._guarded(ticket, self.work)))
+            if not self._held(ticket):
+                done.append((ticket, self._guarded(ticket, self.work)))
         self._retrospect_one()
         for repo in self.repos.values():
             try:
@@ -184,11 +189,15 @@ class TicketFlow:
                 done.append((claimed, self._guarded(claimed, self.work)))
         return done
 
+    def _held(self, ticket: str) -> bool:
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        return cfg is None or bool(cfg.hold)
+
     def _retrospect_one(self) -> None:
         """At most one retrospective per pass, for a finished ticket that has none yet. It never fails the pass."""
         for ticket in self.ledger.tickets(State.MERGED, State.EXHAUSTED, State.RELEASED):
             facts = self.ledger.facts(ticket)
-            if RETRO in facts:
+            if RETRO in facts or _int(facts.get("retro_failures")) >= MAX_RETRO_TRIES:
                 continue
             try:
                 paths: list[str] = []
@@ -201,7 +210,9 @@ class TicketFlow:
                 else:
                     learn(figures, self.retro_agent, self.rooms, self.ledger, seconds=self.retro_seconds)
             except Exception as error:  # noqa: BLE001 - learning is best effort; the ticket is already done
-                self._fact(ticket, **{RETRO: {"error": f"{type(error).__name__}: {error}"[:300]}})
+                # Kept apart from the numbers, and tried again on a later pass (a login may be back by then).
+                self._fact(ticket, retro_failures=_int(facts.get("retro_failures")) + 1,
+                           retro_error=f"{type(error).__name__}: {error}"[:300])  # fmt: skip
             return
 
     def _guarded(self, ticket: str, step: Callable[[str], Step]) -> Step:
@@ -237,7 +248,7 @@ class TicketFlow:
         """Claim the oldest eligible issue, if a slot and the per-repository allowance are free (no model call)."""
         if self.ledger.slots_in_use() >= self.limits.slots:
             return None
-        if cfg.paused:
+        if cfg.paused or cfg.hold:
             return None
         if self.ledger.published_open(cfg.repo) >= self._lim(cfg).max_published_open:
             return None
@@ -404,8 +415,16 @@ class TicketFlow:
                 return Step.AGAIN
         required = self._required_families(paths, cfg)
         writer_family = self.writer.capabilities().family
+        step = self._review(ticket, cfg, base, head, required, writer_family)
+        if step is not None:
+            return step
+        return self._publish(ticket, cfg, Candidate(ticket, base, head, tuple(paths)), required, writer_family)
+
+    def _review(self, ticket: str, cfg: RepoConfig, base: str, head: str, required: int, family: str) -> Step | None:
+        """Get the required independent reviews of ``head``; ``None`` when they all passed."""
+        facts = self.ledger.facts(ticket)
         findings: list[str] = []
-        for agent in self._pick_reviewers(required, writer_family):
+        for agent in self._pick_reviewers(required, family):
             if self._reviewed(ticket, head, agent.capabilities().family):
                 continue
             reviewer = self.reviewers(cfg.repo)
@@ -426,7 +445,7 @@ class TicketFlow:
             note = "Reviewers found problems; they are listed in the reference material."
             self._fact(ticket, feedback=[note], hints=findings[:40])
             return Step.AGAIN
-        return self._publish(ticket, cfg, Candidate(ticket, base, head, tuple(paths)), required, writer_family)
+        return None
 
     def _publish(self, ticket: str, cfg: RepoConfig, candidate: Candidate, required: int, writer_family: str) -> Step:
         facts = self.ledger.facts(ticket)
@@ -501,9 +520,22 @@ class TicketFlow:
                 return self._rework(
                     ticket, ["Running the application's main flow (.autopilot/verify) failed on your change."]
                 )
+        # The policy may have tightened since publishing: the reviews now required are what counts.
+        mirror = self.mirrors(cfg.repo)
+        base = str(facts["base"])
+        paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
+        required = max(int(str(facts["review_families"])), self._required_families(paths, cfg))
+        if required > int(str(facts["review_families"])):
+            step = self._review(ticket, cfg, base, head, required, str(facts["writer_family"]))
+            if step is Step.AGAIN:
+                now = self.ledger.facts(ticket)
+                return self._rework(ticket, _texts(now.get("feedback")), _texts(now.get("hints")))
+            if step is not None:
+                return step
+            self._fact(ticket, review_families=required)
         if state is State.PUBLISHED:
             self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
-        policy = ReviewPolicy(int(str(facts["review_families"])), str(facts["writer_family"]))
+        policy = ReviewPolicy(required, str(facts["writer_family"]))
         try:
             self.broker.merge(
                 cfg.repo, number, cfg.base_branch, policy, ticket_id=ticket, generation=self.ledger.generation()
@@ -515,8 +547,8 @@ class TicketFlow:
         self.ledger.move_ticket(ticket, State.MERGED, reason=f"merged #{number}")
         return Step.MERGED
 
-    def _rework(self, ticket: str, feedback: list[str]) -> Step:
-        self._fact(ticket, feedback=feedback, hints=[])
+    def _rework(self, ticket: str, feedback: list[str], hints: Sequence[str] = ()) -> Step:
+        self._fact(ticket, feedback=feedback, hints=list(hints))
         try:
             self.ledger.move_ticket(ticket, State.RUNNING, reason="rework", slot_limit=self.limits.slots)
         except SlotsFull:
@@ -526,8 +558,9 @@ class TicketFlow:
     # -- helpers ------------------------------------------------------------
 
     def _required_families(self, paths: Sequence[str], cfg: RepoConfig) -> int:
-        limits = self._lim(cfg)
-        return limits.review_families_high_risk if is_high_risk(paths, cfg.high_risk_dirs) else limits.review_families
+        if is_high_risk(paths, cfg.high_risk_dirs):
+            return (cfg.limits_high_risk or self._lim(cfg)).review_families_high_risk
+        return self._lim(cfg).review_families
 
     def _lim(self, cfg: RepoConfig) -> Limits:
         return cfg.limits or self.limits

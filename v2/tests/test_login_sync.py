@@ -26,6 +26,20 @@ class SyncTest(unittest.TestCase):
         self.assertFalse(sync.long_lived({"accessToken": "same", "refreshToken": "same"}, renewing_access_ok=True))
         self.assertTrue(sync.long_lived({"accessToken": "a", "refreshToken": "other"}, renewing_access_ok=True))
 
+    def test_a_self_renewing_token_is_caught_even_when_its_refresh_field_is_dropped(self) -> None:
+        # Found in review: dropping the refresh field hid that the access token is the same value.
+        data = {"accessToken": "same", "refreshToken": "same", "other": {"x": 1}}
+        for spec in ({"keep": ["accessToken"]}, {"keep": ["accessToken", "refreshToken"], "drop": [["refreshToken"]]}):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                sync.prepare(data, spec)
+        allowed = sync.prepare(data, {"keep": ["accessToken"], "allow_renewing_access_token": True})
+        self.assertEqual(allowed, {"accessToken": "same"})
+        # The original login is never changed by drop or blank.
+        nested = {"tokens": {"access_token": "a", "refresh_token": "r"}}
+        self.assertEqual(sync.prepare(nested, {"keep": ["tokens"], "blank": [["tokens", "refresh_token"]]}),
+                         {"tokens": {"access_token": "a", "refresh_token": ""}})
+        self.assertEqual(nested["tokens"]["refresh_token"], "r")
+
     def test_expiry_must_be_a_finite_number(self) -> None:
         self.assertEqual(sync.expiry_of({"a": {"b": 5000}}, {"path": ["a", "b"], "unit": "ms"}), 5.0)
         for bad in (float("nan"), float("inf"), True, "soon"):

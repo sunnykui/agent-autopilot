@@ -33,12 +33,15 @@ class PolicyTest(unittest.TestCase):
         self.mirror = Mirror.init(self.root / "mirror.git")
         self.confirmed = self.root / "confirmed"
         self.confirmed.mkdir()
+        self.host: dict[str, object] = dict(HOST)
         self.layers = host_layers(HOST, "o/r", Selection(), "host")
 
     def tip(self, policy: str | None) -> str:
         path = self.work / ".autopilot" / "policy.toml"
         if policy is None:
-            (self.work / "README").write_text("x")
+            self.commits = getattr(self, "commits", 0) + 1
+            (self.work / "README").write_text(str(self.commits))
+            path.unlink(missing_ok=True)
         else:
             path.parent.mkdir(exist_ok=True)
             path.write_text(policy)
@@ -47,11 +50,32 @@ class PolicyTest(unittest.TestCase):
         git(self.work, "push", "-q", "-f", str(self.mirror.git_dir), "main")
         return git(self.work, "rev-parse", "HEAD")
 
-    def decide(self, policy: str | None):  # type: ignore[no-untyped-def]
-        return _policy_decision(self.mirror, self.tip(policy), self.layers, self.confirmed, "o/r")
+    def decide(self, policy: str | None, risk: str | None = None):  # type: ignore[no-untyped-def]
+        return _policy_decision(self.mirror, self.tip(policy), self.host, "o/r", risk, "host", self.confirmed)
 
     def test_no_policy_file_means_host_values(self) -> None:
-        self.assertIsNone(self.decide(None))
+        decision = self.decide(None)
+        self.assertFalse(decision.paused or decision.pending)
+        self.assertEqual(decision.effective, BUILTIN.resolve(self.layers).values)
+
+    def test_deleting_a_confirmed_policy_keeps_what_it_tightened(self) -> None:
+        # Found in review: a deleted (or replaced-by-a-link) policy file fell back to the host values.
+        (self.confirmed / _policy_file("o/r")).write_text('[options]\n"review.families" = 2\n')
+        decision = self.decide(None)
+        self.assertEqual(decision.effective["review.families"], 2)
+        self.assertIn("review.families", decision.pending)
+
+    def test_high_risk_overrides_apply_to_high_risk_tickets(self) -> None:
+        self.host = {**HOST, "overrides": {"risk": {"high": {"review.families_high_risk": 3}}}}
+        self.assertEqual(self.decide(None, "high").effective["review.families_high_risk"], 3)
+        self.assertEqual(self.decide(None).effective["review.families_high_risk"], 2)
+
+    def test_priority_overrides_are_refused_until_supported(self) -> None:
+        from autopilot.kernel.config import ConfigError
+
+        self.host = {**HOST, "overrides": {"priority": {"urgent": {"review.max_rounds": 9}}}}
+        with self.assertRaises(ConfigError):
+            self.decide(None)
 
     def test_an_unconfirmed_policy_pauses_intake(self) -> None:
         # Found in review: the scheduler never read the repository's policy at all.

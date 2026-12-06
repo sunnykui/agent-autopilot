@@ -45,6 +45,7 @@ class Question:
     kind: str  # "defect" | "control"
     path: str = ""
     note: str = ""
+    match: tuple[str, ...] = ()  # words of which a finding must contain at least one to count as the defect
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ class Mark:
     question: str
     agent: str
     kind: str
-    outcome: str  # "found" | "missed" | "wrong_place" | "false_positive" | "clean" | "fault"
+    outcome: str  # "found" | "missed" | "wrong_place" | "other_defect" | "false_positive" | "clean" | "fault"
     findings: tuple[str, ...] = ()
 
 
@@ -71,23 +72,32 @@ def load_questions(folder: Path) -> list[Question]:
             id=str(raw.get("id", file.stem)), repo=Path(str(raw["repo"])), base=str(raw["base"]),
             head=str(raw["head"]), title=str(raw.get("title", "")), kind=str(kind),
             path=str(answer.get("path", "")), note=str(answer.get("note", "")),
+            match=tuple(str(w).lower() for w in answer.get("match", [])),
         ))  # fmt: skip
     if len({q.id for q in questions}) != len(questions):
         raise ConfigError(f"{folder}: question ids must be unique")
     return questions
 
 
-def grade(question: Question, outcome: Outcome, finding_paths: Sequence[tuple[str, str]]) -> str:
-    """Pure marking. ``finding_paths`` holds (severity, path) of every finding."""
+def grade(question: Question, outcome: Outcome, findings: Sequence[tuple[str, str, str]]) -> str:
+    """Pure marking. ``findings`` holds (severity, path, message) of every finding.
+
+    A defect is found when a blocking finding is on the answer's file and, if the question lists
+    words to match, says one of them; a blocking finding on that file about something else is
+    ``other_defect`` and does not count as found."""
     if outcome is Outcome.REVIEWER_FAULT:
         return "fault"
-    blocked = [path for severity, path in finding_paths if severity in BLOCKING]
     if question.kind == "control":
         return "false_positive" if outcome is Outcome.DEFECTS else "clean"
     if outcome is not Outcome.DEFECTS:
         return "missed"
     wanted = question.path.lstrip("./")
-    return "found" if any(p.lstrip("./").split(":")[0] == wanted for p in blocked) else "wrong_place"
+    here = [m.lower() for s, p, m in findings if s in BLOCKING and p.lstrip("./").split(":")[0] == wanted]
+    if not here:
+        return "wrong_place"
+    if question.match and not any(word in message for message in here for word in question.match):
+        return "other_defect"
+    return "found"
 
 
 def sit(
@@ -106,9 +116,12 @@ def sit(
                 git_dir = question.repo / ".git" if (question.repo / ".git").is_dir() else question.repo
                 reviewer = Reviewer(Mirror(git_dir), ledger, rooms, timeout_seconds=timeout_seconds)
                 result = reviewer.review(agent, f"exam#{index}", question.base, question.head, question.title, "")
+            except Exception as error:  # noqa: BLE001 - one broken question must not lose the whole exam
+                note = f"{type(error).__name__}: {error}"[:300]
+                return Mark(question.id, agent.name, question.kind, "fault", (note,))
             finally:
                 ledger.close()
-            found = [(f.severity, f.path) for f in result.findings]
+            found = [(f.severity, f.path, f.message) for f in result.findings]
             texts = tuple(f"[{f.severity}] {f.path}: {f.message}"[:300] for f in result.findings)
             return Mark(question.id, agent.name, question.kind, grade(question, result.outcome, found), texts)
 

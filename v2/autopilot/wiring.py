@@ -25,6 +25,7 @@ so nothing outside the plugins imports a plugin (SPEC §4.4)::
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import tomllib
 from collections.abc import Callable, Mapping
@@ -35,10 +36,10 @@ from typing import Any
 from autopilot.gate.broker import Broker
 from autopilot.gate.executor import PatchRules, WriteExecutor
 from autopilot.gate.flow import Limits, RepoConfig, TicketFlow
-from autopilot.gate.mirror import GitError, Identity, Mirror
+from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
-from autopilot.kernel.config import ConfigError, LayerInput, Value
+from autopilot.kernel.config import ConfigError, Value
 from autopilot.kernel.interfaces import AgentAdapter, Forge, ForgeTemporaryError, IsolationBackend, Notice, Notifier
 from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.options import BUILTIN
@@ -132,7 +133,21 @@ def build(path: Path) -> Gate:
         assert isinstance(value, int)
         return value
 
-    def configure(name: str, values: Mapping[str, Value], paused: str = "") -> None:
+    def limits_of(values: Mapping[str, Value]) -> Limits:
+        return Limits(
+            slots=number(host, "slots.max"),
+            max_published_open=number(values, "repo.max_published_open"),
+            review_families=number(values, "review.families"),
+            review_families_high_risk=number(values, "review.families_high_risk"),
+            max_rounds=number(values, "review.max_rounds"),
+            rounds_on_resume=number(values, "review.rounds_on_resume"),
+            work_timeout=number(values, "work.timeout_seconds"),
+        )
+
+    def configure(
+        name: str, values: Mapping[str, Value], *, paused: str = "", hold: str = "",
+        high_risk: Mapping[str, Value] | None = None,
+    ) -> None:  # fmt: skip
         """Make ``values`` (host layers, plus the repository's policy where it applies) this repo's config."""
         extra = values["paths.protected_extra"]
         per_repo[name] = values
@@ -143,22 +158,17 @@ def build(path: Path) -> Gate:
             require_label=str(values["intake.label"]) if values["intake.require_label"] else "",
             protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
             high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
-            limits=Limits(
-                slots=number(host, "slots.max"),
-                max_published_open=number(values, "repo.max_published_open"),
-                review_families=number(values, "review.families"),
-                review_families_high_risk=number(values, "review.families_high_risk"),
-                max_rounds=number(values, "review.max_rounds"),
-                rounds_on_resume=number(values, "review.rounds_on_resume"),
-                work_timeout=number(values, "work.timeout_seconds"),
-            ),
+            limits=limits_of(values),
+            limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
+            hold=hold,
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
 
+    # Until its policy has been read once, a repository is held: nothing moves on guessed values.
     for name, layers in base_layers.items():
-        configure(name, BUILTIN.resolve(layers).values)
+        configure(name, BUILTIN.resolve(layers).values, hold="its policy has not been read yet")
 
     def executor(repo: str) -> WriteExecutor:
         values = per_repo[repo]
@@ -206,33 +216,39 @@ def build(path: Path) -> Gate:
 
     def refresh() -> None:
         """Read each repository's policy from the tip of its base branch (SPEC §4.3): tightening applies at
-        once, loosening waits for the owner's confirmed copy, and an unconfirmed or unreadable policy pauses
-        intake for that repository."""
-        for name, layers in base_layers.items():
+        once, loosening waits for the owner's confirmed copy, an unconfirmed policy pauses intake, and a
+        policy that cannot be read holds the repository (nothing moves) until it can. One repository's
+        trouble never stops the others."""
+        for name in base_layers:
             try:
-                tip = forge.fetch(name, repos[name].base_branch, mirror(name).git_dir)
-            except ForgeTemporaryError:
-                continue  # keep the last known configuration
-            try:
-                decision = _policy_decision(mirror(name), tip, layers, confirmed_dir, name)
-            except (ConfigError, ValueError, GitError) as error:
-                why = f"the repository policy cannot be used: {error}"[:300]
-                configure(name, BUILTIN.resolve(layers).values, paused=why)
-                notifier.notify(Notice(f"{name}:policy:unusable:{tip}", f"{name}: intake paused", why, True))
-                continue
-            if decision is None:
-                configure(name, BUILTIN.resolve(layers).values)
-                continue
-            configure(name, decision.effective, paused="; ".join(decision.reasons) if decision.paused else "")
-            if decision.needs_owner:
-                where = confirmed_dir / _policy_file(name) if confirmed_dir else "(no [gate] policies directory)"
-                body = (
-                    f"{'; '.join(decision.reasons) or 'looser values wait: ' + ', '.join(decision.pending)}. "
-                    f"To confirm, save {POLICY_PATH} as it is on {repos[name].base_branch} (version "
-                    f"{decision.proposed_digest[:12]}) to {where}."
-                )
-                notifier.notify(Notice(f"{name}:policy:{decision.proposed_digest}", f"{name}: policy needs the owner",
-                                       body, decision.paused))  # fmt: skip
+                refresh_one(name)
+            except Exception as error:  # noqa: BLE001 - hold this repository, carry on with the rest
+                why = f"its policy cannot be used: {type(error).__name__}: {error}"[:300]
+                configure(name, per_repo[name], hold=why)
+                with contextlib.suppress(Exception):
+                    notifier.notify(Notice(f"{name}:policy:hold:{type(error).__name__}", f"{name}: on hold", why, True))
+
+    def refresh_one(name: str) -> None:
+        try:
+            tip = forge.fetch(name, repos[name].base_branch, mirror(name).git_dir)
+        except ForgeTemporaryError:
+            return  # keep the last known configuration (held if there is none yet)
+        decisions = {
+            risk: _policy_decision(mirror(name), tip, raw, name, risk, str(path), confirmed_dir)
+            for risk in (None, "high")
+        }
+        normal, risky = decisions[None], decisions["high"]
+        configure(name, normal.effective, high_risk=risky.effective,
+                  paused="; ".join(normal.reasons) if normal.paused else "")  # fmt: skip
+        if normal.needs_owner:
+            where = confirmed_dir / _policy_file(name) if confirmed_dir else "(no [gate] policies directory)"
+            body = (
+                f"{'; '.join(normal.reasons) or 'looser values wait: ' + ', '.join(normal.pending)}. "
+                f"To confirm, save {POLICY_PATH} as it is on {repos[name].base_branch} (version "
+                f"{normal.proposed_digest[:12]}) to {where}."
+            )
+            notifier.notify(Notice(f"{name}:policy:{normal.proposed_digest}", f"{name}: policy needs the owner",
+                                   body, normal.paused))  # fmt: skip
 
     return Gate(flow, ledger, rooms, refresh, tuple(reviewers))
 
@@ -246,18 +262,34 @@ def _policy_file(repo: str) -> str:
 
 
 def _policy_decision(
-    mirror: Mirror, tip: str, layers: list[LayerInput], confirmed_dir: Path | None, repo: str
-) -> PolicyDecision | None:
-    """``None`` when the repository has no policy file."""
+    mirror: Mirror, tip: str, host_raw: Mapping[str, object], repo: str, risk: str | None, label: str,
+    confirmed_dir: Path | None,
+) -> PolicyDecision:  # fmt: skip
+    """What the repository runs with, for one risk class.
+
+    No policy file and no confirmed copy: the host values. A missing file with a confirmed copy is an
+    empty proposal, so whatever the confirmed copy tightened stays until the owner confirms otherwise.
+    """
+    if _has_priority_overrides(host_raw, repo):
+        raise ConfigError("priority overrides are not supported yet; remove them or wait for that version")
+    selection = Selection(risk=risk)
+    layers = host_layers(host_raw, repo, selection, label)
+    confirmed_path = confirmed_dir / _policy_file(repo) if confirmed_dir is not None else None
+    confirmed_raw = read_toml(confirmed_path) if confirmed_path is not None and confirmed_path.is_file() else None
     blob = mirror.file_blob(tip, POLICY_PATH)
-    if blob is None:
-        return None
-    proposed = tomllib.loads(mirror.blob(blob, max_bytes=POLICY_MAX_BYTES).decode("utf-8"))
-    validate_policy(BUILTIN, proposed, "repo policy")
-    confirmed = None
-    if confirmed_dir is not None and (confirmed_dir / _policy_file(repo)).is_file():
-        confirmed = policy_values(read_toml(confirmed_dir / _policy_file(repo)), Selection(), "repo policy (confirmed)")
-    return decide(BUILTIN, layers, confirmed, policy_values(proposed, Selection(), "repo policy"))
+    proposed: dict[str, object] = {}
+    if blob is not None:
+        proposed = tomllib.loads(mirror.blob(blob, max_bytes=POLICY_MAX_BYTES).decode("utf-8"))
+        validate_policy(BUILTIN, proposed, "repo policy")
+    elif confirmed_raw is None:
+        values = BUILTIN.resolve(layers).values
+        return PolicyDecision(effective=values, pending=(), paused=False, reasons=(), proposed_digest="")
+    for raw in (proposed, confirmed_raw or {}):
+        overrides = raw.get("overrides")
+        if isinstance(overrides, dict) and overrides.get("priority"):
+            raise ConfigError("priority overrides are not supported yet")
+    confirmed = None if confirmed_raw is None else policy_values(confirmed_raw, selection, "repo policy (confirmed)")
+    return decide(BUILTIN, layers, confirmed, policy_values(proposed, selection, "repo policy"))
 
 
 def _now() -> float:
@@ -268,3 +300,15 @@ def _now() -> float:
 
 def _strings(value: object) -> tuple[str, ...]:
     return tuple(str(v) for v in value) if isinstance(value, tuple) else ()
+
+
+def _has_priority_overrides(host_raw: Mapping[str, object], repo: str) -> bool:
+    blocks: list[object] = [host_raw]
+    repos = host_raw.get("repos")
+    if isinstance(repos, dict):
+        blocks.append(repos.get(repo, {}))
+    for block in blocks:
+        overrides = block.get("overrides") if isinstance(block, dict) else None
+        if isinstance(overrides, dict) and overrides.get("priority"):
+            return True
+    return False

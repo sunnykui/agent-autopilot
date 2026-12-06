@@ -312,6 +312,29 @@ class FlowTest(unittest.TestCase):
         hints = "\n".join(self.writer.started[-1].hints)
         self.assertIn("[correctness] whole repository: Check the sign of arithmetic.", hints)
 
+    def test_a_policy_that_tightens_after_publishing_is_met_before_merging(self) -> None:
+        # Found in review: the review requirement recorded at publish time was all that merge looked at.
+        second = ScriptedReviewer("fam-third", [FAIL], name="second")
+        flow = self.flow()
+        flow.review_agents = [self.review_agent, second]
+        flow.run_once()
+        ticket = "o/r#1"
+        self.assertIs(self.ledger.ticket(ticket).state, State.PUBLISHED)
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", limits=Limits(review_families=2))  # type: ignore[index]
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        self.assertEqual(flow.run_once()[0], (ticket, Step.REWORK))  # the writer then gets the new findings
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        self.assertTrue(second.seen)
+
+    def test_a_held_repository_moves_nothing(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", hold="policy not read yet")  # type: ignore[index]
+        self.assertEqual(flow.run_once(), [])
+        self.assertIs(self.ledger.ticket(ticket).state, State.PUBLISHED)
+
     def test_only_a_paused_ticket_can_be_resumed(self) -> None:
         flow = self.flow()
         flow.run_once()
