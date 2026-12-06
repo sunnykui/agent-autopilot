@@ -1,0 +1,365 @@
+"""Plugin interfaces (SPEC §4.4). This module is the only thing plugins may import.
+
+Adding a coding-agent CLI, a check, a delivery driver, a verification method,
+an isolation backend, a notification channel or a routine means adding a plugin
+that implements one of these protocols — the kernel does not change.
+
+Each interface has a version. Changing an interface means bumping its version
+and writing a migration note.
+"""
+
+from __future__ import annotations
+
+import enum
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Protocol, runtime_checkable
+
+INTERFACE_VERSIONS: Mapping[str, int] = {
+    "AgentAdapter": 1,
+    "Check": 1,
+    "DeliveryDriver": 1,
+    "Verifier": 1,
+    "IsolationBackend": 1,
+    "Notifier": 1,
+    "Routine": 1,
+    "Pipeline": 1,
+}
+
+
+# -- shared value types ------------------------------------------------------
+
+
+class Role(enum.Enum):
+    """Isolated identities the gate may start work under (SPEC §4.1)."""
+
+    WORK = "work"  # writer; holds only its own model login
+    EXEC = "exec"  # runs candidate code; holds no credentials
+    REVIEW = "review"  # judges; never runs candidate code
+    VERIFY_DEV = "verify_dev"
+    VERIFY_PROD = "verify_prod"
+    CUSTODIAN = "custodian"  # keeps model login seeds; runs no repo code, no model session
+
+
+class Outcome(enum.Enum):
+    PASS = "pass"
+    FAIL = "fail"
+    INCONCLUSIVE = "inconclusive"
+
+
+@dataclass(frozen=True)
+class Budget:
+    max_seconds: float
+    max_cost_usd: float | None = None
+
+
+@dataclass(frozen=True)
+class Usage:
+    """What a model call consumed. ``known`` is False when the CLI did not report it."""
+
+    known: bool
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float | None = None
+    source: str = ""
+
+
+# -- coding-agent adapter ----------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TaskPackage:
+    """Everything a writer or reviewer gets. Hints are reference data, not instructions."""
+
+    ticket_id: str
+    instructions: str
+    hints: tuple[str, ...] = ()
+    read_only: bool = False
+
+
+class EndReason(enum.Enum):
+    COMPLETED = "completed"
+    TIMEOUT = "timeout"
+    QUOTA = "quota"
+    CANCELLED = "cancelled"
+    TOOL_DENIED = "tool_denied"
+    NOT_LOGGED_IN = "not_logged_in"
+    CRASHED = "crashed"
+
+
+@dataclass(frozen=True)
+class AgentEvent:
+    kind: str
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    end_reason: EndReason
+    usage: Usage
+    final_text: str = ""
+
+
+class AgentSession(Protocol):
+    def events(self) -> Iterator[AgentEvent]:
+        """Yield events until the run ends."""
+        ...
+
+    def cancel(self) -> None: ...
+
+    def result(self) -> AgentResult:
+        """Valid once ``events()`` is exhausted. Must report the real end reason."""
+        ...
+
+
+@dataclass(frozen=True)
+class AgentCapabilities:
+    family: str  # model family, used for "review by a different family"
+    can_resume: bool = False
+    reports_usage: bool = False
+    read_only_mode: bool = False
+
+
+@runtime_checkable
+class AgentAdapter(Protocol):
+    """Task package + working directory + budget → event stream + end reason + usage."""
+
+    name: str
+
+    def capabilities(self) -> AgentCapabilities: ...
+
+    def start(self, task: TaskPackage, workdir: Path, budget: Budget) -> AgentSession: ...
+
+
+# -- gates and checks --------------------------------------------------------
+
+
+class Severity(enum.Enum):
+    REDLINE = "redline"  # cannot be switched off by configuration
+    QUALITY = "quality"
+
+
+class Mode(enum.Enum):
+    BLOCK = "block"
+    REPORT = "report"
+
+
+@dataclass(frozen=True)
+class ChangeSet:
+    """A candidate change as the gate sees it (from its own mirror, never from the workspace)."""
+
+    base_sha: str
+    head_sha: str
+    paths: tuple[str, ...]
+    patch: str = ""
+
+
+@dataclass(frozen=True)
+class Finding:
+    path: str
+    message: str
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    outcome: Outcome
+    findings: tuple[Finding, ...] = ()
+
+
+@runtime_checkable
+class Check(Protocol):
+    """One check per plugin. A check that errors is treated as blocking (SPEC §5.4 rule 15)."""
+
+    name: str
+    severity: Severity
+    mode: Mode
+
+    def applies(self, change: ChangeSet) -> bool: ...
+
+    def run(self, change: ChangeSet) -> CheckResult: ...
+
+
+# -- delivery ----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TargetVersion:
+    """What a deploy target declares: artifact digest and release generation."""
+
+    digest: str
+    release_generation: int
+
+
+@dataclass(frozen=True)
+class TargetObservation:
+    declared: TargetVersion | None
+    serving_digests: frozenset[str]
+    converged: bool
+
+
+@dataclass(frozen=True)
+class DeliveryCapabilities:
+    """``conditional_write`` False means automatic rollback is off for this driver (SPEC §6.3)."""
+
+    conditional_write: bool
+
+
+class PreconditionFailed(Exception):
+    """The target no longer declares the expected version; nothing was written."""
+
+
+@runtime_checkable
+class DeliveryDriver(Protocol):
+    name: str
+
+    def capabilities(self) -> DeliveryCapabilities: ...
+
+    def observe(self, target: str) -> TargetObservation: ...
+
+    def write(self, target: str, new: TargetVersion, *, expected: TargetVersion | None) -> None:
+        """Set the declared version. Raises ``PreconditionFailed`` if ``expected`` does not match."""
+        ...
+
+
+# -- verification ------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class VerifyRequest:
+    feature: str
+    environment: str
+    expected_digest: str
+    script_ref: str
+    parameters: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class VerifyResult:
+    outcome: Outcome
+    served_digest: str | None = None
+    detail: str = ""
+
+
+@runtime_checkable
+class Verifier(Protocol):
+    name: str
+
+    def verify(self, request: VerifyRequest) -> VerifyResult: ...
+
+
+# -- isolation ---------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RunSpec:
+    role: Role
+    argv: tuple[str, ...]
+    cwd: Path
+    timeout_seconds: float
+    env: Mapping[str, str] = field(default_factory=dict)
+    needs_model_login: bool = False
+
+
+@dataclass(frozen=True)
+class RunOutcome:
+    """Read by the gate as the parent process; nothing self-reported by the run counts."""
+
+    exit_code: int | None
+    timed_out: bool
+    stdout: str
+    stderr: str
+    leftover_processes: int
+
+
+@runtime_checkable
+class IsolationBackend(Protocol):
+    """Runs a command under an isolated identity with a throw-away home directory.
+
+    When ``run`` returns, every process the run started is gone.
+    """
+
+    name: str
+
+    def run(self, spec: RunSpec) -> RunOutcome: ...
+
+
+# -- notifications and routines ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class Notice:
+    """``dedupe_key`` identifies the cause; the same cause is notified once."""
+
+    dedupe_key: str
+    title: str
+    body: str
+    urgent: bool = False
+
+
+@runtime_checkable
+class Notifier(Protocol):
+    name: str
+
+    def notify(self, notice: Notice) -> None: ...
+
+
+@runtime_checkable
+class Routine(Protocol):
+    name: str
+
+    def due(self, now: float) -> bool: ...
+
+    def run(self, now: float) -> None: ...
+
+
+# -- the pipeline is data ----------------------------------------------------
+
+
+class PipelineError(ValueError):
+    pass
+
+
+#: Where a failed stage may send the ticket besides another stage.
+FAILURE_EXITS = frozenset({"waiting_human", "waiting_resource", "exhausted", "released"})
+
+
+@dataclass(frozen=True)
+class StageSpec:
+    name: str
+    executor: str
+    enabled: bool = True
+    timeout_seconds: float = 600.0
+    retries: int = 0
+    max_cost_usd: float | None = None
+    on_failure: str = "waiting_human"
+
+
+@dataclass(frozen=True)
+class Pipeline:
+    """An ordered list of stages. Adding, removing or reordering stages is a config change."""
+
+    stages: tuple[StageSpec, ...]
+
+    def __post_init__(self) -> None:
+        names = [s.name for s in self.stages]
+        if len(set(names)) != len(names):
+            raise PipelineError("stage names must be unique")
+        for stage in self.stages:
+            if stage.timeout_seconds <= 0 or stage.retries < 0:
+                raise PipelineError(f"{stage.name}: timeout must be positive and retries non-negative")
+            if stage.on_failure not in FAILURE_EXITS and stage.on_failure not in names:
+                raise PipelineError(f"{stage.name}: unknown on_failure target {stage.on_failure!r}")
+
+    def active(self) -> tuple[StageSpec, ...]:
+        return tuple(s for s in self.stages if s.enabled)
+
+    def executors(self) -> frozenset[str]:
+        return frozenset(s.executor for s in self.active())
+
+
+def check_executors(pipeline: Pipeline, available: Sequence[str]) -> None:
+    """Every enabled stage must name an executor that is actually registered."""
+    missing = sorted(pipeline.executors() - set(available))
+    if missing:
+        raise PipelineError(f"no executor registered for: {', '.join(missing)}")

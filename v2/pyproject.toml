@@ -1,0 +1,18 @@
+[project]
+name = "agent-autopilot"
+version = "2.0.0.dev0"
+description = "Turns an assigned issue into a verified production release, with the owner involved only where it matters."
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+files = ["autopilot", "tools", "tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
