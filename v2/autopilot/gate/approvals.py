@@ -33,7 +33,8 @@ IRREVERSIBLE, RULES, UNCONVERGED = "irreversible", "rules", "unconverged"
 CATEGORIES = (IRREVERSIBLE, RULES, UNCONVERGED)
 # What each action may approve: merging is for the first two kinds, the rest for work that did not converge.
 ACTIONS = {
-    "merge": (IRREVERSIBLE, RULES),
+    # Only rule changes: in the first version the owner merges a migration by hand (SPEC §6.4).
+    "merge": (RULES,),
     "resume": (UNCONVERGED,),
     "resume-fresh": (UNCONVERGED,),
     "release": (UNCONVERGED,),
@@ -156,6 +157,21 @@ class Approvals:
         if not self.ledger.spend_once(_KEY + request.id, ticket, payload):
             raise ApprovalError(f"approval {request.id} was used already")
         self.ledger.record(EventKind.FACT, _KEY + request.id, {"used": self.clock()})
+
+    def unapplied(self) -> list[Request]:
+        """Approvals the owner gave (used up) whose effect is not recorded as done yet, oldest first."""
+        out = []
+        for event in self.ledger.events(kind=EventKind.HUMAN_ACTION):
+            stored = event.payload.get("approval")
+            if event.payload.get("action") != "approval" or not isinstance(stored, dict):
+                continue
+            request = Request(**{k: stored[k] for k in Request.__dataclass_fields__})
+            if not self.ledger.facts(_KEY + request.id).get("applied"):
+                out.append(request)
+        return out
+
+    def mark_applied(self, request: Request, note: str) -> None:
+        self.ledger.record(EventKind.FACT, _KEY + request.id, {"applied": self.clock(), "note": note[:500]})
 
     def open_requests(self) -> list[Request]:
         """Requests not used and not expired, oldest first."""

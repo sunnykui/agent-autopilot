@@ -1170,21 +1170,30 @@ class Delivery:
         )
 
     def release_subject(self, repo: str, target: str, reason: str, *, adopt: bool = False) -> str:
-        """What the owner's approval to lift a freeze binds (SPEC §6.3): the head of the base branch now, and
-        for ``adopt`` also the digest the target declares now."""
+        """What the owner's approval to lift a freeze binds (SPEC §6.3): this freeze (when it began), the head
+        of the base branch now, and for ``adopt`` the exact version the target declares now."""
+        return self._release_view(repo, target, reason, adopt=adopt)[0]
+
+    def _release_view(self, repo: str, target: str, reason: str, *, adopt: bool) -> tuple[str, Any]:
+        """The subject and the one observation of the target it was made from."""
         cfg = self.repos[repo]
         if target not in [t.name for t in cfg.targets]:
             raise KeyError(f"{repo} has no target {target}")
         freezes = self._freezes(target_id(repo, target))
         if reason not in freezes:
             raise KeyError(f"{target} is not frozen for {reason!r} (frozen for: {sorted(freezes) or 'nothing'})")
+        since = int(_float(freezes[reason].get("since")))
         main = self.mirrors(repo).resolve(f"refs/heads/{cfg.base_branch}")
-        if not adopt:
-            return main
         declared = cfg.driver.observe(target).declared
-        return f"{main} {declared.digest if declared is not None else 'nothing'}"
+        if not adopt:
+            return f"{since} {main}", declared
+        version = "nothing" if declared is None else f"{declared.digest}@{declared.release_generation}"
+        return f"{since} {main} {version}", declared
 
-    def release(self, repo: str, target: str, reason: str, *, adopt: bool = False, subject: str | None = None) -> str:
+    def release(
+        self, repo: str, target: str, reason: str, *, adopt: bool = False, subject: str | None = None,
+        approval: str = "",
+    ) -> str:  # fmt: skip
         """The owner lifts a freeze (recorded as their action). ``adopt``: accept what the target declares now
         as the gate's own record (after someone else deployed). ``subject``: what the owner approved; the
         release happens only if that still holds."""
@@ -1197,8 +1206,10 @@ class Delivery:
             raise KeyError(
                 f"{target} is not frozen for {reason!r} (frozen for: {sorted(self._freezes(tid)) or 'nothing'})"
             )
-        if subject is not None and self.release_subject(repo, target, reason, adopt=adopt) != subject:
-            raise KeyError("things moved since the approval was asked for (base branch or declared version); ask again")
+        # One observation of the target: what is checked against the approval is what gets adopted.
+        now, declared = self._release_view(repo, target, reason, adopt=adopt)
+        if subject is not None and now != subject:
+            raise KeyError("things moved since the approval was asked for (freeze, base branch or declared version)")
         main = self.mirrors(repo).resolve(f"refs/heads/{cfg.base_branch}")
         self.ledger.record(
             EventKind.HUMAN_ACTION,
@@ -1210,6 +1221,7 @@ class Delivery:
                 "reason": reason,
                 "adopt": adopt,
                 "main": main,
+                "approval": approval,
             },
         )
         for intent in self.ledger.unresolved_intents():
@@ -1218,13 +1230,10 @@ class Delivery:
                 and intent.target == f"{repo}:{target}"
                 and intent.status is IntentStatus.NEEDS_HUMAN
             ):
-                landed = _same(
-                    cfg.driver.observe(target).declared, _version(self.ledger.intent_detail(intent.op_id).get("new"))
-                )
+                landed = _same(declared, _version(self.ledger.intent_detail(intent.op_id).get("new")))
                 close = self.ledger.complete_intent if landed else self.ledger.fail_intent
                 close(intent.op_id, {"settled_by_owner": True, "landed": landed})
         if adopt:
-            declared = cfg.driver.observe(target).declared
             known = _version(self._facts(tid).get("known"))
             sha = (
                 known["sha"]

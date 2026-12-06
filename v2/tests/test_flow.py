@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autopilot.gate.approvals import ApprovalError, Approvals
-from autopilot.gate.approve import ask, give
+from autopilot.gate.approve import apply, ask, give
 from autopilot.gate.broker import Broker, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import Candidate, PatchRules, WriteExecutor
 from autopilot.gate.flow import (
@@ -40,7 +40,7 @@ from autopilot.kernel.interfaces import (
     TaskPackage,
     Usage,
 )
-from autopilot.kernel.ledger import EventKind, Ledger
+from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeAgent, FakeForge, FakeNotifier
 from autopilot.plugins.isolation_local import LocalIsolation
@@ -196,6 +196,9 @@ class FlowTest(unittest.TestCase):
         self.assertEqual((request.category, request.subject, request.target), ("rules", head, "main"))
         self.assertIn(f"subject: {head}", request.text())
         give(gate, request.id, SIGNATURE)
+        self.assertEqual(flow.run_once(), [])  # used up, not applied yet: applying is the scheduler's
+        self.assertEqual(len(apply(gate)), 1)
+        self.assertEqual(apply(gate), [])  # applied once
         self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.PUBLISHED)])
         self.forge.checks[(REPO, head)] = CheckState.PASSED
         self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
@@ -209,6 +212,7 @@ class FlowTest(unittest.TestCase):
         # The owner sends it back to work first; the writer makes a new candidate, which waits again.
         resume = ask(gate, argparse.Namespace(what="resume", ticket="o/r#1", fresh=True))
         give(gate, resume.id, SIGNATURE)
+        apply(gate)
         self.writer.script = FIX.replace("a + b", "b + a") + " && echo '# again' >> ../repo/.autopilot/verify"
         self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
         self.assertNotEqual(self.head_of("o/r#1"), head)
@@ -229,9 +233,60 @@ class FlowTest(unittest.TestCase):
         flow, head = self.rule_change()
         gate = self.gate(flow)
         request = ask(gate, argparse.Namespace(what="merge", ticket="o/r#1"))
-        give(gate, request.id, SIGNATURE)  # the approval is recorded; the move is the scheduler's
+        give(gate, request.id, SIGNATURE)
+        apply(gate)  # the approval is recorded; then the gate stops before moving the ticket
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertEqual(flow.run_once()[0], ("o/r#1", Step.APPROVED))
+
+    def test_a_rule_change_kept_through_rework_still_needs_approval(self) -> None:
+        # Round one changes the rules and is sent back; round two only touches calc.py, so its own patch has
+        # no protected path, but the candidate still carries round one's rule change (found in review).
+        self.writer.script = (
+            "if grep -q unittest ../repo/.autopilot/verify; then echo '# tidied' >> calc.py; "
+            "else " + FIX + " && echo 'python3 -m unittest' >> ../repo/.autopilot/verify; fi"
+        )
+        flow = self.flow()
+        flow.review_agents = [ScriptedReviewer("other-family", [FAIL, PASS]),
+                              ScriptedReviewer("fam-third", [PASS], name="second")]  # fmt: skip
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertEqual(len(self.writer.started), 2)
+        self.assertEqual(self.forge.writes, [])
+        self.assertIn(".autopilot/verify", self.notifier.sent[-1].body)
+
+    def test_an_approval_names_the_branch_it_may_be_merged_into(self) -> None:
+        flow, head = self.rule_change()
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="merge", ticket="o/r#1")).id, SIGNATURE)
+        apply(gate)
+        with self.assertRaisesRegex(Refused, "approved for 'main'"):
+            flow.broker._require_approved("o/r#1", head, into="release")
+        flow.broker._require_approved("o/r#1", head, into="main")
+
+    def test_a_resume_approval_waits_for_a_free_slot_and_is_applied_once(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        flow = self.flow()
+        flow.run_once()  # the writer changes nothing: waits for the owner
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="resume", ticket="o/r#1", fresh=False)).id, SIGNATURE)
+        self.ledger.create_ticket("o/r#2", REPO)
+        self.ledger.move_ticket("o/r#2", State.CLAIMED, reason="test: takes the only slot", slot_limit=1)
+        self.assertEqual(apply(gate), [])  # no slot: kept for later, not wasted
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.ledger.move_ticket("o/r#2", State.RELEASED, reason="test: slot free again")
+        self.assertEqual(len(apply(gate)), 1)
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.RUNNING)
+        self.assertEqual(apply(gate), [])
+
+    def test_a_pause_for_another_reason_is_not_resumed_by_an_old_approval(self) -> None:
+        flow, head = self.rule_change()
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="merge", ticket="o/r#1")).id, SIGNATURE)
+        apply(gate)
+        flow.run_once()  # approved, pushed
+        self.ledger.move_ticket("o/r#1", State.RUNNING, reason="test: back to work", slot_limit=1)
+        flow._wait_human("o/r#1", "something else")
+        self.assertEqual(flow.run_once(), [])  # stays with the owner
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
 
     def gate(self, flow: TicketFlow, verify: object = None) -> argparse.Namespace:
         signers = Path(tempfile.mkdtemp()) / "owner_signers"
@@ -417,27 +472,22 @@ class FlowTest(unittest.TestCase):
         self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
         self.assertTrue(second.seen)
 
-    def test_a_migration_is_merged_by_the_gate_once_the_owner_signs(self) -> None:
+    def test_a_migration_cannot_be_approved_for_the_gate_to_merge(self) -> None:
+        # SPEC §6.4, first version: the owner merges a migration by hand; no signature lets the gate do it.
         self.writer.script = FIX + " && mkdir -p migrations && echo 'DROP TABLE t;' > migrations/0001.sql"
         flow = self.flow()
         flow.repos[REPO] = RepoConfig(REPO, assignee="me", migration_dirs=("migrations",))  # type: ignore[index]
         flow.review_agents = [self.review_agent, ScriptedReviewer("fam-third", [PASS], name="second")]  # high risk
         flow.run_once()
         ticket = "o/r#1"
-        head = self.head_of(ticket)
-        self.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
         self.assertEqual(flow.run_once(), [(ticket, Step.WAITING)])
-        self.assertEqual(flow.run_once(), [(ticket, Step.IDLE)])  # the owner has neither signed nor merged
+        self.assertIn("merged and applied by the owner", self.notifier.sent[-1].body)
         number = int(str(self.ledger.facts(ticket)["pull"]))
         with self.assertRaisesRegex(Refused, "irreversible"):
             flow.broker.merge(REPO, number, "main", ReviewPolicy(2, "writer-family"), ticket_id=ticket, generation=1)
-        gate = self.gate(flow)
-        request = ask(gate, argparse.Namespace(what="merge", ticket=ticket))
-        self.assertEqual((request.category, request.subject), ("irreversible", head))
-        give(gate, request.id, SIGNATURE)
-        self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.MERGED)])
-        actions = [e.payload["action"] for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)]
-        self.assertEqual(actions.count("approval"), 1)
+        with self.assertRaises(ApprovalError):
+            ask(self.gate(flow), argparse.Namespace(what="merge", ticket=ticket))
 
     def test_a_migration_waits_for_the_owner_and_goes_on_once_they_merge_it(self) -> None:
         # SPEC §6.4, first version: the system merges no migration; the owner merges and applies it.

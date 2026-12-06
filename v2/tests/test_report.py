@@ -116,16 +116,54 @@ class ReportTest(unittest.TestCase):
         for n in range(3):
             self.closed(n + 1, {"write": 300, "review": 3000, "waiting": 100})
         self.now[0] = MONDAY_10
-        first = self.reports.weekly(record=True)
+        first = self.reports.weekly(record=True, period="w1")
+        self.reports.weekly(record=True, period="w1")  # sent again after a failed send: still one proposal
         self.assertIn("- review: ", first)
         self.assertIn("cut review rework (sent back by: review (6x))", first)
         self.assertIn("now 50 min; expected: down 25% or more", first)
+        proposals = self.ledger.facts("patrol")["proposals"]
+        self.assertEqual(len(proposals), 1)  # type: ignore[arg-type]
         self.now[0] = MONDAY_10 + WEEK - 2 * DAY
         for n in range(3):
             self.closed(n + 10, {"write": 300, "review": 2900, "waiting": 100})
         self.now[0] = MONDAY_10 + WEEK
-        second = self.reports.weekly(record=True)
+        self.assertIn("not adopted; adopting it is a rule change", self.reports.weekly())
+        adopted = [{**proposals[0], "adopted_at": MONDAY_10 + DAY}]  # type: ignore[index]
+        self.ledger.record(EventKind.FACT, "patrol", {"proposals": adopted})
+        second = self.reports.weekly(record=True, period="w2")
         self.assertIn("did not help: median review 50 min -> 48 min; take it back", second)
+
+    def test_a_crash_after_sending_the_report_loses_no_notice(self) -> None:
+        digest = Digest(self.ledger, self.channel)
+        digest.notify(Notice("a", f"{REPO}#1: first", "before the report", False))
+        self.now[0] = MONDAY_10
+        self.reports.run_once = Reports.run_once.__get__(self.reports)  # type: ignore[method-assign]
+        original = self.ledger.record
+
+        def crash_after_send(kind, ticket, payload, **kw):  # type: ignore[no-untyped-def]
+            if ticket == "reports" and "daily" in payload:
+                raise SystemExit("crash")
+            return original(kind, ticket, payload, **kw)
+
+        self.ledger.record = crash_after_send  # type: ignore[method-assign,assignment]
+        with self.assertRaises(SystemExit):
+            self.reports.run_once()
+        self.ledger.record = original  # type: ignore[method-assign]
+        digest.notify(Notice("b", f"{REPO}#2: second", "after the report was cut", False))
+        self.reports.run_once()  # the retry reports up to the same cut
+        self.now[0] += DAY
+        self.reports.run_once()
+        reports = [n.body for n in self.channel.sent if n.dedupe_key.startswith("daily:")]
+        self.assertIn("before the report", reports[0])
+        self.assertIn("after the report was cut", reports[-1])
+
+    def test_a_missed_patrol_day_is_caught_up(self) -> None:
+        self.now[0] = MONDAY_10
+        self.reports.run_once()
+        self.now[0] = MONDAY_10 + WEEK + 2 * DAY  # the gate was down on the next Monday
+        self.reports.run_once()
+        weekly = [n.dedupe_key for n in self.channel.sent if n.dedupe_key.startswith("weekly:")]
+        self.assertEqual(weekly, ["weekly:2026-12-07", "weekly:2026-12-16"])
 
     def test_a_reviewer_that_always_says_the_same_is_named(self) -> None:
         name = self.ticket(1, State.CLAIMED)

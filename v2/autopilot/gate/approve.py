@@ -1,9 +1,10 @@
 """What each kind of signed approval binds, and what using it does (SPEC §3).
 
 ``ask`` reads the current state and writes a request that names exactly what will be approved.
-``give`` checks the signature, checks that this still holds, uses the approval up and then acts. The
-actor re-checks the subject when it applies the approval (the delivery scheduler, the ticket flow), so
-an approval never applies to anything that moved after it was asked for.
+``give`` checks the signature and that this still holds, then uses the approval up — one ledger
+transaction, nothing else. The scheduler applies used approvals (``apply``): it is the one writer of
+ticket and delivery state, it checks the subject again, and applying twice does nothing more (so a
+crash between using the approval and applying it never wastes the owner's signature).
 """
 
 from __future__ import annotations
@@ -11,9 +12,11 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
-from autopilot.gate.approvals import UNCONVERGED, ApprovalError, Approvals, Request
+from autopilot.gate.approvals import RULES, UNCONVERGED, ApprovalError, Approvals, Request
+from autopilot.gate.executor import APPROVAL
 from autopilot.gate.flow import ResumeError
-from autopilot.kernel.ledger import LedgerError
+from autopilot.kernel.interfaces import Notice
+from autopilot.kernel.ledger import EventKind, LedgerError, SlotsFull
 from autopilot.kernel.states import TransitionError
 
 
@@ -42,38 +45,88 @@ def ask(gate: Any, args: argparse.Namespace) -> Request:
         f"accept what {args.target} declares now ({subject.split(' ')[-1][:19]}) as the gate's record and lift"
         f" its {reason} freeze"
         if what == "adopt"
-        else f"lift the {reason} freeze of {args.target}; main is at {subject[:12]}"
+        else f"lift the {reason} freeze of {args.target}; main is at {subject.split(' ')[1][:12]}"
     )
     return approvals.ask(UNCONVERGED, what, args.repo, args.target, f"{reason} {subject}", what=text)
 
 
 def give(gate: Any, request_id: str, signature: bytes) -> str:
-    request = gate.approvals.check(request_id, signature)
-    if request.action == "merge":
-        if gate.flow.merge_subject(request.ticket) != (
-            request.category, request.repo, request.target, request.subject
-        ):  # fmt: skip
-            raise ApprovalError(f"{request.ticket} has moved on since the approval was asked for; ask again")
-        gate.approvals.spend(request)
-        gate.flow.grant(request)
-        return f"approved: {request.ticket} is merged on the next pass"
-    if request.action in ("resume", "resume-fresh"):
-        if gate.flow.resume_subject(request.ticket) != request.subject:
-            raise ApprovalError(f"{request.ticket} has moved on since the approval was asked for; ask again")
-        gate.approvals.spend(request)
+    """Check the signature and that what it approves still holds, then use the approval up."""
+    approvals: Approvals = gate.approvals
+    request = approvals.check(request_id, signature)
+    if _current(gate, request) != request.subject:
+        raise ApprovalError("what this approves has moved on since it was asked for; ask again")
+    approvals.spend(request)
+    what = request.ticket if request.ticket != "-" else request.target
+    return f"approved ({request.action} {what}); the next pass applies it"
+
+
+def apply(gate: Any) -> list[str]:
+    """Apply every used approval whose effect is not recorded yet (the scheduler, once per pass)."""
+    approvals: Approvals = gate.approvals
+    notes = []
+    for request in approvals.unapplied():
         try:
-            target = gate.flow.resume(request.ticket, fresh=request.action == "resume-fresh")
-        except (ResumeError, TransitionError, LedgerError) as error:
-            raise ApprovalError(f"approval used, but {request.ticket} could not be resumed: {error}") from error
-        return f"approved: {request.ticket} goes back to {target.value}; the next pass picks it up"
+            note = _apply(gate, request)
+        except SlotsFull:
+            continue  # applied once a slot is free
+        except (ApprovalError, KeyError, ResumeError, TransitionError, LedgerError) as error:
+            note = f"approval {request.id} was used but could not be applied: {error}"
+        approvals.mark_applied(request, note)
+        gate.flow.notifier.notify(Notice(f"approval:{request.id}:applied", f"{request.repo}: approval applied",
+                                         note, False))  # fmt: skip
+        notes.append(note)
+    return notes
+
+
+def _current(gate: Any, request: Request) -> str:
+    """What the request's subject is now (an exception when the thing approved no longer waits)."""
+    if request.action == "merge":
+        category, repo, branch, head = gate.flow.merge_subject(request.ticket)
+        if (category, repo, branch) != (request.category, request.repo, request.target):
+            raise ApprovalError(f"{request.ticket} has moved on since the approval was asked for; ask again")
+        return str(head)
+    if request.action in ("resume", "resume-fresh"):
+        return str(gate.flow.resume_subject(request.ticket))
+    reason = request.subject.split(" ", 1)[0]
+    subject = _delivery(gate).release_subject(request.repo, request.target, reason, adopt=request.action == "adopt")
+    return f"{reason} {subject}"
+
+
+def _apply(gate: Any, request: Request) -> str:
+    ledger = gate.ledger
+    if request.action == "merge":
+        if any(
+            e.payload.get("kind") == APPROVAL and e.payload.get("approval") == request.id
+            for e in ledger.events(kind=EventKind.EVIDENCE, ticket_id=request.ticket)
+        ):
+            return f"approved: {request.ticket} goes on"
+        assert request.category == RULES
+        gate.flow.grant(request)
+        return f"approved: {request.ticket} at {request.subject[:12]} is pushed and merged once CI passes"
+    if request.action in ("resume", "resume-fresh"):
+        if any(
+            e.payload.get("action") == "resume" and e.payload.get("approval") == request.id
+            for e in ledger.events(kind=EventKind.HUMAN_ACTION, ticket_id=request.ticket)
+        ):
+            return f"approved: {request.ticket} went back to work"
+        if gate.flow.resume_subject(request.ticket) != request.subject:
+            raise ApprovalError(f"{request.ticket} has moved on since the approval was asked for")
+        target = gate.flow.resume(request.ticket, fresh=request.action == "resume-fresh", approval=request.id)
+        return f"approved: {request.ticket} goes back to {target.value}"
     delivery = _delivery(gate)
+    if any(
+        e.payload.get("action") == "delivery_release" and e.payload.get("approval") == request.id
+        for e in ledger.events(kind=EventKind.HUMAN_ACTION)
+    ):
+        return f"approved: {request.repo} {request.target} released"
     reason, _, subject = request.subject.partition(" ")
-    adopt = request.action == "adopt"
-    if delivery.release_subject(request.repo, request.target, reason, adopt=adopt) != subject:
-        raise ApprovalError("the base branch or the declared version moved since the approval was asked for; ask again")
-    gate.approvals.spend(request)
-    delivery.request(request.repo, request.target, reason, adopt=adopt, subject=subject, approval=request.id)
-    return f"approved: the next pass lifts the {reason} freeze of {request.repo} {request.target}"
+    return str(
+        delivery.release(
+            request.repo, request.target, reason, adopt=request.action == "adopt", subject=subject,
+            approval=request.id,
+        )
+    )  # fmt: skip
 
 
 def _delivery(gate: Any) -> Any:

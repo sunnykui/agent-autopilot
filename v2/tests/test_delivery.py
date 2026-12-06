@@ -419,16 +419,48 @@ class DeliveryTest(unittest.TestCase):
         self.targets.targets["dev"] = TargetVersion("hotfix", 7)
         self.passes(1)
         approved = self.delivery.release_subject(REPO, "dev", "outside", adopt=True)
-        self.assertTrue(approved.endswith(" hotfix"))
+        self.assertTrue(approved.endswith(" hotfix@7"))
         self.targets.targets["dev"] = TargetVersion("hotfix-2", 8)  # it changed again after the owner looked
-        self.delivery.request(REPO, "dev", "outside", adopt=True, subject=approved, approval="r1")
+        with self.assertRaisesRegex(KeyError, "moved since the approval"):
+            self.delivery.release(REPO, "dev", "outside", adopt=True, subject=approved)
+        self.assertIn("outside", self.freezes("dev"))
+        current = self.delivery.release_subject(REPO, "dev", "outside", adopt=True)
+        self.delivery.release(REPO, "dev", "outside", adopt=True, subject=current, approval="r2")
+        self.assertNotIn("outside", self.freezes("dev"))
+        self.assertEqual(self.facts("dev")["known"]["digest"], "hotfix-2")  # type: ignore[index]
+
+    def test_an_approval_for_one_freeze_does_not_lift_the_next_one(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hotfix", 7)
+        self.passes(1)
+        approved = self.delivery.release_subject(REPO, "dev", "outside")
+        self.delivery.release(REPO, "dev", "outside")  # lifted some other way
+        self.now[0] += 60
+        self.targets.targets["dev"] = TargetVersion("hotfix", 9)  # and frozen again, same reason, same main
         self.passes(1)
         self.assertIn("outside", self.freezes("dev"))
-        self.assertTrue(any("moved since the approval" in n.body for n in self.notifier.sent))
-        current = self.delivery.release_subject(REPO, "dev", "outside", adopt=True)
-        self.delivery.request(REPO, "dev", "outside", adopt=True, subject=current, approval="r2")
+        with self.assertRaisesRegex(KeyError, "moved since the approval"):
+            self.delivery.release(REPO, "dev", "outside", subject=approved)
+
+    def test_adopting_uses_the_one_observation_it_checked(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hotfix", 7)
         self.passes(1)
-        self.assertNotIn("outside", self.freezes("dev"))
+        approved = self.delivery.release_subject(REPO, "dev", "outside", adopt=True)
+        observe = self.targets.observe
+        seen = []
+
+        def changing(target: str):  # type: ignore[no-untyped-def]
+            seen.append(target)
+            if len(seen) > 1:  # someone deploys again right after the first look
+                self.targets.targets["dev"] = TargetVersion("hotfix-3", 10)
+            return observe(target)
+
+        self.targets.observe = changing  # type: ignore[method-assign]
+        self.delivery.release(REPO, "dev", "outside", adopt=True, subject=approved)
+        self.assertEqual(self.facts("dev")["known"]["digest"], "hotfix")  # type: ignore[index]
 
     def test_the_freeze_notice_names_a_real_approval_command(self) -> None:
         import shlex

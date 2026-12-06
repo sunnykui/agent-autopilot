@@ -99,17 +99,27 @@ class Broker:
                 f" has: {sorted(passed) or 'none'}"
             )
 
-    def _require_approved(self, ticket_id: str, head_sha: str, categories: tuple[str, ...] | None = None) -> None:
+    def _require_approved(
+        self, ticket_id: str, head_sha: str, categories: tuple[str, ...] | None = None, *, into: str | None = None
+    ) -> None:
         """A head marked as needing the owner's approval (of ``categories``; ``None``: any) goes nowhere until
-        the owner's signed approval of exactly that head is recorded (SPEC §3)."""
-        evidence = self._ledger.latest_evidence(ticket_id, head_sha)
-        waiting = sorted(
-            str(family)
-            for (kind, family), verdict in evidence.items()
-            if kind == APPROVAL and verdict is not Verdict.PASS and (categories is None or family in categories)
-        )
-        if waiting:
-            raise Refused(f"{head_sha} needs the owner's signed approval ({', '.join(waiting)})")
+        the owner's signed approval of exactly that head is recorded (SPEC §3); merging ``into`` a branch also
+        needs the approval to have named that branch."""
+        latest: dict[str, dict[str, object]] = {}
+        for event in self._ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket_id):
+            payload = event.payload
+            if payload.get("kind") == APPROVAL and payload.get("head_sha") == head_sha:
+                latest[str(payload.get("family"))] = payload
+        blocked = []
+        for family, payload in sorted(latest.items()):
+            if categories is not None and family not in categories:
+                continue
+            if payload.get("verdict") != Verdict.PASS.value:
+                blocked.append(family)
+            elif into is not None and payload.get("target") != into:
+                blocked.append(f"{family}, approved for {payload.get('target')!r}")
+        if blocked:
+            raise Refused(f"{head_sha} needs the owner's signed approval ({'; '.join(blocked)})")
 
     def _require_repo(self, ticket_id: str, repo: str) -> None:
         if self._ledger.ticket_repo(ticket_id) != repo:
@@ -248,7 +258,7 @@ class Broker:
         head = pull.head_sha
         self._require_reviews(ticket_id, head, policy)
         self._require_passed(ticket_id, head, (CHECKS, TEST_VALIDITY, RUN_RECORD))
-        self._require_approved(ticket_id, head)
+        self._require_approved(ticket_id, head, into=base_branch)
         op_id = self._ledger.prepare_intent(
             "merge",
             f"{repo}#{number}",

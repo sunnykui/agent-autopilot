@@ -85,19 +85,29 @@ class Reports:
         day = time.strftime("%Y-%m-%d", local)
         sent = self.ledger.facts(REPORTS)
         if sent.get("daily") != day:
-            upto = self._last_seq()  # taken first: what happens while the report is written goes in the next one
-            self.channel.notify(Notice(f"daily:{day}", f"autopilot daily report {day}", self.daily(), False))
+            if sent.get("due_day") != day:
+                # The report's cut is fixed before it is sent: a retry after a crash reports up to the same
+                # point, and whatever comes after goes into the next report, never into neither.
+                self.ledger.record(EventKind.FACT, REPORTS, {"due_day": day, "due_upto": self._last_seq()})
+                sent = self.ledger.facts(REPORTS)
+            upto = _int(sent.get("due_upto"))
+            body = self.daily(upto=upto)
+            self.channel.notify(Notice(f"daily:{day}", f"autopilot daily report {day}", body, False))
             self.ledger.record(EventKind.FACT, REPORTS, {"daily": day, "daily_seq": upto})
-        if local.tm_wday == self.weekday and sent.get("weekly") != day:
-            body = self.weekly(record=True)
+        last = sent.get("weekly_at")
+        overdue = isinstance(last, (int, float)) and now - float(last) >= WEEK + DAY  # the patrol day was missed
+        if sent.get("weekly") != day and (local.tm_wday == self.weekday or overdue):
+            body = self.weekly(record=True, period=day)
             self.channel.notify(Notice(f"weekly:{day}", f"autopilot weekly patrol {day}", body, False))
-            self.ledger.record(EventKind.FACT, REPORTS, {"weekly": day})
+            self.ledger.record(EventKind.FACT, REPORTS, {"weekly": day, "weekly_at": now})
 
     # -- the daily report ----------------------------------------------------
 
-    def daily(self) -> str:
+    def daily(self, *, upto: int | None = None) -> str:
+        """The report as of now; notices and finished tickets after the last report (up to ``upto``)."""
         now = self.clock()
         since_seq = _int(self.ledger.facts(REPORTS).get("daily_seq"))
+        window = (since_seq, upto if upto is not None else self._last_seq())
         pinned, waiting = self._waiting(now)
         lines = [f"autopilot daily report {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}"]
         if pinned:
@@ -107,8 +117,8 @@ class Reports:
         stopped = self._intake_stopped()
         if stopped:
             lines += ["", "== Not taking new tickets"] + stopped
-        lines += ["", "== Finished since the last report"] + (self._finished(since_seq) or ["- nothing"])
-        lines += ["", "== Notices since the last report"] + (self._notices_since(since_seq) or ["- none"])
+        lines += ["", "== Finished since the last report"] + (self._finished(window) or ["- nothing"])
+        lines += ["", "== Notices since the last report"] + (self._notices_since(window) or ["- none"])
         lines += ["", "== The last 7 days"] + self._numbers(now)
         return "\n".join(lines) + "\n"
 
@@ -150,20 +160,21 @@ class Reports:
                 out.append(f"- {cfg.repo}: {count} pushed tickets are not closed yet (allowance {limit})")
         return out
 
-    def _finished(self, since_seq: int) -> list[str]:
+    def _finished(self, window: tuple[int, int]) -> list[str]:
         out = []
         for event in self.ledger.events(kind=EventKind.TICKET):
-            if event.seq <= since_seq or event.payload.get("to") not in ("closed", "released", "exhausted"):
+            ended = event.payload.get("to") in ("closed", "released", "exhausted")
+            if not ended or not window[0] < event.seq <= window[1]:
                 continue
             ticket = str(event.ticket_id)
             first = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[0]
             out.append(f"- {ticket} {event.payload.get('to')} after {_age(event.ts - first.ts)}")
         return out
 
-    def _notices_since(self, since_seq: int) -> list[str]:
+    def _notices_since(self, window: tuple[int, int]) -> list[str]:
         grouped: dict[str, list[str]] = defaultdict(list)
         for event in _notices(self.ledger):
-            if event.seq <= since_seq:
+            if not window[0] < event.seq <= window[1]:
                 continue
             title = str(event.payload.get("title", ""))
             subject, _, rest = title.partition(": ")
@@ -210,7 +221,7 @@ class Reports:
 
     # -- the weekly patrol ---------------------------------------------------
 
-    def weekly(self, *, record: bool = False) -> str:
+    def weekly(self, *, record: bool = False, period: str = "") -> str:
         now = self.clock()
         tickets = self._week_segments(now - WEEK, now)
         lines = [f"autopilot weekly patrol {time.strftime('%Y-%m-%d', time.localtime(now))}",
@@ -238,8 +249,14 @@ class Reports:
         if streaks:
             lines += ["", "== Reviewers to look at (SPEC §5.3)"] + streaks
         if record and proposal is not None:
+            # One proposal per patrol: a patrol sent again (after a failed send) replaces its own proposal.
+            proposal["period"] = period or time.strftime("%Y-%m-%d", time.localtime(now))
             earlier = self.ledger.facts("patrol").get("proposals")
-            kept = list(earlier) if isinstance(earlier, list) else []
+            kept = (
+                [p for p in earlier if isinstance(p, dict) and p.get("period") != proposal["period"]]
+                if isinstance(earlier, list)
+                else []
+            )
             self.ledger.record(EventKind.FACT, "patrol", {"proposals": [*kept, proposal][-20:]})
         return "\n".join(lines) + "\n"
 
@@ -301,7 +318,12 @@ class Reports:
             if not isinstance(proposal, dict) or now - float(proposal.get("made_at", now)) < WEEK:
                 continue
             segment, baseline = str(proposal.get("segment")), float(proposal.get("baseline") or 0)
-            after = [t.get(segment, 0.0) for t in self._week_segments(float(proposal["made_at"]), now).values()]
+            adopted = proposal.get("adopted_at")
+            if not isinstance(adopted, (int, float)):
+                # Only a change that went live can be judged by what followed it (SPEC §7).
+                out.append(f"- {proposal.get('text')}: not adopted; adopting it is a rule change the owner approves")
+                continue
+            after = [t.get(segment, 0.0) for t in self._week_segments(float(adopted), now).values()]
             if len(after) < MIN_TICKETS:
                 verdict = f"too few tickets since ({len(after)}); no conclusion yet"
             elif statistics.median(after) <= baseline * (1 - EXPECTED_GAIN):

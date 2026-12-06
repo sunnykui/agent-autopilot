@@ -127,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
 def _run(config: Path, *, once: bool, interval: int) -> int:
     import time
 
+    from autopilot.gate.approve import apply as apply_approvals
     from autopilot.wiring import build
 
     gate = build(config)
@@ -137,6 +138,11 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
     _clean_rooms(gate.rooms, gate.ledger)  # safe only now: no other scheduler can own a room
     while True:
         gate.refresh()
+        try:
+            for note in apply_approvals(gate):
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+        except Exception as error:  # noqa: BLE001 - applied on a later pass; the gate goes on
+            print(f"approvals: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         for ticket, step in gate.flow.run_once():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
         if gate.delivery is not None:
