@@ -475,6 +475,107 @@ class DeliveryTest(unittest.TestCase):
         prod = [v["sha"] for v in self.facts("prod")["history"]]  # type: ignore[attr-defined]
         self.assertIn(migration, prod)  # production went through the migration commit, as Dev did
 
+    # -- found by the second Codex pass over the fixes -----------------------------
+
+    def crash_once(self, name: str) -> None:
+        """The next call of the controller's method ``name`` kills the gate; later calls work."""
+        real = getattr(self.delivery, name)
+
+        def die(*args: object, **kwargs: object) -> None:
+            setattr(self.delivery, name, real)
+            raise SystemExit(f"the gate died in {name}")
+
+        setattr(self.delivery, name, die)
+
+    def test_a_crash_before_charging_a_rollback_that_landed_still_charges_it(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        bad, _ = self.merged_ticket({"b.py": "B = 2\n"})
+        self.targets.stuck.add("dev")  # the new version never comes up; the previous one keeps serving
+        self.passes(1)
+        self.now[0] += 61
+        self.crash_once("_charge")
+        with self.assertRaises(SystemExit):
+            self.passes(1)  # deadline: the rollback lands, then the gate dies before charging
+        self.passes(1)
+        self.assertIn(self.state(bad), (State.ROLLED_BACK, State.REVERTING))
+
+    def test_merges_wait_while_a_recorded_failure_is_being_handled(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.merged_ticket({"b.py": "B = 'broken'\n"})
+        self.verifier.fail = {"dev": {"fb"}}
+        self.crash_once("_after_failure")
+        with self.assertRaises(SystemExit):
+            self.passes(1)
+        self.assertIn("failed release", self.delivery.merge_hold(REPO))
+
+    def test_after_adopting_unknown_content_the_old_version_is_no_rollback_point(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        older = self.facts("prod")["verified"]["digest"]  # type: ignore[index]
+        self.targets.targets["prod"] = TargetVersion("hand-deployed", 7)
+        self.passes(1)
+        self.delivery.release(REPO, "prod", "outside", adopt=True)
+        self.merged_ticket({"b.py": "B = 'broken'\n"})
+        self.verifier.fail = {"prod": {"fb"}}
+        self.passes(5)
+        self.assertNotIn(("prod", older), self.targets.writes[-1:])  # never back to before the adoption
+        self.assertIn("unverified", self.freezes("prod"))
+
+    def test_requests_handled_by_an_earlier_version_are_not_applied_again(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hand-deployed", 7)
+        self.passes(1)
+        self.delivery.request(REPO, "dev", "outside", adopt=True)
+        handled = [e.payload["id"] for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)]
+        # How earlier versions kept it: ids only, no ledger position.
+        self.ledger.record(EventKind.FACT, "delivery", {"handled": handled, "handled_seq": None})
+        self.passes(1)
+        self.assertIn("outside", self.freezes("dev"))
+
+    def test_a_freeze_notice_lost_in_a_crash_is_sent_on_the_next_pass(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hand-deployed", 7)
+        self.crash_once("_freeze_notice")
+        with self.assertRaises(SystemExit):
+            self.passes(1)
+        self.assertFalse(any("frozen" in n.title for n in self.notifier.sent))
+        self.passes(1)
+        self.assertTrue(any("frozen (outside)" in n.title for n in self.notifier.sent))
+
+    def test_an_owner_request_that_fails_does_not_stop_delivery(self) -> None:
+        def broken(*args: object, **kwargs: object) -> str:
+            raise RuntimeError("target unreachable")
+
+        self.delivery.request(REPO, "dev", "outside", adopt=True)
+        self.delivery.release = broken  # type: ignore[method-assign]
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.assertIsNotNone(self.facts("prod")["verified"])
+        self.assertTrue(any("not applied" in n.body for n in self.notifier.sent))
+
+    def test_a_baseline_template_the_room_would_refuse_does_not_count(self) -> None:
+        (self.origin / ".autopilot/features/health.toml").write_text(
+            FEATURE.format(name="health", path="app.py", baseline="true").replace("http_expect", "no_such")
+        )
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.passes(4)
+        self.assertNotIn("prod", [t for t, _ in self.targets.writes])
+
+    def test_a_target_held_back_by_a_failed_version_is_reported(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.merged_ticket({"b.py": "B = 2\n"})
+        self.verifier.unsure = {"prod": {"fb"}}
+        self.passes(14, step=60)  # cannot tell for too long: rolled back, nobody charged
+        self.verifier.unsure = {}
+        self.assertFalse(any("not catching up" in n.title for n in self.notifier.sent))
+        self.passes(3, step=2000)
+        self.assertTrue(any("not catching up" in n.title for n in self.notifier.sent))
+
     def test_a_release_that_never_comes_up_is_charged_after_the_rollback_works(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})
         self.deliver_fully()
@@ -616,6 +717,12 @@ class FeatureMapTest(unittest.TestCase):
                              f'path = "{path}", status = 200, contains = "ok" }}\n'.encode())
             with self.assertRaises(TemplateRefused):
                 check_template(bad, env)
+        anywhere = Environment("prod", "prod", "https://shop.example", path_prefixes=("/",), version_header="X-V")
+        for path in ("//evil.example/x", "//evil.example"):  # an authority, whatever the prefixes allow
+            bad = parse("x", f'name = "x"\npaths = ["a"]\ndev = "e.py"\nprod = {{ template = "http_expect", '
+                             f'path = "{path}", status = 200, contains = "ok" }}\n'.encode())
+            with self.assertRaises(TemplateRefused):
+                check_template(bad, anywhere)
 
 
 if __name__ == "__main__":

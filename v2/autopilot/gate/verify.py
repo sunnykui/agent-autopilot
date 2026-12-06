@@ -85,8 +85,16 @@ def check_template(feature: Feature, environment: Environment) -> tuple[str, ...
     if set(params) != allowed:
         raise TemplateRefused(f"{feature.name}: {feature.prod_template} takes exactly {sorted(allowed)}")
     path = params["path"]
-    route = urllib.parse.urlsplit(path).path
-    if not _SAFE_PATH.fullmatch(path) or "//" in route or any(part in (".", "..") for part in route.split("/")):
+    parts = urllib.parse.urlsplit(path)
+    route = parts.path
+    # The checks and the request use the same string: no authority, no doubled slashes, no dot segments.
+    if (
+        not _SAFE_PATH.fullmatch(path)
+        or parts.scheme
+        or parts.netloc
+        or "//" in path
+        or any(part in (".", "..") for part in route.split("/"))
+    ):
         raise TemplateRefused(f"{feature.name}: path {path!r} is not a plain path")
     if not any(route.startswith(prefix) for prefix in environment.path_prefixes):
         raise TemplateRefused(f"{feature.name}: path {path!r} is outside {list(environment.path_prefixes)}")

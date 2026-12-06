@@ -37,7 +37,7 @@ from typing import Any
 from autopilot.gate.broker import CHECKS, PURE_REVERT, Broker, OutcomeUnknown, Refused, revert_branch_of
 from autopilot.gate.features import Feature, FeatureMapError, affected, load
 from autopilot.gate.mirror import GitError, Identity, Mirror, PatchDoesNotApply
-from autopilot.gate.verify import Environment, FeatureVerifier
+from autopilot.gate.verify import Environment, FeatureVerifier, TemplateRefused, check_template
 from autopilot.kernel.interfaces import (
     Builder,
     CheckState,
@@ -149,6 +149,10 @@ class Delivery:
             for reason, entry in self._freezes(target_id(repo, target.name)).items()
             if isinstance(entry, dict) and entry.get("hold")
         ]
+        for target in cfg.targets:
+            batch = self._facts(target_id(repo, target.name)).get("batch")
+            if isinstance(batch, dict) and batch.get("phase") == "failed":
+                reasons.append(f"a failed release on {target.name} is being handled")
         revert = self._facts(repo_id(repo)).get("revert")
         if isinstance(revert, dict):
             reasons.append(f"withdrawing {revert.get('ticket')} after a failed release")
@@ -175,6 +179,9 @@ class Delivery:
             self._advance(cfg, target, batch)
             return
         if facts.get("freezes"):
+            for reason, entry in self._freezes(tid).items():
+                if isinstance(entry, dict):
+                    self._freeze_notice(cfg, target, reason, entry)
             self._check_migration_freeze(cfg, target)
             return
         observed = cfg.driver.observe(target.name)
@@ -190,27 +197,41 @@ class Delivery:
             )
             return
         sha = self._candidate(cfg, target, index, main, facts)
+        started = self._release(cfg, target, index, facts, known, sha)
         if index > 0:
-            self._watch_stall(cfg, target, index, facts, moving=sha is not None)
+            self._watch_stall(cfg, target, index, facts, moving=started)
+
+    def _release(
+        self,
+        cfg: DeliveryConfig,
+        target: Target,
+        index: int,
+        facts: Mapping[str, object],
+        known: Version | None,
+        sha: str | None,
+    ) -> bool:
+        """Start a release of ``sha`` if everything allows it. True when a release started."""
+        tid = target_id(cfg.repo, target.name)
         if sha is None or (known is not None and known["sha"] == sha):
-            return
+            return False
         digest = cfg.builder.build(cfg.repo, sha)
         failed = facts.get("failed")
         if isinstance(failed, list) and digest in failed:
-            return  # SPEC §6.1: a failed or unverified digest is not deployed again by itself
+            return False  # SPEC §6.1: a failed or unverified digest is not deployed again by itself
         if index > 0 and not self._same_artifact(cfg, target, index, sha, digest):
-            return
+            return False
         if target.environment.kind == "prod" and not self._production_checks(cfg, target, sha):
-            return
+            return False
         if known is not None and known["digest"] == digest:
             self._save(tid, known={**known, "sha": sha})  # a change that did not change the artifact
             verified = _version(facts.get("verified"))
             if verified is not None and verified["digest"] == digest:
                 self._verified(cfg, target, {**verified, "sha": sha})
-            return
+            return True
         if not self._migrations_ok(cfg, target, sha, rollback=False):
-            return
+            return False
         self._start(cfg, target, "release", {"digest": digest, "sha": sha}, _version(facts.get("verified")))
+        return True
 
     def _watch_stall(self, cfg: DeliveryConfig, target: Target, index: int, facts: Mapping[str, object],
                      *, moving: bool) -> None:  # fmt: skip
@@ -268,7 +289,7 @@ class Delivery:
         except FeatureMapError as error:
             why = f"the feature map at {sha[:12]} cannot be used: {error}"
         else:
-            if any(f.baseline and f.prod_template for f in features):
+            if any(f.baseline and _runnable(f, target.environment) for f in features):
                 return True
             why = (
                 f"the feature map at {sha[:12]} has no baseline entry with a production check, so a release to "
@@ -483,18 +504,13 @@ class Delivery:
 
     def _written(self, cfg: DeliveryConfig, target: Target, batch: dict[str, Any]) -> None:
         batch.update(phase="converge", deadline=self.clock() + target.converge_seconds)
-        self._save(target_id(cfg.repo, target.name), known=batch["new"], batch=batch)
         if batch["kind"] == "rollback":
+            # Counted in the same write that records the rollback, so a crash cannot lose the count.
             recent = [*self._recent_rollbacks(cfg, target), self.clock()]
-            self._save(target_id(cfg.repo, target.name), rollbacks=recent)
-            if len(recent) >= cfg.max_rollbacks_per_day:
-                self._freeze(
-                    cfg,
-                    target,
-                    "rollbacks",
-                    f"{target.name} was rolled back "
-                    f"{len(recent)} times within a day; automatic promotion waits for the owner.",
-                )
+            self._save(target_id(cfg.repo, target.name), known=batch["new"], batch=batch, rollbacks=recent)
+            self._check_rollbacks(cfg, target)
+        else:
+            self._save(target_id(cfg.repo, target.name), known=batch["new"], batch=batch)
 
     def _reconcile(self, cfg: DeliveryConfig, target: Target) -> bool:
         """Settle this target's open write against the target itself. True when nothing is open."""
@@ -748,10 +764,22 @@ class Delivery:
 
     def _rolled_back(self, cfg: DeliveryConfig, target: Target, batch: dict[str, Any]) -> None:
         tid = target_id(cfg.repo, target.name)
-        self._save(tid, batch=None)
         charge = batch.get("blame")
         if isinstance(charge, dict) and charge:
-            self._charge(cfg, target, charge, quiet=False)
+            self._charge(cfg, target, charge, quiet=False)  # repeatable: a crash before the next line redoes it
+        self._check_rollbacks(cfg, target)
+        self._save(tid, batch=None)
+
+    def _check_rollbacks(self, cfg: DeliveryConfig, target: Target) -> None:
+        recent = self._recent_rollbacks(cfg, target)
+        if len(recent) >= cfg.max_rollbacks_per_day:
+            self._freeze(
+                cfg,
+                target,
+                "rollbacks",
+                f"{target.name} was rolled back "
+                f"{len(recent)} times within a day; automatic promotion waits for the owner.",
+            )
 
     def _charge(self, cfg: DeliveryConfig, target: Target, charge: Mapping[str, Any], *, quiet: bool) -> None:
         culprit = charge.get("culprit")
@@ -1102,15 +1130,19 @@ class Delivery:
                 "batch": batch.get("id") if isinstance(batch, dict) else None,
             },
         )
+        self._freeze_notice(cfg, target, reason, entry)
+
+    def _freeze_notice(self, cfg: DeliveryConfig, target: Target, reason: str, entry: Mapping[str, Any]) -> None:
+        """Same key every time, so sending it again on each pass reaches the owner once even after a crash."""
         release = (
             "It lifts by itself."
             if reason == "migration"
             else f"To lift it: autopilot delivery release --config <host file> {cfg.repo} {target.name} {reason}"
         )
         self._notify(
-            f"{cfg.repo}:{target.name}:freeze:{reason}:{int(entry['since'])}",
+            f"{cfg.repo}:{target.name}:freeze:{reason}:{int(_float(entry.get('since')))}",
             f"{cfg.repo}: {target.name} frozen ({reason})",
-            f"{why}\n{release}",
+            f"{entry.get('why', '')}\n{release}",
             reason != "migration",
         )
 
@@ -1185,7 +1217,11 @@ class Delivery:
             )
             # A version of unknown content is replaced only by what the target before it verifies from now on,
             # never by something it verified earlier: that could be older than what the target now runs.
-            self._save(tid, known=adopted, batch=None, adopted_at=self.clock() if not sha else None)
+            if sha:
+                self._save(tid, known=adopted, batch=None, adopted_at=None)
+            else:
+                # The last verified version may be older than what now runs: it is no rollback point any more.
+                self._save(tid, known=adopted, batch=None, adopted_at=self.clock(), verified=None)
         # Release-time re-verification (SPEC §6.3): the failed digests may be tried again.
         self._save(tid, failed=[])
         self._unfreeze(cfg, chosen, reason, "released by the owner")
@@ -1221,11 +1257,20 @@ class Delivery:
 
     def _owner_requests(self) -> None:
         facts = self._facts("delivery")
-        done = set(_list(facts.get("handled")))  # kept by earlier versions; read so nothing runs twice
+        events = self.ledger.events(kind=EventKind.HUMAN_ACTION)
+        if facts.get("handled_seq") is None:
+            # Earlier versions kept ids and applied requests in order: everything up to the last one they
+            # handled was handled, even if its id has since been dropped from their list.
+            done = set(_list(facts.get("handled")))
+            seqs = [
+                e.seq for e in events if e.payload.get("action") == "delivery_request" and e.payload.get("id") in done
+            ]
+            self._save("delivery", handled_seq=max(seqs, default=0))
+            facts = self._facts("delivery")
         after = _int(facts.get("handled_seq"))
-        for event in self.ledger.events(kind=EventKind.HUMAN_ACTION):
+        for event in events:
             payload = event.payload
-            if event.seq <= after or payload.get("action") != "delivery_request" or payload.get("id") in done:
+            if event.seq <= after or payload.get("action") != "delivery_request":
                 continue
             try:
                 note = self.release(
@@ -1234,8 +1279,8 @@ class Delivery:
                     str(payload["reason"]),
                     adopt=bool(payload.get("adopt")),
                 )
-            except KeyError as error:
-                note = f"not applied: {error}"
+            except Exception as error:  # noqa: BLE001 - told to the owner; the next request is not held up
+                note = f"not applied: {type(error).__name__}: {error}"[:500]
             # Requests are consumed in ledger order, so an old one can never come back and lift a later freeze.
             self._save("delivery", handled_seq=event.seq)
             self._notify(f"delivery-request:{payload.get('id')}", "owner request applied", note, False)
@@ -1328,6 +1373,17 @@ def _require_served(result: VerifyResult, digest: str) -> VerifyResult:
         result.served_digest,
         f"answered by {result.served_digest or 'an unnamed version'}, not {digest[:19]}: {result.detail}",
     )
+
+
+def _runnable(feature: Feature, environment: Environment) -> bool:
+    """The feature has a production check the verification room will actually run."""
+    if not feature.prod_template:
+        return False
+    try:
+        check_template(feature, environment)
+    except TemplateRefused:
+        return False
+    return True
 
 
 def _migration_name(path: str, folders: Sequence[str]) -> str:

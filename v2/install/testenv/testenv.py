@@ -155,16 +155,24 @@ def reconcile(args: argparse.Namespace) -> None:
 
 
 def _statements(sql: str) -> list[str]:
-    """The script's statements, split where SQLite says a statement is complete."""
+    """The script's statements, split at each semicolon where SQLite says a statement is complete (so
+    semicolons inside strings and trigger bodies stay where they are)."""
     out, current = [], ""
-    for line in sql.splitlines(keepends=True):
-        current += line
-        if sqlite3.complete_statement(current):
+    for char in sql:
+        current += char
+        if char == ";" and sqlite3.complete_statement(current):
             out.append(current.strip())
             current = ""
     if current.strip():
         out.append(current.strip())
     return [statement for statement in out if statement.rstrip(";").strip()]
+
+
+def _no_transaction_control(action: int, *args: object) -> int:
+    """The migration may not commit or roll back on its own: only the surrounding transaction does."""
+    if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
 
 
 def migrate(args: argparse.Namespace) -> None:
@@ -191,11 +199,14 @@ def migrate(args: argparse.Namespace) -> None:
         # One transaction: the change and its record land together, or neither does.
         db.execute("BEGIN IMMEDIATE")
         try:
+            db.set_authorizer(_no_transaction_control)
             for statement in _statements(sql):
                 db.execute(statement)
+            db.set_authorizer(None)
             db.execute("INSERT INTO schema_migrations (name) VALUES (?)", (args.name,))
             db.execute("COMMIT")
         except BaseException:
+            db.set_authorizer(None)
             db.execute("ROLLBACK")
             raise
     finally:
