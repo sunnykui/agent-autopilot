@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import IO
@@ -50,6 +51,19 @@ def parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report", help="the daily report (and, with --weekly, the global patrol)")
     report.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     report.add_argument("--weekly", action="store_true", help="the weekly global patrol instead")
+    shadow = commands.add_parser("shadow", help="shadow run before the switch from v1 (SPEC §8)").add_subparsers(
+        dest="action", required=True
+    )
+    shadow_run = shadow.add_parser("run", help="one pass: v2's decisions next to v1's, reading only")
+    shadow_run.add_argument("--v1", type=Path, required=True, help="v1's state as install/shadow_copy.py prints it")
+    shadow_run.add_argument("--out", type=Path, required=True, help="folder for the shadow's records")
+    shadow_run.add_argument("--token-file", type=Path, required=True, help="GitHub token file (used for GET only)")
+    shadow_run.add_argument("--settings", type=Path, help="per-repository additions v1 does not say (TOML)")
+    shadow_fail = shadow.add_parser("failed", help="record a pass that could not start (for the hourly job)")
+    shadow_fail.add_argument("--out", type=Path, required=True, help="folder for the shadow's records")
+    shadow_fail.add_argument("why", help="what went wrong")
+    shadow_sum = shadow.add_parser("summary", help="days observed and every unexplained difference")
+    shadow_sum.add_argument("--out", type=Path, required=True, help="folder with the shadow's records")
     approve = commands.add_parser("approve", help="the owner's signed approvals (SPEC §3)").add_subparsers(
         dest="action", required=True
     )
@@ -92,6 +106,8 @@ def main(argv: list[str] | None = None) -> int:
         return _delivery(args)
     if args.command == "approve":
         return _approve(args)
+    if args.command == "shadow":
+        return _shadow(args)
     if args.command == "report":
         return _report(args.config, weekly=args.weekly)
     try:
@@ -122,6 +138,26 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+
+def _shadow(args: argparse.Namespace) -> int:
+    from autopilot import shadow
+
+    if args.action == "summary":
+        print("\n".join(shadow.summary(args.out)))
+        return 0
+    if args.action == "failed":
+        shadow.failed_pass(args.out, args.why)
+        return 0
+    try:
+        settings = shadow.read_settings(args.settings)
+        record = shadow.run_once(args.v1, args.out, shadow.github_reader(args.token_file), settings=settings)
+    except Exception as error:  # noqa: BLE001 - every attempted pass leaves a record
+        shadow.failed_pass(args.out, f"{type(error).__name__}: {error}")
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps({"summary": record["summary"], "errors": record["errors"]}, ensure_ascii=False))
+    return 1 if record["errors"] else 0
 
 
 def _run(config: Path, *, once: bool, interval: int) -> int:

@@ -393,6 +393,16 @@ class Issue:
     author: str = ""
 
 
+@dataclass(frozen=True)
+class ChangedFile:
+    """One file a pull request changes. ``previous`` is the old path of a rename ("" otherwise); ``patch``
+    is GitHub's diff text for the file, None when GitHub left it out (binary or too large)."""
+
+    path: str
+    previous: str = ""
+    patch: str | None = None
+
+
 class CheckState(enum.Enum):
     PASSED = "passed"  # every required check finished and passed
     PENDING = "pending"  # something required has not finished

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from autopilot.kernel.interfaces import (
+    ChangedFile,
     CheckState,
     ForgeRejected,
     ForgeTemporaryError,
@@ -116,27 +117,37 @@ class GitHubForge:
         return reply
 
     def _get(self, path: str) -> object | None:
+        return self._get_page(path)[0]
+
+    def _get_page(self, path: str) -> tuple[object | None, bool]:
+        """The answer, and whether GitHub may have a next page (it says so in ``Link``; no ``Link``: unknown)."""
         reply = self._call("GET", path)
+        links = [v for k, v in reply.headers.items() if k.lower() == "link"]
+        more = not links or 'rel="next"' in links[0]
         if reply.status in (404, 422):  # 422: GitHub's answer for an unknown commit
-            return None
+            return None, False
         if reply.status in (301, 302, 307, 308, 401, 403):
             # Moved, or not allowed: waiting will not fix it, the owner has to look.
             raise ForgeRejected(f"GET {path.split('?')[0]}: {reply.status}")
         if reply.status != 200:
             raise ForgeTemporaryError(f"GET {path.split('?')[0]}: {reply.status}")
-        return reply.body
+        return reply.body, more
 
     def _get_all(self, path: str) -> list[object]:
+        """Every item of a paged list, or an error: never a list cut short without saying so."""
         out: list[object] = []
         joiner = "&" if "?" in path else "?"
         for page in range(1, _PAGES + 1):
-            body = self._get(f"{path}{joiner}per_page=100&page={page}")
+            body, more = self._get_page(f"{path}{joiner}per_page=100&page={page}")
+            if body is None and page == 1:
+                # GitHub answers 404 for a repository the token cannot see: "nothing there" would be a lie.
+                raise ForgeRejected(f"GET {path.split('?')[0]}: not found or not visible to the token")
             if not isinstance(body, list):
-                break
+                raise ForgeTemporaryError(f"GET {path.split('?')[0]}: page {page} is not a list")
             out += body
-            if len(body) < 100:
-                break
-        return out
+            if len(body) < 100 or not more:
+                return out
+        raise ForgeTemporaryError(f"GET {path.split('?')[0]}: more than {_PAGES * 100} items; the list is cut")
 
     def _get_pages(self, path: str, key: str) -> list[dict[str, object]]:
         """Every item of a paged object answer such as ``{"check_runs": [...]}``."""
@@ -217,6 +228,21 @@ class GitHubForge:
         pulls = (_pull(item) for item in items if isinstance(item, dict))
         # The list endpoint does not say "merged"; ``merged_at`` does.
         return tuple(p for p in pulls if p is not None and p.head_branch == head_branch)
+
+    def pull_files(self, repo: str, number: int) -> tuple[ChangedFile, ...]:
+        """The files a pull request changes, renames with both paths (read only). The whole list or an error:
+        GitHub stops at 3000 files, and a cut list would hide paths."""
+        items = self._get_all(f"/repos/{_repo(repo)}/pulls/{int(number)}/files")
+        if len(items) >= 3000:
+            raise ForgeTemporaryError(f"pull request #{number} lists 3000 files or more; GitHub cuts the list there")
+        out = []
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("filename"), str):
+                raise ForgeTemporaryError(f"pull request #{number}: a file entry without a name")
+            patch = item.get("patch")
+            previous = str(item.get("previous_filename") or "")
+            out.append(ChangedFile(item["filename"], previous, patch if isinstance(patch, str) else None))
+        return tuple(out)
 
     def comments(self, repo: str, number: int) -> Sequence[str]:
         items = self._get_all(f"/repos/{_repo(repo)}/issues/{int(number)}/comments")

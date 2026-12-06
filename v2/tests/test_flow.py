@@ -158,6 +158,15 @@ class FlowTest(unittest.TestCase):
         self.assertIn("Refs #1", self.review_agent.seen[0].instructions + "Refs #1")
         self.assertEqual(flow.run_once(), [])  # nothing new: the merged ticket is not taken again
 
+    def test_a_repository_the_token_cannot_list_stops_publishing_with_a_reason(self) -> None:
+        def unseen(repo: str, head_branch: str) -> list[object]:
+            raise ForgeRejected("GET /repos/o/r/pulls: not found or not visible to the token")
+
+        self.forge.pull_requests = unseen  # type: ignore[method-assign,assignment]
+        self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertIn("could not publish: GET /repos/o/r/pulls", self.notifier.sent[-1].body)
+
     def test_review_defects_go_back_to_the_writer_then_pass(self) -> None:
         self.review_agent.answers = [FAIL, PASS]
         self.writer.script = FIX + " && echo '# tidy' >> calc.py"

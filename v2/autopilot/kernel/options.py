@@ -16,7 +16,10 @@ from autopilot.kernel.config import ANY_LAYER, Kind, Option, Schema, Stricter
 RISK_CLASSES = ("normal", "high")
 
 HIGH_RISK_DIRS = ("auth", "authn", "authz", "oauth", "login", "session", "sessions", "permissions", "acl", "billing",
-                  "payment", "payments", "invoice", "invoices", "security", "crypto", "secrets", "migrations")
+                  "payment", "payments", "invoice", "invoices", "security", "crypto", "secrets", "migrations",
+                  # v1's money / access-control / privacy directories (the shadow run found v2 missing them)
+                  "credits", "credit", "wallet", "pricing", "stripe", "subscriptions", "admin-access", "rbac",
+                  "throttle", "guards", "cors", "consent", "privacy", "gdpr", "pii")
 
 BUILTIN = Schema(
     (

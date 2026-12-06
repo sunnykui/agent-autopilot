@@ -504,7 +504,7 @@ class TicketFlow:
             )  # fmt: skip
         except OutcomeUnknown:
             return self._wait_resource(ticket, "a write to the code host has an unknown outcome", seconds=300)
-        except (Refused, ForgeTemporaryError) as error:
+        except (Refused, ForgeTemporaryError, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
         self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family)
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason=f"pull request #{pull.number}")
