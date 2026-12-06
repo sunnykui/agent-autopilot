@@ -93,6 +93,23 @@ class GitHubTest(unittest.TestCase):
                 forge.branch_head(repo, branch)
         self.assertEqual(stub.calls, [])
 
+    def test_a_hold_counts_only_from_a_writer_and_not_knowing_is_a_hold(self) -> None:
+        def routes(who: str, access: Response) -> dict[tuple[str, str], Response]:
+            return {
+                ("GET", "/repos/o/r/issues/7"): Response(200, {"number": 7, "labels": [{"name": "hold"}]}, {}),
+                ("GET", "/repos/o/r/issues/7/events"): Response(200, [
+                    {"event": "labeled", "label": {"name": "hold"}, "actor": {"login": "owner"}},
+                    {"event": "labeled", "label": {"name": "hold"}, "actor": {"login": who}}], {}),
+                ("GET", f"/repos/o/r/collaborators/{who}/permission"): access,
+            }  # fmt: skip
+
+        self.assertTrue(self.forge(routes("w", Response(200, {"permission": "write"}, {})))[0].held("o/r", 7, "hold"))
+        self.assertFalse(self.forge(routes("t", Response(200, {"permission": "read"}, {})))[0].held("o/r", 7, "hold"))
+        self.assertFalse(self.forge(routes("w", Response(200, {}, {})))[0].held("o/r", 7, "other"))
+        for unknown in (Response(404, {"message": "Not Found"}, {}), Response(200, {}, {})):
+            with self.assertRaises(ForgeTemporaryError):  # the gate then holds the ticket
+                self.forge(routes("x", unknown))[0].held("o/r", 7, "hold")
+
     def test_merge_checks_target_and_passes_the_head(self) -> None:
         forge, stub = self.forge({
             ("GET", "/repos/o/r/pulls/5"): Response(200, pr(5, "agent/t1", SHA, base="release"), {}),

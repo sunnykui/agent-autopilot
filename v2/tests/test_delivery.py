@@ -460,6 +460,7 @@ class DeliveryTest(unittest.TestCase):
             self.delivery.release(REPO, "dev", "outside", adopt=True, subject=approved, approval="r1")
         self.ledger._append = append  # type: ignore[method-assign]
         self.assertIn("outside", self.freezes("dev"))  # never lifted without the receipt
+        self.assertNotEqual(self.facts("dev")["known"]["digest"], "hotfix")  # type: ignore[index]  # nor adopted
         released = [e for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)
                     if e.payload.get("action") == "delivery_release"]  # fmt: skip
         self.assertEqual(released, [])  # nothing says it was done: applying it again finishes it

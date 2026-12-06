@@ -263,7 +263,9 @@ class GitHubForge:
             raise ForgeTemporaryError(f"cannot tell who added {label} to #{number}")
         who = urllib.parse.quote(actor, safe="")
         access = self._get(f"/repos/{repo}/collaborators/{who}/permission")
-        return isinstance(access, dict) and access.get("permission") in ("admin", "write")
+        if not isinstance(access, dict) or not isinstance(access.get("permission"), str):
+            raise ForgeTemporaryError(f"cannot tell whether {actor} may write to {repo}")  # unknown: held
+        return access["permission"] in ("admin", "write")
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         repo = _repo(repo)

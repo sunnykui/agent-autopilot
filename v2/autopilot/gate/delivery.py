@@ -1149,13 +1149,14 @@ class Delivery:
         )
 
     def _unfreeze(
-        self, cfg: DeliveryConfig, target: Target, reason: str, why: str, *, receipt: Payload | None = None
-    ) -> None:
+        self, cfg: DeliveryConfig, target: Target, reason: str, why: str, *, receipt: Payload | None = None,
+        changes: Payload | None = None,
+    ) -> None:  # fmt: skip
         """Lift one freeze; ``receipt`` (the owner's release) is recorded in the same transaction, so the
         freeze is never gone without it."""
         tid = target_id(cfg.repo, target.name)
         freezes = dict(self._freezes(tid))
-        events: list[tuple[EventKind, str | None, Payload]] = []
+        events: list[tuple[EventKind, str | None, Payload]] = [(EventKind.FACT, tid, changes)] if changes else []
         if freezes.pop(reason, None) is not None:
             decision = {"gate": DELIVER, "repo": cfg.repo, "target": target.name, "decision": "unfreeze",
                         "reason": reason, "note": why}  # fmt: skip
@@ -1215,6 +1216,7 @@ class Delivery:
                 landed = _same(declared, _version(self.ledger.intent_detail(intent.op_id).get("new")))
                 close = self.ledger.complete_intent if landed else self.ledger.fail_intent
                 close(intent.op_id, {"settled_by_owner": True, "landed": landed})
+        changes: dict[str, object] = {}  # written with the unfreeze and the receipt: all of it or none
         if adopt:
             known = _version(self._facts(tid).get("known"))
             sha = (
@@ -1230,17 +1232,17 @@ class Delivery:
             # A version of unknown content is replaced only by what the target before it verifies from now on,
             # never by something it verified earlier: that could be older than what the target now runs.
             if sha:
-                self._save(tid, known=adopted, batch=None, adopted_at=None)
+                changes.update(known=adopted, batch=None, adopted_at=None)
             else:
                 # The last verified version may be older than what now runs: it is no rollback point any more.
-                self._save(tid, known=adopted, batch=None, adopted_at=self.clock(), verified=None)
+                changes.update(known=adopted, batch=None, adopted_at=self.clock(), verified=None)
         # Release-time re-verification (SPEC §6.3): the failed digests may be tried again.
-        self._save(tid, failed=[])
+        changes["failed"] = []
         if reason == "rollbacks":  # the rollbacks the owner has seen do not freeze the target again
-            self._save(tid, rollbacks_lifted=max(self._recent_rollbacks(cfg, chosen), default=0.0))
+            changes["rollbacks_lifted"] = max(self._recent_rollbacks(cfg, chosen), default=0.0)
         receipt = {"action": "delivery_release", "repo": repo, "target": target, "reason": reason, "adopt": adopt,
                    "main": main, "approval": approval}  # fmt: skip
-        self._unfreeze(cfg, chosen, reason, "released by the owner", receipt=receipt)
+        self._unfreeze(cfg, chosen, reason, "released by the owner", receipt=receipt, changes=changes)
         return f"{repo} {target}: {reason} lifted"
 
     def _sha_of(self, cfg: DeliveryConfig, digest: str) -> str:
