@@ -135,6 +135,12 @@ def _exam(config: Path, folder: Path, out: Path | None, names: str | None, paral
     from autopilot.wiring import build
 
     gate = build(config)
+    # The exam uses rooms like the scheduler does, and a starting scheduler destroys rooms it does not
+    # know: the two never run at the same time.
+    lock = _hold_lock(gate.ledger.path)
+    if lock is None:
+        print("the gate is running on this ledger; run the exam while it is stopped", file=sys.stderr)
+        return 75
     agents = [a for a in gate.reviewers if names is None or a.name in names.split(",")]
     if not agents:
         print("no reviewer to examine", file=sys.stderr)
