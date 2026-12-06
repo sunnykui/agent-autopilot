@@ -96,6 +96,14 @@
     - **真闭环自进化（`dream.py` + `diagnosis.py`）**：记录单回合耗时 `duration_ms` 与远端 `ci_parity_miss` 漏检事件；7 天内写手超时 ≥2 次自动立项并执行 `tune_writer_timeout`（24h 复核回滚）；仅经验证失败、CI 失败或多裁判共识证实的缺陷才升格 `learned_high_risk.json`；`diagnosis` 支持倒序扫描尾部多行错误与多厂商 CLI 诊断。
     - **开源通用化开箱即用**：支持单家订阅降级模式（`allow_single_family_referee` 净室同家族审查并强制保留 Draft PR）、`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` 与 macOS 钥匙串登录探测、锁文件精确识别（不再把无锁文件 npm 仓库误判为 pnpm）、macOS `F_GETPATH` / `renameatx_np` / `launchd` 后台调度及中英双语文档（`README.md` + `README.zh-CN.md`）。
 
+13. **审查回路止血：按工单累计的审查上限、agy 宿主机裁判修复、自进化指标按工单统计（2026-12-05，PR #17 已合入 `master` `5945b36`，已 `./install.sh` 上线）**：起因是两个挂着的自进化实验（“审查返工高”“失败或转人工率高”）。只读查了一周真实运行，根因主要在审查回路自身。
+    - **按工单累计的审查总次数上限**：`review_rounds_used` 是单周期计数，恢复周期、PR 跟进、失败退还都会把它清零或减一，一个工单因此实际审了 13 次。新增 `db.lifetime_review_attempts`（数已结算的审查，不含零 Token 变基批准）与 `extra.max_total_review_attempts`（默认是单周期上限的 2 倍）。用完经 `_park_unit(no_recovery=True)` 停下，不再开新的恢复周期；只有 `agent-autopilot resume` 或批准受保护路径才重新给额度（写 `review_budget_reset` 事件）。
+    - **agy 宿主机裁判**：登录没问题。`execution_isolation: host` 下 agy 会去读审查包以外的文件（本机技能文件、仓库目录），无人值守模式自动拒绝后整轮输出为空，表现为“No valid JSON object”，事件又写死成“login unusable by the sandbox”。现在提示开头写明硬限制并列出审查包文件（过滤带换行或尖括号的文件名）；被拒绝时报真实原因；`review_degraded` 事件写真实原因。
+    - **自进化指标**：失败或转人工率按工单算（每个工单最后一次已释放认领的结局，`failed:auto-retry` 与 `waiting_quota` 不算失败）；“审了 3 轮以上”按 7 天窗口内真实审查次数算。
+    - **验证**：`python3 -B -m unittest discover -s tests -p "test_*.py"` 257 个里仅 `test_round22_all_codex_closures` 1 个旧失败；新增 `tests/test_review_loop_fixes.py` 10 个测试。agy 加提示后在一份真实审查包上手动实跑两次，都给出完整结论、读取全部在包内。独立对抗性审查一轮提 4 条，修 3 条，修后未再复审。上线后第一轮调度正常；只读重跑 `audit`，“失败或转人工率高”不再触发，“审查返工高”仍触发（17 次审查 16 次打回）。
+    - **线上代码不等于 `master`**：线上是 PR #16 分支（`sunnykui/delegated-thin-guard`，未合并）加新 `master` 的本地合并（本地分支 `local/install-16-plus-17`，未推送）。从 `master` 直接重装会回滚 #16。重装前先 `diff -rq -x __pycache__ ~/.claude/skills/agent-autopilot <源>/skills/agent-autopilot`。上一份线上代码备份在 `~/.cache/agent-work/review-loop-fixes/live-backup-before-17`。
+    - **未闭环**：①agy 裁判上线后还没有在真实高风险工单上跑过；②codex 裁判近 7 天 18 次审查 18 次打回，是严格还是吹毛求疵没有核过；③额外裁判出错仍让整轮作废重跑，应就地降级继续；④“第二轮起只核对上轮缺陷和增量”仍只是提示加低级别意见降级，功能性缺陷换文件挑不会被拦；⑤移除 `agent:needs-human` 标签会自动恢复并重置审查额度（按人的操作处理）。
+
 ## 2. 支持的三类工作流模式
 
 | 模式 (`kind`) | 适用场景 | 零 Token 预检机制 | 安全与执行边界 |
