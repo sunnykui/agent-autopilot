@@ -21,6 +21,9 @@ class SyncTest(unittest.TestCase):
         # Blanked, removed, or a number that only says when it expires: nothing to renew with.
         self.assertFalse(sync.long_lived({"tokens": {"access_token": "a", "refresh_token": ""}}))
         self.assertFalse(sync.long_lived({"oauth": {"accessToken": "a", "refreshTokenExpiresAt": 123}}))
+        # Same value as the access token that is handed out anyway: grants nothing more.
+        self.assertFalse(sync.long_lived({"accessToken": "same", "refreshToken": "same"}))
+        self.assertTrue(sync.long_lived({"accessToken": "a", "refreshToken": "other"}))
 
     def test_expiry_must_be_a_finite_number(self) -> None:
         self.assertEqual(sync.expiry_of({"a": {"b": 5000}}, {"path": ["a", "b"], "unit": "ms"}), 5.0)

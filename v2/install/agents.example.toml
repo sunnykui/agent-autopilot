@@ -30,3 +30,18 @@ errors = [
     { pattern = "(?i)401 Unauthorized|not logged in|refresh token", reason = "not_logged_in" },
     { pattern = "(?i)rejected by (the )?sandbox|approval", reason = "tool_denied" },
 ]
+
+# Added by configuration only (no code change): Cursor's agent CLI with Cursor's own model.
+[agents.cursor]
+family = "cursor"
+login = "cursor"
+write = ["cursor-agent", "-p", "--output-format", "json", "--trust", "--force", "--model", "composer-2.5"]
+read_only = ["cursor-agent", "-p", "--output-format", "json", "--trust", "--mode", "ask", "--model", "composer-2.5"]
+output = "json"
+final_text = "result"
+failed = "is_error"
+usage = { input = "usage.inputTokens", output = "usage.outputTokens" }
+errors = [
+    { pattern = "(?i)usage limit|rate.?limit|quota", reason = "quota" },
+    { pattern = "(?i)authentication required|not logged in|partially authenticated", reason = "not_logged_in" },
+]

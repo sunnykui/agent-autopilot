@@ -9,7 +9,6 @@ Spends a few cents of model usage per CLI.
 
 import sys
 import tomllib
-from pathlib import Path
 
 app_dir, agents_file = sys.argv[1], sys.argv[2]
 sys.path.insert(0, app_dir)

@@ -52,17 +52,39 @@ def expiry_of(data, spec):
     return value / 1000 if unit == "ms" else float(value)
 
 
-def long_lived(node):
-    """True if a non-empty refresh token is left anywhere in what would be handed out."""
+def long_lived(node, handed=None):
+    """True if a refresh token that is more than what is handed out anyway is left in ``node``.
+
+    Some services issue the same token as access and refresh token; handing that one
+    out gives nothing beyond the access token, so it does not count.
+    """
+    if handed is None:
+        handed = set(_strings(node, lambda key: not _is_refresh(key)))
     if isinstance(node, dict):
         return any(
-            ("refresh" in key.lower() and "token" in key.lower() and isinstance(value, str) and value != "")
-            or long_lived(value)
+            (_is_refresh(key) and isinstance(value, str) and value != "" and value not in handed)
+            or long_lived(value, handed)
             for key, value in node.items()
         )
     if isinstance(node, list):
-        return any(long_lived(item) for item in node)
+        return any(long_lived(item, handed) for item in node)
     return False
+
+
+def _is_refresh(key):
+    return "refresh" in key.lower() and "token" in key.lower()
+
+
+def _strings(node, keep):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if isinstance(value, str) and keep(key):
+                yield value
+            else:
+                yield from _strings(value, keep)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _strings(item, keep)
 
 
 def read_source(path):
