@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,10 +16,13 @@ from autopilot.kernel.interfaces import (
     DeliveryCapabilities,
     EndReason,
     Finding,
+    ForgeRejected,
+    ForgeTemporaryError,
     Mode,
     Notice,
     Outcome,
     PreconditionFailed,
+    PullRequest,
     Role,
     RunOutcome,
     Severity,
@@ -179,3 +182,85 @@ class FakeRoutine:
 
     def run(self, now: float) -> None:
         self.last_run = now
+
+
+@dataclass
+class FakeForge:
+    """In-memory code host with conditional writes.
+
+    ``fail_next`` makes the next write raise a temporary error; with
+    ``after_effect=True`` the write is applied first — the "remote succeeded,
+    the caller never heard back" case.
+    """
+
+    name: str = "fake-forge"
+    branches: dict[tuple[str, str], str] = field(default_factory=dict)
+    pulls: dict[tuple[str, int], PullRequest] = field(default_factory=dict)
+    bodies: dict[tuple[str, int], str] = field(default_factory=dict)
+    notes: dict[tuple[str, int], list[str]] = field(default_factory=dict)
+    writes: list[str] = field(default_factory=list)
+    _fail: tuple[bool, bool] = (False, False)
+
+    def fail_next(self, *, after_effect: bool) -> None:
+        self._fail = (True, after_effect)
+
+    def _write(self, label: str, effect: Callable[[], None]) -> None:
+        failing, after_effect = self._fail
+        self._fail = (False, False)
+        if failing and not after_effect:
+            raise ForgeTemporaryError(label)
+        effect()
+        self.writes.append(label)
+        if failing:
+            raise ForgeTemporaryError(label)
+
+    def branch_head(self, repo: str, branch: str) -> str | None:
+        return self.branches.get((repo, branch))
+
+    def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:
+        if self.branches.get((repo, branch)) != expected_head:
+            raise ForgeRejected(f"{branch} is not at {expected_head}")
+
+        def effect() -> None:
+            self.branches[(repo, branch)] = sha
+            for key, pull in list(self.pulls.items()):
+                if key[0] == repo and pull.head_branch == branch and not pull.merged:
+                    self.pulls[key] = PullRequest(pull.number, branch, sha)
+
+        self._write(f"push {repo} {branch} {sha}", effect)
+
+    def find_pull_request(self, repo: str, head_branch: str) -> PullRequest | None:
+        for (owner, _), pull in self.pulls.items():
+            if owner == repo and pull.head_branch == head_branch:
+                return pull
+        return None
+
+    def open_pull_request(self, repo: str, head_branch: str, base_branch: str, title: str, body: str) -> PullRequest:
+        head = self.branches.get((repo, head_branch))
+        if head is None or self.find_pull_request(repo, head_branch) is not None:
+            raise ForgeRejected("no such branch, or a pull request already exists")
+        number = len(self.pulls) + 1
+
+        def effect() -> None:
+            self.pulls[(repo, number)] = PullRequest(number, head_branch, head)
+            self.bodies[(repo, number)] = body
+
+        self._write(f"open {repo} {head_branch}", effect)
+        return self.pulls[(repo, number)]
+
+    def comments(self, repo: str, number: int) -> Sequence[str]:
+        return tuple(self.notes.get((repo, number), ()))
+
+    def comment(self, repo: str, number: int, body: str) -> None:
+        self._write(f"comment {repo} #{number}", lambda: self.notes.setdefault((repo, number), []).append(body))
+
+    def merge(self, repo: str, number: int, *, expected_head: str) -> str:
+        pull = self.pulls.get((repo, number))
+        if pull is None or pull.merged or pull.head_sha != expected_head:
+            raise ForgeRejected("pull request is not at the expected head")
+        merge_sha = f"merge-of-{expected_head}"
+        self._write(
+            f"merge {repo} #{number}",
+            lambda: self.pulls.__setitem__((repo, number), PullRequest(number, pull.head_branch, pull.head_sha, True)),
+        )
+        return merge_sha

@@ -2,17 +2,17 @@
 name = "agent-autopilot"
 version = "2.0.0.dev0"
 description = "Turns an assigned issue into a verified production release, with the owner involved only where it matters."
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = []
 
 [tool.mypy]
 strict = true
-python_version = "3.11"
+python_version = "3.12"
 files = ["autopilot", "tools", "tests"]
 
 [tool.ruff]
-line-length = 110
-target-version = "py311"
+line-length = 120
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]
@@ -20,3 +20,4 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 [tool.ruff.lint.per-file-ignores]
 # Probe scripts read better with one probe per line.
 "install/probe_*.py" = ["E501"]
+"tests/*.py" = ["SIM115"]

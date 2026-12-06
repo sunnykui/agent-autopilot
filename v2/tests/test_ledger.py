@@ -68,9 +68,7 @@ class AuditTest(LedgerCase):
         self.advance("t1", S.CLAIMED)
         self.ledger.move_ticket("t1", S.WAITING_RESOURCE, reason="quota", wake="at:2000")
         again = self.open().ticket("t1")
-        self.assertEqual(
-            (again.state, again.resume_to, again.wake), (S.WAITING_RESOURCE, S.CLAIMED, "at:2000")
-        )
+        self.assertEqual((again.state, again.resume_to, again.wake), (S.WAITING_RESOURCE, S.CLAIMED, "at:2000"))
 
 
 class CountingTest(LedgerCase):
@@ -213,9 +211,7 @@ class EvidenceTest(LedgerCase):
         self.ledger.create_ticket("t1", "repo-a")
         for detail in ({"verdict": "pass"}, {"head_sha": "head2"}, {"family": "fam-b"}, {"kind": "x"}):
             with self.subTest(detail=detail), self.assertRaises(LedgerError):
-                self.ledger.record_evidence(
-                    "t1", "review", "head1", Verdict.FAIL, family="fam-a", detail=detail
-                )
+                self.ledger.record_evidence("t1", "review", "head1", Verdict.FAIL, family="fam-a", detail=detail)
         self.assertEqual(self.ledger.events(kind=EventKind.EVIDENCE), [])
         with self.assertRaises(LedgerError):
             self.ledger.start_attempt("t1", {"event": "finish"})

@@ -48,9 +48,7 @@ class LauncherBackendTest(unittest.TestCase):
         script = self.state / "launch.py"
         script.write_text(STAND_IN, encoding="utf-8")
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
-        self.backend = LauncherIsolation(
-            ("env", f"STAND_IN_STATE={self.state}", sys.executable, "-I", str(script))
-        )
+        self.backend = LauncherIsolation(("env", f"STAND_IN_STATE={self.state}", sys.executable, "-I", str(script)))
 
     def test_backend_conforms(self) -> None:
         self.assertIsInstance(self.backend, api.IsolationBackend)
@@ -93,9 +91,7 @@ class LauncherBackendTest(unittest.TestCase):
             sandbox.run(["sh", "-c", "yes"], timeout_seconds=30)
         with self.assertRaises(api.IsolationError):
             sandbox.run(["sh", "-c", "yes >&2"], timeout_seconds=30)
-        self.assertEqual(
-            len(sandbox.run(["sh", "-c", "head -c 90000 /dev/zero"], timeout_seconds=30).stdout), 90000
-        )
+        self.assertEqual(len(sandbox.run(["sh", "-c", "head -c 90000 /dev/zero"], timeout_seconds=30).stdout), 90000)
 
     def test_runs_left_by_a_crashed_gate_can_be_found_and_destroyed(self) -> None:
         self.backend.open(api.Role.WORK)  # handle lost, as after a crash

@@ -105,13 +105,9 @@ def load_config():
         limits[key] = value
     path = cfg["path"]
     if not isinstance(path, str) or not all(trusted(p, directory=True) for p in path.split(":")):
-        raise RuntimeError(
-            "every PATH directory and its parents must be root-owned and not writable by others"
-        )
+        raise RuntimeError("every PATH directory and its parents must be root-owned and not writable by others")
     hidden = cfg["hidden_dirs"]
-    if not isinstance(hidden, list) or not all(
-        isinstance(h, str) and trusted(h, directory=True) for h in hidden
-    ):
+    if not isinstance(hidden, list) or not all(isinstance(h, str) and trusted(h, directory=True) for h in hidden):
         raise RuntimeError("bad hidden_dirs in launcher config")
     if not any(runs_dir == h or runs_dir.startswith(h.rstrip("/") + "/") for h in hidden):
         raise RuntimeError("hidden_dirs must cover runs_dir")
@@ -161,9 +157,7 @@ class RoleLock:
 
 
 def run_ids(parent):
-    return sorted(
-        name[4:] for name in os.listdir(parent) if name.startswith("run.") and RUN_ID.match(name[4:])
-    )
+    return sorted(name[4:] for name in os.listdir(parent) if name.startswith("run.") and RUN_ID.match(name[4:]))
 
 
 def run_home(cfg, role, run_id, user):
@@ -191,9 +185,7 @@ def remove_tree(path):
         shutil.rmtree(path)
     except OSError:
         # Second attempt with a different implementation (handles shapes the first one may not).
-        subprocess.run(
-            ["/usr/bin/rm", "-rf", "--one-file-system", "--", path], check=False, capture_output=True
-        )
+        subprocess.run(["/usr/bin/rm", "-rf", "--one-file-system", "--", path], check=False, capture_output=True)
     return not os.path.lexists(path)
 
 

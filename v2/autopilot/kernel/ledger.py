@@ -186,9 +186,7 @@ class Ledger:
                 self._db.execute("ROLLBACK")
             raise
 
-    def _append(
-        self, kind: EventKind, ticket_id: str | None, payload: Payload, attempt_id: str | None = None
-    ) -> int:
+    def _append(self, kind: EventKind, ticket_id: str | None, payload: Payload, attempt_id: str | None = None) -> int:
         cur = self._db.execute(
             "INSERT INTO events (ts, kind, ticket_id, attempt_id, payload) VALUES (?, ?, ?, ?, ?)",
             (self._clock(), kind.value, ticket_id, attempt_id, _dump(payload)),
@@ -199,9 +197,7 @@ class Ledger:
 
     # -- audit log --------------------------------------------------------
 
-    def record(
-        self, kind: EventKind, ticket_id: str | None, payload: Payload, *, attempt_id: str | None = None
-    ) -> int:
+    def record(self, kind: EventKind, ticket_id: str | None, payload: Payload, *, attempt_id: str | None = None) -> int:
         """Append a plain audit event (gate decision, cost, human action, phase timing)."""
         if kind in _OWN_METHOD_KINDS:
             raise LedgerError(f"{kind.value} events are written by their own methods")
@@ -487,6 +483,14 @@ class Ledger:
         if row is None:
             raise LedgerError(f"no such intent: {op_id}")
         return _intent(row)
+
+    def intent_detail(self, op_id: str) -> dict[str, object]:
+        """What was recorded when the intent was prepared (needed to reconcile it)."""
+        self.intent(op_id)
+        for event in self.events(kind=EventKind.INTENT):
+            if event.payload.get("op_id") == op_id and event.payload.get("event") == "prepare":
+                return event.payload
+        raise LedgerError(f"intent {op_id} has no prepare event")
 
     def _close_intent(self, op_id: str, status: IntentStatus, result: Payload) -> None:
         with self._tx():

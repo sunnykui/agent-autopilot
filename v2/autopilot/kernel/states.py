@@ -86,11 +86,7 @@ class TicketState:
         waiting = self.state in WAITING
         if waiting and (self.resume_to is None or not self.wake):
             raise TransitionError(f"{self.state.value} needs a resume state and a wake condition")
-        if (
-            waiting
-            and self.resume_to is not None
-            and (self.resume_to in WAITING or self.resume_to in TERMINAL)
-        ):
+        if waiting and self.resume_to is not None and (self.resume_to in WAITING or self.resume_to in TERMINAL):
             raise TransitionError("cannot resume into a waiting or terminal state")
         if not waiting and (self.resume_to is not None or self.wake is not None):
             raise TransitionError(f"{self.state.value} must not carry a resume state or wake condition")

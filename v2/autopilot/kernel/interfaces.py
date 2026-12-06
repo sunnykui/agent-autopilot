@@ -24,6 +24,7 @@ INTERFACE_VERSIONS: Mapping[str, int] = {
     "IsolationBackend": 1,
     "Notifier": 1,
     "Routine": 1,
+    "Forge": 1,
     "Pipeline": 1,
 }
 
@@ -326,6 +327,57 @@ class Routine(Protocol):
     def due(self, now: float) -> bool: ...
 
     def run(self, now: float) -> None: ...
+
+
+# -- code hosting (the forge) -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    head_branch: str
+    head_sha: str
+    merged: bool = False
+
+
+class ForgeTemporaryError(Exception):
+    """Timeout, 5xx, rate limit, eventual consistency: retry with back-off (SPEC §5.4 rule 12)."""
+
+
+class ForgeRejected(Exception):
+    """The forge refused the write (precondition failed, not allowed). Nothing was written."""
+
+
+@runtime_checkable
+class Forge(Protocol):
+    """The code host as the gate uses it. Only the gate holds its credentials.
+
+    Every write takes the expected current state, so a write that raced with
+    someone else is refused instead of applied. The read methods are what
+    reconciliation uses to find out whether a write went through.
+    """
+
+    name: str
+
+    def branch_head(self, repo: str, branch: str) -> str | None: ...
+
+    def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:
+        """Set ``branch`` to ``sha`` if it currently is at ``expected_head`` (``None`` = absent)."""
+        ...
+
+    def find_pull_request(self, repo: str, head_branch: str) -> PullRequest | None: ...
+
+    def open_pull_request(
+        self, repo: str, head_branch: str, base_branch: str, title: str, body: str
+    ) -> PullRequest: ...
+
+    def comments(self, repo: str, number: int) -> Sequence[str]: ...
+
+    def comment(self, repo: str, number: int, body: str) -> None: ...
+
+    def merge(self, repo: str, number: int, *, expected_head: str) -> str:
+        """Merge the pull request if its head still is ``expected_head``; returns the merge commit."""
+        ...
 
 
 # -- the pipeline is data ----------------------------------------------------

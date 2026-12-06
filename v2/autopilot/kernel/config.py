@@ -153,8 +153,7 @@ class Schema:
             if layer.layer not in opt.settable_in:
                 allowed = ", ".join(sorted(x.name.lower() for x in opt.settable_in))
                 raise ConfigError(
-                    f"{key}: may not be set in the {layer.layer.name.lower()} layer "
-                    f"({layer.label}); allowed: {allowed}"
+                    f"{key}: may not be set in the {layer.layer.name.lower()} layer ({layer.label}); allowed: {allowed}"
                 )
             out[key] = _coerce(opt, raw, layer.label)
         return out

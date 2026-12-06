@@ -90,9 +90,7 @@ class LauncherSandbox:
     def close(self) -> None:
         if self.closed:
             return
-        done = subprocess.run(
-            [*self.command, "destroy", self.role_name, self.run_id], capture_output=True, check=False
-        )
+        done = subprocess.run([*self.command, "destroy", self.role_name, self.run_id], capture_output=True, check=False)
         if done.returncode != 0:
             raise IsolationError(f"could not destroy run {self.run_id}: {_tail(done.stderr)}")
         self.closed = True

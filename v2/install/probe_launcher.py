@@ -27,9 +27,7 @@ def launch(*args, stdin=b""):
 
 def sh(role, run_id, script, timeout=20, stdin=b"", env=()):
     extra = [x for pair in env for x in ("--env", pair)]
-    return launch(
-        "run", role, run_id, "--timeout", str(timeout), *extra, "--", "sh", "-c", script, stdin=stdin
-    )
+    return launch("run", role, run_id, "--timeout", str(timeout), *extra, "--", "sh", "-c", script, stdin=stdin)
 
 
 def create(role):
@@ -130,9 +128,7 @@ def main():
     # -- every process is reaped when the command exits ---------------------
     spawn = "(setsid sleep 300 & echo $! > pids); nohup sleep 300 >/dev/null 2>&1 & echo $! >> pids; exit 3"
     code, _, _ = sh("work", run_id, spawn)
-    alive, out, _ = sh(
-        "work", run_id, "for p in $(cat pids); do kill -0 $p 2>/dev/null && echo $p; done; true"
-    )
+    alive, out, _ = sh("work", run_id, "for p in $(cat pids); do kill -0 $p 2>/dev/null && echo $p; done; true")
     check("KillMode=control-group", "background processes are gone after the command exits",
           code == 3 and alive == 0 and not out.strip(), f"exit={code} alive={out!r}")  # fmt: skip
 
@@ -151,9 +147,7 @@ def main():
     sh("work", run_id, "mkdir -p locked/deep; chmod 000 locked; ln -s /etc/hostname link; ln -s /etc dirlink")
     code, _, err = launch("destroy", "work", run_id)
     check("destroy removes the run home", "destroy succeeds on awkward leftovers", code == 0, err)
-    check(
-        "rmtree does not follow links", "cleanup did not touch link targets", os.path.exists("/etc/hostname")
-    )
+    check("rmtree does not follow links", "cleanup did not touch link targets", os.path.exists("/etc/hostname"))
     second = create("work")
     code, out, _ = sh(
         "work", second,
@@ -179,9 +173,7 @@ def main():
                 code != 0,
             )
     _, out, _ = sh("review", review, "cat receipt")
-    check(
-        "run home mode 0700 + different uid", "the review receipt is unchanged", out.strip() == "verdict", out
-    )
+    check("run home mode 0700 + different uid", "the review receipt is unchanged", out.strip() == "verdict", out)
     code, _, _ = launch("run", "work", review, "--timeout", "5", "--", "id")
     check(
         "launcher checks the run home's owner",
@@ -227,9 +219,7 @@ def main():
     code, out, _ = sh(
         "work", second, "curl -s -m 3 -o /dev/null -w '%{http_code}' http://169.254.169.254/latest/meta-data/"
     )
-    check(
-        "IPAddressDeny link-local", "a run cannot reach the cloud metadata service", out.strip() == "000", out
-    )
+    check("IPAddressDeny link-local", "a run cannot reach the cloud metadata service", out.strip() == "000", out)
     code, out, _ = sh("work", second, "curl -s -m 10 -o /dev/null -w '%{http_code}' https://example.com/")
     check("(positive control)", "a run can reach the internet", out.strip() in ("200", "301", "302"), out)
 
@@ -266,9 +256,7 @@ def main():
     )
     launch("destroy", "exec", exec_run)
     racers = [
-        subprocess.Popen(
-            ["sudo", "-n", LAUNCHER, "create", "exec"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
-        )
+        subprocess.Popen(["sudo", "-n", LAUNCHER, "create", "exec"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         for _ in range(8)
     ]
     codes = [(p.communicate()[0].decode().strip(), p.returncode) for p in racers]

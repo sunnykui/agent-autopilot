@@ -90,7 +90,5 @@ def decide(
     )
 
 
-def _resolve(
-    schema: Schema, base_layers: Sequence[LayerInput], policy: Mapping[str, object], label: str
-) -> Resolved:
+def _resolve(schema: Schema, base_layers: Sequence[LayerInput], policy: Mapping[str, object], label: str) -> Resolved:
     return schema.resolve([*base_layers, LayerInput(Layer.REPO, label, policy)])
