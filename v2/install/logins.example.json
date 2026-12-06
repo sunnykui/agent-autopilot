@@ -1,0 +1,18 @@
+{
+  "logins": {
+    "claude": {
+      "source": "/home/OWNER/.claude/.credentials.json",
+      "keep": ["claudeAiOauth"],
+      "expiry": {"path": ["claudeAiOauth", "expiresAt"], "unit": "ms"},
+      "dest": ".claude/.credentials.json",
+      "roles": ["work", "review"]
+    },
+    "codex": {
+      "source": "/home/OWNER/.codex/auth.json",
+      "keep": ["auth_mode", "OPENAI_API_KEY", "tokens", "last_refresh"],
+      "expiry": {"path": ["tokens", "access_token"], "unit": "jwt"},
+      "dest": ".codex/auth.json",
+      "roles": ["work", "review"]
+    }
+  }
+}

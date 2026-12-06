@@ -47,6 +47,11 @@ def main():
     if me != f"{prefix}-gate":
         sys.exit(f"run this as {prefix}-gate, not {me}")
 
+    # Start clean: destroy whatever an earlier, interrupted probe left behind.
+    for role in ROLES:
+        for stale in launch("list", role)[1].split():
+            launch("destroy", role, stale)
+
     # -- the gate's elevated right is the launcher and nothing else --------
     for argv in (["id"], ["/bin/sh", "-c", "id"], ["/usr/bin/python3", LAUNCHER, "create", "work"]):
         code = subprocess.run(["sudo", "-n", *argv], capture_output=True, check=False).returncode
@@ -267,6 +272,37 @@ def main():
         launch("destroy", "exec", rid)
     again = create("exec")
     check("exclusive role", "exec is free again after destroy", bool(again))
+
+    # -- model logins: handed over by the launcher, never through the gate ---
+    code, _, _ = launch("login", "work", second, "no-such-login", "--min-valid", "60")
+    configured = [
+        name for name in ("claude", "codex") if launch("login", "work", second, name, "--min-valid", "0")[0] == 0
+    ]
+    check("launcher config", "an unknown login is refused", code == 64, f"exit={code}")
+    if configured:
+        name = configured[0]
+        code, out, _ = sh(
+            "work",
+            second,
+            "find . -type f -newer /proc/self/exe -o -type f -perm /077 | head; stat -c '%a %U' $(find . -name '*.json' | head -1)",
+        )
+        check(
+            "umask 077 in the hand-off",
+            "the login copy in the run home is private to the role",
+            code == 0 and out.split()[-2:] == ["600", f"{prefix}-work"],
+            out,
+        )
+        code, out, _ = launch("login", "exec", again, name, "--min-valid", "0")
+        check("launcher config", "the exec room gets no model login", code == 64 and not out.strip(), f"exit={code}")
+        for bad in ("-1", "abc", "99999999"):
+            code, _, _ = launch("login", "work", second, name, "--min-valid", bad)
+            check("launcher validates every argument", f"refused: --min-valid {bad}", code == 64, f"exit={code}")
+        code, _, _ = sh("work", second, f"ls {base}/custodian || cat {base}/custodian/seeds/{name}.json")
+        check("only the own run home is mounted", "a run cannot read the login seeds", code != 0)
+        gate_reads = subprocess.run(["ls", f"{base}/custodian"], capture_output=True, check=False).returncode
+        check("custodian home mode 0700", "the gate cannot read the login seeds", gate_reads != 0)
+    else:
+        print("skip  no model login configured; login probes not run")
 
     # -- every role starts and is cleaned up --------------------------------
     for role, rid in (("work", second), ("review", review), ("exec", again)):

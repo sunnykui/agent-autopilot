@@ -10,6 +10,7 @@ anything as root or as the gate, and it reads no file the caller names.
     launch run ROLE RUN_ID --timeout SEC [--env NAME=VALUE]... -- ARGV...
     launch destroy ROLE RUN_ID
     launch list ROLE                           -> prints existing run ids
+    launch login ROLE RUN_ID NAME --min-valid SEC   -> puts a model login into the run home
 
 ``run`` passes stdin, stdout and stderr through, so files go in and out as
 streams handled by the role user itself (for example ``tar``); the launcher
@@ -42,6 +43,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 
 CONFIG_PATH = "/etc/autopilot/launcher.json"
 
@@ -111,7 +113,33 @@ def load_config():
         raise RuntimeError("bad hidden_dirs in launcher config")
     if not any(runs_dir == h or runs_dir.startswith(h.rstrip("/") + "/") for h in hidden):
         raise RuntimeError("hidden_dirs must cover runs_dir")
+    custodian = cfg.get("custodian")
+    seeds_dir = cfg.get("seeds_dir")
+    logins = cfg.get("logins", {})
+    if logins:
+        if custodian not in roles or not isinstance(seeds_dir, str) or not os.path.isabs(seeds_dir):
+            raise RuntimeError("logins need a custodian role and a seeds_dir")
+        # The seed directory itself belongs to the custodian; everything above it must be root's.
+        if os.path.normpath(seeds_dir) != seeds_dir or not trusted(
+            os.path.dirname(os.path.dirname(seeds_dir)), directory=True
+        ):
+            raise RuntimeError("the parents of the custodian's home must be root-owned")
+    for name, login in logins.items():
+        dest = login.get("dest") if isinstance(login, dict) else None
+        allowed = login.get("roles") if isinstance(login, dict) else None
+        if not NAME.match(name) or not isinstance(dest, str) or not isinstance(allowed, list):
+            raise RuntimeError(f"bad login entry {name!r}")
+        if (
+            os.path.isabs(dest)
+            or os.path.normpath(dest) != dest
+            or dest.startswith("..")
+            or not set(allowed) <= set(roles)
+        ):
+            raise RuntimeError(f"bad login entry {name!r}")
     return {
+        "custodian": custodian,
+        "seeds_dir": seeds_dir,
+        "logins": logins,
         "prefix": prefix,
         "runs_dir": runs_dir,
         "roles": roles,
@@ -294,7 +322,11 @@ def cmd_run(cfg, args):
     user = role_user(cfg, role)
     home = run_home(cfg, role, run_id, user)
     timeout, env, argv = parse_run_options(cfg, rest)
+    return start_unit(cfg, role, run_id, user, home, timeout, env, argv)
 
+
+def start_unit(cfg, role, run_id, user, home, timeout, env, argv, stdin=None):
+    """Run ``argv`` as the role user inside the sandbox; returns the exit status."""
     unit = unit_prefix(cfg, role, run_id) + secrets.token_hex(4)
     fixed_env = {
         "HOME": home,
@@ -343,7 +375,7 @@ def cmd_run(cfg, args):
     command += ["--", *argv]
     result = ""
     try:
-        status = subprocess.run(command, check=False).returncode
+        status = subprocess.run(command, check=False, stdin=stdin).returncode
         result = subprocess.run(
             ["/usr/bin/systemctl", "show", unit, "-p", "Result", "--value"],
             check=False,
@@ -356,6 +388,77 @@ def cmd_run(cfg, args):
     if result == "timeout":
         return EX_TIMEOUT
     return status
+
+
+def open_seed(cfg, name):
+    """Open a file in the custodian's seed directory without following links.
+
+    The directory belongs to an unprivileged user, so every step is checked: the
+    result must be a plain file owned by the custodian, with a single name.
+    """
+    custodian = role_user(cfg, cfg["custodian"])
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    parent = os.open(cfg["seeds_dir"], flags | os.O_DIRECTORY)
+    try:
+        if os.fstat(parent).st_uid != custodian.pw_uid:
+            raise RuntimeError("the seed directory does not belong to the custodian")
+        try:
+            fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            return None
+    finally:
+        os.close(parent)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != custodian.pw_uid or st.st_nlink != 1 or st.st_size > 1 << 20:
+        os.close(fd)
+        raise RuntimeError(f"seed {name!r} is not a plain file owned by the custodian")
+    return fd
+
+
+def cmd_login(cfg, args):
+    """Hand a model login to a run: the custodian's seed goes straight into the run home.
+
+    The caller names a login, never a file. The content does not pass through
+    the caller. Refused with a temporary failure when the login is missing or
+    does not stay valid for the requested time (the gate records "waiting for a
+    resource"; the launcher never renews anything).
+    """
+    if len(args) != 5 or args[3] != "--min-valid":
+        raise Refused("usage: login ROLE RUN_ID NAME --min-valid SEC")
+    role, run_id, name, _, wanted = args
+    user = role_user(cfg, role)
+    home = run_home(cfg, role, run_id, user)
+    login = cfg["logins"].get(name)
+    if login is None or role not in login["roles"]:
+        raise Refused(f"login {name!r} is not available to role {role!r}")
+    if not wanted.isascii() or not wanted.isdigit() or int(wanted) > cfg["max_timeout"] * 2:
+        raise Refused("bad --min-valid")
+
+    meta_fd = open_seed(cfg, f"{name}.meta.json")
+    seed_fd = open_seed(cfg, f"{name}.json")
+    try:
+        if meta_fd is None or seed_fd is None:
+            print(f"login {name!r} has no seed", file=sys.stderr)
+            return EX_TEMPFAIL
+        with os.fdopen(os.dup(meta_fd), encoding="utf-8") as handle:
+            expires_at = json.load(handle).get("expires_at")
+        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+            raise RuntimeError("seed metadata has no expiry")
+        remaining = expires_at - time.time()
+        if remaining < int(wanted):
+            print(f"login {name!r} stays valid for {max(0, int(remaining))}s, {wanted}s needed", file=sys.stderr)
+            return EX_TEMPFAIL
+        dest = login["dest"]
+        script = 'umask 077 && mkdir -p -- "$1" && cat > "$2"'
+        argv = ["/usr/bin/sh", "-c", script, "sh", os.path.dirname(dest) or ".", dest]
+        status = start_unit(cfg, role, run_id, user, home, 30, {}, argv, stdin=seed_fd)
+    finally:
+        for fd in (meta_fd, seed_fd):
+            if fd is not None:
+                os.close(fd)
+    if status != 0:
+        raise RuntimeError(f"could not place the login in the run home (status {status})")
+    return 0
 
 
 def cmd_destroy(cfg, args):
@@ -394,10 +497,10 @@ def main(argv):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     os.umask(0o077)
-    commands = {"create": cmd_create, "run": cmd_run, "destroy": cmd_destroy, "list": cmd_list}
+    commands = {"create": cmd_create, "run": cmd_run, "destroy": cmd_destroy, "list": cmd_list, "login": cmd_login}
     try:
         if len(argv) < 2 or argv[1] not in commands:
-            raise Refused("usage: launch create|run|destroy|list ...")
+            raise Refused("usage: launch create|run|destroy|list|login ...")
         return commands[argv[1]](load_config(), list(argv[2:]))
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)

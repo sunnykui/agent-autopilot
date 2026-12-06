@@ -94,11 +94,16 @@ install_all() {
         install -d -m 0755 -o root -g root "$base/runs/$role"
     done
     tmp="$(mktemp)"
-    python3 -I - "$prefix" "$base" "$path" "${LAUNCHABLE[@]}" >"$tmp" <<'PY'
+    python3 -I - "$CONFIG_DIR/launcher.json" "$prefix" "$base" "$path" "${LAUNCHABLE[@]}" >"$tmp" <<'PY'
 import json, os, sys
-prefix, base, path, *roles = sys.argv[1:]
+existing, prefix, base, path, *roles = sys.argv[1:]
 memory_mb = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
-print(json.dumps({
+# Keep what logins.sh added on an earlier install.
+kept = {}
+if os.path.exists(existing):
+    old = json.load(open(existing))
+    kept = {key: old[key] for key in ("logins", "custodian", "seeds_dir") if key in old}
+print(json.dumps(kept | {
     "prefix": prefix,
     "gate_role": "gate",
     "runs_dir": f"{base}/runs",

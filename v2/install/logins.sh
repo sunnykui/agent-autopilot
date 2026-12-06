@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Set up the model-login hand-off (SPEC §4.1, first-version scope: existing logins, no renewal).
+#
+#   sudo ./logins.sh install PREFIX BASE_DIR SPEC.json
+#   sudo ./logins.sh remove
+#
+# Run identities.sh and launcher.sh first. SPEC.json (see logins.example.json) names, per login:
+# the source file, which top-level keys to copy, where the expiry is, where the copy goes inside
+# a run home, and which roles may get it.
+#
+# What "install" does:
+#   /etc/autopilot/logins.json                 what the sync copies (root-owned)
+#   /etc/autopilot/launcher.json               gains "logins", "custodian", "seeds_dir"
+#   /usr/local/libexec/autopilot-sync-logins   the sync (root; writes as the custodian)
+#   autopilot-sync-logins.timer                runs the sync every 5 minutes
+set -euo pipefail
+
+CONFIG_DIR=/etc/autopilot
+SYNC=/usr/local/libexec/autopilot-sync-logins
+UNIT=autopilot-sync-logins
+action="${1:-}"
+here="$(cd "$(dirname "$0")" && pwd)"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "must run as root (use sudo)" >&2
+    exit 2
+fi
+
+install_all() {
+    prefix="${2:?PREFIX}"
+    base="${3:?BASE_DIR}"
+    spec="${4:?SPEC.json}"
+    [[ -f "$CONFIG_DIR/launcher.json" ]] || { echo "install the launcher first" >&2; exit 2; }
+    id "$prefix-custodian" >/dev/null
+    tmp="$(mktemp -d)"
+    python3 -I - "$prefix" "$base" "$spec" "$CONFIG_DIR/launcher.json" "$tmp" <<'PY'
+import json, os, re, sys
+prefix, base, spec_path, launcher_path, out = sys.argv[1:]
+spec = json.load(open(spec_path))["logins"]
+launcher = json.load(open(launcher_path))
+if launcher["prefix"] != prefix or launcher["runs_dir"] != f"{base}/runs":
+    sys.exit("PREFIX / BASE_DIR do not match the installed launcher")
+seeds = f"{base}/custodian/seeds"
+sync, handoff = {}, {}
+for name, login in spec.items():
+    if not re.fullmatch(r"[a-z][a-z0-9-]{1,31}", name):
+        sys.exit(f"bad login name: {name!r}")
+    dest = login["dest"]
+    if os.path.isabs(dest) or os.path.normpath(dest) != dest or dest.startswith(".."):
+        sys.exit(f"{name}: dest must be a relative path inside the run home")
+    if not os.path.isabs(login["source"]) or not login["keep"] or login["expiry"]["unit"] not in ("s", "ms", "jwt"):
+        sys.exit(f"{name}: bad source, keep or expiry")
+    if not set(login["roles"]) <= set(launcher["roles"]) - {"custodian"}:
+        sys.exit(f"{name}: unknown role")
+    sync[name] = {k: login[k] for k in ("source", "keep", "expiry")}
+    handoff[name] = {"dest": dest, "roles": login["roles"]}
+json.dump({"custodian_user": f"{prefix}-custodian", "seeds_dir": seeds, "logins": sync},
+          open(f"{out}/logins.json", "w"), indent=2)
+launcher.update({"custodian": "custodian", "seeds_dir": seeds, "logins": handoff})
+json.dump(launcher, open(f"{out}/launcher.json", "w"), indent=2)
+PY
+    install -m 0600 -o root -g root "$tmp/logins.json" "$CONFIG_DIR/logins.json"
+    install -m 0644 -o root -g root "$tmp/launcher.json" "$CONFIG_DIR/launcher.json"
+    rm -rf "$tmp"
+    install -m 0755 -o root -g root "$here/sync_logins.py" "$SYNC"
+    cat >"/etc/systemd/system/$UNIT.service" <<EOF
+[Unit]
+Description=Copy allow-listed model logins to the autopilot custodian
+
+[Service]
+Type=oneshot
+ExecStart=$SYNC
+EOF
+    cat >"/etc/systemd/system/$UNIT.timer" <<EOF
+[Unit]
+Description=Keep the autopilot custodian's model logins in step with the host's
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    systemctl enable --now "$UNIT.timer" >/dev/null
+    "$SYNC"
+}
+
+remove_all() {
+    systemctl disable --now "$UNIT.timer" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$UNIT.service" "/etc/systemd/system/$UNIT.timer" "$SYNC" "$CONFIG_DIR/logins.json"
+    systemctl daemon-reload
+    if [[ -f "$CONFIG_DIR/launcher.json" ]]; then
+        python3 -I - "$CONFIG_DIR/launcher.json" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+seeds = cfg.pop("seeds_dir", None)
+for key in ("logins", "custodian"):
+    cfg.pop(key, None)
+json.dump(cfg, open(sys.argv[1], "w"), indent=2)
+print(f"login hand-off removed; delete the seeds yourself if wanted: {seeds}")
+PY
+    fi
+}
+
+case "$action" in
+    install) install_all "$@" ;;
+    remove) remove_all ;;
+    *)
+        echo "usage: $0 install PREFIX BASE_DIR SPEC.json | remove" >&2
+        exit 2
+        ;;
+esac
