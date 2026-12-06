@@ -121,6 +121,15 @@ class Mirror:
                 raise PatchDoesNotApply(str(error)) from error
             return self._git("write-tree", env=env).decode().strip()
 
+    def diff(self, base: str, head: str, *, max_bytes: int) -> str:
+        """The change as text, for reviewers (binary files are named, not shown)."""
+        flags = ("-p", "-r", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv")
+        raw = self._git("diff-tree", *flags, base, head)
+        text = raw.decode("utf-8", "replace")
+        if len(text) > max_bytes:
+            raise TooLarge(f"the change is larger than {max_bytes} bytes of text")
+        return text
+
     def file_blob(self, treeish: str, path: str) -> str | None:
         """The blob of a regular file at ``path``, or ``None`` (absent, a link, a directory)."""
         found = self._git("ls-tree", "-z", "--full-tree", treeish, "--", path).split(b"\0")[0]

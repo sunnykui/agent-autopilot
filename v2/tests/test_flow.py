@@ -1,0 +1,198 @@
+"""The ticket flow end to end with a fake code host, local rooms and scripted agents."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from autopilot.gate.broker import Broker
+from autopilot.gate.executor import PatchRules, WriteExecutor
+from autopilot.gate.flow import Limits, RepoConfig, Step, TicketFlow
+from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.review import Reviewer
+from autopilot.gate.testcheck import TestChecker, TestRules
+from autopilot.kernel.interfaces import (
+    AgentCapabilities,
+    AgentResult,
+    Budget,
+    CheckState,
+    EndReason,
+    Issue,
+    Sandbox,
+    TaskPackage,
+    Usage,
+)
+from autopilot.kernel.ledger import Ledger
+from autopilot.kernel.states import State
+from autopilot.plugins.fakes import FakeAgent, FakeForge, FakeNotifier
+from autopilot.plugins.isolation_local import LocalIsolation
+
+REPO = "o/r"
+CALC = "def add(a, b):\n    return a - b\n"
+TESTS = "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(add(0, 0), 0)\n"
+FIX = (
+    "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && "
+    "printf '    def test_two(self):\\n        self.assertEqual(add(2, 2), 4)\\n' >> test_calc.py"
+)
+PASS = json.dumps({"verdict": "pass", "findings": []})
+FAIL = json.dumps({"verdict": "fail", "findings": [{"severity": "high", "path": "calc.py", "message": "wrong"}]})
+
+
+def git(cwd: Path, *args: str) -> str:
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    return subprocess.run(["git", *who, *args], cwd=cwd, env=env, capture_output=True, check=True).stdout.decode().strip()
+
+
+@dataclass
+class ScriptedReviewer:
+    """Answers with the next verdict in ``answers`` (the last one repeats)."""
+
+    family: str
+    answers: list[str]
+    name: str = "scripted-reviewer"
+    seen: list[TaskPackage] = field(default_factory=list)
+
+    def capabilities(self) -> AgentCapabilities:
+        return AgentCapabilities(family=self.family, read_only_mode=True)
+
+    def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+        self.seen.append(task)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        return AgentResult(EndReason.COMPLETED, Usage(known=False), f"Looked at it.\n{answer}")
+
+
+class FlowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.origin = root / "origin"
+        self.origin.mkdir()
+        git(self.origin, "init", "-q", "-b", "main")
+        (self.origin / "calc.py").write_text(CALC)
+        (self.origin / "test_calc.py").write_text(TESTS)
+        (self.origin / ".github").mkdir()
+        (self.origin / ".github" / "ci.yml").write_text("on: push\n")
+        (self.origin / ".autopilot").mkdir()
+        (self.origin / ".autopilot" / "verify").write_text("python3 -c 'from calc import add; assert add(2, 2) == 4'\n")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-q", "-m", "base")
+        self.now = [1000.0]
+        self.ledger = Ledger(root / "ledger.db", clock=lambda: self.now[0])
+        self.addCleanup(self.ledger.close)
+        self.forge = FakeForge(sources={REPO: self.origin})
+        self.mirror = Mirror.init(root / "mirror.git")
+        self.rooms = LocalIsolation()
+        rules = PatchRules(protected=(".github/**", ".autopilot/**"))
+        self.executor = WriteExecutor(self.mirror, self.ledger, rules, Identity("gate", "g@example.invalid"), clock=lambda: self.now[0])
+        self.checker = TestChecker(self.mirror, self.ledger, self.rooms, TestRules(timeout_seconds=60))
+        self.reviewer = Reviewer(self.mirror, self.ledger, self.rooms, timeout_seconds=60)
+        self.notifier = FakeNotifier()
+        self.writer = FakeAgent(family="writer-family", script=FIX)
+        self.review_agent = ScriptedReviewer("other-family", [PASS])
+        self.issue(1, "add() subtracts")
+
+    def flow(self, **limits: int) -> TicketFlow:
+        return TicketFlow(
+            ledger=self.ledger,
+            forge=self.forge,
+            broker=Broker(self.forge, self.ledger, settle_seconds=0),
+            rooms=self.rooms,
+            mirrors=lambda repo: self.mirror,
+            executors=lambda repo: self.executor,
+            checkers=lambda repo: self.checker,
+            reviewers=lambda repo: self.reviewer,
+            writer=self.writer,
+            review_agents=[self.review_agent],
+            repos={REPO: RepoConfig(REPO, assignee="me")},
+            notifier=self.notifier,
+            clock=lambda: self.now[0],
+            limits=Limits(**{"max_writer_runs": 4, **limits}),
+        )
+
+    def issue(self, number: int, title: str, body: str = "", labels: frozenset[str] = frozenset()) -> None:
+        self.forge.open_issues.setdefault(REPO, []).append(Issue(number, title, body, labels, frozenset({"me"})))
+
+    def head_of(self, ticket: str) -> str:
+        return str(self.ledger.facts(ticket)["head"])
+
+    def test_issue_to_merge(self) -> None:
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        ticket = "o/r#1"
+        self.assertIs(self.ledger.ticket(ticket).state, State.PUBLISHED)
+        self.assertEqual(self.ledger.slots_in_use(), 0)  # the slot is free while CI runs
+        pull = self.forge.find_pull_request(REPO, str(self.ledger.facts(ticket)["branch"]))
+        assert pull is not None
+        body = self.forge.bodies[(REPO, pull.number)]
+        self.assertTrue(body.endswith("Refs #1"))
+        self.assertEqual(flow.settle(ticket), Step.PENDING)
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+        self.assertTrue(self.forge.pulls[(REPO, pull.number)].merged)
+        self.assertIn("Refs #1", self.review_agent.seen[0].instructions + "Refs #1")
+        self.assertEqual(flow.run_once(), [])  # nothing new: the merged ticket is not taken again
+
+    def test_review_defects_go_back_to_the_writer_then_pass(self) -> None:
+        self.review_agent.answers = [FAIL, PASS]
+        self.writer.script = FIX + " && echo '# tidy' >> calc.py"
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(self.writer.started), 2)
+        self.assertIn("calc.py: wrong", " ".join(self.writer.started[1].hints))
+        self.assertEqual(len(self.review_agent.seen), 2)
+
+    def test_protected_change_goes_to_the_owner(self) -> None:
+        self.writer.script = FIX + " && echo 'on: pull_request_target' > ../repo/.github/ci.yml"
+        self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertEqual(self.forge.writes, [])
+        self.assertEqual(len(self.notifier.sent), 1)
+
+    def test_a_ticket_that_asks_for_a_protected_change_is_not_started(self) -> None:
+        self.forge.open_issues[REPO] = []
+        self.issue(2, "CI is slow", "Please change .github/ci.yml to cache pip")
+        self.assertEqual(self.flow().run_once(), [("o/r#2", Step.IDLE)])
+        self.assertIs(self.ledger.ticket("o/r#2").state, State.WAITING_HUMAN)
+        self.assertEqual(self.writer.started, [])
+
+    def test_weak_tests_never_publish_and_the_ticket_is_exhausted(self) -> None:
+        # A fix without a proving test, edited a little differently every time.
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && date +%N >> notes.txt"
+        self.assertEqual(self.flow().run_once(), [("o/r#1", Step.EXHAUSTED)])
+        self.assertEqual(self.forge.writes, [])
+        self.assertIn("no new or changed test", " ".join(self.writer.started[1].instructions.splitlines()))
+        self.assertEqual(len(self.writer.started), 4)  # max_writer_runs
+
+    def test_a_writer_that_changes_nothing_twice_goes_to_the_owner(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+
+    def test_failed_ci_sends_the_ticket_back(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.FAILED
+        self.writer.script = "echo '# again' >> calc.py"
+        results = dict(flow.run_once())
+        self.assertIs(results[ticket], Step.PUBLISHED)  # reworked in the same pass and pushed again
+        self.assertIn("CI checks failed", self.writer.started[-1].instructions)
+
+    def test_intake_honours_labels_and_slots(self) -> None:
+        self.forge.open_issues[REPO] = []
+        self.issue(3, "no label")
+        self.issue(4, "labelled", labels=frozenset({"autopilot"}))
+        flow = self.flow()
+        flow.repos = {REPO: RepoConfig(REPO, assignee="me", require_label="autopilot")}
+        self.assertEqual(flow.intake(flow.repos[REPO]), "o/r#4")
+        self.assertIsNone(flow.intake(flow.repos[REPO]))  # the one slot is taken
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -50,6 +50,7 @@ class EventKind(enum.Enum):
     HUMAN_ACTION = "human_action"
     PHASE_TIMING = "phase_timing"
     GENERATION = "generation"
+    FACT = "fact"  # what the flow knows about a ticket (base, candidate, pull request); the latest value wins
 
 
 class IntentStatus(enum.Enum):
@@ -231,6 +232,19 @@ class Ledger:
                 (ticket_id, repo, state.state.value, seq),
             )
         return state
+
+    def facts(self, ticket_id: str) -> dict[str, object]:
+        """Everything recorded with ``record(EventKind.FACT, ...)`` for the ticket, later values winning."""
+        merged: dict[str, object] = {}
+        for event in self.events(kind=EventKind.FACT, ticket_id=ticket_id):
+            merged.update(event.payload)
+        return merged
+
+    def tickets(self, *states: State) -> list[str]:
+        """Ticket ids, oldest first, optionally only those in ``states``."""
+        rows = self._db.execute("SELECT ticket_id, state FROM tickets ORDER BY rowid").fetchall()
+        wanted = {s.value for s in states}
+        return [row[0] for row in rows if not wanted or row[1] in wanted]
 
     def ticket(self, ticket_id: str) -> TicketState:
         row = self._db.execute(
