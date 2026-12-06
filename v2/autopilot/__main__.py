@@ -33,6 +33,12 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     run.add_argument("--once", action="store_true", help="one pass, then exit")
     run.add_argument("--interval", type=int, default=300, help="seconds between passes")
+    exam = commands.add_parser("exam", help="run the review exam: detection and false-positive rate per reviewer")
+    exam.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    exam.add_argument("--questions", type=Path, required=True, help="folder of question files")
+    exam.add_argument("--out", type=Path, help="write the full report (JSON) here")
+    exam.add_argument("--agents", help="comma-separated reviewer names (default: the configured reviewers)")
+    exam.add_argument("--parallel", type=int, default=3)
     ticket = commands.add_parser("ticket", help="see and steer tickets").add_subparsers(dest="action", required=True)
     listing = ticket.add_parser("list", help="every ticket with its state and what it waits for")
     listing.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
@@ -45,6 +51,8 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    if args.command == "exam":
+        return _exam(args.config, args.questions, args.out, args.agents, args.parallel)
     if args.command == "ticket":
         return _ticket(args.config, args.action, getattr(args, "ticket", ""), fresh=getattr(args, "fresh", False))
     if args.command == "run":
@@ -117,6 +125,24 @@ def _ticket(config: Path, action: str, ticket: str, *, fresh: bool) -> int:
         print(f"cannot resume: {error}", file=sys.stderr)
         return 1
     print(f"{ticket} goes back to {target.value}; the next pass picks it up")
+    return 0
+
+
+def _exam(config: Path, folder: Path, out: Path | None, names: str | None, parallel: int) -> int:
+    import json
+
+    from autopilot.exam import load_questions, report, sit, summary
+    from autopilot.wiring import build
+
+    gate = build(config)
+    agents = [a for a in gate.reviewers if names is None or a.name in names.split(",")]
+    if not agents:
+        print("no reviewer to examine", file=sys.stderr)
+        return 1
+    marks = sit(load_questions(folder), agents, gate.rooms, parallel=parallel)
+    if out is not None:
+        out.write_text(report(marks), encoding="utf-8")
+    print(json.dumps(summary(marks), indent=2))
     return 0
 
 

@@ -83,6 +83,7 @@ class Gate:
     ledger: Ledger
     rooms: IsolationBackend
     refresh: Callable[[], None] = lambda: None  # re-read what may change between passes (repository policies)
+    reviewers: tuple[AgentAdapter, ...] = ()  # the configured reviewers, for the review exam
 
 
 def build(path: Path) -> Gate:
@@ -232,7 +233,7 @@ def build(path: Path) -> Gate:
                 notifier.notify(Notice(f"{name}:policy:{decision.proposed_digest}", f"{name}: policy needs the owner",
                                        body, decision.paused))  # fmt: skip
 
-    return Gate(flow, ledger, rooms, refresh)
+    return Gate(flow, ledger, rooms, refresh, tuple(reviewers))
 
 
 POLICY_PATH = ".autopilot/policy.toml"
