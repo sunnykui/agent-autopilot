@@ -1,0 +1,156 @@
+"""GitHub plugin without the network: error mapping, parsing, and where the token goes."""
+
+from __future__ import annotations
+
+import os
+import stat
+import tempfile
+import unittest
+from collections.abc import Mapping
+from pathlib import Path
+
+from autopilot.kernel.interfaces import CheckState, Forge, ForgeRejected, ForgeTemporaryError
+from autopilot.plugins.forge_github import GitHubForge, Response
+
+TOKEN = "tok_" + "x" * 30
+SHA, SHA2 = "a" * 40, "b" * 40
+
+
+class Stub:
+    def __init__(self, routes: Mapping[tuple[str, str], Response]) -> None:
+        self.routes = dict(routes)
+        self.calls: list[tuple[str, str, Mapping[str, str], bytes | None]] = []
+
+    def __call__(self, method: str, url: str, headers: Mapping[str, str], data: bytes | None) -> Response:
+        self.calls.append((method, url, headers, data))
+        path = url.removeprefix("https://api.github.com").split("&per_page")[0].split("?per_page")[0]
+        return self.routes.get((method, path), Response(404, {"message": "Not Found"}, {}))
+
+
+def pr(number: int, branch: str, sha: str, base: str = "main", merged_at: str | None = None) -> dict[str, object]:
+    return {"number": number, "head": {"ref": branch, "sha": sha}, "base": {"ref": base}, "merged_at": merged_at}
+
+
+class GitHubTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.token = self.root / "token"
+        self.token.write_text(TOKEN + "\n")
+
+    def forge(self, routes: Mapping[tuple[str, str], Response], git: str = "git") -> tuple[GitHubForge, Stub]:
+        stub = Stub(routes)
+        return GitHubForge(self.token, lambda repo: self.root / "mirror.git", transport=stub, git=git), stub
+
+    def test_is_a_forge(self) -> None:
+        self.assertIsInstance(self.forge({})[0], Forge)
+
+    def test_reads(self) -> None:
+        forge, stub = self.forge({
+            ("GET", "/repos/o/r/git/ref/heads/agent/t1"): Response(200, {"ref": "refs/heads/agent/t1", "object": {"sha": SHA}}, {}),
+            ("GET", "/repos/o/r/git/ref/heads/agent/t"): Response(200, [{"ref": "refs/heads/agent/t1"}], {}),
+            ("GET", "/repos/o/r/pulls/5"): Response(200, {**pr(5, "agent/t1", SHA), "merged": True}, {}),
+            ("GET", "/repos/o/r/pulls?state=all&head=o%3Aagent%2Ft1"): Response(
+                200, [pr(5, "agent/t1", SHA, merged_at="x"), pr(6, "agent/t1", SHA2), pr(7, "other", SHA2)], {}),
+            ("GET", "/repos/o/r/issues?state=open&assignee=me"): Response(200, [
+                {"number": 1, "title": "t", "body": None, "labels": [{"name": "x"}], "assignees": [{"login": "me"}]},
+                {"number": 2, "title": "a pull request", "pull_request": {}},
+            ], {}),
+        })  # fmt: skip
+        self.assertEqual(forge.branch_head("o/r", "agent/t1"), SHA)
+        self.assertIsNone(forge.branch_head("o/r", "agent/t"))  # a prefix match is not the branch
+        self.assertIsNone(forge.branch_head("o/r", "agent/none"))
+        pull = forge.pull_request("o/r", 5)
+        assert pull is not None
+        self.assertTrue(pull.merged)
+        self.assertEqual([(p.number, p.merged) for p in forge.pull_requests("o/r", "agent/t1")], [(5, True), (6, False)])
+        (issue,) = forge.issues("o/r", assignee="me")
+        self.assertEqual((issue.number, issue.body, issue.labels), (1, "", frozenset({"x"})))
+        self.assertTrue(all(c[2]["Authorization"] == f"Bearer {TOKEN}" for c in stub.calls))
+
+    def test_errors(self) -> None:
+        for status, headers, kind in (
+            (500, {}, ForgeTemporaryError),
+            (429, {}, ForgeTemporaryError),
+            (403, {"X-RateLimit-Remaining": "0"}, ForgeTemporaryError),
+            (403, {}, ForgeRejected),
+            (422, {}, ForgeRejected),
+        ):
+            with self.subTest(status=status, headers=headers):
+                forge, _ = self.forge({("POST", "/repos/o/r/issues/3/comments"): Response(status, {"message": "m"}, headers)})
+                with self.assertRaises(kind):
+                    forge.comment("o/r", 3, "hello")
+
+    def test_bad_names_never_reach_the_network(self) -> None:
+        forge, stub = self.forge({})
+        for repo, branch in (("o/r/../x", "b"), ("o", "b"), ("o/r", "a..b"), ("o/r", "-x"), ("o/r", "b.lock")):
+            with self.subTest(repo=repo, branch=branch), self.assertRaises(ValueError):
+                forge.branch_head(repo, branch)
+        self.assertEqual(stub.calls, [])
+
+    def test_merge_checks_target_and_passes_the_head(self) -> None:
+        forge, stub = self.forge({
+            ("GET", "/repos/o/r/pulls/5"): Response(200, pr(5, "agent/t1", SHA, base="release"), {}),
+        })  # fmt: skip
+        with self.assertRaises(ForgeRejected):
+            forge.merge("o/r", 5, expected_head=SHA, expected_base="main")
+        self.assertFalse(any(c[0] == "PUT" for c in stub.calls))
+        # GitHub answers a repeated merge without complaint; the plugin must not report it as a fresh merge.
+        forge, stub = self.forge({
+            ("GET", "/repos/o/r/pulls/5"): Response(200, {**pr(5, "agent/t1", SHA), "merged": True}, {}),
+            ("PUT", "/repos/o/r/pulls/5/merge"): Response(200, {"merged": True, "sha": SHA2}, {}),
+        })  # fmt: skip
+        with self.assertRaises(ForgeRejected):
+            forge.merge("o/r", 5, expected_head=SHA, expected_base="main")
+        forge, stub = self.forge({
+            ("GET", "/repos/o/r/pulls/5"): Response(200, pr(5, "agent/t1", SHA), {}),
+            ("PUT", "/repos/o/r/pulls/5/merge"): Response(200, {"merged": True, "sha": SHA2}, {}),
+        })  # fmt: skip
+        self.assertEqual(forge.merge("o/r", 5, expected_head=SHA, expected_base="main"), SHA2)
+        self.assertIn(f'"sha": "{SHA}"'.encode(), stub.calls[-1][3] or b"")
+
+    def test_required_checks(self) -> None:
+        base = "/repos/o/r"
+        protection = ("GET", f"{base}/branches/main/protection/required_status_checks")
+        runs = ("GET", f"{base}/commits/{SHA}/check-runs")
+        statuses = ("GET", f"{base}/commits/{SHA}/status")
+        cases = [
+            ({}, CheckState.NONE_REQUIRED),
+            ({protection: Response(200, {"contexts": ["ci"]}, {})}, CheckState.PENDING),
+            ({protection: Response(200, {"contexts": ["ci"]}, {}),
+              runs: Response(200, {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}, {})},
+             CheckState.PASSED),
+            ({protection: Response(200, {"checks": [{"context": "ci"}], "contexts": ["lint"]}, {}),
+              runs: Response(200, {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]}, {}),
+              statuses: Response(200, {"statuses": [{"context": "lint", "state": "failure"}]}, {})},
+             CheckState.FAILED),
+        ]  # fmt: skip
+        for routes, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertIs(self.forge(routes)[0].check_state("o/r", SHA, "main"), expected)
+
+    def test_token_never_on_a_command_line(self) -> None:
+        # A stand-in git records its arguments and whether the token arrived another way.
+        record = self.root / "record"
+        fake = self.root / "fakegit"
+        fake.write_text(
+            "#!/bin/sh\n"
+            f'echo "ARGS $*" >> {record}\n'
+            f'case "$GIT_CONFIG_VALUE_0" in *AUTHORIZATION*) echo ENV-OK >> {record};; esac\n'
+            'case "$*" in *push*) echo " ! [rejected] (stale info)" >&2; exit 1;; esac\n'
+        )
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        forge, _ = self.forge({}, git=str(fake))
+        with self.assertRaises(ForgeRejected):
+            forge.push("o/r", "agent/t1", SHA, expected_head=SHA2)
+        text = record.read_text()
+        self.assertIn("ENV-OK", text)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn(f"--force-with-lease=refs/heads/agent/t1:{SHA2}", text)
+        self.assertIn("core.hooksPath", text)
+        self.assertFalse(os.environ.get("GIT_CONFIG_VALUE_0"))
+
+
+if __name__ == "__main__":
+    unittest.main()

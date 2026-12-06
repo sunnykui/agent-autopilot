@@ -13,6 +13,7 @@ from __future__ import annotations
 import enum
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 INTERFACE_VERSIONS: Mapping[str, int] = {
@@ -23,7 +24,7 @@ INTERFACE_VERSIONS: Mapping[str, int] = {
     "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
-    "Forge": 1,
+    "Forge": 2,  # 2: fetch, issues, check_state; merge takes expected_base
     "Pipeline": 1,
 }
 
@@ -346,6 +347,25 @@ class PullRequest:
     base_branch: str = ""
 
 
+@dataclass(frozen=True)
+class Issue:
+    """An issue as the intake sees it. ``body`` is untrusted text (SPEC §3)."""
+
+    number: int
+    title: str
+    body: str
+    labels: frozenset[str] = frozenset()
+    assignees: frozenset[str] = frozenset()
+    author: str = ""
+
+
+class CheckState(enum.Enum):
+    PASSED = "passed"  # every required check finished and passed
+    PENDING = "pending"  # something required has not finished
+    FAILED = "failed"  # something required failed
+    NONE_REQUIRED = "none_required"  # the target branch requires no checks: not evidence of anything
+
+
 class ForgeTemporaryError(Exception):
     """Timeout, 5xx, rate limit, eventual consistency: retry with back-off (SPEC §5.4 rule 12)."""
 
@@ -366,6 +386,18 @@ class Forge(Protocol):
     name: str
 
     def branch_head(self, repo: str, branch: str) -> str | None: ...
+
+    def fetch(self, repo: str, branch: str, git_dir: Path) -> str:
+        """Fetch ``branch`` into the bare repository ``git_dir``; returns the commit it points at."""
+        ...
+
+    def issues(self, repo: str, *, assignee: str) -> Sequence[Issue]:
+        """Open issues (not pull requests) assigned to ``assignee``."""
+        ...
+
+    def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
+        """The checks ``base_branch`` requires, as reported for commit ``sha``."""
+        ...
 
     def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:
         """Set ``branch`` to ``sha`` if it currently is at ``expected_head`` (``None`` = absent)."""
@@ -393,8 +425,9 @@ class Forge(Protocol):
 
     def merge(self, repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
         """Merge the pull request if its head still is ``expected_head`` and it still goes into
-        ``expected_base``; returns the merge commit. An implementation whose code host cannot
-        check the target as part of the merge must refuse instead of merging unchecked."""
+        ``expected_base``; returns the merge commit. The head is checked by the code host as
+        part of the merge; where the code host cannot do the same for the target, the
+        implementation checks it immediately before and says so."""
         ...
 
 

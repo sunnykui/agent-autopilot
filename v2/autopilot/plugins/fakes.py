@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from autopilot.kernel.interfaces import (
     AgentCapabilities,
@@ -11,11 +13,13 @@ from autopilot.kernel.interfaces import (
     Budget,
     ChangeSet,
     CheckResult,
+    CheckState,
     DeliveryCapabilities,
     EndReason,
     Finding,
     ForgeRejected,
     ForgeTemporaryError,
+    Issue,
     Mode,
     Notice,
     Outcome,
@@ -189,6 +193,9 @@ class FakeForge:
     pulls: dict[tuple[str, int], PullRequest] = field(default_factory=dict)
     bodies: dict[tuple[str, int], str] = field(default_factory=dict)
     notes: dict[tuple[str, int], list[str]] = field(default_factory=dict)
+    open_issues: dict[str, list[Issue]] = field(default_factory=dict)
+    checks: dict[tuple[str, str], CheckState] = field(default_factory=dict)
+    sources: dict[str, Path] = field(default_factory=dict)  # repo -> a local git dir standing in for the remote
     writes: list[str] = field(default_factory=list)
     _fail: tuple[bool, bool] = (False, False)
 
@@ -207,6 +214,24 @@ class FakeForge:
 
     def branch_head(self, repo: str, branch: str) -> str | None:
         return self.branches.get((repo, branch))
+
+    def fetch(self, repo: str, branch: str, git_dir: Path) -> str:
+        source = self.sources[repo]
+        subprocess.run(
+            ["git", "--git-dir", str(git_dir), "fetch", "-q", str(source), f"+refs/heads/{branch}:refs/heads/{branch}"],
+            check=True,
+            capture_output=True,
+        )
+        head = subprocess.run(
+            ["git", "--git-dir", str(git_dir), "rev-parse", f"refs/heads/{branch}"], check=True, capture_output=True
+        )
+        return head.stdout.decode().strip()
+
+    def issues(self, repo: str, *, assignee: str) -> Sequence[Issue]:
+        return tuple(i for i in self.open_issues.get(repo, []) if assignee in i.assignees)
+
+    def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
+        return self.checks.get((repo, sha), CheckState.PENDING)
 
     def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:
         if self.branches.get((repo, branch)) != expected_head:

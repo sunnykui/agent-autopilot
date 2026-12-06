@@ -21,3 +21,5 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 # Probe scripts read better with one probe per line.
 "install/probe_*.py" = ["E501"]
 "tests/*.py" = ["SIM115"]
+# Canned code-host answers read better one per line.
+"tests/test_forge_github.py" = ["SIM115", "E501"]

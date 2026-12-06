@@ -1,0 +1,336 @@
+"""GitHub as the code host (implements ``Forge``). Only the gate runs this; only it holds the token.
+
+* REST calls use the standard library. The token is read from a file named in
+  host configuration at each call and is never logged or put on a command line.
+* Pushes and fetches use git from the gate's bare mirror. The token reaches git
+  through environment variables (readable only by the gate's own user), the
+  repository's hooks and configuration are switched off, and a push carries the
+  expected current head as a lease, so a race is refused instead of applied.
+* Errors: 5xx, timeouts, network errors and rate limits are temporary; 4xx
+  answers to writes are refusals (nothing was written).
+* Merging: GitHub checks the head as part of the merge (``sha``). It cannot do
+  the same for the target branch, so the target is read immediately before.
+  Only accounts with write access can retarget a pull request; the writer has none.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from autopilot.kernel.interfaces import (
+    CheckState,
+    ForgeRejected,
+    ForgeTemporaryError,
+    Issue,
+    PullRequest,
+)
+
+_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
+_TIMEOUT = 30
+_PAGES = 20
+
+
+@dataclass(frozen=True)
+class Response:
+    status: int
+    body: object
+    headers: Mapping[str, str]
+
+
+Transport = Callable[[str, str, Mapping[str, str], bytes | None], Response]
+
+
+def urllib_transport(method: str, url: str, headers: Mapping[str, str], data: bytes | None) -> Response:
+    request = urllib.request.Request(url, data=data, method=method, headers=dict(headers))
+    try:
+        with urllib.request.urlopen(request, timeout=_TIMEOUT) as reply:  # noqa: S310 - fixed https base
+            raw = reply.read()
+            return Response(reply.status, json.loads(raw) if raw else None, dict(reply.headers))
+    except urllib.error.HTTPError as error:
+        raw = error.read()
+        try:
+            body = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            body = None
+        return Response(error.code, body, dict(error.headers))
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise ForgeTemporaryError(f"{method} {url.split('?')[0]}: {type(error).__name__}") from error
+
+
+@dataclass
+class GitHubForge:
+    """``mirrors`` maps a repository to the gate's bare mirror of it (where pushed commits live)."""
+
+    token_file: Path
+    mirrors: Callable[[str], Path]
+    api: str = "https://api.github.com"
+    web: str = "https://github.com"
+    transport: Transport = urllib_transport
+    git: str = "git"
+    name: str = "github"
+
+    # -- plumbing ---------------------------------------------------------
+
+    def _token(self) -> str:
+        token = self.token_file.read_text(encoding="utf-8").strip()
+        if not token or any(c.isspace() for c in token):
+            raise ForgeTemporaryError("the token file is empty or malformed")
+        return token
+
+    def _call(self, method: str, path: str, payload: object | None = None) -> Response:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {self._token()}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "autopilot",
+        }
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode()
+            headers["Content-Type"] = "application/json"
+        reply = self.transport(method, f"{self.api}{path}", headers, data)
+        if reply.status >= 500 or reply.status == 429 or _rate_limited(reply):
+            raise ForgeTemporaryError(f"{method} {path.split('?')[0]}: {reply.status}")
+        return reply
+
+    def _get(self, path: str) -> object | None:
+        reply = self._call("GET", path)
+        if reply.status in (404, 422):  # 422: GitHub's answer for an unknown commit
+            return None
+        if reply.status != 200:
+            raise ForgeTemporaryError(f"GET {path.split('?')[0]}: {reply.status}")
+        return reply.body
+
+    def _get_all(self, path: str) -> list[object]:
+        out: list[object] = []
+        joiner = "&" if "?" in path else "?"
+        for page in range(1, _PAGES + 1):
+            body = self._get(f"{path}{joiner}per_page=100&page={page}")
+            if not isinstance(body, list):
+                break
+            out += body
+            if len(body) < 100:
+                break
+        return out
+
+    def _write(self, method: str, path: str, payload: object) -> object:
+        reply = self._call(method, path, payload)
+        if reply.status in (200, 201):
+            return reply.body
+        message = reply.body.get("message", "") if isinstance(reply.body, dict) else ""
+        raise ForgeRejected(f"{method} {path.split('?')[0]}: {reply.status} {message}"[:300])
+
+    def _run_git(self, git_dir: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+        basic = base64.b64encode(f"x-access-token:{self._token()}".encode()).decode()
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_DIR": str(git_dir),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "LC_ALL": "C",
+            # Only through the environment: never on a command line others can read.
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{self.web}/.extraheader",
+            "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
+        }
+        command = [self.git, "-c", f"core.hooksPath={os.devnull}", "-c", "credential.helper=", *args]
+        try:
+            return subprocess.run(command, env=env, capture_output=True, timeout=300, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise ForgeTemporaryError(f"git {args[0]} timed out") from error
+
+    def _url(self, repo: str) -> str:
+        return f"{self.web}/{_repo(repo)}.git"
+
+    # -- reads ------------------------------------------------------------
+
+    def branch_head(self, repo: str, branch: str) -> str | None:
+        body = self._get(f"/repos/{_repo(repo)}/git/ref/heads/{_quote(_branch(branch))}")
+        if not isinstance(body, dict):
+            return None
+        sha = body.get("object", {}).get("sha") if isinstance(body.get("object"), dict) else None
+        # A prefix match returns a list instead of the exact ref; that is "absent".
+        return sha if isinstance(sha, str) and body.get("ref") == f"refs/heads/{branch}" else None
+
+    def fetch(self, repo: str, branch: str, git_dir: Path) -> str:
+        ref = f"refs/heads/{_branch(branch)}"
+        done = self._run_git(git_dir, "fetch", "--quiet", "--no-tags", self._url(repo), f"+{ref}:{ref}")
+        if done.returncode != 0:
+            raise ForgeTemporaryError(f"fetch {repo} {branch}: {_tail(done.stderr)}")
+        head = self._run_git(git_dir, "rev-parse", "--verify", f"{ref}^{{commit}}")
+        sha = head.stdout.decode().strip()
+        if head.returncode != 0 or not _SHA.match(sha):
+            raise ForgeTemporaryError(f"fetch {repo} {branch}: no commit")
+        return sha
+
+    def find_pull_request(self, repo: str, head_branch: str) -> PullRequest | None:
+        found = self._pulls(repo, head_branch, "open")
+        return found[0] if found else None
+
+    def pull_request(self, repo: str, number: int) -> PullRequest | None:
+        body = self._get(f"/repos/{_repo(repo)}/pulls/{int(number)}")
+        return _pull(body) if isinstance(body, dict) else None
+
+    def pull_requests(self, repo: str, head_branch: str) -> Sequence[PullRequest]:
+        return self._pulls(repo, head_branch, "all")
+
+    def _pulls(self, repo: str, head_branch: str, state: str) -> tuple[PullRequest, ...]:
+        owner = _repo(repo).split("/")[0]
+        head = urllib.parse.quote(f"{owner}:{_branch(head_branch)}", safe="")
+        items = self._get_all(f"/repos/{repo}/pulls?state={state}&head={head}")
+        pulls = (_pull(item) for item in items if isinstance(item, dict))
+        # The list endpoint does not say "merged"; ``merged_at`` does.
+        return tuple(p for p in pulls if p is not None and p.head_branch == head_branch)
+
+    def comments(self, repo: str, number: int) -> Sequence[str]:
+        items = self._get_all(f"/repos/{_repo(repo)}/issues/{int(number)}/comments")
+        return tuple(str(item.get("body") or "") for item in items if isinstance(item, dict))
+
+    def issues(self, repo: str, *, assignee: str) -> Sequence[Issue]:
+        who = urllib.parse.quote(assignee, safe="")
+        items = self._get_all(f"/repos/{_repo(repo)}/issues?state=open&assignee={who}")
+        out = []
+        for item in items:
+            if not isinstance(item, dict) or "pull_request" in item or not isinstance(item.get("number"), int):
+                continue
+            out.append(
+                Issue(
+                    number=item["number"],
+                    title=str(item.get("title") or ""),
+                    body=str(item.get("body") or ""),
+                    labels=frozenset(_names(item.get("labels"), "name")),
+                    assignees=frozenset(_names(item.get("assignees"), "login")),
+                    author=str((item.get("user") or {}).get("login", "")),
+                )
+            )
+        return tuple(out)
+
+    def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
+        repo = _repo(repo)
+        if not _SHA.match(sha):
+            raise ValueError("bad commit id")
+        branch = _quote(_branch(base_branch))
+        protection = self._get(f"/repos/{repo}/branches/{branch}/protection/required_status_checks")
+        required: set[str] = set()
+        if isinstance(protection, dict):
+            required |= set(_names(protection.get("checks"), "context"))
+            required |= {c for c in protection.get("contexts", []) if isinstance(c, str)}
+        if not required:
+            return CheckState.NONE_REQUIRED
+        seen: dict[str, str] = {}
+        for run in _list_of(self._get(f"/repos/{repo}/commits/{sha}/check-runs?per_page=100"), "check_runs"):
+            name = str(run.get("name", ""))
+            if run.get("status") != "completed":
+                seen.setdefault(name, "pending")
+            else:
+                ok = run.get("conclusion") in ("success", "neutral", "skipped")
+                seen[name] = "passed" if ok and seen.get(name) != "failed" else "failed"
+        for status in _list_of(self._get(f"/repos/{repo}/commits/{sha}/status"), "statuses"):
+            state = status.get("state")
+            verdict = {"success": "passed", "pending": "pending"}.get(str(state), "failed")
+            seen.setdefault(str(status.get("context", "")), verdict)
+        states = [seen.get(name, "pending") for name in sorted(required)]
+        if "failed" in states:
+            return CheckState.FAILED
+        return CheckState.PENDING if "pending" in states else CheckState.PASSED
+
+    # -- writes -----------------------------------------------------------
+
+    def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:
+        git_dir = self.mirrors(repo)
+        if not _SHA.match(sha) or (expected_head is not None and not _SHA.match(expected_head)):
+            raise ValueError("bad commit id")
+        ref = f"refs/heads/{_branch(branch)}"
+        lease = f"--force-with-lease={ref}:{expected_head or ''}"
+        done = self._run_git(git_dir, "push", "--quiet", "--no-verify", lease, self._url(repo), f"{sha}:{ref}")
+        if done.returncode == 0:
+            return
+        said = _tail(done.stderr)
+        if re.search(r"stale info|\[rejected\]|non-fast-forward|protected branch|denied|403", said):
+            raise ForgeRejected(f"push {branch}: {said}")
+        raise ForgeTemporaryError(f"push {branch}: {said}")
+
+    def open_pull_request(self, repo: str, head_branch: str, base_branch: str, title: str, body: str) -> PullRequest:
+        reply = self._write(
+            "POST",
+            f"/repos/{_repo(repo)}/pulls",
+            {"title": title, "body": body, "head": _branch(head_branch), "base": _branch(base_branch)},
+        )
+        pull = _pull(reply) if isinstance(reply, dict) else None
+        if pull is None:
+            raise ForgeTemporaryError("the code host answered without a pull request")
+        return pull
+
+    def comment(self, repo: str, number: int, body: str) -> None:
+        self._write("POST", f"/repos/{_repo(repo)}/issues/{int(number)}/comments", {"body": body})
+
+    def merge(self, repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
+        current = self.pull_request(repo, number)
+        if current is None or current.merged or current.base_branch != expected_base:
+            raise ForgeRejected(f"#{number} is not an open pull request into {expected_base}")
+        reply = self._write(
+            "PUT", f"/repos/{_repo(repo)}/pulls/{int(number)}/merge", {"sha": expected_head, "merge_method": "squash"}
+        )
+        if not isinstance(reply, dict) or reply.get("merged") is not True or not isinstance(reply.get("sha"), str):
+            raise ForgeTemporaryError("the code host did not confirm the merge")
+        return str(reply["sha"])
+
+
+def _pull(body: dict[str, object]) -> PullRequest | None:
+    head, base, number = body.get("head"), body.get("base"), body.get("number")
+    if not isinstance(head, dict) or not isinstance(base, dict) or not isinstance(number, int):
+        return None
+    merged = body.get("merged") is True or body.get("merged_at") is not None
+    return PullRequest(number, str(head.get("ref", "")), str(head.get("sha", "")), merged, str(base.get("ref", "")))
+
+
+def _rate_limited(reply: Response) -> bool:
+    if reply.status != 403:
+        return False
+    remaining = {k.lower(): v for k, v in reply.headers.items()}.get("x-ratelimit-remaining")
+    message = reply.body.get("message", "") if isinstance(reply.body, dict) else ""
+    return remaining == "0" or "rate limit" in str(message).lower()
+
+
+def _names(items: object, key: str) -> list[str]:
+    if not isinstance(items, list):
+        return []
+    return [str(item[key]) for item in items if isinstance(item, dict) and key in item]
+
+
+def _list_of(body: object, key: str) -> list[dict[str, object]]:
+    items = body.get(key) if isinstance(body, dict) else None
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _repo(repo: str) -> str:
+    if not _REPO.match(repo) or ".." in repo:
+        raise ValueError(f"bad repository name: {repo!r}")
+    return repo
+
+
+def _branch(branch: str) -> str:
+    if not _BRANCH.match(branch) or ".." in branch or branch.endswith((".lock", "/", ".")):
+        raise ValueError(f"bad branch name: {branch!r}")
+    return branch
+
+
+def _quote(text: str) -> str:
+    return urllib.parse.quote(text, safe="/")
+
+
+def _tail(data: bytes) -> str:
+    return data.decode("utf-8", "replace").strip()[-400:]
