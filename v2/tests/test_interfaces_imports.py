@@ -30,10 +30,11 @@ class FakesConformTest(unittest.TestCase):
                 self.assertIn(protocol.__name__, api.INTERFACE_VERSIONS)
 
     def test_agent_reports_real_end_reason(self) -> None:
-        agent = fakes.FakeAgent(end_reason=api.EndReason.TOOL_DENIED)
-        session = agent.start(api.TaskPackage("t1", "do it"), Path("."), api.Budget(10))
-        self.assertEqual([e.text for e in session.events()], ["done"])
-        self.assertIs(session.result().end_reason, api.EndReason.TOOL_DENIED)
+        agent = fakes.FakeAgent(end_reason=api.EndReason.TOOL_DENIED, login="model")
+        room = fakes.FakeSandbox(api.Role.WORK, 0)
+        result = agent.run(room, api.TaskPackage("t1", "do it"), api.Budget(10))
+        self.assertIs(result.end_reason, api.EndReason.TOOL_DENIED)
+        self.assertEqual(room.commands[0], ("login", "model", "10"))
 
     def test_conditional_write(self) -> None:
         delivery = fakes.FakeDelivery()

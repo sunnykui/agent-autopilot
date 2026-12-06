@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from autopilot.kernel.interfaces import (
     AgentCapabilities,
-    AgentEvent,
     AgentResult,
     Budget,
     ChangeSet,
@@ -25,6 +23,7 @@ from autopilot.kernel.interfaces import (
     PullRequest,
     Role,
     RunOutcome,
+    Sandbox,
     Severity,
     TargetObservation,
     TargetVersion,
@@ -36,41 +35,30 @@ from autopilot.kernel.interfaces import (
 
 
 @dataclass
-class FakeSession:
-    script: tuple[AgentEvent, ...]
-    outcome: AgentResult
-    cancelled: bool = False
-
-    def events(self) -> Iterator[AgentEvent]:
-        for event in self.script:
-            if self.cancelled:
-                return
-            yield event
-
-    def cancel(self) -> None:
-        self.cancelled = True
-
-    def result(self) -> AgentResult:
-        if self.cancelled:
-            return AgentResult(EndReason.CANCELLED, self.outcome.usage)
-        return self.outcome
-
-
-@dataclass
 class FakeAgent:
+    """Runs ``script`` (a shell snippet) in the task's directory, the way a writer would edit files."""
+
     name: str = "fake-agent"
     family: str = "fake-family"
-    script: tuple[AgentEvent, ...] = (AgentEvent("message", "done"),)
+    login: str = ""
+    script: str = "true"
+    final_text: str = "done"
     end_reason: EndReason = EndReason.COMPLETED
     started: list[TaskPackage] = field(default_factory=list)
 
     def capabilities(self) -> AgentCapabilities:
         return AgentCapabilities(family=self.family, reports_usage=True, read_only_mode=True)
 
-    def start(self, task: TaskPackage, workdir: Path, budget: Budget) -> FakeSession:
+    def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
         self.started.append(task)
+        if self.login:
+            sandbox.login(self.login, min_valid_seconds=int(budget.max_seconds))
+        outcome = sandbox.run(
+            ["sh", "-c", f'cd "$1" && {self.script}', "sh", task.workdir], timeout_seconds=int(budget.max_seconds)
+        )
         usage = Usage(known=True, input_tokens=1, output_tokens=1, cost_usd=0.0, source="fake")
-        return FakeSession(self.script, AgentResult(self.end_reason, usage, "done"))
+        reason = self.end_reason if outcome.exit_code == 0 else EndReason.CRASHED
+        return AgentResult(reason, usage, self.final_text)
 
 
 @dataclass
@@ -142,6 +130,9 @@ class FakeSandbox:
             raise RuntimeError("sandbox is closed")
         self.commands.append(tuple(argv))
         return RunOutcome(self.exit_code, timed_out=False, stdout=stdin, stderr=b"")
+
+    def login(self, name: str, *, min_valid_seconds: int) -> None:
+        self.commands.append(("login", name, str(min_valid_seconds)))
 
     def close(self) -> None:
         self.closed = True

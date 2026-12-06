@@ -11,17 +11,16 @@ and writing a migration note.
 from __future__ import annotations
 
 import enum
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 INTERFACE_VERSIONS: Mapping[str, int] = {
-    "AgentAdapter": 1,
+    "AgentAdapter": 2,  # 2: runs inside a room (``run(sandbox, ...)``) instead of a host directory
     "Check": 1,
     "DeliveryDriver": 1,
     "Verifier": 1,
-    "IsolationBackend": 1,
+    "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
     "Forge": 1,
@@ -64,6 +63,7 @@ class Usage:
     output_tokens: int = 0
     cost_usd: float | None = None
     source: str = ""
+    total_tokens: int = 0  # for CLIs that only report one number
 
 
 # -- coding-agent adapter ----------------------------------------------------
@@ -77,6 +77,7 @@ class TaskPackage:
     instructions: str
     hints: tuple[str, ...] = ()
     read_only: bool = False
+    workdir: str = "repo"  # relative to the room's home
 
 
 class EndReason(enum.Enum):
@@ -90,28 +91,13 @@ class EndReason(enum.Enum):
 
 
 @dataclass(frozen=True)
-class AgentEvent:
-    kind: str
-    text: str = ""
-
-
-@dataclass(frozen=True)
 class AgentResult:
+    """``detail`` is diagnostic text for the ledger (never fed back to a model as instructions)."""
+
     end_reason: EndReason
     usage: Usage
     final_text: str = ""
-
-
-class AgentSession(Protocol):
-    def events(self) -> Iterator[AgentEvent]:
-        """Yield events until the run ends."""
-        ...
-
-    def cancel(self) -> None: ...
-
-    def result(self) -> AgentResult:
-        """Valid once ``events()`` is exhausted. Must report the real end reason."""
-        ...
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,13 +110,20 @@ class AgentCapabilities:
 
 @runtime_checkable
 class AgentAdapter(Protocol):
-    """Task package + working directory + budget → event stream + end reason + usage."""
+    """Task package + room + budget → end reason + usage + final text.
+
+    The agent runs inside ``sandbox`` (SPEC §4.1): the adapter asks the room for
+    the model login it needs, starts the CLI there in ``task.workdir`` and reads
+    the result from the run's output. It must report the real end reason — a
+    denied tool is not "not logged in". ``LoginUnavailable`` and
+    ``IsolationError`` pass through to the caller.
+    """
 
     name: str
 
     def capabilities(self) -> AgentCapabilities: ...
 
-    def start(self, task: TaskPackage, workdir: Path, budget: Budget) -> AgentSession: ...
+    def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult: ...
 
 
 # -- gates and checks --------------------------------------------------------
@@ -270,6 +263,10 @@ class SandboxBusy(IsolationError):
     """The role allows one run at a time and one exists. Record as waiting for a resource."""
 
 
+class LoginUnavailable(Exception):
+    """The model login is missing or does not stay valid long enough. Record as waiting for a resource."""
+
+
 class Sandbox(Protocol):
     """One run: a throw-away home directory under one isolated identity.
 
@@ -287,6 +284,14 @@ class Sandbox(Protocol):
         env: Mapping[str, str] | None = None,
         stdin: bytes = b"",
     ) -> RunOutcome: ...
+
+    def login(self, name: str, *, min_valid_seconds: int) -> None:
+        """Put the named model login into this run's home. The content never passes through the gate.
+
+        Raises ``LoginUnavailable`` when there is none, it is not meant for this
+        role, or it expires sooner than ``min_valid_seconds`` from now.
+        """
+        ...
 
     def close(self) -> None: ...
 

@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import IO
 
-from autopilot.kernel.interfaces import IsolationError, Role, RunOutcome, SandboxBusy
+from autopilot.kernel.interfaces import IsolationError, LoginUnavailable, Role, RunOutcome, SandboxBusy
 
 # Exit statuses of the launcher itself (see install/launch.py). A command that exits with
 # one of these on its own is read the same way, which only ever errs towards "not passed".
@@ -86,6 +86,19 @@ class LauncherSandbox:
         if code in (_EX_USAGE, _EX_SOFTWARE):
             raise IsolationError(_tail(err.data()))
         return RunOutcome(exit_code=code, timed_out=code == _EX_TIMEOUT, stdout=out.data(), stderr=err.data())
+
+    def login(self, name: str, *, min_valid_seconds: int) -> None:
+        if self.closed:
+            raise IsolationError("sandbox is closed")
+        call = [*self.command, "login", self.role_name, self.run_id, name, "--min-valid", str(min_valid_seconds)]
+        done = subprocess.run(call, capture_output=True, check=False, stdin=subprocess.DEVNULL)
+        if done.returncode == _EX_TEMPFAIL:
+            raise LoginUnavailable(_tail(done.stderr) or name)
+        if done.returncode == _EX_USAGE:
+            # Not configured, or not meant for this role: no amount of retrying inside this run helps.
+            raise LoginUnavailable(_tail(done.stderr) or f"login {name!r} is not available to {self.role_name}")
+        if done.returncode != 0:
+            raise IsolationError(f"could not hand over login {name!r}: {_tail(done.stderr)}")
 
     def close(self) -> None:
         if self.closed:
