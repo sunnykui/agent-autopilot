@@ -22,6 +22,7 @@ from .db import AutopilotDB
 from .dream import sync_project_pitfalls_markdown
 from .git_gate import (
     CandidateGateResult,
+    check_autopilot_scope,
     compute_candidate_delta_diff,
     export_base_clean_tree,
     prepare_isolated_worktree,
@@ -308,6 +309,112 @@ def _defect_file_path(d: dict[str, Any]) -> str:
     # Strip `:line`, ` L42`, or ` (symbol)` suffixes cleanly
     part = re.split(r"(?::\d+|\s+L\d+\b|\s+\()", raw, maxsplit=1)[0].strip().lstrip("./")
     return part
+
+
+_PATH_SEG = r"[A-Za-z0-9_@+\-\[\]().]+"
+# A plain relative path: either has a directory, or is a root-level file with an extension. Never starts with `.` or `/`.
+_DEFECT_PATH_HEAD_RE = re.compile(rf"^(?![./])(?:{_PATH_SEG}(?:/{_PATH_SEG})+|[A-Za-z0-9_@+\-\[\]()][A-Za-z0-9_@+\-\[\]().]*\.[A-Za-z0-9]+)")
+_DEFECT_PATH_ANY_RE = re.compile(rf"(?<![A-Za-z0-9_@+\-./]){_PATH_SEG}(?:/{_PATH_SEG})+")
+# What may follow the path in `location` and still mean "this one file": a line reference, an anchor, a bracketed note.
+_DEFECT_LOCATION_TAIL_RE = re.compile(r"^(?::\d+(?:[-–:]\d+)*|\s+L\d+(?:-L?\d+)?|#[^\s]*)?\s*(?:[(（][^)）]*[)）])?\s*$")
+
+
+def _defect_path_head(location: Any) -> tuple[str, str]:
+    """(leading relative path, rest of the string) of a defect location; ("", ...) when it does not start with a path."""
+    raw = str(location or "").strip().strip("`'\"")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    m = _DEFECT_PATH_HEAD_RE.match(raw)
+    if not m:
+        return "", raw
+    path = m.group(0)
+    # A trailing `(note)` without a space belongs to the note, not the file name.
+    paren = path.find("(")
+    if paren > 0 and path.endswith(")") and "/" not in path[paren:]:
+        path = path[:paren]
+    path = path.rstrip(".")
+    return path, raw[len(path):]
+
+
+def defect_outside_write_scope(
+    defect: dict[str, Any],
+    frozen_write_scope: Any,
+    approved_protected_paths: Any,
+    clean_tree_dir: Path | None,
+) -> str:
+    """The repository path a defect points at when the writer is NOT allowed to edit it, else "".
+
+    Deliberately conservative, because a wrong "yes" ends the review early. All of these must hold: `location` is ONE plain relative
+    path (plus at most a line reference / anchor / bracketed note); that file exists in the candidate tree, so it is a real file and
+    not prose or a guess; the scope gate rejects it; and neither `failure_case` nor `minimal_fix` names an existing file the writer
+    MAY edit (a referee often cites where the failure shows, e.g. a test, while the fix belongs in the source). Anything that
+    cannot be decided counts as fixable."""
+    if clean_tree_dir is None:
+        return ""
+    path, tail = _defect_path_head(defect.get("location"))
+    if not path or ".." in path.split("/") or not _DEFECT_LOCATION_TAIL_RE.match(tail):
+        return ""
+    scope, approved = list(frozen_write_scope or ()), list(approved_protected_paths or ())
+
+    def _editable(rel: str) -> bool | None:
+        """True/False when `rel` is an existing file the writer may/may not edit; None when it is not an existing plain file."""
+        try:
+            if ".." in rel.split("/") or not (clean_tree_dir / rel).is_file():
+                return None
+            check_autopilot_scope([rel], scope, approved)
+        except ScopeViolationError:
+            return False
+        except (AutopilotError, OSError, ValueError):
+            return None
+        return True
+
+    if _editable(path) is not False:
+        return ""
+    other_text = f"{defect.get('failure_case') or ''}\n{defect.get('minimal_fix') or ''}"
+    for cand in _DEFECT_PATH_ANY_RE.findall(other_text):
+        if _editable(cand.rstrip(".")) is True:
+            return ""
+    return path
+
+
+# Asked of every referee: three rounds on one file (dot segments, then backslashes, then fragments) were one missing mechanism.
+REFEREE_CLASS_CLAUSE = (
+    " When a defect is one instance of a wider root cause (e.g. a URL checked by prefix instead of being parsed), say so: start "
+    "`minimal_fix` with the root cause and the mechanism that removes the whole class, and name the sibling cases you can already "
+    "see, instead of reporting one instance per round."
+)
+
+
+def build_defect_feedback(
+    round_index: int,
+    defects: list[dict[str, str]],
+    *,
+    previous_defects: list[dict[str, str]],
+    owner_side_paths: list[str],
+) -> str:
+    """What the writer is told after a REVISE. Besides the defects: fix the class, not the instance; and which defects are on files
+    it may not edit (so it does not burn the round trying)."""
+    out = [
+        f"<referee_defects round='{round_index}'>\n{json.dumps(defects, ensure_ascii=False, indent=2)}\n</referee_defects>",
+        "<how_to_fix>\n"
+        "Fix the CLASS, not the instance. For each defect: name its root cause, look through this change for sibling cases of the same "
+        "root cause (other inputs, encodings, call sites, states), and remove them with ONE mechanism at the layer that owns the "
+        "invariant (for example parse with the platform's own parser instead of adding one more special-case check). Add a test that "
+        "covers the class with several representative inputs, not only the reported one. If a reviewer finds the next sibling case "
+        "next round, this round has failed.\n</how_to_fix>",
+    ]
+    prev_heads = {_defect_path_head(d.get("location"))[0] for d in previous_defects} - {""}
+    repeat = sorted(({_defect_path_head(d.get("location"))[0] for d in defects} - {""}) & prev_heads)
+    if repeat:
+        out.append(
+            "<repeat_file>\nSAME FILE AGAIN: reviewers found new defects in "
+            + ", ".join(repeat)
+            + " after your last fix there. Patching case by case is not converging. Step back, restate the invariant this code must "
+            "hold, and re-implement that part around one mechanism that enforces it.\n</repeat_file>"
+        )
+    if owner_side_paths:
+        out.append(_owner_side_block(owner_side_paths))
+    return "\n".join(out)
 
 
 def _dedupe_three_col_defects(defects: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -688,15 +795,25 @@ def _unconverged_candidate(cfg: Any, reviewed_gate: Any | None, final_defects: l
     return reviewed_gate if len(final_defects) <= cap else None
 
 
-def _append_open_defects(feedback: str, prev_defects: list[dict[str, str]]) -> str:
-    """Preserve unresolved Referee defects across intermediate scope/verify/empty retries."""
+def _owner_side_block(owner_side_paths: Any) -> str:
+    return (
+        "<owner_side_defects>\nThese files are outside your write scope: "
+        + ", ".join(sorted(set(owner_side_paths)))
+        + ". Do NOT edit them and do not work around them elsewhere; the defects on them are recorded for the repository owner. "
+        "List them in `uncertainties`.\n</owner_side_defects>"
+    )
+
+
+def _append_open_defects(feedback: str, prev_defects: list[dict[str, str]], owner_side_paths: Any = ()) -> str:
+    """Preserve unresolved Referee defects across intermediate scope/verify/empty retries (and which of them are not the writer's)."""
     if not prev_defects:
         return feedback
-    return (
+    out = (
         f"{feedback}\n\n<open_referee_defects>\n"
         "Also ensure these previously reported HIGH/MED referee defects remain resolved:\n"
         f"{json.dumps(prev_defects, ensure_ascii=False, indent=2)}\n</open_referee_defects>"
     )
+    return f"{out}\n{_owner_side_block(owner_side_paths)}" if owner_side_paths else out
 
 
 def _is_same_baseline_failure(candidate_out: str, base_rc: int, base_out: str) -> bool:
@@ -1153,6 +1270,8 @@ def _execute_chef_issue_pipeline_body(
     urow_init = db.get_unit(unit_key)
     total_review_cap = max_total_review_attempts(max_rounds, cfg.extra)
     review_budget_spent = False
+    scope_blocked_paths: list[str] = []
+    open_owner_side_paths: list[str] = []  # owner-side files among `prev_round_defects` (kept for intermediate retries)
     max_rounds = effective_max_review_rounds(max_rounds, cfg.extra, urow_init)
     if urow_init and int(urow_init["review_rounds_used"]) >= max_rounds:
         return _park_unit(db, cfg, unit_key, f"Persistent review_rounds_used already reached {max_rounds}",
@@ -1712,6 +1831,7 @@ def _execute_chef_issue_pipeline_body(
                     "Do NOT emit NEEDS_HUMAN_DECISION again unless the choice itself is a database migration, destructive "
                     "data deletion or a secret/credential change.\n</decision_delegated>",
                     prev_round_defects,
+                    open_owner_side_paths,
                 )
                 continue
 
@@ -1761,6 +1881,7 @@ def _execute_chef_issue_pipeline_body(
                     "If truly nothing in this repository can change, leave it unchanged again and explain why in uncertainties.\n"
                     f"Previous summary: {writer_note}\n</empty_candidate>",
                     prev_round_defects,
+                    open_owner_side_paths,
                 )
                 continue
             except ScopeViolationError as exc:
@@ -1830,7 +1951,7 @@ def _execute_chef_issue_pipeline_body(
                         + "\n".join(str(v) for v in exc.violations[:20])
                         + "\n</scope_violation>"
                     )
-                defect_feedback = _append_open_defects(raw_fb, prev_round_defects)
+                defect_feedback = _append_open_defects(raw_fb, prev_round_defects, open_owner_side_paths)
                 continue
 
             db.set_current_candidate(unit_key=unit_key, candidate_sha=gate.candidate_sha, claim_epoch=claim_epoch)
@@ -1912,6 +2033,7 @@ def _execute_chef_issue_pipeline_body(
                 defect_feedback = _append_open_defects(
                     f"<verify_failure attempt='{verify_retries}'>\n{v_excerpt}\n</verify_failure>",
                     prev_round_defects,
+                    open_owner_side_paths,
                 )
                 continue
 
@@ -2031,6 +2153,7 @@ def _execute_chef_issue_pipeline_body(
                 f"{wf_ref_clause}{escalation_ref_clause} "
                 "Report ONLY concrete HIGH/MED functional, correctness, security, or regression defects in three_col_defects "
                 '(with verdict="REVISE"); place any LOW/nit/style observations in uncertainties and return verdict="APPROVE" with defect_count=0.'
+                f"{REFEREE_CLASS_CLAUSE}"
                 f"{prev_defects_clause} "
                 "Output ONLY JSON matching required_fill_in_schemas.referee: "
                 f'{{"round_index":{reserved_round},"verdict":"APPROVE","defect_count":0,"three_col_defects":[],"uncertainties":[]}} '
@@ -2420,6 +2543,7 @@ def _execute_chef_issue_pipeline_body(
                 break
 
             defects = _dedupe_three_col_defects(merged_raw_defects)
+            defects_before_round = prev_round_defects
             prev_round_defects = defects
             last_reviewed_gate = gate
             defect_trajectory.append(len(defects))
@@ -2441,7 +2565,25 @@ def _execute_chef_issue_pipeline_body(
                         corroborated=is_corrob,
                     )
                 sync_project_pitfalls_markdown(db, cfg.project_id, advisory_dir=advisory_dir)
-            defect_feedback = f"<referee_defects round='{reserved_round}'>\n{json.dumps(defects, ensure_ascii=False, indent=2)}\n</referee_defects>"
+            owner_side_paths = [
+                p_os for p_os in (
+                    defect_outside_write_scope(d_os, frozen_scope, frozen_approved_paths, gate.clean_tree_dir) for d_os in defects
+                ) if p_os
+            ]
+            open_owner_side_paths = sorted(set(owner_side_paths))
+            if owner_side_paths:
+                db.record_event(
+                    "defect_outside_write_scope", unit_key,
+                    f"round={reserved_round}: {len(owner_side_paths)}/{len(defects)} defect(s) on files the writer may not edit: "
+                    f"{', '.join(sorted(set(owner_side_paths)))}",
+                )
+                if len(owner_side_paths) == len(defects):
+                    # Nothing left that the writer is allowed to change: more rounds would only repeat the same verdict.
+                    scope_blocked_paths = sorted(set(owner_side_paths))
+                    break
+            defect_feedback = build_defect_feedback(
+                reserved_round, defects, previous_defects=defects_before_round, owner_side_paths=owner_side_paths
+            )
     finally:
         for _g in open_gates:
             _g.close_fds()
@@ -2459,6 +2601,13 @@ def _execute_chef_issue_pipeline_body(
                 waiver_ok = True
             except AutopilotError:
                 waiver_ok = False  # not publishable (e.g. the candidate is no longer current): fall back to the normal park
+        if scope_blocked_paths and (fallback_gate is None or not waiver_ok):
+            return _park_unit(
+                db, cfg, unit_key,
+                f"Reviewers require changes to files outside the agent's write scope: {', '.join(scope_blocked_paths)}. "
+                "Edit them yourself on the PR branch, or widen `write_scope` in WORKFLOW.md, then `agent-autopilot resume`.",
+                result_reason="defect_outside_write_scope", defect_trajectory=defect_trajectory, no_recovery=True,
+            )
         if review_budget_spent and (fallback_gate is None or not waiver_ok):
             budget_reason = (
                 f"Review budget for this issue is spent: {db.lifetime_review_attempts(unit_key)} settled reviews "

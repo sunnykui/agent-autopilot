@@ -310,3 +310,170 @@ class TestAgyHostReferee(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _LocatedRefereeRunner(_ScriptedChefRunner):
+    """Referee reports the scripted locations per round ([] = APPROVE); writer prompts are recorded."""
+
+    def __init__(self, rounds: list[list[str]]) -> None:
+        super().__init__([len(r) for r in rounds], use_outbox=True)
+        self.rounds = rounds
+        self.writer_prompts: list[str] = []
+
+    def run_writer(self, *, prompt: str, **kw):  # type: ignore[override]
+        self.writer_prompts.append(prompt)
+        return super().run_writer(prompt=prompt, **kw)
+
+    def run_referee(self, *, family, model, review_bundle_dir, outbox_dir, prompt, run_dir):  # type: ignore[override]
+        self.referee_prompts.append(prompt)
+        locs = self.rounds[self._round - 1]
+        defects = [{"location": loc, "failure_case": f"case at {loc}", "minimal_fix": "fix it"} for loc in locs]
+        txt = json.dumps({
+            "verdict": "REVISE" if defects else "APPROVE", "round_index": self._round, "defect_count": len(defects),
+            "three_col_defects": defects, "uncertainties": [],
+        })
+        (outbox_dir / "verdict.json").write_text(txt, encoding="utf-8")
+        return chef_loop.ModelTurnResult(raw_stdout="done", outbox_verdict_json=txt, model_used=model)
+
+
+class TestDefectsTheWriterCannotFix(unittest.TestCase):
+    """Real case: reviewers demanded an edit to a doc outside the writer's write scope three rounds running; all three were wasted."""
+
+    def _setup(self, base: Path):
+        import subprocess
+
+        repo_main = base / "repo"
+        base_sha = _init_git_repo(repo_main)
+        (repo_main / "docs").mkdir()
+        (repo_main / "docs" / "registry.md").write_text("| gate | active |\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=repo_main, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "docs"], cwd=repo_main, check=True)
+        from ap_core.git_gate import resolve_commit_oid
+
+        base_sha = resolve_commit_oid(repo_main, "HEAD")
+        croot, sroot = base / "cfg", base / "state"
+        onboard_project(
+            project_id="demo", kind="issue", workspace_path=repo_main, repos=["org/demo"], trust_tier="T2",
+            writer_family="claude", config_root=croot, state_root=sroot,
+        )
+        db = AutopilotDB(sroot / "autopilot.db")
+        cfg = WorkflowConfig(
+            project_id="demo", kind="issue", enabled=True, repos=("org/demo",), workspace_path=str(repo_main),
+            trust_tier="T2", writer_family="claude", write_scope=("src/**",),
+        )
+        db.upsert_project(cfg)
+        db.ensure_lease_slots("demo", ["s1"], sroot / "locks")
+        mg = ensure_managed_bare_repo(repo_main, base / "mg.git")
+        return repo_main, base_sha, sroot, db, cfg, mg
+
+    def _run(self, base, repo_main, base_sha, sroot, db, cfg, mg, uk, runner):
+        db.ensure_work_unit(unit_key=uk, project_id="demo", repo="org/demo", issue_number=int(uk.split("#")[1]))
+        ce = db.claim_and_reserve(
+            unit_key=uk, cfg=cfg, slot_keys=["s1"], worker_unit_name=f"w{ce_tag(uk)}.service", expected_cgroup_dir=f"/cg/{ce_tag(uk)}",
+            base_sha=base_sha, authorized_head_ref=f"agent/issue-{ce_tag(uk)}", bound_gh_login="autopilot-bot",
+            ephemeral_token_file="/tmp/ap-test.tok",
+        )
+        gh = FakeGitHubTransport()
+        res = execute_chef_issue_pipeline(
+            db=db, cfg=cfg, unit_key=uk, repo="org/demo", issue_summary=f"{uk} retire the gate", claim_epoch=ce,
+            managed_gitdir=mg, worktree_dir=base / f"wt{ce_tag(uk)}", repo_main=repo_main, run_dir=base / f"run{ce_tag(uk)}",
+            advisory_dir=sroot / "advisory" / "demo", model_runner=runner, gh_transport=gh, hmac_secret=b"test-secret",
+        )
+        db.begin_reclaim_claim(ce)
+        db.finish_reclaim_leases_free(ce, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+        return res
+
+    def test_stops_at_once_when_every_open_defect_is_outside_the_write_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo_main, base_sha, sroot, db, cfg, mg = self._setup(base)
+            try:
+                runner = _LocatedRefereeRunner([["docs/registry.md:1"], ["docs/registry.md:1"], ["docs/registry.md:1"]])
+                res = self._run(base, repo_main, base_sha, sroot, db, cfg, mg, "org/demo#31", runner)
+                self.assertEqual(len(runner.referee_prompts), 1, "rounds 2 and 3 cannot change a file the writer may not edit")
+                self.assertEqual(res["reason"], "defect_outside_write_scope")
+                unit = db.get_unit("org/demo#31")
+                self.assertIn("docs/registry.md", unit["last_error"])
+                ev = db._conn.execute("SELECT detail FROM autopilot_events WHERE kind = 'defect_outside_write_scope'").fetchone()
+                self.assertIn("docs/registry.md", ev["detail"])
+            finally:
+                db.close()
+
+    def test_mixed_defects_keep_going_and_tell_the_writer_which_ones_are_not_theirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo_main, base_sha, sroot, db, cfg, mg = self._setup(base)
+            try:
+                runner = _LocatedRefereeRunner([["src/calc.py:2", "docs/registry.md:1"], []])
+                res = self._run(base, repo_main, base_sha, sroot, db, cfg, mg, "org/demo#32", runner)
+                self.assertEqual(res["status"], "published")
+                self.assertEqual(len(runner.referee_prompts), 2)
+                second = runner.writer_prompts[1]
+                self.assertIn("outside your write scope", second)
+                self.assertIn("docs/registry.md", second)
+            finally:
+                db.close()
+
+    def test_unparseable_or_unknown_locations_are_never_treated_as_out_of_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tree = Path(td)
+            (tree / "src").mkdir()
+            (tree / "src" / "a.py").write_text("x\n", encoding="utf-8")
+            (tree / "docs").mkdir()
+            (tree / "docs" / "r.md").write_text("x\n", encoding="utf-8")
+            f = lambda loc: chef_loop.defect_outside_write_scope({"location": loc}, ("src/**",), (), tree)  # noqa: E731
+            self.assertEqual(f("docs/r.md:12"), "docs/r.md")
+            self.assertEqual(f("docs/r.md（SRV-B23 行）"), "docs/r.md")
+            self.assertEqual(f("src/a.py:3"), "")
+            self.assertEqual(f("src/a.py，some_function 以及 docs/r.md"), "")       # first path decides; it is in scope
+            self.assertEqual(f("docs/missing.md:1"), "")                            # not in the candidate tree: cannot tell
+            self.assertEqual(f("the retry logic in general"), "")
+            self.assertEqual(f("../../etc/passwd"), "")
+            self.assertEqual(f(""), "")
+            # More than one location: the in-scope part must not be hidden behind the first path.
+            self.assertEqual(f("docs/r.md and src/a.py:12"), "")
+            self.assertEqual(f("./docs/r.md:3"), "docs/r.md")
+            self.assertEqual(f("docs/r.md#section (table row)"), "docs/r.md")
+            # Root-level files count too.
+            (tree / "CHANGELOG.md").write_text("x\n", encoding="utf-8")
+            self.assertEqual(f("CHANGELOG.md:1"), "CHANGELOG.md")
+            self.assertEqual(f("model_unavailable"), "")
+            # The location is where it SHOWS; the fix is in a file the writer may edit -> fixable.
+            g = lambda d: chef_loop.defect_outside_write_scope(d, ("src/**",), (), tree)  # noqa: E731
+            self.assertEqual(g({"location": "docs/r.md:1", "failure_case": "table is stale", "minimal_fix": "regenerate from src/a.py"}), "")
+            self.assertEqual(g({"location": "docs/r.md:1", "failure_case": "row still says active", "minimal_fix": "mark the row retired"}), "docs/r.md")
+            self.assertEqual(g({"location": "docs/r.md:1", "failure_case": "x", "minimal_fix": "see apps/api and docs/r.md"}), "docs/r.md")
+
+    def test_intermediate_retries_keep_the_owner_side_note(self) -> None:
+        prev = [{"location": "docs/r.md:1", "failure_case": "x", "minimal_fix": "y"}]
+        fb = chef_loop._append_open_defects("<scope_violation/>", prev, ["docs/r.md"])
+        self.assertIn("<open_referee_defects>", fb)
+        self.assertIn("outside your write scope: docs/r.md", fb)
+        self.assertNotIn("owner_side_defects", chef_loop._append_open_defects("<x/>", prev))
+
+
+class TestWriterIsToldToFixTheClass(unittest.TestCase):
+    def test_revise_feedback_asks_for_the_class_and_escalates_on_a_repeat_file(self) -> None:
+        d1 = [{"location": "src/url.ts:93", "failure_case": "`..` segment passes the prefix check", "minimal_fix": "reject dot segments"}]
+        fb1 = chef_loop.build_defect_feedback(1, d1, previous_defects=[], owner_side_paths=[])
+        self.assertIn("<referee_defects round='1'>", fb1)
+        self.assertIn("root cause", fb1)
+        self.assertIn("sibling", fb1)
+        self.assertNotIn("SAME FILE AGAIN", fb1)
+        d2 = [{"location": "src/url.ts:105 (pathHasDotSegment)", "failure_case": "backslash separator passes", "minimal_fix": "split on backslash too"}]
+        fb2 = chef_loop.build_defect_feedback(2, d2, previous_defects=d1, owner_side_paths=[])
+        self.assertIn("SAME FILE AGAIN", fb2)
+        self.assertIn("src/url.ts", fb2)
+        d2b = [{"location": "./src/url.ts:105", "failure_case": "backslash", "minimal_fix": "z"}]
+        self.assertIn("SAME FILE AGAIN", chef_loop.build_defect_feedback(2, d2b, previous_defects=d1, owner_side_paths=[]))
+        fb3 = chef_loop.build_defect_feedback(2, d2, previous_defects=d1, owner_side_paths=["docs/r.md"])
+        self.assertIn("outside your write scope", fb3)
+        self.assertIn("docs/r.md", fb3)
+
+    def test_referee_is_asked_to_name_the_class(self) -> None:
+        self.assertIn("root cause", chef_loop.REFEREE_CLASS_CLAUSE)
+        self.assertIn("minimal_fix", chef_loop.REFEREE_CLASS_CLAUSE)
+
+
+def ce_tag(uk: str) -> str:
+    return uk.split("#")[1]
