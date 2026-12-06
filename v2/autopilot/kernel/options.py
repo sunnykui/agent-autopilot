@@ -33,6 +33,18 @@ BUILTIN = Schema(
             "Name of the opt-in label (used when intake.require_label is on).",
             settable_in=ANY_LAYER,
         ),
+        Option(
+            "intake.assignee",
+            Kind.STR,
+            "",
+            "Account whose assigned issues are picked up (the owner). Empty: this repository takes no tickets.",
+        ),
+        Option(
+            "repo.base_branch",
+            Kind.STR,
+            "main",
+            "Branch changes are proposed against and merged into.",
+        ),
         # -- work in progress -------------------------------------------------
         Option(
             "slots.max",

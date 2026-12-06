@@ -13,7 +13,7 @@ from autopilot.settings import Selection, effective, read_toml, validate_host, v
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="autopilot")
-    commands = parser.add_subparsers(dest="command", required=True)
+    commands = parser.add_subparsers(dest="command", required=True)  # config | run
     config = commands.add_parser("config", help="inspect configuration").add_subparsers(dest="action", required=True)
     config.add_parser("describe", help="list every option: type, default, range, what it affects")
     for name, text in (
@@ -28,7 +28,13 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--repo", help="repository name as written in the host file")
             sub.add_argument("--risk", help="risk class of the ticket")
             sub.add_argument("--priority", help="priority class of the ticket")
+    run = commands.add_parser("run", help="run the gate: one pass, or passes at an interval")
+    run.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    run.add_argument("--once", action="store_true", help="one pass, then exit")
+    run.add_argument("--interval", type=int, default=300, help="seconds between passes")
     args = parser.parse_args(argv)
+    if args.command == "run":
+        return _run(args.config, once=args.once, interval=args.interval)
     try:
         if args.action == "describe":
             print("\n".join(BUILTIN.describe()))
@@ -57,6 +63,33 @@ def main(argv: list[str] | None = None) -> int:
     except (ConfigError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+
+def _run(config: Path, *, once: bool, interval: int) -> int:
+    import time
+
+    from autopilot.wiring import build
+
+    gate = build(config)
+    _clean_rooms(gate.rooms, gate.ledger)
+    while True:
+        for ticket, step in gate.flow.run_once():
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
+        if once:
+            return 0
+        time.sleep(interval)
+
+
+def _clean_rooms(rooms: object, ledger: object) -> None:
+    """After a restart no room of the previous run is in use: destroy what is left (if the backend can list)."""
+    from autopilot.kernel.interfaces import Role
+
+    stale, adopt = getattr(rooms, "stale_runs", None), getattr(rooms, "adopt", None)
+    if stale is None or adopt is None:
+        return
+    for role in (Role.WORK, Role.EXEC, Role.REVIEW):
+        for run_id in stale(role):
+            adopt(role, run_id).close()
 
 
 if __name__ == "__main__":

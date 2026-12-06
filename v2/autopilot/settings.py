@@ -34,6 +34,10 @@ from autopilot.kernel.config import ConfigError, Layer, LayerInput, Schema
 from autopilot.kernel.policy import PolicyDecision, decide
 
 SELECTORS = ("risk", "priority")
+# Sections of the host file besides the options. They describe how the gate is put together
+# (plugins, paths, agents) and are read by ``autopilot.wiring``; they are never repository policy.
+WIRING_SECTIONS = ("gate", "team", "agents")
+HOST_SECTIONS = ("options", "overrides", "repos", *WIRING_SECTIONS)
 
 
 @dataclass(frozen=True)
@@ -96,7 +100,7 @@ def _sections(block: object, where: str, selection: Selection) -> list[tuple[str
 
 
 def host_layers(raw: Mapping[str, object], repo: str | None, selection: Selection, label: str) -> list[LayerInput]:
-    _only(raw, ("options", "overrides", "repos"), label)
+    _only(raw, HOST_SECTIONS, label)
     general = {key: raw[key] for key in ("options", "overrides") if key in raw}
     sections = _sections(general, label, selection)
     layers = [LayerInput(Layer.HOST, f"{label}{suffix}", values) for suffix, values in sections]
@@ -121,7 +125,7 @@ def policy_values(raw: Mapping[str, object], selection: Selection, label: str) -
 
 def validate_host(schema: Schema, raw: Mapping[str, object], label: str) -> None:
     """Check every block of the host file, whichever repository or ticket class it is for."""
-    _only(raw, ("options", "overrides", "repos"), label)
+    _only(raw, HOST_SECTIONS, label)
     blocks: list[tuple[str, object]] = [(label, {key: raw[key] for key in ("options", "overrides") if key in raw})]
     repos = raw.get("repos", {})
     if not isinstance(repos, dict):
