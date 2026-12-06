@@ -4,6 +4,7 @@ Not part of autopilot. One reconciler per environment, run as its own system use
 
     testenv.py reconcile --env dev --port 18101 --deploy DEPLOY.git --store ARTIFACTS --state STATE_DIR
     testenv.py migrate --env dev --state STATE_DIR NAME      # the owner applies a migration by hand
+    testenv.py migrate --env dev --state STATE_DIR --stdin NAME < migrations/NAME   # from the merged code
 
 The reconciler reads ``<env>.json`` on the deploy repository's main branch every two seconds. A new
 digest is unpacked from ``ARTIFACTS/<hex>.tar`` and started (``python3 app.py`` with PORT, APP_DIGEST and
@@ -153,17 +154,52 @@ def reconcile(args: argparse.Namespace) -> None:
         time.sleep(2)
 
 
+def _statements(sql: str) -> list[str]:
+    """The script's statements, split where SQLite says a statement is complete."""
+    out, current = [], ""
+    for line in sql.splitlines(keepends=True):
+        current += line
+        if sqlite3.complete_statement(current):
+            out.append(current.strip())
+            current = ""
+    if current.strip():
+        out.append(current.strip())
+    return [statement for statement in out if statement.rstrip(";").strip()]
+
+
 def migrate(args: argparse.Namespace) -> None:
-    """Apply one migration file of the release now serving, and record it (the owner's manual step)."""
+    """Apply one migration and record it (the owner's manual step). The SQL comes from a release unpacked
+    here, or (``--stdin``) from the merged code: a release that needs the migration is not deployed
+    before the migration is applied, so its files are not here yet."""
     state = Path(args.state)
-    releases = sorted((state / "releases").iterdir(), key=lambda p: p.stat().st_mtime)
-    candidates = [r / "migrations" / args.name for r in reversed(releases) if (r / "migrations" / args.name).is_file()]
-    if not candidates:
-        sys.exit(f"no release here carries migrations/{args.name}")
-    with sqlite3.connect(state / "app.db") as db:
+    if args.stdin:
+        sql = sys.stdin.read()
+    else:
+        releases = sorted((state / "releases").iterdir(), key=lambda p: p.stat().st_mtime)
+        found = [r / "migrations" / args.name for r in reversed(releases) if (r / "migrations" / args.name).is_file()]
+        if not found:
+            sys.exit(f"no release here carries migrations/{args.name}; pass the file on standard input with --stdin")
+        sql = found[0].read_text()
+    if "/" in args.name or args.name.startswith("."):
+        sys.exit("NAME is the migration's file name under migrations/")
+    db = sqlite3.connect(state / "app.db", isolation_level=None)
+    try:
         db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY)")
-        db.executescript(candidates[0].read_text())
-        db.execute("INSERT OR IGNORE INTO schema_migrations (name) VALUES (?)", (args.name,))
+        if db.execute("SELECT 1 FROM schema_migrations WHERE name = ?", (args.name,)).fetchone():
+            print(f"{args.env}: {args.name} was applied already")
+            return
+        # One transaction: the change and its record land together, or neither does.
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in _statements(sql):
+                db.execute(statement)
+            db.execute("INSERT INTO schema_migrations (name) VALUES (?)", (args.name,))
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+    finally:
+        db.close()
     print(f"{args.env}: applied {args.name}")
 
 
@@ -179,6 +215,7 @@ def main() -> None:
     apply = commands.add_parser("migrate")
     apply.add_argument("--env", required=True)
     apply.add_argument("--state", required=True)
+    apply.add_argument("--stdin", action="store_true", help="read the migration's SQL from standard input")
     apply.add_argument("name")
     args = parser.parse_args()
     os.umask(0o077)

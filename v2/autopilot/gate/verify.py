@@ -56,7 +56,9 @@ report("pass", served, f"GET {path} answered {code}")
 """
 
 _TEMPLATE_PARAMS = {"http_expect": frozenset({"path", "status", "contains"})}
-_SAFE_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,500}")
+# No percent-encoding: an encoded "." or "/" would pass the prefix check here and be decoded by the server
+# into a path outside the template's scope.
+_SAFE_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@/?-]{0,500}")
 
 
 class TemplateRefused(ValueError):
@@ -83,9 +85,10 @@ def check_template(feature: Feature, environment: Environment) -> tuple[str, ...
     if set(params) != allowed:
         raise TemplateRefused(f"{feature.name}: {feature.prod_template} takes exactly {sorted(allowed)}")
     path = params["path"]
-    if not _SAFE_PATH.fullmatch(path) or "//" in path or "/../" in path + "/" or "\\" in path:
+    route = urllib.parse.urlsplit(path).path
+    if not _SAFE_PATH.fullmatch(path) or "//" in route or any(part in (".", "..") for part in route.split("/")):
         raise TemplateRefused(f"{feature.name}: path {path!r} is not a plain path")
-    if not any(urllib.parse.urlsplit(path).path.startswith(prefix) for prefix in environment.path_prefixes):
+    if not any(route.startswith(prefix) for prefix in environment.path_prefixes):
         raise TemplateRefused(f"{feature.name}: path {path!r} is outside {list(environment.path_prefixes)}")
     if not params["status"].isdigit() or not 100 <= int(params["status"]) <= 599:
         raise TemplateRefused(f"{feature.name}: status must be an HTTP status code")

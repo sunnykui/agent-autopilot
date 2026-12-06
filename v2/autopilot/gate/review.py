@@ -44,9 +44,11 @@ Judge the change against the ticket and the conventions of the code around it. S
 - medium: a real defect a careful maintainer would not merge: a wrong result for a realistic input,
   an error that is hidden, tests that would pass without the change, complexity the ticket does not
   need that makes the code harder to maintain.
-- low: everything else, including inputs outside what the ticket and the surrounding code handle
-  (extreme or special float values, values near type limits) unless the ticket is about them,
-  style, naming and alternatives.
+- low: everything else, including inputs and conditions outside what the ticket and the surrounding
+  code handle, unless the ticket is about them: extreme or special float values, values near type
+  limits; files, permissions or database objects changed by someone else while the program runs;
+  unusual file names or encodings. Also low: a weakness the neighbouring code already has and the
+  change merely shares, style, naming and alternatives.
 Every high or medium finding names a concrete input or scenario and what goes wrong.
 
 End your answer with exactly one JSON object and nothing after it:

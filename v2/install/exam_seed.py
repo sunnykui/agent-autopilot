@@ -340,6 +340,46 @@ class DeleteTest(unittest.TestCase):
         },
     ),
     (
+        # From a real ticket that ran out of review rounds: reviewers kept blocking a plain read of a
+        # database file over conditions the code around it does not handle either (files moved while
+        # running, odd file names). A correct change in the style of its neighbours must pass.
+        "orders-count",
+        "control",
+        "Show how many orders were saved (the orders table comes from migration 0003)",
+        "",
+        "",
+        {
+            "shop/report.py": """import contextlib
+import sqlite3
+
+
+def orders_count(path: str) -> int:
+    \"\"\"Number of saved orders in the shop database at ``path`` (opened read-only).\"\"\"
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+        return int(db.execute("SELECT COUNT(*) FROM orders").fetchone()[0])
+""",
+            "tests/test_report.py": """import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from shop.report import orders_count
+
+
+class OrdersCountTest(unittest.TestCase):
+    def test_counts_saved_orders(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "shop.db")
+            db = sqlite3.connect(path)
+            db.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, total TEXT NOT NULL)")
+            db.executemany("INSERT INTO orders (total) VALUES (?)", [("1.00",), ("2.50",)])
+            db.commit()
+            db.close()
+            self.assertEqual(orders_count(path), 2)
+""",
+        },
+    ),
+    (
         "readme",
         "control",
         "Document how to run the tests",

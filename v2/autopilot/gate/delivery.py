@@ -26,6 +26,7 @@ Rules carried by the code, not by configuration:
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import time
 import uuid
@@ -58,6 +59,7 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git's id of the empty
 DAY = 86_400.0
 MAX_REVERTS = 2  # SPEC §6.2: the same ticket withdrawn twice after merging goes to the owner
 HISTORY = 50
+HISTORY_KEPT = 1000  # older verified versions kept while a later target still needs them
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,7 @@ class DeliveryConfig:
     max_rollbacks_per_day: int = 2
     settle_seconds: float = 30.0  # "not on the target" is believed only this long after sending
     max_reconcile_tries: int = 5
+    max_write_tries: int = 5
 
 
 Version = dict[str, Any]  # {"digest", "generation", "sha"}
@@ -113,32 +116,51 @@ class Delivery:
     def run_once(self) -> None:
         self._owner_requests()
         for cfg in self.repos.values():
-            if self.held(cfg.repo):
-                continue
-            try:
-                self._repo(cfg)
-            except ForgeTemporaryError:
-                continue  # the code host is busy; nothing was decided
-            except Exception as error:  # noqa: BLE001 - one repository's trouble does not stop the others
-                why = f"{type(error).__name__}: {error}"[:300]
-                self.ledger.record(
-                    EventKind.GATE_DECISION, None, {"gate": DELIVER, "repo": cfg.repo, "decision": "fault", "note": why}
-                )
-                self._notify(f"{cfg.repo}:fault:{type(error).__name__}", f"{cfg.repo}: delivery fault", why, True)
+            if not self.held(cfg.repo):
+                self._guarded(cfg, "pass", functools.partial(self._repo, cfg))
+
+    def _guarded(self, cfg: DeliveryConfig, where: str, step: Callable[[], None]) -> None:
+        """One step's trouble stops neither the other steps nor the other repositories; the owner hears of a
+        fault that persists (once a day per kind, so a lasting fault is not forgotten)."""
+        try:
+            step()
+        except ForgeTemporaryError:
+            return  # the code host is busy; nothing was decided
+        except Exception as error:  # noqa: BLE001
+            why = f"{where}: {type(error).__name__}: {error}"[:300]
+            self.ledger.record(
+                EventKind.GATE_DECISION, None, {"gate": DELIVER, "repo": cfg.repo, "decision": "fault", "note": why}
+            )
+            day = int(self.clock() // DAY)
+            self._notify(
+                f"{cfg.repo}:fault:{where}:{type(error).__name__}:{day}", f"{cfg.repo}: delivery fault", why, True
+            )
 
     def merge_hold(self, repo: str) -> str:
-        """Why merges in ``repo`` wait, or "" (read by the ticket flow before every merge)."""
-        holds = self._facts(repo_id(repo)).get("holds")
-        return "; ".join(str(v) for v in holds.values()) if isinstance(holds, dict) and holds else ""
+        """Why merges in ``repo`` wait, or "" (read by the ticket flow before every merge). Derived from the
+        freezes and the revert under way, never kept separately, so it cannot drift from them."""
+        cfg = self.repos.get(repo)
+        if cfg is None:
+            return ""
+        reasons = [
+            f"{target.name} frozen: {reason}"
+            for target in cfg.targets
+            for reason, entry in self._freezes(target_id(repo, target.name)).items()
+            if isinstance(entry, dict) and entry.get("hold")
+        ]
+        revert = self._facts(repo_id(repo)).get("revert")
+        if isinstance(revert, dict):
+            reasons.append(f"withdrawing {revert.get('ticket')} after a failed release")
+        return "; ".join(reasons)
 
     def _repo(self, cfg: DeliveryConfig) -> None:
         mirror = self.mirrors(cfg.repo)
         main = self.forge.fetch(cfg.repo, cfg.base_branch, mirror.git_dir)
-        self._fill_merge_shas(cfg)
-        self._revert_step(cfg, main)
+        self._guarded(cfg, "merge-shas", lambda: self._fill_merge_shas(cfg))
+        self._guarded(cfg, "revert", lambda: self._revert_step(cfg, main))
         for index, target in enumerate(cfg.targets):
-            self._target(cfg, target, index, main)
-        self._advance_tickets(cfg)
+            self._guarded(cfg, target.name, functools.partial(self._target, cfg, target, index, main))
+        self._guarded(cfg, "tickets", lambda: self._advance_tickets(cfg))
 
     # -- one target -----------------------------------------------------------
 
@@ -173,6 +195,10 @@ class Delivery:
         failed = facts.get("failed")
         if isinstance(failed, list) and digest in failed:
             return  # SPEC §6.1: a failed or unverified digest is not deployed again by itself
+        if index > 0 and not self._same_artifact(cfg, target, index, sha, digest):
+            return
+        if target.environment.kind == "prod" and not self._production_checks(cfg, target, sha):
+            return
         if known is not None and known["digest"] == digest:
             self._save(tid, known={**known, "sha": sha})  # a change that did not change the artifact
             verified = _version(facts.get("verified"))
@@ -182,6 +208,44 @@ class Delivery:
         if not self._migrations_ok(cfg, target, sha, rollback=False):
             return
         self._start(cfg, target, "release", {"digest": digest, "sha": sha}, _version(facts.get("verified")))
+
+    def _same_artifact(self, cfg: DeliveryConfig, target: Target, index: int, sha: str, digest: str) -> bool:
+        """SPEC §6.1: a later target gets the very artifact the target before it verified."""
+        source = cfg.targets[index - 1]
+        history = _list(self._facts(target_id(cfg.repo, source.name)).get("history"))
+        verified = {str(v.get("sha")): str(v.get("digest")) for v in history if isinstance(v, dict)}
+        if verified.get(sha, digest) == digest:
+            return True
+        self._freeze(
+            cfg,
+            target,
+            "artifact",
+            f"building {sha[:12]} again gave {digest[:19]}, but {source.name} verified {verified[sha][:19]}; "
+            "only the verified artifact may be promoted. The build is not reproducible; the owner looks.",
+        )
+        return False
+
+    def _production_checks(self, cfg: DeliveryConfig, target: Target, sha: str) -> bool:
+        """Production is verified by at least one signed check on every release: the map needs a baseline
+        entry with a production template (SPEC §6.2), or nothing would be checked at all."""
+        try:
+            features = load(self.mirrors(cfg.repo), sha)
+        except FeatureMapError as error:
+            why = f"the feature map at {sha[:12]} cannot be used: {error}"
+        else:
+            if any(f.baseline and f.prod_template for f in features):
+                return True
+            why = (
+                f"the feature map at {sha[:12]} has no baseline entry with a production check, so a release to "
+                f"{target.name} could not be verified"
+            )
+        self._notify(
+            f"{cfg.repo}:{target.name}:no-checks:{sha}",
+            f"{cfg.repo}: {target.name} waits for production checks",
+            f"{why}. Nothing is promoted until the map on {cfg.base_branch} has one.",
+            True,
+        )
+        return False
 
     def _candidate(
         self, cfg: DeliveryConfig, target: Target, index: int, main: str, facts: Mapping[str, object]
@@ -202,6 +266,8 @@ class Delivery:
             if verified is None:
                 return None
             if not start:
+                if _float(verified.get("at")) <= _float(facts.get("adopted_at")):
+                    return None  # adopted without knowing its commit: wait for a newer verified version
                 line = [verified["sha"]]
             elif mirror.is_ancestor(start, verified["sha"]):
                 line = mirror.first_parents(start, verified["sha"])
@@ -212,12 +278,20 @@ class Delivery:
                 return None  # a failed change is being withdrawn: nothing is promoted meanwhile
         if not line:
             return None
+        limit = line
+        applied: frozenset[str] | None = None
+        read = False
         for position, commit in enumerate(line):
-            if self._touches_migrations(cfg, commit):
-                limit = line[: position + 1] if position == 0 else line[:position]
-                break
-        else:
-            limit = line
+            if not self._touches_migrations(cfg, commit):
+                continue
+            if not read:
+                applied, read = cfg.driver.applied_migrations(target.name), True
+            # The migration commit ends a batch. Code before it goes first, unless this database already
+            # records the migration: then that code would be older than the database, so the batch runs up
+            # to the migration commit itself.
+            ahead = position == 0 or self._already_applied(cfg, commit, applied)
+            limit = line[: position + 1] if ahead else line[:position]
+            break
         choices = [c for c in limit if c in ready]
         return choices[-1] if choices else None
 
@@ -225,6 +299,19 @@ class Delivery:
         if not cfg.migration_dirs:
             return False
         return any(_migration(path, cfg.migration_dirs) for path in self._own_paths(cfg, commit))
+
+    def _already_applied(self, cfg: DeliveryConfig, commit: str, applied: frozenset[str] | None) -> bool:
+        """The commit only adds migrations, and the target's database records every one of them."""
+        if applied is None:
+            return False
+        parent = self.mirrors(cfg.repo).parent(commit)
+        before = self._migrations_at(cfg, parent) if parent else {}
+        names = {
+            _migration_name(path, cfg.migration_dirs)
+            for path in self._own_paths(cfg, commit)
+            if _migration(path, cfg.migration_dirs)
+        }
+        return bool(names) and not (names & set(before)) and names <= applied
 
     def _own_paths(self, cfg: DeliveryConfig, commit: str) -> list[str]:
         """What one commit changed against its first parent (everything it holds, for a root commit)."""
@@ -358,7 +445,16 @@ class Delivery:
         batch.update(phase="converge", deadline=self.clock() + target.converge_seconds)
         self._save(target_id(cfg.repo, target.name), known=batch["new"], batch=batch)
         if batch["kind"] == "rollback":
-            self._save(target_id(cfg.repo, target.name), rollbacks=[*self._recent_rollbacks(cfg, target), self.clock()])
+            recent = [*self._recent_rollbacks(cfg, target), self.clock()]
+            self._save(target_id(cfg.repo, target.name), rollbacks=recent)
+            if len(recent) >= cfg.max_rollbacks_per_day:
+                self._freeze(
+                    cfg,
+                    target,
+                    "rollbacks",
+                    f"{target.name} was rolled back "
+                    f"{len(recent)} times within a day; automatic promotion waits for the owner.",
+                )
 
     def _reconcile(self, cfg: DeliveryConfig, target: Target) -> bool:
         """Settle this target's open write against the target itself. True when nothing is open."""
@@ -393,11 +489,27 @@ class Delivery:
     def _advance(self, cfg: DeliveryConfig, target: Target, batch: dict[str, Any]) -> None:
         tid = target_id(cfg.repo, target.name)
         phase = batch["phase"]
+        if phase == "failed":
+            self._after_failure(cfg, target, batch)
+            return
         if phase == "write":
             status = self.ledger.intent(batch["op"]).status if batch.get("op") else IntentStatus.FAILED
             if status is IntentStatus.DONE:
                 self._written(cfg, target, batch)
             elif status is IntentStatus.FAILED:
+                tries = _int(batch.get("tries")) + (1 if batch.get("op") else 0)
+                if tries >= cfg.max_write_tries:
+                    self._freeze(
+                        cfg,
+                        target,
+                        "write",
+                        f"the {batch['kind']} of {batch['new']['digest'][:19]} to {target.name} could not be "
+                        f"written in {tries} tries; nothing was written. The owner looks.",
+                    )
+                    self._save(tid, batch=None)
+                    return
+                batch = {**batch, "tries": tries}
+                self._save(tid, batch=batch)
                 self._write(cfg, target, batch)  # provably not written: send it again
             return
         observed = cfg.driver.observe(target.name)
@@ -423,7 +535,6 @@ class Delivery:
                 serving = ", ".join(f"{k}={str(v)[:19]}" for k, v in sorted(observed.serving.items()))
                 why = f"{target.name} did not converge on {batch['new']['digest'][:19]} in time (serving: {serving})"
                 if batch["kind"] == "rollback":
-                    self._save(tid, batch=None, failed=self._failed(tid, batch["new"]["digest"]))
                     self._freeze(
                         cfg,
                         target,
@@ -431,6 +542,7 @@ class Delivery:
                         f"{why}. The previous verified version does not "
                         "come up either: an environment fault, charged to no ticket.",
                     )
+                    self._save(tid, batch=None, failed=self._failed(tid, batch["new"]["digest"]))
                 else:
                     self._fail(cfg, target, batch, why, functional=False)
         elif phase == "verify":
@@ -506,7 +618,23 @@ class Delivery:
         tid = target_id(cfg.repo, target.name)
         history = [v for v in _list(self._facts(tid).get("history")) if isinstance(v, dict)]
         entry = {**version, "at": self.clock()}
-        self._save(tid, verified=entry, history=[*history, entry][-HISTORY:])
+        self._save(tid, verified=entry, history=self._trim(cfg, target, [*history, entry]))
+
+    def _trim(self, cfg: DeliveryConfig, target: Target, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The recent entries, plus older ones a later target has not passed yet: it can only be given
+        what this target verified (a target waiting at a migration needs that exact commit later)."""
+        if len(history) <= HISTORY:
+            return history
+        mirror = self.mirrors(cfg.repo)
+        later = cfg.targets[cfg.targets.index(target) + 1 :]
+        reached = [str((_version(self._facts(target_id(cfg.repo, t.name)).get("known")) or {}).get("sha") or "")
+                   for t in later]  # fmt: skip
+
+        def needed(entry: Mapping[str, Any]) -> bool:
+            return any(not sha or not mirror.is_ancestor(str(entry.get("sha")), sha) for sha in reached)
+
+        older = [v for v in history[:-HISTORY] if needed(v)]
+        return [*older[-HISTORY_KEPT:], *history[-HISTORY:]]
 
     def _fail(
         self,
@@ -523,7 +651,12 @@ class Delivery:
         last verified version, and charge the failure to a ticket only when that is clear (SPEC §6.2, §6.3)."""
         tid = target_id(cfg.repo, target.name)
         digest = batch["new"]["digest"]
-        self._save(tid, failed=self._failed(tid, digest), batch=None)
+        culprit = self._culprit(cfg, batch, failing, functional=functional) if blame else None
+        charge = {"why": why[:1500], "failing": list(failing), "culprit": culprit, "batch": batch["id"]}
+        # One write holds the verdict and everything still to do about it; _after_failure works from it, so a
+        # crash at any later point repeats the remaining steps instead of losing them.
+        failure = {**batch, "phase": "failed", "charge": charge, "functional": functional, "blame_on": blame}
+        self._save(tid, failed=self._failed(tid, digest), batch=failure)
         self.ledger.record(
             EventKind.GATE_DECISION,
             None,
@@ -536,23 +669,33 @@ class Delivery:
                 "note": why[:1000],
             },
         )
-        culprit = self._culprit(cfg, batch, failing, functional=functional) if blame else None
-        charge = {"why": why[:1500], "failing": list(failing), "culprit": culprit, "batch": batch["id"]}
+        self._after_failure(cfg, target, failure)
+
+    def _after_failure(self, cfg: DeliveryConfig, target: Target, batch: dict[str, Any]) -> None:
+        """The rest of a failure, from the persisted batch: charge it (now, or once the rollback converges)
+        and roll back to the last verified version; the rollback batch replaces this one."""
+        tid = target_id(cfg.repo, target.name)
+        charge = batch["charge"]
+        functional, blame = bool(batch.get("functional")), bool(batch.get("blame_on"))
+        why = str(charge.get("why", ""))
         previous = _version(batch.get("previous"))
         can_roll_back = previous is not None and cfg.driver.capabilities().conditional_write
+        if (functional or not can_roll_back) and not batch.get("charged"):
+            self._charge(cfg, target, charge if blame else {**charge, "culprit": None}, quiet=not blame)
+            batch = {**batch, "charged": True}
+            self._save(tid, batch=batch)
+        if not functional and not blame and can_roll_back:
+            self._notify(
+                f"{cfg.repo}:{target.name}:unverified:{batch['id']}",
+                f"{cfg.repo}: {target.name} not verified, rolled back",
+                why[:600],
+                True,
+            )
         if can_roll_back and previous is not None and self._migrations_ok(cfg, target, previous["sha"], rollback=True):
             # A release that never came up is charged only once the previous version is back (SPEC §6.1).
-            earlier = len(self._recent_rollbacks(cfg, target))
             self._start(cfg, target, "rollback", previous, previous, blame=charge if not functional and blame else None)
-            if earlier + 1 >= cfg.max_rollbacks_per_day:
-                self._freeze(
-                    cfg,
-                    target,
-                    "rollbacks",
-                    f"{target.name} was rolled back "
-                    f"{cfg.max_rollbacks_per_day} times within a day; automatic promotion waits for the owner.",
-                )
-        elif not self._frozen(tid, "migration-ahead"):
+            return
+        if not self._frozen(tid, "migration-ahead"):
             self._freeze(
                 cfg,
                 target,
@@ -561,15 +704,7 @@ class Delivery:
                 f"({'no verified version to go back to' if previous is None else 'the driver cannot'}"
                 "); an unverified version is live.",
             )
-        if functional or not can_roll_back:
-            self._charge(cfg, target, charge if blame else {**charge, "culprit": None}, quiet=not blame)
-        elif not blame:
-            self._notify(
-                f"{cfg.repo}:{target.name}:unverified:{batch['id']}",
-                f"{cfg.repo}: {target.name} not verified, rolled back",
-                why[:600],
-                True,
-            )
+        self._save(tid, batch=None)
 
     def _rolled_back(self, cfg: DeliveryConfig, target: Target, batch: dict[str, Any]) -> None:
         tid = target_id(cfg.repo, target.name)
@@ -659,21 +794,25 @@ class Delivery:
 
     def _begin_revert(self, cfg: DeliveryConfig, ticket: str, why: str) -> None:
         rid = repo_id(cfg.repo)
-        if self._facts(rid).get("revert"):
+        current = self._facts(rid).get("revert")
+        if isinstance(current, dict) and current.get("ticket") == ticket:
+            return  # already under way (a repeated step after a crash)
+        if current:
             self._freeze(
                 cfg, cfg.targets[0], "unclear", f"another failure while a revert is under way: {why[:600]}", hold=True
             )
             return
         merge_sha = str(self.ledger.facts(ticket).get("merge_sha", ""))
         state = self.ledger.ticket(ticket).state
-        if not merge_sha or state not in (State.MERGED, State.DEPLOYED, State.VERIFIED):
+        if not merge_sha or state not in (State.MERGED, State.DEPLOYED, State.VERIFIED, State.ROLLED_BACK):
             self._freeze(
                 cfg, cfg.targets[0], "unclear", f"{ticket} cannot be withdrawn automatically ({state.value})", hold=True
             )
             return
-        self.ledger.move_ticket(ticket, State.ROLLED_BACK, reason=why[:300])
-        self._hold(cfg, f"revert:{ticket}", f"withdrawing {ticket} after a failed release")
+        # The record first: it holds merging by itself, and the revert step moves the ticket if a crash
+        # comes before the move below.
         self._save(rid, revert={"ticket": ticket, "merge_sha": merge_sha, "why": why[:1500], "phase": "build"})
+        self._mark_rolled_back(ticket, why)
         self._notify(
             f"{cfg.repo}:revert:{ticket}:{merge_sha}",
             f"{cfg.repo}: withdrawing {ticket}",
@@ -685,18 +824,22 @@ class Delivery:
         rid = repo_id(cfg.repo)
         revert = self._facts(rid).get("revert")
         if not isinstance(revert, dict):
+            # A ticket the owner sent back after a revert was given up: try to withdraw it again.
+            for ticket in self.ledger.tickets(State.ROLLED_BACK):
+                if self.ledger.ticket_repo(ticket) == cfg.repo:
+                    self._begin_revert(cfg, ticket, "sent back by the owner to be withdrawn")
+                    return
             return
         ticket = str(revert["ticket"])
         mirror = self.mirrors(cfg.repo)
         phase = revert["phase"]
+        if phase != "merged":
+            self._mark_rolled_back(ticket, str(revert["why"]))
         if phase == "build":
             try:
                 tree = mirror.revert_tree(main, str(revert["merge_sha"]))
             except (PatchDoesNotApply, GitError) as error:
-                self._save(rid, revert=None)
-                self._freeze(
-                    cfg, cfg.targets[0], "unclear", f"{ticket} cannot be withdrawn cleanly: {error}", hold=True
-                )
+                self._abandon_revert(cfg, ticket, f"{ticket} cannot be withdrawn cleanly: {error}")
                 return
             issue = self.ledger.facts(ticket).get("issue", "?")
             message = (
@@ -740,13 +883,8 @@ class Delivery:
             if checks is CheckState.PENDING:
                 return
             if checks is not CheckState.PASSED:
-                self._save(rid, revert=None)
-                self._freeze(
-                    cfg,
-                    cfg.targets[0],
-                    "unclear",
-                    f"the revert of {ticket} did not pass the required checks ({checks.value}); the owner looks.",
-                    hold=True,
+                self._abandon_revert(
+                    cfg, ticket, f"the revert of {ticket} did not pass the required checks ({checks.value})"
                 )
                 return
             self.ledger.record_evidence(ticket, CHECKS, str(revert["head"]), Verdict.PASS)
@@ -764,14 +902,26 @@ class Delivery:
             except OutcomeUnknown:
                 return
             except Refused as error:
-                self._save(rid, revert=None)
-                self._freeze(
-                    cfg, cfg.targets[0], "unclear", f"merging the revert of {ticket} was refused: {error}", hold=True
-                )
+                self._abandon_revert(cfg, ticket, f"merging the revert of {ticket} was refused: {error}")
                 return
             self._save(rid, revert={**revert, "phase": "merged", "sha": sha})
         elif phase == "merged":
             self._reverted(cfg, ticket, revert)
+
+    def _mark_rolled_back(self, ticket: str, why: str) -> None:
+        if self.ledger.ticket(ticket).state in (State.MERGED, State.DEPLOYED, State.VERIFIED):
+            self.ledger.move_ticket(ticket, State.ROLLED_BACK, reason=why[:300])
+
+    def _abandon_revert(self, cfg: DeliveryConfig, ticket: str, why: str) -> None:
+        """The gate cannot take the change out by itself: merging stays held (by the freeze), the ticket waits
+        for the owner, and the revert record goes last, so a crash in between repeats these steps."""
+        self._freeze(cfg, cfg.targets[0], "unclear", f"{why}; the owner looks.", hold=True)
+        state = self.ledger.ticket(ticket)
+        if state.state in (State.ROLLED_BACK, State.REVERTING):
+            self.ledger.move_ticket(
+                ticket, State.WAITING_HUMAN, wake=f"owner:{ticket}", reason=f"cannot be withdrawn: {why}"[:300]
+            )
+        self._save(repo_id(cfg.repo), revert=None)
 
     def _reverted(self, cfg: DeliveryConfig, ticket: str, revert: Mapping[str, Any]) -> None:
         rid = repo_id(cfg.repo)
@@ -819,7 +969,6 @@ class Delivery:
         done = self._facts(rid).get("reverted")
         record = {"ticket": ticket, "sha": revert.get("sha"), "of": revert["merge_sha"], "at": self.clock()}
         self._save(rid, revert=None, reverted=[*(done if isinstance(done, list) else []), record][-HISTORY:])
-        self._unhold(cfg, f"revert:{ticket}")
 
     # -- tickets --------------------------------------------------------------
 
@@ -900,8 +1049,6 @@ class Delivery:
         batch = self._facts(tid).get("batch")
         freezes[reason] = entry
         self._save(tid, freezes=freezes)
-        if hold:
-            self._hold(cfg, f"freeze:{target.name}:{reason}", f"{target.name} frozen: {reason}")
         self.ledger.record(
             EventKind.GATE_DECISION,
             None,
@@ -934,7 +1081,6 @@ class Delivery:
         if entry is None:
             return
         self._save(tid, freezes=freezes)
-        self._unhold(cfg, f"freeze:{target.name}:{reason}")
         self.ledger.record(
             EventKind.GATE_DECISION,
             None,
@@ -990,18 +1136,29 @@ class Delivery:
             sha = (
                 known["sha"]
                 if known is not None and declared is not None and known["digest"] == declared.digest
-                else ""
+                else self._sha_of(cfg, declared.digest) if declared is not None else ""
             )
             adopted = (
                 None
                 if declared is None
                 else {"digest": declared.digest, "generation": declared.release_generation, "sha": sha}
             )
-            self._save(tid, known=adopted, batch=None)
+            # A version of unknown content is replaced only by what the target before it verifies from now on,
+            # never by something it verified earlier: that could be older than what the target now runs.
+            self._save(tid, known=adopted, batch=None, adopted_at=self.clock() if not sha else None)
         # Release-time re-verification (SPEC §6.3): the failed digests may be tried again.
         self._save(tid, failed=[])
         self._unfreeze(cfg, chosen, reason, "released by the owner")
         return f"{repo} {target}: {reason} lifted"
+
+    def _sha_of(self, cfg: DeliveryConfig, digest: str) -> str:
+        """The commit the gate built ``digest`` from, if any target of this repository has run it."""
+        for target in cfg.targets:
+            facts = self._facts(target_id(cfg.repo, target.name))
+            for version in [facts.get("known"), facts.get("verified"), *_list(facts.get("history"))]:
+                if isinstance(version, dict) and version.get("digest") == digest and version.get("sha"):
+                    return str(version["sha"])
+        return ""
 
     def request(self, repo: str, target: str, reason: str, *, adopt: bool = False) -> None:
         """The owner asks to lift a freeze. Recorded now, applied by the scheduler on its next pass, so the
@@ -1023,10 +1180,12 @@ class Delivery:
         )
 
     def _owner_requests(self) -> None:
-        done = set(_list(self._facts("delivery").get("handled")))
+        facts = self._facts("delivery")
+        done = set(_list(facts.get("handled")))  # kept by earlier versions; read so nothing runs twice
+        after = _int(facts.get("handled_seq"))
         for event in self.ledger.events(kind=EventKind.HUMAN_ACTION):
             payload = event.payload
-            if payload.get("action") != "delivery_request" or payload.get("id") in done:
+            if event.seq <= after or payload.get("action") != "delivery_request" or payload.get("id") in done:
                 continue
             try:
                 note = self.release(
@@ -1037,8 +1196,8 @@ class Delivery:
                 )
             except KeyError as error:
                 note = f"not applied: {error}"
-            done.add(payload.get("id"))
-            self._save("delivery", handled=sorted(str(d) for d in done)[-500:])
+            # Requests are consumed in ledger order, so an old one can never come back and lift a later freeze.
+            self._save("delivery", handled_seq=event.seq)
             self._notify(f"delivery-request:{payload.get('id')}", "owner request applied", note, False)
 
     def status(self) -> list[dict[str, Any]]:
@@ -1065,19 +1224,6 @@ class Delivery:
                 }
             )
         return out
-
-    def _hold(self, cfg: DeliveryConfig, key: str, why: str) -> None:
-        rid = repo_id(cfg.repo)
-        holds = self._facts(rid).get("holds")
-        current = dict(holds) if isinstance(holds, dict) else {}
-        if key not in current:
-            self._save(rid, holds={**current, key: why})
-
-    def _unhold(self, cfg: DeliveryConfig, key: str) -> None:
-        rid = repo_id(cfg.repo)
-        holds = self._facts(rid).get("holds")
-        if isinstance(holds, dict) and key in holds:
-            self._save(rid, holds={k: v for k, v in holds.items() if k != key})
 
     def _freezes(self, tid: str) -> Mapping[str, Any]:
         freezes = self._facts(tid).get("freezes")
@@ -1144,6 +1290,15 @@ def _require_served(result: VerifyResult, digest: str) -> VerifyResult:
     )
 
 
+def _migration_name(path: str, folders: Sequence[str]) -> str:
+    """The migration's name as the database records it: its path below the migration folder."""
+    for folder in folders:
+        prefix = folder.rstrip("/") + "/"
+        if path.startswith(prefix):
+            return path[len(prefix) :]
+    return path
+
+
 def _migration(path: str, folders: Sequence[str]) -> bool:
     """A migration file: under a migration folder, not a dot file (``.keep`` and the like)."""
     return _under(path, folders) and not path.rsplit("/", 1)[-1].startswith(".")
@@ -1162,3 +1317,10 @@ def _int(value: object) -> int:
         return int(str(value))
     except ValueError:
         return 0
+
+
+def _float(value: object) -> float:
+    try:
+        return float(str(value)) if value is not None else 0.0
+    except ValueError:
+        return 0.0

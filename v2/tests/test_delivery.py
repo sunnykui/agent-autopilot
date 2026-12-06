@@ -8,13 +8,21 @@ import unittest
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest import mock
 
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target, repo_id, target_id
 from autopilot.gate.features import Feature, FeatureMapError, parse
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.verify import Environment, TemplateRefused, check_template
-from autopilot.kernel.interfaces import CheckState, Outcome, PullRequest, TargetVersion, VerifyResult
+from autopilot.kernel.interfaces import (
+    CheckState,
+    DeliveryUnavailable,
+    Outcome,
+    PullRequest,
+    TargetVersion,
+    VerifyResult,
+)
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeBuilder, FakeDelivery, FakeForge, FakeNotifier
@@ -274,6 +282,163 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.freezes("dev"), set())
         self.assertEqual(self.facts("dev")["verified"]["generation"], 8)  # type: ignore[index]
 
+    def test_adopting_an_unknown_production_version_never_takes_production_backwards(self) -> None:
+        # Found in the step-5 drill: after the owner adopted a hand-deployed production version the gate
+        # could not place, the next pass "promoted" Dev's last verified version over it, an older one.
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["prod"] = TargetVersion("hotfix", 7)
+        self.passes(1)
+        self.assertIn("outside", self.freezes("prod"))
+        self.delivery.release(REPO, "prod", "outside", adopt=True)
+        writes = list(self.targets.writes)
+        self.passes(3)
+        self.assertEqual(self.targets.writes, writes)  # nothing older is written over the adopted version
+        self.assertEqual(self.targets.targets["prod"], TargetVersion("hotfix", 7))
+        # What Dev verifies after the adoption is promoted as usual.
+        _, sha = self.merged_ticket({"b.py": "B = 2\n"})
+        self.deliver_fully()
+        self.assertEqual(self.targets.targets["prod"].digest, f"d-{sha}")
+
+    def test_adopting_a_version_the_gate_built_recovers_its_commit(self) -> None:
+        _, sha = self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["prod"] = TargetVersion("hotfix", 7)
+        self.passes(1)
+        self.delivery.release(REPO, "prod", "outside", adopt=True)
+        self.assertEqual(self.facts("prod")["known"]["sha"], "")  # type: ignore[index]  # nobody knows what "hotfix" holds
+        self.targets.targets["prod"] = TargetVersion(f"d-{sha}", 8)  # someone puts Dev's version back by hand
+        self.passes(1)
+        self.assertIn("outside", self.freezes("prod"))
+        self.delivery.release(REPO, "prod", "outside", adopt=True)
+        self.assertEqual(self.facts("prod")["known"]["sha"], sha)  # type: ignore[index]
+
+    # -- found by the step-5 two-family review ----------------------------------
+
+    def test_a_crash_right_after_a_failure_is_recorded_still_rolls_back_and_withdraws(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        good = self.facts("dev")["verified"]
+        bad, bad_sha = self.merged_ticket({"b.py": "B = 'broken'\n"})
+        self.verifier.fail = {"dev": {"fb"}}
+        real = self.delivery._after_failure
+
+        def die(*args: object, **kwargs: object) -> None:
+            raise SystemExit("the gate died here")
+
+        self.delivery._after_failure = die  # type: ignore[method-assign]
+        with self.assertRaises(SystemExit):
+            self.passes(1)
+        self.assertEqual(self.facts("dev")["batch"]["phase"], "failed")  # type: ignore[index]
+        self.delivery._after_failure = real  # type: ignore[method-assign]
+        self.passes(2)
+        self.assertEqual(self.targets.targets["dev"].digest, good["digest"])  # type: ignore[index]
+        self.assertIn(self.state(bad), (State.ROLLED_BACK, State.REVERTING))
+        self.assertIn(f"d-{bad_sha}", self.facts("dev")["failed"])  # type: ignore[arg-type]
+
+    def test_a_revert_that_fails_its_checks_goes_to_the_owner_and_releases_cleanly(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        bad, _ = self.merged_ticket({"b.py": "B = 'broken'\n"})
+        self.verifier.fail = {"dev": {"fb"}}
+        self.passes(2)
+        revert = self.ledger.facts(repo_id(REPO))["revert"]
+        assert isinstance(revert, dict)
+        self.forge.checks[(REPO, revert["head"])] = CheckState.FAILED
+        self.passes(1)
+        self.assertEqual(self.state(bad), State.WAITING_HUMAN)
+        self.assertIn("unclear", self.freezes("dev"))
+        self.assertNotEqual(self.delivery.merge_hold(REPO), "")
+        self.delivery.release(REPO, "dev", "unclear")
+        self.assertEqual(self.delivery.merge_hold(REPO), "")  # nothing left behind holding merges
+
+    def test_one_target_in_trouble_does_not_stop_the_others(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.targets.stuck.add("prod")
+        self.passes(2)  # Dev verified; production written but not serving it yet
+        self.assertIsNone(self.facts("prod").get("verified"))
+        self.targets.stuck.discard("prod")
+
+        def broken(*args: object, **kwargs: object) -> str:
+            raise RuntimeError("builder lost its disk")
+
+        self.builder.build = broken  # type: ignore[method-assign]
+        self.merged_ticket({"b.py": "B = 2\n"})  # Dev now needs a build, which fails every pass
+        self.passes(3)
+        self.assertIsNotNone(self.facts("prod")["verified"])
+        self.assertTrue(any("delivery fault" in n.title for n in self.notifier.sent))
+
+    def test_a_write_that_keeps_failing_freezes_and_tells_the_owner(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+
+        def refuse(*args: object, **kwargs: object) -> None:
+            raise DeliveryUnavailable("permission denied")
+
+        self.targets.write = refuse  # type: ignore[method-assign]
+        self.passes(8)
+        self.assertIn("write", self.freezes("dev"))
+        self.assertIsNone(self.facts("dev").get("batch"))
+
+    def test_a_migration_the_owner_applied_early_is_not_a_dead_end(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.merged_ticket({"a.py": "A = 3\n"})
+        self.write({"migrations/0001_add.sql": "ALTER TABLE t ADD c INT;\n"})
+        migration = self.commit("owner: migration")
+        # The owner applied it right after merging, before the gate released the code before it.
+        self.targets.migrations["dev"] = frozenset({"0001_add.sql"})
+        self.passes(3)
+        self.assertNotIn("migration-ahead", self.freezes("dev"))
+        self.assertEqual(self.facts("dev")["verified"]["sha"], migration)  # type: ignore[index]
+
+    def test_production_gets_the_artifact_dev_verified_or_nothing(self) -> None:
+        real = self.builder.build
+        self.builder.build = lambda repo, sha: real(repo, sha) if not self.facts("dev").get("verified") else f"x-{sha}"  # type: ignore[method-assign]  # noqa: E501
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.passes(3)
+        self.assertIn("artifact", self.freezes("prod"))
+        self.assertNotIn("prod", [t for t, _ in self.targets.writes])
+
+    def test_production_without_a_signed_baseline_check_is_never_released(self) -> None:
+        (self.origin / ".autopilot/features/health.toml").write_text(
+            FEATURE.format(name="health", path="app.py", baseline="false")
+        )
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.passes(4)
+        self.assertIsNotNone(self.facts("dev")["verified"])
+        self.assertNotIn("prod", [t for t, _ in self.targets.writes])
+        self.assertTrue(any("waits for production checks" in n.title for n in self.notifier.sent))
+
+    def test_an_old_owner_request_never_lifts_a_later_freeze(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hotfix", 7)
+        self.passes(1)
+        self.delivery.request(REPO, "dev", "outside", adopt=True)
+        self.passes(1)
+        self.assertNotIn("outside", self.freezes("dev"))
+        self.targets.targets["dev"] = TargetVersion("hotfix", 8)  # someone deploys by hand again
+        self.passes(2)
+        self.assertIn("outside", self.freezes("dev"))  # the earlier request is not applied a second time
+
+    def test_history_keeps_what_a_later_target_still_needs(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.migrations["dev"] = frozenset({"0001_add.sql"})
+        self.write({"migrations/0001_add.sql": "ALTER TABLE t ADD c INT;\n"})
+        migration = self.commit("owner: migration")
+        with mock.patch("autopilot.gate.delivery.HISTORY", 2):
+            for n in range(4):  # Dev moves on while production waits for its migration
+                self.merged_ticket({"b.py": f"B = {n + 10}\n"})
+                self.passes(2)
+            self.assertIn("migration", self.freezes("prod"))
+            shas = [v["sha"] for v in self.facts("dev")["history"]]  # type: ignore[attr-defined]
+            self.assertIn(migration, shas)
+            self.targets.migrations["prod"] = frozenset({"0001_add.sql"})
+            self.passes(2)
+        prod = [v["sha"] for v in self.facts("prod")["history"]]  # type: ignore[attr-defined]
+        self.assertIn(migration, prod)  # production went through the migration commit, as Dev did
+
     def test_a_release_that_never_comes_up_is_charged_after_the_rollback_works(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})
         self.deliver_fully()
@@ -409,7 +574,8 @@ class FeatureMapTest(unittest.TestCase):
         feature = parse("x", b'name = "x"\npaths = ["a"]\ndev = "e.py"\n'
                              b'prod = { template = "http_expect", path = "/api/health", status = 200, contains = "ok" }\n')
         self.assertEqual(check_template(feature, env)[:2], ("https://shop.example", "/api/health"))
-        for path in ("/admin", "//evil.example/x", "/api/../admin", "https://evil.example/"):
+        for path in ("/admin", "//evil.example/x", "/api/../admin", "https://evil.example/", "/api/%2e%2e/admin",
+                     "/api/%2fadmin", "/api/./x", "/api/.."):
             bad = parse("x", f'name = "x"\npaths = ["a"]\ndev = "e.py"\nprod = {{ template = "http_expect", '
                              f'path = "{path}", status = 200, contains = "ok" }}\n'.encode())
             with self.assertRaises(TemplateRefused):
