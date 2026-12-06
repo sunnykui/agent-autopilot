@@ -19,12 +19,13 @@ from typing import Protocol, runtime_checkable
 INTERFACE_VERSIONS: Mapping[str, int] = {
     "AgentAdapter": 2,  # 2: runs inside a room (``run(sandbox, ...)``) instead of a host directory
     "Check": 1,
-    "DeliveryDriver": 1,
-    "Verifier": 1,
+    "DeliveryDriver": 2,  # 2: per-instance observation, migration record; Builder added
+    "Verifier": 2,  # 2: the verifier says which version answered
+    "Builder": 1,
     "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
-    "Forge": 2,  # 2: fetch, issues, check_state; merge takes expected_base
+    "Forge": 3,  # 2: fetch, issues, check_state; merge takes expected_base. 3: merge_sha, close_issue
     "Pipeline": 1,
 }
 
@@ -188,9 +189,20 @@ class TargetVersion:
 
 @dataclass(frozen=True)
 class TargetObservation:
+    """What a target declares and what each of its instances serves (``None``: that instance did not answer).
+
+    ``converged`` only when every instance answered and serves the declared digest."""
+
     declared: TargetVersion | None
-    serving_digests: frozenset[str]
-    converged: bool
+    serving: Mapping[str, str | None] = field(default_factory=dict)
+
+    @property
+    def converged(self) -> bool:
+        return (
+            self.declared is not None
+            and bool(self.serving)
+            and all(digest == self.declared.digest for digest in self.serving.values())
+        )
 
 
 @dataclass(frozen=True)
@@ -204,6 +216,10 @@ class PreconditionFailed(Exception):
     """The target no longer declares the expected version; nothing was written."""
 
 
+class DeliveryUnavailable(Exception):
+    """The target or its declaration could not be reached; nothing is known to have been written."""
+
+
 @runtime_checkable
 class DeliveryDriver(Protocol):
     name: str
@@ -214,6 +230,21 @@ class DeliveryDriver(Protocol):
 
     def write(self, target: str, new: TargetVersion, *, expected: TargetVersion | None) -> None:
         """Set the declared version. Raises ``PreconditionFailed`` if ``expected`` does not match."""
+        ...
+
+    def applied_migrations(self, target: str) -> frozenset[str] | None:
+        """The migrations the target's database records as applied; ``None`` if it cannot be read."""
+        ...
+
+
+@runtime_checkable
+class Builder(Protocol):
+    """Turns a commit into a deployable artifact. The same commit gives the same digest."""
+
+    name: str
+
+    def build(self, repo: str, sha: str) -> str:
+        """Build (or find) the artifact of ``sha``; returns its digest."""
         ...
 
 
@@ -231,6 +262,8 @@ class VerifyRequest:
 
 @dataclass(frozen=True)
 class VerifyResult:
+    """``served_digest``: the version that answered. A pass without it counts as inconclusive."""
+
     outcome: Outcome
     served_digest: str | None = None
     detail: str = ""
@@ -345,6 +378,7 @@ class PullRequest:
     head_sha: str
     merged: bool = False
     base_branch: str = ""
+    merge_sha: str = ""  # the commit the merge put on the target branch; empty while unmerged
 
 
 @dataclass(frozen=True)
@@ -429,6 +463,10 @@ class Forge(Protocol):
         part of the merge; where the code host cannot do the same for the target, the
         implementation checks it immediately before and says so."""
         ...
+
+    def close_issue(self, repo: str, number: int) -> None: ...
+
+    def issue_closed(self, repo: str, number: int) -> bool: ...
 
 
 # -- the pipeline is data ----------------------------------------------------

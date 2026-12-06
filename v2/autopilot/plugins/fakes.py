@@ -15,6 +15,7 @@ from autopilot.kernel.interfaces import (
     CheckResult,
     CheckState,
     DeliveryCapabilities,
+    DeliveryUnavailable,
     EndReason,
     Finding,
     ForgeRejected,
@@ -84,24 +85,55 @@ class FakePathCheck:
 
 @dataclass
 class FakeDelivery:
-    """In-memory deploy targets with conditional writes."""
+    """In-memory deploy targets with conditional writes.
+
+    Instances follow a write at once unless ``stuck`` names the target (they keep serving the old
+    version) or ``down`` names it (they stop answering). ``migrations`` is each target's record."""
 
     name: str = "fake-delivery"
     conditional: bool = True
     targets: dict[str, TargetVersion] = field(default_factory=dict)
+    serving: dict[str, str | None] = field(default_factory=dict)
+    stuck: set[str] = field(default_factory=set)
+    down: set[str] = field(default_factory=set)
+    migrations: dict[str, frozenset[str] | None] = field(default_factory=dict)
+    writes: list[tuple[str, str]] = field(default_factory=list)
+    crash_after_write: bool = False  # the write lands, then the caller never hears back
 
     def capabilities(self) -> DeliveryCapabilities:
         return DeliveryCapabilities(conditional_write=self.conditional)
 
     def observe(self, target: str) -> TargetObservation:
         declared = self.targets.get(target)
-        serving = frozenset({declared.digest}) if declared else frozenset()
-        return TargetObservation(declared, serving, converged=True)
+        if target in self.down:
+            return TargetObservation(declared, {f"{target}/1": None})
+        if declared is not None and target not in self.stuck:
+            self.serving[target] = declared.digest
+        return TargetObservation(declared, {f"{target}/1": self.serving.get(target)})
 
     def write(self, target: str, new: TargetVersion, *, expected: TargetVersion | None) -> None:
         if self.conditional and self.targets.get(target) != expected:
             raise PreconditionFailed(target)
         self.targets[target] = new
+        self.writes.append((target, new.digest))
+        if self.crash_after_write:
+            self.crash_after_write = False
+            raise DeliveryUnavailable("connection lost after sending")
+
+    def applied_migrations(self, target: str) -> frozenset[str] | None:
+        return self.migrations.get(target, frozenset())
+
+
+@dataclass
+class FakeBuilder:
+    """Digest = "d-" + the commit id."""
+
+    name: str = "fake-builder"
+    built: list[str] = field(default_factory=list)
+
+    def build(self, repo: str, sha: str) -> str:
+        self.built.append(sha)
+        return f"d-{sha}"
 
 
 @dataclass
@@ -196,6 +228,7 @@ class FakeForge:
     open_issues: dict[str, list[Issue]] = field(default_factory=dict)
     checks: dict[tuple[str, str], CheckState] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)  # repo -> a local git dir standing in for the remote
+    closed_issues: set[tuple[str, int]] = field(default_factory=set)
     writes: list[str] = field(default_factory=list)
     _fail: tuple[bool, bool] = (False, False)
 
@@ -281,6 +314,12 @@ class FakeForge:
         if pull is None or pull.merged or pull.head_sha != expected_head or pull.base_branch != expected_base:
             raise ForgeRejected("pull request is not at the expected head or target")
         merge_sha = f"merge-of-{expected_head}"
-        merged = PullRequest(number, pull.head_branch, pull.head_sha, True, pull.base_branch)
+        merged = PullRequest(number, pull.head_branch, pull.head_sha, True, pull.base_branch, merge_sha)
         self._write(f"merge {repo} #{number}", lambda: self.pulls.__setitem__((repo, number), merged))
         return merge_sha
+
+    def close_issue(self, repo: str, number: int) -> None:
+        self._write(f"close {repo} #{number}", lambda: self.closed_issues.add((repo, number)))
+
+    def issue_closed(self, repo: str, number: int) -> bool:
+        return (repo, number) in self.closed_issues

@@ -26,7 +26,10 @@ from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, Ver
 
 BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity", "run_record"
+PURE_REVERT = "pure_revert"  # the gate checked mechanically that a commit only takes a merged change back out
 ABSENT = "absent"
+# The intent kinds this broker writes and reconciles; other kinds belong to other writers (delivery).
+KINDS = frozenset({"push", "open_pr", "comment", "merge", "close_issue"})
 _SLUG_LENGTH = 60
 
 
@@ -39,6 +42,11 @@ def branch_of(ticket_id: str) -> str:
     # two different tickets from ever sharing a branch.
     digest = hashlib.sha256(ticket_id.encode("utf-8", "surrogatepass")).hexdigest()[:10]
     return f"agent/{slug[:_SLUG_LENGTH].rstrip('-') or 't'}-{digest}"
+
+
+def revert_branch_of(ticket_id: str) -> str:
+    """The one branch that takes a ticket's merged change back out (SPEC §6.3)."""
+    return branch_of(f"revert:{ticket_id}")
 
 
 class Refused(Exception):
@@ -94,10 +102,12 @@ class Broker:
         if self._ledger.ticket_repo(ticket_id) != repo:
             raise Refused(f"ticket {ticket_id} does not belong to {repo}")
 
-    def _require_target(self, ticket_id: str, repo: str, branch: str) -> None:
-        """Evidence belongs to a ticket; a ticket has exactly one repository and one branch."""
-        if not BRANCH.fullmatch(branch) or branch != branch_of(ticket_id):
-            raise Refused(f"ticket {ticket_id} is only written to {branch_of(ticket_id)}, not {branch!r}")
+    def _require_target(self, ticket_id: str, repo: str, branch: str, *, revert: bool = False) -> None:
+        """Evidence belongs to a ticket; a ticket has exactly one repository, one work branch and one
+        revert branch."""
+        own = revert_branch_of(ticket_id) if revert else branch_of(ticket_id)
+        if not BRANCH.fullmatch(branch) or branch != own:
+            raise Refused(f"ticket {ticket_id} is only written to {own}, not {branch!r}")
         self._require_repo(ticket_id, repo)
 
     def _require_passed(self, ticket_id: str, head_sha: str, kinds: tuple[str, ...]) -> None:
@@ -127,14 +137,49 @@ class Broker:
         self._send(op_id, lambda: self._forge.push(repo, branch, candidate.head_sha, expected_head=current))
         self._ledger.complete_intent(op_id, {"head": candidate.head_sha})
 
+    def push_revert(self, repo: str, ticket_id: str, sha: str, *, generation: int) -> None:
+        """Push a commit the gate checked to be a pure revert of the ticket's merge (SPEC §6.3: light gate)."""
+        branch = revert_branch_of(ticket_id)
+        self._require_repo(ticket_id, repo)
+        self._require_passed(ticket_id, sha, (PURE_REVERT,))
+        current = self._forge.branch_head(repo, branch)
+        if current == sha:
+            return
+        op_id = self._ledger.prepare_intent(
+            "push", f"{repo}:{branch}", generation=generation, precondition=current or ABSENT, ticket_id=ticket_id,
+            detail={"repo": repo, "branch": branch, "sha": sha},
+        )  # fmt: skip
+        self._send(op_id, lambda: self._forge.push(repo, branch, sha, expected_head=current))
+        self._ledger.complete_intent(op_id, {"head": sha})
+
+    def merge_revert(self, repo: str, number: int, base_branch: str, *, ticket_id: str, generation: int) -> str:
+        """Merge a revert: required checks green and the pure-revert check, both on the head shown now."""
+        pull = self._forge.pull_request(repo, number)
+        if pull is None or pull.merged:
+            raise Refused(f"{repo}#{number} is not an open pull request")
+        self._require_target(ticket_id, repo, pull.head_branch, revert=True)
+        if pull.base_branch != base_branch:
+            raise Refused(f"{repo}#{number} goes into {pull.base_branch!r}, not {base_branch!r}")
+        head = pull.head_sha
+        self._require_passed(ticket_id, head, (PURE_REVERT, CHECKS))
+        op_id = self._ledger.prepare_intent(
+            "merge", f"{repo}#{number}", generation=generation, precondition=head, ticket_id=ticket_id,
+            detail={"repo": repo, "number": number, "branch": pull.head_branch},
+        )  # fmt: skip
+        merge_sha = self._send(
+            op_id, lambda: self._forge.merge(repo, number, expected_head=head, expected_base=base_branch)
+        )
+        self._ledger.complete_intent(op_id, {"merge_sha": merge_sha})
+        return merge_sha
+
     def open_pull_request(
         self, repo: str, branch: str, base_branch: str, *, ticket_id: str, issue: int, title: str, summary: str,
-        generation: int,
+        generation: int, revert: bool = False,
     ) -> PullRequest:  # fmt: skip
         body = f"{summary.rstrip()}\n\nRefs #{issue}"
         if closing_keyword(title) or closing_keyword(body):
             raise Refused("pull request text must not contain an issue-closing keyword")
-        self._require_target(ticket_id, repo, branch)
+        self._require_target(ticket_id, repo, branch, revert=revert)
         existing = self._forge.find_pull_request(repo, branch)
         if existing is not None:
             if existing.base_branch != base_branch:
@@ -225,6 +270,8 @@ class Broker:
         """
         settled: dict[str, IntentStatus] = {}
         for intent in self._ledger.open_intents():
+            if intent.kind not in KINDS:
+                continue  # reconciled by whoever wrote it
             if intent.status is IntentStatus.PREPARED:
                 self._ledger.fail_intent(intent.op_id, {"reason": "never sent"})
                 settled[intent.op_id] = IntentStatus.FAILED
@@ -236,7 +283,7 @@ class Broker:
             if happened is None:
                 settled[intent.op_id] = self._ledger.reconcile_undecided(intent.op_id, max_tries=self._max_tries)
             elif happened:
-                self._ledger.complete_intent(intent.op_id, {"found_on_remote": True})
+                self._ledger.complete_intent(intent.op_id, {"found_on_remote": True, **self._found(intent)})
                 settled[intent.op_id] = IntentStatus.DONE
             elif (self._ledger.seconds_since_send(intent.op_id) or 0.0) < self._settle:
                 settled[intent.op_id] = intent.status
@@ -244,6 +291,26 @@ class Broker:
                 self._ledger.fail_intent(intent.op_id, {"reason": "not found on remote"})
                 settled[intent.op_id] = IntentStatus.FAILED
         return settled
+
+    def _found(self, intent: Intent) -> dict[str, object]:
+        """What the remote shows about a write found there, as the sender would have recorded it."""
+        if intent.kind != "merge":
+            return {}
+        detail = self._ledger.intent_detail(intent.op_id)
+        number = detail["number"]
+        assert isinstance(number, int)
+        pull = self._forge.pull_request(str(detail["repo"]), number)
+        return {"merge_sha": pull.merge_sha} if pull is not None and pull.merge_sha else {}
+
+    def close_issue(self, repo: str, number: int, *, ticket_id: str, generation: int) -> None:
+        """Close the ticket's issue. Only the gate closes issues, after production verification (SPEC §4.2)."""
+        self._require_repo(ticket_id, repo)
+        op_id = self._ledger.prepare_intent(
+            "close_issue", f"{repo}#{number}", generation=generation, ticket_id=ticket_id,
+            detail={"repo": repo, "number": number},
+        )  # fmt: skip
+        self._send(op_id, lambda: self._forge.close_issue(repo, number))
+        self._ledger.complete_intent(op_id, {})
 
     def _happened(self, intent: Intent) -> bool | None:
         detail = self._ledger.intent_detail(intent.op_id)
@@ -274,4 +341,8 @@ class Broker:
             if pull is None or pull.head_sha != intent.precondition:
                 return None  # the head moved, or the pull request is gone: someone has to look
             return pull.merged
+        if intent.kind == "close_issue":
+            number = detail["number"]
+            assert isinstance(number, int)
+            return self._forge.issue_closed(repo, number)
         return None

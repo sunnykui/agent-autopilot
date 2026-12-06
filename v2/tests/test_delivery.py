@@ -1,0 +1,420 @@
+"""Delivery from the main branch to verified production, with a real git history and in-memory targets."""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from autopilot.gate.broker import Broker
+from autopilot.gate.delivery import Delivery, DeliveryConfig, Target, repo_id, target_id
+from autopilot.gate.features import Feature, FeatureMapError, parse
+from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.verify import Environment, TemplateRefused, check_template
+from autopilot.kernel.interfaces import CheckState, Outcome, PullRequest, TargetVersion, VerifyResult
+from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger
+from autopilot.kernel.states import State
+from autopilot.plugins.fakes import FakeBuilder, FakeDelivery, FakeForge, FakeNotifier
+
+REPO = "o/r"
+FEATURE = 'name = "{name}"\npaths = ["{path}"]\ndev = "e2e/{name}.py"\nbaseline = {baseline}\nprod = {{ template = "http_expect", path = "/{name}", status = 200, contains = "ok" }}\n'
+
+
+def git(cwd: Path, *args: str) -> str:
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    return subprocess.run(["git", *who, *args], cwd=cwd, env=env, capture_output=True, check=True).stdout.decode().strip()
+
+
+@dataclass
+class StubVerifier:
+    """Each feature passes unless listed in ``fail`` / ``unsure`` for that environment. Production answers carry
+    the digest the target serves (or ``served`` when set)."""
+
+    delivery: FakeDelivery
+    fail: dict[str, set[str]] = field(default_factory=dict)
+    unsure: dict[str, set[str]] = field(default_factory=dict)
+    served: str | None = None
+    runs: list[tuple[str, str, tuple[str, ...]]] = field(default_factory=list)
+
+    def _result(self, env: str, feature: Feature, served: str | None) -> VerifyResult:
+        if feature.name in self.fail.get(env, set()):
+            return VerifyResult(Outcome.FAIL, served, f"{feature.name} broke")
+        if feature.name in self.unsure.get(env, set()):
+            return VerifyResult(Outcome.INCONCLUSIVE, served, "cannot tell")
+        return VerifyResult(Outcome.PASS, served, "ok")
+
+    def dev(self, features: Sequence[Feature], sha: str, environment: Environment) -> dict[str, VerifyResult]:
+        self.runs.append(("dev", sha, tuple(f.name for f in features)))
+        return {f.name: self._result("dev", f, None) for f in features}
+
+    def prod(self, features: Sequence[Feature], environment: Environment) -> dict[str, VerifyResult]:
+        served = self.served or self.delivery.serving.get("prod")
+        self.runs.append(("prod", str(served), tuple(f.name for f in features)))
+        return {f.name: self._result("prod", f, served) for f in features if f.prod_template}
+
+
+@dataclass
+class MergingForge(FakeForge):
+    """Merging a pull request fast-forwards the source repository's main branch to its head (like a revert)."""
+
+    mirror_dir: Path | None = None
+
+    def merge(self, repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
+        super().merge(repo, number, expected_head=expected_head, expected_base=expected_base)
+        source = self.sources[repo]
+        git(source, "fetch", "-q", str(self.mirror_dir), expected_head)
+        git(source, "update-ref", "refs/heads/main", expected_head)
+        pull = self.pulls[(repo, number)]
+        self.pulls[(repo, number)] = PullRequest(number, pull.head_branch, pull.head_sha, True, pull.base_branch,
+                                                 expected_head)
+        self.branches[(repo, "main")] = expected_head
+        return expected_head
+
+
+class DeliveryTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.origin = root / "origin"
+        self.origin.mkdir()
+        git(self.origin, "init", "-q", "-b", "main")
+        self.write({
+            "a.py": "A = 1\n", "b.py": "B = 1\n", "migrations/.keep": "",
+            ".autopilot/features/health.toml": FEATURE.format(name="health", path="app.py", baseline="true"),
+            ".autopilot/features/fa.toml": FEATURE.format(name="fa", path="a.py", baseline="false"),
+            ".autopilot/features/fb.toml": FEATURE.format(name="fb", path="b.py", baseline="false"),
+        })
+        self.base = self.commit("base")
+        self.now = [1000.0]
+        self.ledger = Ledger(root / "ledger.db", clock=lambda: self.now[0])
+        self.addCleanup(self.ledger.close)
+        self.mirror = Mirror.init(root / "mirror.git")
+        self.forge = MergingForge(sources={REPO: self.origin}, mirror_dir=self.mirror.git_dir)
+        self.targets = FakeDelivery()
+        self.verifier = StubVerifier(self.targets)
+        self.notifier = FakeNotifier()
+        self.builder = FakeBuilder()
+        self.broker = Broker(self.forge, self.ledger, settle_seconds=0)
+        self.cfg = DeliveryConfig(
+            repo=REPO, base_branch="main", builder=self.builder, driver=self.targets, migration_dirs=("migrations",),
+            targets=(Target("dev", Environment("dev", "dev", "http://dev"), converge_seconds=60),
+                     Target("prod", Environment("prod", "prod", "http://prod", version_header="X-Digest"),
+                            converge_seconds=60)),
+            inconclusive_retry_seconds=60, inconclusive_limit_seconds=600, settle_seconds=0,
+        )
+        self.delivery = Delivery(
+            ledger=self.ledger, forge=self.forge, broker=self.broker, mirrors=lambda repo: self.mirror,
+            verifiers=lambda repo: self.verifier, repos={REPO: self.cfg}, notifier=self.notifier,
+            identity=Identity("gate", "g@example.invalid"), clock=lambda: self.now[0],
+        )
+        self.tickets = 0
+
+    # -- helpers --------------------------------------------------------------
+
+    def write(self, files: dict[str, str]) -> None:
+        for name, text in files.items():
+            path = self.origin / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def commit(self, message: str) -> str:
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-q", "-m", message)
+        sha = git(self.origin, "rev-parse", "HEAD")
+        if hasattr(self, "forge"):
+            self.forge.branches[(REPO, "main")] = sha
+        return sha
+
+    def merged_ticket(self, files: dict[str, str]) -> tuple[str, str]:
+        """A ticket of this gate whose change landed on main (as the ticket flow leaves it)."""
+        self.tickets += 1
+        ticket = f"{REPO}#{self.tickets}"
+        self.ledger.create_ticket(ticket, REPO)
+        for state in (State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED, State.MERGED):
+            self.ledger.move_ticket(ticket, state, reason="test", slot_limit=5)
+        self.write(files)
+        sha = self.commit(f"ticket {self.tickets}")
+        self.ledger.record(EventKind.FACT, ticket, {"issue": self.tickets, "merge_sha": sha, "pull": 100 + self.tickets})
+        return ticket, sha
+
+    def passes(self, count: int = 1, step: float = 1.0) -> None:
+        for _ in range(count):
+            self.now[0] += step
+            self.delivery.run_once()
+
+    def facts(self, target: str) -> dict[str, object]:
+        return self.ledger.facts(target_id(REPO, target))
+
+    def state(self, ticket: str) -> State:
+        return self.ledger.ticket(ticket).state
+
+    def freezes(self, target: str) -> set[str]:
+        freezes = self.facts(target).get("freezes")
+        return set(freezes) if isinstance(freezes, dict) else set()
+
+    def deliver_fully(self) -> None:
+        self.passes(4)
+
+    # -- the main line ----------------------------------------------------------
+
+    def test_merge_to_verified_production_closes_the_issue(self) -> None:
+        ticket, sha = self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.assertEqual(self.targets.targets["dev"], TargetVersion(f"d-{sha}", 1))
+        self.assertEqual(self.targets.targets["prod"], TargetVersion(f"d-{sha}", 1))
+        self.assertEqual(self.state(ticket), State.CLOSED)
+        self.assertIn((REPO, 1), self.forge.closed_issues)
+        # Dev ran the whole map; production ran its signed checks (first release: everything).
+        self.assertEqual(self.verifier.runs[0], ("dev", sha, ("fa", "fb", "health")))
+        self.assertEqual(self.verifier.runs[1][0], "prod")
+
+    def test_production_checks_only_what_changed_plus_the_baseline(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.merged_ticket({"b.py": "B = 2\n"})
+        self.verifier.runs.clear()
+        self.deliver_fully()
+        prod = [run for run in self.verifier.runs if run[0] == "prod"]
+        self.assertEqual(prod[-1][2], ("fb", "health"))
+
+    def test_a_deploy_accepted_before_the_gate_crashed_is_verified_not_lost(self) -> None:
+        # Drill: the remote accepted the write, the gate never heard back (SPEC §4.3, §9 step 5).
+        ticket, sha = self.merged_ticket({"a.py": "A = 2\n"})
+        self.targets.crash_after_write = True
+        self.passes(1)
+        intents = [i for i in self.ledger.unresolved_intents() if i.kind == "deliver"]
+        self.assertEqual([i.status for i in intents], [IntentStatus.SENDING])
+        self.deliver_fully()
+        self.assertEqual(self.ledger.intent(intents[0].op_id).status, IntentStatus.DONE)
+        self.assertEqual(self.targets.writes.count(("dev", f"d-{sha}")), 1)  # never sent twice
+        self.assertEqual(self.state(ticket), State.CLOSED)
+
+    # -- failures -----------------------------------------------------------------
+
+    def test_a_clear_failure_rolls_back_withdraws_the_ticket_and_gives_it_a_new_attempt(self) -> None:
+        first, _ = self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        bad, bad_sha = self.merged_ticket({"b.py": "B = 'broken'\n"})
+        self.verifier.fail = {"dev": {"fb"}}
+        self.passes(1)
+        good = self.facts("dev")["verified"]
+        self.assertEqual(self.state(bad), State.ROLLED_BACK)
+        self.assertIn(f"d-{bad_sha}", self.facts("dev")["failed"])  # type: ignore[arg-type]
+        self.assertIn("withdrawing", self.delivery.merge_hold(REPO))  # merges wait meanwhile (SPEC §6.2)
+        self.passes(1)  # rollback converges; the revert is built and pushed
+        self.assertEqual(self.targets.targets["dev"].digest, good["digest"])  # type: ignore[index]
+        self.assertEqual(self.state(bad), State.REVERTING)
+        revert = self.ledger.facts(repo_id(REPO))["revert"]
+        assert isinstance(revert, dict)
+        self.assertEqual(self.mirror.tree_of(revert["head"]), self.mirror.tree_of(revert["onto"] + "~1"))
+        self.forge.checks[(REPO, revert["head"])] = CheckState.PASSED
+        self.verifier.fail = {}
+        self.passes(3)
+        self.assertEqual(self.state(bad), State.RUNNING)
+        self.assertEqual(self.delivery.merge_hold(REPO), "")
+        facts = self.ledger.facts(bad)
+        self.assertEqual((facts["merge_sha"], facts["head"], facts["reverts"]), ("", "", 1))
+        self.assertIn("taken back out", str(facts["feedback"]))
+        self.assertEqual(self.state(first), State.CLOSED)
+
+    def test_partial_failure_in_production_rolls_back_the_batch_and_promotes_the_rest(self) -> None:
+        # Drill: two tickets in one production batch, one of them fails there (SPEC §6.3).
+        self.merged_ticket({"app.py": "x = 0\n"})
+        self.deliver_fully()
+        verified = self.facts("prod")["verified"]
+        good, _ = self.merged_ticket({"a.py": "A = 2\n"})
+        bad, _ = self.merged_ticket({"b.py": "B = 'broken'\n"})
+        self.verifier.fail = {"prod": {"fb"}}
+        self.passes(3)
+        self.assertIn(self.state(bad), (State.ROLLED_BACK, State.REVERTING))
+        self.passes(1)
+        self.assertEqual(self.targets.targets["prod"].digest, verified["digest"])  # type: ignore[index]
+        self.assertEqual(self.state(good), State.VERIFIED)  # verified on Dev, not closed: production failed
+        revert = self.ledger.facts(repo_id(REPO))["revert"]
+        assert isinstance(revert, dict)
+        self.forge.checks[(REPO, revert["head"])] = CheckState.PASSED
+        self.verifier.fail = {}
+        self.passes(6)
+        self.assertEqual(self.state(good), State.CLOSED)  # promoted on the digest without the failed change
+        self.assertEqual(self.state(bad), State.RUNNING)
+        prod_sha = self.facts("prod")["verified"]["sha"]  # type: ignore[index]
+        self.assertEqual(git(self.origin, "show", f"{prod_sha}:b.py"), "B = 1")
+
+    def test_a_rollback_that_raced_with_someone_else_is_not_written(self) -> None:
+        # Drill: someone deploys between the gate's release and its rollback (SPEC §6.3).
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.merged_ticket({"b.py": "B = 2\n"})
+        self.targets.stuck.add("dev")  # never converges, so the gate will roll back
+        self.passes(1)
+        self.now[0] += 61
+        self.targets.targets["dev"] = TargetVersion("someone-elses", 9)  # the race
+        writes = list(self.targets.writes)
+        self.delivery.run_once()
+        self.assertEqual(self.targets.writes, writes)  # nothing written over their version
+        self.assertEqual(self.targets.targets["dev"], TargetVersion("someone-elses", 9))
+        self.assertIn("outside", self.freezes("dev"))
+        self.assertTrue(any("frozen" in n.title for n in self.notifier.sent))
+
+    def test_a_version_nobody_wrote_freezes_until_the_owner_adopts_it(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["dev"] = TargetVersion("hotfix", 7)
+        self.merged_ticket({"b.py": "B = 2\n"})
+        self.passes(2)
+        self.assertIn("outside", self.freezes("dev"))
+        self.assertNotIn(("dev", "hotfix"), self.targets.writes)
+        self.delivery.release(REPO, "dev", "outside", adopt=True)
+        self.passes(3)
+        self.assertEqual(self.freezes("dev"), set())
+        self.assertEqual(self.facts("dev")["verified"]["generation"], 8)  # type: ignore[index]
+
+    def test_a_release_that_never_comes_up_is_charged_after_the_rollback_works(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        bad, _ = self.merged_ticket({"b.py": "B = 2\n"})
+        self.targets.stuck.add("dev")  # the instances keep serving the previous version
+        self.passes(1)
+        self.assertEqual(self.state(bad), State.MERGED)  # not charged before the deadline
+        self.now[0] += 61
+        self.passes(1)  # deadline: rollback written, and it converges at once
+        self.assertEqual(self.state(bad), State.ROLLED_BACK)
+
+    def test_when_the_previous_version_does_not_come_up_either_nobody_is_charged(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        bad, _ = self.merged_ticket({"b.py": "B = 2\n"})
+        self.targets.down.add("dev")
+        self.passes(1)
+        self.now[0] += 61
+        self.passes(1)
+        self.now[0] += 61
+        self.passes(1)
+        self.assertIn("environment", self.freezes("dev"))
+        self.assertEqual(self.state(bad), State.MERGED)
+
+    def test_an_unclear_failure_freezes_promotion_and_merging(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.write({"b.py": "B = 'from someone else'\n"})
+        self.commit("someone else's change")
+        self.verifier.fail = {"dev": {"fb"}}
+        self.passes(2)
+        self.assertIn("unclear", self.freezes("dev"))
+        self.assertIn("frozen", self.delivery.merge_hold(REPO))
+
+    def test_cannot_tell_is_retried_then_treated_as_unverified(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        ticket, sha = self.merged_ticket({"b.py": "B = 2\n"})
+        self.verifier.unsure = {"dev": {"fb"}}
+        self.passes(1)
+        self.assertIsNotNone(self.facts("dev").get("batch"))
+        self.passes(12, step=60)
+        self.assertIn(f"d-{sha}", self.facts("dev")["failed"])  # type: ignore[arg-type]
+        self.assertEqual(self.state(ticket), State.MERGED)  # an observation problem is nobody's fault
+
+    def test_production_must_name_the_version_that_answered(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.verifier.served = "an-old-replica"
+        self.passes(2)
+        batch = self.facts("prod").get("batch")
+        assert isinstance(batch, dict)
+        self.assertEqual(batch["phase"], "verify")  # not passed: cannot tell which version answered
+        self.assertIsNone(self.facts("prod").get("verified"))
+
+    def test_a_failed_digest_is_not_deployed_again_by_itself(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.write({"b.py": "B = 'x'\n"})
+        sha = self.commit("outside change")
+        self.verifier.fail = {"dev": {"fb"}}
+        self.passes(4)
+        self.assertEqual(self.targets.writes.count(("dev", f"d-{sha}")), 1)
+
+    def test_two_rollbacks_in_a_day_freeze_the_target(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.stuck.add("dev")
+        for n in range(2):
+            self.write({"a.py": f"A = {10 + n}\n"})
+            self.commit(f"outside {n}")
+            self.passes(1)
+            self.now[0] += 61
+            self.passes(1)
+            self.assertIn("unclear", self.freezes("dev"))  # someone else's change: nobody to charge
+            if n == 0:
+                self.delivery.release(REPO, "dev", "unclear")
+        self.assertIn("rollbacks", self.freezes("dev"))
+
+    # -- migrations (SPEC §6.4) -------------------------------------------------
+
+    def test_a_migration_is_released_on_its_own_after_the_owner_applies_it(self) -> None:
+        # Drill: the owner merged and applied a migration by hand; deployment resumes by itself.
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        before, before_sha = self.merged_ticket({"a.py": "A = 3\n"})
+        self.write({"migrations/0001_add.sql": "ALTER TABLE t ADD c INT;\n"})
+        migration = self.commit("owner: migration")
+        after, after_sha = self.merged_ticket({"b.py": "B = 2\n"})
+        self.passes(3)
+        self.assertEqual(self.facts("dev")["verified"]["sha"], before_sha)  # type: ignore[index]
+        self.assertIn("migration", self.freezes("dev"))
+        self.assertTrue(any("0001_add.sql" in n.body for n in self.notifier.sent))
+        self.assertEqual(self.state(before), State.CLOSED)
+        self.targets.migrations["dev"] = frozenset({"0001_add.sql"})
+        self.passes(2)
+        self.assertEqual(self.facts("dev")["verified"]["sha"], migration)  # type: ignore[index]
+        self.assertIn("migration", self.freezes("prod"))  # production waits for its own record
+        self.targets.migrations["prod"] = frozenset({"0001_add.sql"})
+        self.passes(6)
+        self.assertEqual(self.facts("prod")["verified"]["sha"], after_sha)  # type: ignore[index]
+        self.assertEqual(self.state(after), State.CLOSED)
+
+    def test_code_older_than_the_database_is_never_rolled_back_to(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.write({"migrations/0001_add.sql": "ALTER TABLE t ADD c INT;\n"})
+        self.commit("owner: migration")
+        self.targets.migrations["dev"] = frozenset({"0001_add.sql"})
+        self.targets.stuck.add("dev")
+        self.passes(1)
+        self.now[0] += 61
+        writes = list(self.targets.writes)
+        self.passes(1)
+        self.assertEqual(self.targets.writes, writes)  # no rollback to code without the migration
+        self.assertIn("migration-ahead", self.freezes("dev"))
+
+
+class FeatureMapTest(unittest.TestCase):
+    def test_entries_are_strict_data(self) -> None:
+        good = parse("x", FEATURE.format(name="fa", path="a.py", baseline="false").encode())
+        self.assertEqual((good.name, good.prod_template, dict(good.prod_params)["path"]), ("fa", "http_expect", "/fa"))
+        for broken in (
+            'name = "x"\npaths = ["a"]\ndev = "../x.py"\nprod = { evidence = "none" }\n',
+            'name = "x"\npaths = ["a"]\ndev = "e.py"\nprod = { evidence = "passive", metric = "m" }\n',
+            'name = "x"\npaths = ["a"]\ndev = "e.py"\nprod = { evidence = "none" }\nrun = "rm -rf /"\n',
+            'name = "x"\npaths = []\ndev = "e.py"\nprod = { evidence = "none" }\n',
+        ):
+            with self.assertRaises(FeatureMapError):
+                parse("x", broken.encode())
+
+    def test_templates_stay_inside_their_scope(self) -> None:
+        env = Environment("prod", "prod", "https://shop.example", path_prefixes=("/api/",), version_header="X-V")
+        feature = parse("x", b'name = "x"\npaths = ["a"]\ndev = "e.py"\n'
+                             b'prod = { template = "http_expect", path = "/api/health", status = 200, contains = "ok" }\n')
+        self.assertEqual(check_template(feature, env)[:2], ("https://shop.example", "/api/health"))
+        for path in ("/admin", "//evil.example/x", "/api/../admin", "https://evil.example/"):
+            bad = parse("x", f'name = "x"\npaths = ["a"]\ndev = "e.py"\nprod = {{ template = "http_expect", '
+                             f'path = "{path}", status = 200, contains = "ok" }}\n'.encode())
+            with self.assertRaises(TemplateRefused):
+                check_template(bad, env)
+
+
+if __name__ == "__main__":
+    unittest.main()

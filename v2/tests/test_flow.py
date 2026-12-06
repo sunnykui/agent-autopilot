@@ -22,6 +22,7 @@ from autopilot.kernel.interfaces import (
     CheckState,
     EndReason,
     Issue,
+    PullRequest,
     Role,
     Sandbox,
     TaskPackage,
@@ -136,6 +137,8 @@ class FlowTest(unittest.TestCase):
         self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
         self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
         self.assertTrue(self.forge.pulls[(REPO, pull.number)].merged)
+        # Delivery finds the release by the merge commit (a squash merge leaves the head off the main line).
+        self.assertEqual(self.ledger.facts(ticket)["merge_sha"], f"merge-of-{self.head_of(ticket)}")
         self.assertIn("Refs #1", self.review_agent.seen[0].instructions + "Refs #1")
         self.assertEqual(flow.run_once(), [])  # nothing new: the merged ticket is not taken again
 
@@ -233,6 +236,7 @@ class FlowTest(unittest.TestCase):
         self.assertIs(self.ledger.ticket(ticket).state, State.ENQUEUED)
         self.now[0] += 3600
         self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+        self.assertEqual(self.ledger.facts(ticket)["merge_sha"], f"merge-of-{self.head_of(ticket)}")
 
     def test_a_merge_that_never_left_is_sent_again(self) -> None:
         flow = self.flow()
@@ -325,6 +329,51 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once()[0], (ticket, Step.REWORK))  # the writer then gets the new findings
         self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
         self.assertTrue(second.seen)
+
+    def test_a_migration_waits_for_the_owner_and_goes_on_once_they_merge_it(self) -> None:
+        # SPEC §6.4, first version: the system merges no migration; the owner merges and applies it.
+        self.writer.script = FIX + " && mkdir -p migrations && echo 'ALTER TABLE t ADD c INT;' > migrations/0001.sql"
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", migration_dirs=("migrations",))  # type: ignore[index]
+        flow.review_agents = [self.review_agent, ScriptedReviewer("fam-third", [PASS], name="second")]  # high risk
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        self.assertIn("migrations/0001.sql", self.notifier.sent[-1].body)
+        number = int(str(self.ledger.facts(ticket)["pull"]))
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = PullRequest(number, pull.head_branch, pull.head_sha, True, "main", "owner-sha")
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+        self.assertEqual(self.ledger.facts(ticket)["merge_sha"], "owner-sha")
+
+    def test_merging_waits_while_delivery_holds_the_repository(self) -> None:
+        flow = self.flow()
+        flow.merge_hold = lambda repo: "withdrawing o/r#9 after a failed release"
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(ticket, Step.PENDING)])
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        flow.merge_hold = lambda repo: ""
+        self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+
+    def test_a_delivered_ticket_is_looked_back_on_when_it_closes(self) -> None:
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", delivers=True)  # type: ignore[index]
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        flow.run_once()
+        flow.run_once()
+        self.assertNotIn("retro", self.ledger.facts(ticket))  # merged is not finished when it delivers
+        for state in (State.DEPLOYED, State.VERIFIED, State.CLOSED):
+            self.ledger.move_ticket(ticket, state, reason="test")
+        flow.run_once()
+        self.assertIn("retro", self.ledger.facts(ticket))
 
     def test_a_held_repository_moves_nothing(self) -> None:
         flow = self.flow()

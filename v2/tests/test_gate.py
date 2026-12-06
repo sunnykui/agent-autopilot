@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
+from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of, revert_branch_of
 from autopilot.gate.executor import Candidate, PatchRejected, PatchRules, Reason, WriteExecutor, is_protected
 from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.rooms import collect_patch, stage_snapshot, stage_workspace
@@ -523,6 +523,28 @@ class BrokerTest(GateCase):
         self.forge.pulls[key] = PullRequest(key[1], "agent/t1", candidate.head_sha, True, "main")  # merged meanwhile
         self.now[0] += 120
         self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.DONE})
+
+    def test_writes_of_other_kinds_are_left_to_their_own_reconciler(self) -> None:
+        # Found in design review: the broker used to take every open intent, a deploy included, and hand it
+        # to the owner as undecided.
+        op = self.ledger.prepare_intent("deliver", "o/r:dev", generation=1, ticket_id=None, detail={"x": 1})
+        self.ledger.begin_send(op)
+        self.assertNotIn(op, self.broker.reconcile())
+        self.assertIs(self.ledger.intent(op).status, IntentStatus.SENDING)
+
+    def test_closing_an_issue_whose_answer_was_lost_is_found_closed(self) -> None:
+        self.forge.fail_next(after_effect=True)
+        with self.assertRaises(OutcomeUnknown):
+            self.broker.close_issue(REPO, 7, ticket_id="t1", generation=1)
+        self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.DONE})
+        self.assertTrue(self.forge.issue_closed(REPO, 7))
+
+    def test_a_revert_is_pushed_only_with_the_pure_revert_check_on_that_commit(self) -> None:
+        with self.assertRaises(Refused):
+            self.broker.push_revert(REPO, "t1", "abc123", generation=1)
+        self.ledger.record_evidence("t1", "pure_revert", "abc123", Verdict.PASS)
+        self.broker.push_revert(REPO, "t1", "abc123", generation=1)
+        self.assertEqual(self.forge.branch_head(REPO, revert_branch_of("t1")), "abc123")
 
     def test_one_intent_that_cannot_be_checked_does_not_block_the_others(self) -> None:
         candidate, number = self.published()

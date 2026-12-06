@@ -121,6 +121,8 @@ class RepoConfig:
     paused: str = ""  # why the repository takes no new tickets (for example, an unconfirmed policy)
     hold: str = ""  # why nothing at all moves in the repository (its policy is not known): no work, push or merge
     limits_high_risk: Limits | None = None  # limits resolved for high-risk tickets (risk overrides)
+    delivers: bool = False  # merged work goes on to deployment and verification; tickets close there
+    migration_dirs: tuple[str, ...] = ()  # a change touching these is merged and released by the owner (SPEC §6.4)
 
 
 class ResumeError(Exception):
@@ -163,6 +165,7 @@ class TicketFlow:
     limits: Limits = field(default_factory=Limits)
     retro_agent: AgentAdapter | None = None  # asks for lessons after rework (SPEC §7); None: numbers only
     retro_seconds: int = 300
+    merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
 
     # -- scheduler ----------------------------------------------------------
 
@@ -177,6 +180,9 @@ class TicketFlow:
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
             if not self._held(ticket):
                 done.append((ticket, self._guarded(ticket, self.work)))
+        for ticket in self.ledger.tickets(State.WAITING_HUMAN):
+            if self.ledger.facts(ticket).get("migration") and not self._held(ticket):
+                done.append((ticket, self._guarded(ticket, self._owner_merged)))
         self._retrospect_one()
         for repo in self.repos.values():
             try:
@@ -195,7 +201,9 @@ class TicketFlow:
 
     def _retrospect_one(self) -> None:
         """At most one retrospective per pass, for a finished ticket that has none yet. It never fails the pass."""
-        for ticket in self.ledger.tickets(State.MERGED, State.EXHAUSTED, State.RELEASED):
+        for ticket in self.ledger.tickets(State.CLOSED, State.MERGED, State.EXHAUSTED, State.RELEASED):
+            if self.ledger.ticket(ticket).state is State.MERGED and self._delivers(ticket):
+                continue  # SPEC §7: on closing; a delivered ticket closes after production verification
             facts = self.ledger.facts(ticket)
             if RETRO in facts or _int(facts.get("retro_failures")) >= MAX_RETRO_TRIES:
                 continue
@@ -493,6 +501,7 @@ class TicketFlow:
             pull = self.forge.pull_request(cfg.repo, number)
             if state is State.ENQUEUED and pull is not None and pull.merged and pull.head_sha == head:
                 # The merge went through but the gate stopped before recording it.
+                self._fact(ticket, merge_sha=pull.merge_sha)
                 self.ledger.move_ticket(ticket, State.MERGED, reason=f"merged #{number} (found on the code host)")
                 return Step.MERGED
             if pull is None or pull.merged or pull.head_sha != head:
@@ -524,6 +533,17 @@ class TicketFlow:
         mirror = self.mirrors(cfg.repo)
         base = str(facts["base"])
         paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
+        migrations = [p for p in paths if any(p.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)]
+        if migrations:
+            # First version (SPEC §6.4): the system runs no migration that needs approval, anywhere.
+            self._fact(ticket, migration=migrations[:20])
+            return self._wait_human(ticket, (
+                f"pull request #{number} changes the database migrations {', '.join(migrations[:5])}: it passed "
+                "every check, but migrations are merged and applied by the owner. Merge it and apply the "
+                "migration in each environment; automatic deployment waits until each environment records it."
+            ))  # fmt: skip
+        if self.merge_hold(cfg.repo):
+            return Step.PENDING  # delivery holds merges (a failed release is being withdrawn): SPEC §6.2
         required = max(int(str(facts["review_families"])), self._required_families(paths, cfg))
         if required > int(str(facts["review_families"])):
             step = self._review(ticket, cfg, base, head, required, str(facts["writer_family"]))
@@ -537,15 +557,39 @@ class TicketFlow:
             self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
         policy = ReviewPolicy(required, str(facts["writer_family"]))
         try:
-            self.broker.merge(
+            merge_sha = self.broker.merge(
                 cfg.repo, number, cfg.base_branch, policy, ticket_id=ticket, generation=self.ledger.generation()
             )
         except OutcomeUnknown:
             return Step.PENDING  # reconciliation settles it; the ticket stays enqueued
         except Refused as error:
             return self._wait_human(ticket, f"merge refused: {error}")
+        self._fact(ticket, merge_sha=merge_sha)
         self.ledger.move_ticket(ticket, State.MERGED, reason=f"merged #{number}")
         return Step.MERGED
+
+    def _owner_merged(self, ticket: str) -> Step:
+        """A migration ticket waits for the owner to merge it; once merged it goes on like any other."""
+        facts = self.ledger.facts(ticket)
+        cfg = self.repos[self.ledger.ticket_repo(ticket)]
+        pull = self.forge.pull_request(cfg.repo, int(str(facts["pull"])))
+        if pull is None or not pull.merged or not pull.merge_sha:
+            return Step.IDLE
+        current = self.ledger.ticket(ticket)
+        if current.resume_to is State.PUBLISHED:
+            self.ledger.move_ticket(ticket, State.PUBLISHED, reason="merged by the owner", by_owner=True)
+            self.ledger.move_ticket(ticket, State.ENQUEUED, reason="merged by the owner", by_owner=True)
+        elif current.resume_to is State.ENQUEUED:
+            self.ledger.move_ticket(ticket, State.ENQUEUED, reason="merged by the owner", by_owner=True)
+        else:
+            return Step.IDLE
+        self._fact(ticket, merge_sha=pull.merge_sha, merged_by_owner=True)
+        self.ledger.move_ticket(ticket, State.MERGED, reason=f"#{pull.number} merged by the owner", by_owner=True)
+        return Step.MERGED
+
+    def _delivers(self, ticket: str) -> bool:
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        return cfg is not None and cfg.delivers
 
     def _rework(self, ticket: str, feedback: list[str], hints: Sequence[str] = ()) -> Step:
         self._fact(ticket, feedback=feedback, hints=list(hints))

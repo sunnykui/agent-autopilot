@@ -241,6 +241,55 @@ class Mirror:
         self._git("update-ref", f"refs/candidates/{sha}", sha)
         return sha
 
+    # -- history (delivery) ------------------------------------------------
+
+    def is_ancestor(self, ancestor: str, descendant: str) -> bool:
+        try:
+            self._git("merge-base", "--is-ancestor", ancestor, descendant)
+        except GitError:
+            return False
+        return True
+
+    def first_parents(self, old: str | None, new: str) -> list[str]:
+        """Commits on the first-parent line after ``old`` up to ``new``, oldest first (all if ``old`` is None)."""
+        span = new if old is None else f"{old}..{new}"
+        out = self._git("rev-list", "--first-parent", "--reverse", span).decode().split()
+        return out
+
+    def parent(self, commit: str) -> str | None:
+        """The first parent, or None for a root commit."""
+        try:
+            return self._git("rev-parse", "--verify", "--quiet", f"{commit}^1^{{commit}}").decode().strip() or None
+        except GitError:
+            return None
+
+    def changed_paths(self, old: str, new: str) -> list[str]:
+        """Paths added, changed or deleted between two commits (renames count as both sides)."""
+        raw = self._git("diff-tree", "-r", "-z", "--name-only", "--no-renames", old, new)
+        return [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
+
+    def files_under(self, commit: str, prefix: str) -> dict[str, str]:
+        """Regular files under ``prefix`` at ``commit``: path -> blob."""
+        out: dict[str, str] = {}
+        raw = self._git("ls-tree", "-r", "-z", "--full-tree", commit, "--", prefix.rstrip("/") + "/")
+        for entry in raw.split(b"\0"):
+            if not entry:
+                continue
+            meta, path = entry.split(b"\t", 1)
+            mode, kind, blob = meta.decode().split()
+            if kind == "blob" and mode in (REGULAR, EXECUTABLE):
+                out[path.decode("utf-8", "surrogateescape")] = blob
+        return out
+
+    def revert_tree(self, onto: str, commit: str) -> str:
+        """The tree of ``onto`` with ``commit``'s change (against its first parent) taken back out.
+
+        Raises ``PatchDoesNotApply`` when later work changed the same lines."""
+        patch = self._git("diff-tree", "-p", "--binary", "--no-renames", "--full-index", commit, f"{commit}^1")
+        if not patch.strip():
+            return self.tree_of(onto)
+        return self.apply_patch(onto, patch)
+
     def snapshot(self, commit: str, *, max_bytes: int, max_entries: int = 50_000) -> bytes:
         """A tar of the commit's files for a judging room.
 

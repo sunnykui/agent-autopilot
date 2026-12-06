@@ -99,6 +99,16 @@ def _sections(block: object, where: str, selection: Selection) -> list[tuple[str
     return out
 
 
+REPO_WIRING = ("delivery",)  # per-repository plugin wiring: read by wiring.py, not an option layer
+
+
+def _options_of(block: object) -> object:
+    """A repository block without its wiring tables (they are not options)."""
+    if not isinstance(block, dict):
+        return block
+    return {key: value for key, value in block.items() if key not in REPO_WIRING}
+
+
 def host_layers(raw: Mapping[str, object], repo: str | None, selection: Selection, label: str) -> list[LayerInput]:
     _only(raw, HOST_SECTIONS, label)
     general = {key: raw[key] for key in ("options", "overrides") if key in raw}
@@ -109,7 +119,7 @@ def host_layers(raw: Mapping[str, object], repo: str | None, selection: Selectio
         raise ConfigError(f"{label} [repos]: expected a table")
     for name, block in repos.items():
         where = f'{label} [repos."{name}"]'
-        sections = _sections(block, where, selection)  # every repository's block is validated
+        sections = _sections(_options_of(block), where, selection)  # every repository's block is validated
         if name == repo:
             layers += [LayerInput(Layer.HOST, f"{where}{suffix}", values) for suffix, values in sections]
     return layers
@@ -130,7 +140,7 @@ def validate_host(schema: Schema, raw: Mapping[str, object], label: str) -> None
     repos = raw.get("repos", {})
     if not isinstance(repos, dict):
         raise ConfigError(f"{label} [repos]: expected a table")
-    blocks += [(f'{label} [repos."{name}"]', block) for name, block in repos.items()]
+    blocks += [(f'{label} [repos."{name}"]', _options_of(block)) for name, block in repos.items()]
     for where, block in blocks:
         if not isinstance(block, dict):
             raise ConfigError(f"{where}: expected a table")

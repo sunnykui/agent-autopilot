@@ -34,11 +34,13 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.gate.broker import Broker
+from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
 from autopilot.gate.executor import PatchRules, WriteExecutor
 from autopilot.gate.flow import Limits, RepoConfig, TicketFlow
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
+from autopilot.gate.verify import Environment, RoomVerifier
 from autopilot.kernel.config import ConfigError, Value
 from autopilot.kernel.interfaces import AgentAdapter, Forge, ForgeTemporaryError, IsolationBackend, Notice, Notifier
 from autopilot.kernel.ledger import Ledger
@@ -85,6 +87,7 @@ class Gate:
     rooms: IsolationBackend
     refresh: Callable[[], None] = lambda: None  # re-read what may change between passes (repository policies)
     reviewers: tuple[AgentAdapter, ...] = ()  # the configured reviewers, for the review exam
+    delivery: Delivery | None = None  # repositories with a [repos."x".delivery] table
 
 
 def build(path: Path) -> Gate:
@@ -162,9 +165,17 @@ def build(path: Path) -> Gate:
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
             hold=hold,
+            delivers=name in delivery_raw,
+            migration_dirs=_strings(tuple(delivery_raw.get(name, {}).get("migration_dirs", ()))),
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
+
+    delivery_raw = {
+        name: _table(block, "delivery", f'repos."{name}"')
+        for name, block in _table(raw, "repos", "").items()
+        if "delivery" in block
+    }
 
     # Until its policy has been read once, a repository is held: nothing moves on guessed values.
     for name, layers in base_layers.items():
@@ -213,6 +224,25 @@ def build(path: Path) -> Gate:
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
+    delivery = None
+    if delivery_raw:
+        delivery = Delivery(
+            ledger=ledger,
+            forge=forge,
+            broker=broker,
+            mirrors=mirror,
+            verifiers=lambda repo: RoomVerifier(mirror(repo), rooms),
+            repos={
+                name: _delivery_config(name, repos[name].base_branch, spec, mirror)
+                for name, spec in delivery_raw.items()
+            },
+            notifier=notifier,
+            identity=identity,
+            clock=_now,
+            slots=number(host, "slots.max"),
+            held=lambda repo: repos[repo].hold if repo in repos else "unknown repository",
+        )
+        flow.merge_hold = delivery.merge_hold
 
     def refresh() -> None:
         """Read each repository's policy from the tip of its base branch (SPEC §4.3): tightening applies at
@@ -250,7 +280,7 @@ def build(path: Path) -> Gate:
             notifier.notify(Notice(f"{name}:policy:{normal.proposed_digest}", f"{name}: policy needs the owner",
                                    body, normal.paused))  # fmt: skip
 
-    return Gate(flow, ledger, rooms, refresh, tuple(reviewers))
+    return Gate(flow, ledger, rooms, refresh, tuple(reviewers), delivery)
 
 
 POLICY_PATH = ".autopilot/policy.toml"
@@ -290,6 +320,54 @@ def _policy_decision(
             raise ConfigError("priority overrides are not supported yet")
     confirmed = None if confirmed_raw is None else policy_values(confirmed_raw, selection, "repo policy (confirmed)")
     return decide(BUILTIN, layers, confirmed, policy_values(proposed, selection, "repo policy"))
+
+
+def _delivery_config(
+    repo: str, base_branch: str, spec: Mapping[str, Any], mirror: Callable[[str], Mirror]
+) -> DeliveryConfig:
+    """``[repos."x".delivery]``: builder and driver plugins, and the targets in promotion order."""
+    where = f'repos."{repo}".delivery'
+    known = {
+        "builder",
+        "driver",
+        "targets",
+        "migration_dirs",
+        "inconclusive_retry_seconds",
+        "inconclusive_limit_seconds",
+        "max_rollbacks_per_day",
+    }
+    if set(spec) - known:
+        raise ConfigError(f"{where}: unknown keys {sorted(set(spec) - known)}")
+    builder = _plugin(spec, "builder", mirrors=lambda name: mirror(name).git_dir)
+    driver = _plugin(spec, "driver")
+    targets = []
+    for item in spec.get("targets", []):
+        if not isinstance(item, dict) or item.get("kind") not in ("dev", "prod"):
+            raise ConfigError(f"{where}.targets: each needs a name, kind = dev|prod and url")
+        if item["kind"] == "prod" and not item.get("version_header"):
+            raise ConfigError(f"{where}.targets.{item.get('name')}: production needs version_header (SPEC §6.1)")
+        env = Environment(
+            name=str(item["name"]),
+            kind=str(item["kind"]),
+            url=str(item["url"]),
+            path_prefixes=tuple(str(p) for p in item.get("path_prefixes", ["/"])),
+            version_header=str(item.get("version_header", "")),
+            timeout_seconds=int(item.get("timeout_seconds", 300)),
+        )
+        targets.append(Target(env.name, env, converge_seconds=int(item.get("converge_seconds", 300))))
+    if not targets or targets[0].environment.kind != "dev":
+        raise ConfigError(f"{where}.targets: the first target must be a dev environment")
+    return DeliveryConfig(
+        repo=repo,
+        base_branch=base_branch,
+        targets=tuple(targets),
+        builder=builder,
+        driver=driver,
+        migration_dirs=tuple(str(d) for d in spec.get("migration_dirs", [])),
+        inconclusive_retry_seconds=int(spec.get("inconclusive_retry_seconds", 300)),
+        inconclusive_limit_seconds=int(spec.get("inconclusive_limit_seconds", 1800)),
+        max_rollbacks_per_day=int(spec.get("max_rollbacks_per_day", 2)),
+    )
 
 
 def _now() -> float:

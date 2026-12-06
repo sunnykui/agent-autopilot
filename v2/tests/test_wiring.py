@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from autopilot import wiring
 from autopilot.gate.mirror import Mirror
+from autopilot.kernel.config import ConfigError
 from autopilot.kernel.options import BUILTIN
 from autopilot.settings import Selection, host_layers
 from autopilot.wiring import _policy_decision, _policy_file
@@ -102,3 +104,30 @@ class PolicyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeliveryWiringTest(unittest.TestCase):
+    SPEC = {
+        "migration_dirs": ["migrations"],
+        "builder": {"plugin": "autopilot.plugins.build_archive:GitArchiveBuilder", "store": "/tmp/store"},
+        "driver": {"plugin": "autopilot.plugins.deliver_gitops:GitOpsFileDriver", "repo": "/tmp/deploy.git",
+                   "targets": {"dev": {"file": "dev.json"}, "prod": {"file": "prod.json"}}},
+        "targets": [{"name": "dev", "kind": "dev", "url": "http://dev"},
+                    {"name": "prod", "kind": "prod", "url": "http://prod", "version_header": "X-Digest"}],
+    }
+
+    def test_a_delivery_table_is_wiring_not_an_option(self) -> None:
+        from autopilot.kernel.options import BUILTIN
+        from autopilot.settings import validate_host
+
+        validate_host(BUILTIN, {"repos": {"o/r": {"options": {"intake.assignee": "me"}, "delivery": self.SPEC}}}, "h")
+        cfg = wiring._delivery_config("o/r", "main", self.SPEC, lambda repo: None)  # type: ignore[arg-type, return-value]
+        self.assertEqual([t.name for t in cfg.targets], ["dev", "prod"])
+        self.assertEqual(cfg.migration_dirs, ("migrations",))
+
+    def test_production_without_a_version_header_is_refused(self) -> None:
+        spec = {**self.SPEC, "targets": [self.SPEC["targets"][0], {"name": "prod", "kind": "prod", "url": "http://p"}]}  # type: ignore[index]
+        with self.assertRaises(ConfigError):
+            wiring._delivery_config("o/r", "main", spec, lambda repo: None)  # type: ignore[arg-type, return-value]
+        with self.assertRaises(ConfigError):
+            wiring._delivery_config("o/r", "main", {**self.SPEC, "deploy_now": True}, lambda repo: None)  # type: ignore[arg-type, return-value]

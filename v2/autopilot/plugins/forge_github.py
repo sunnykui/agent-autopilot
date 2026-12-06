@@ -312,13 +312,26 @@ class GitHubForge:
             raise ForgeTemporaryError("the code host did not confirm the merge")
         return str(reply["sha"])
 
+    def close_issue(self, repo: str, number: int) -> None:
+        self._write("PATCH", f"/repos/{_repo(repo)}/issues/{int(number)}", {"state": "closed"})
+
+    def issue_closed(self, repo: str, number: int) -> bool:
+        body = self._get(f"/repos/{_repo(repo)}/issues/{int(number)}")
+        if not isinstance(body, dict) or body.get("state") not in ("open", "closed"):
+            raise ForgeTemporaryError(f"no state for issue #{number}")
+        return bool(body["state"] == "closed")
+
 
 def _pull(body: dict[str, object]) -> PullRequest | None:
     head, base, number = body.get("head"), body.get("base"), body.get("number")
     if not isinstance(head, dict) or not isinstance(base, dict) or not isinstance(number, int):
         return None
     merged = body.get("merged") is True or body.get("merged_at") is not None
-    return PullRequest(number, str(head.get("ref", "")), str(head.get("sha", "")), merged, str(base.get("ref", "")))
+    merge_sha = body.get("merge_commit_sha") if merged else ""
+    return PullRequest(
+        number, str(head.get("ref", "")), str(head.get("sha", "")), merged, str(base.get("ref", "")),
+        merge_sha if isinstance(merge_sha, str) and _SHA.match(merge_sha) else "",
+    )  # fmt: skip
 
 
 def _rate_limited(reply: Response) -> bool:

@@ -46,6 +46,21 @@ def parser() -> argparse.ArgumentParser:
     resume.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     resume.add_argument("ticket", help="ticket id, for example owner/name#12")
     resume.add_argument("--fresh", action="store_true", help="drop the current candidate and start from the base")
+    delivery = commands.add_parser("delivery", help="see and steer deployment").add_subparsers(
+        dest="action", required=True
+    )
+    status = delivery.add_parser("status", help="what each target runs, has verified, and why it is frozen")
+    status.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    for name, text in (
+        ("release", "lift a freeze of a target"),
+        ("adopt", "accept the version a target declares now (someone else deployed it)"),
+    ):
+        sub = delivery.add_parser(name, help=text)
+        sub.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+        sub.add_argument("repo", help="repository, for example owner/name")
+        sub.add_argument("target", help="target name, for example prod")
+        if name == "release":
+            sub.add_argument("reason", help="the freeze to lift, as shown by delivery status")
     return parser
 
 
@@ -57,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
         return _ticket(args.config, args.action, getattr(args, "ticket", ""), fresh=getattr(args, "fresh", False))
     if args.command == "run":
         return _run(args.config, once=args.once, interval=args.interval)
+    if args.command == "delivery":
+        return _delivery(args)
     try:
         if args.action == "describe":
             print("\n".join(BUILTIN.describe()))
@@ -102,6 +119,8 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         gate.refresh()
         for ticket, step in gate.flow.run_once():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
+        if gate.delivery is not None:
+            gate.delivery.run_once()
         if once:
             return 0
         time.sleep(interval)
@@ -125,6 +144,28 @@ def _ticket(config: Path, action: str, ticket: str, *, fresh: bool) -> int:
         print(f"cannot resume: {error}", file=sys.stderr)
         return 1
     print(f"{ticket} goes back to {target.value}; the next pass picks it up")
+    return 0
+
+
+def _delivery(args: argparse.Namespace) -> int:
+    import json
+
+    from autopilot.wiring import build
+
+    gate = build(args.config)
+    if gate.delivery is None:
+        print("no repository in this host file delivers", file=sys.stderr)
+        return 1
+    if args.action == "status":
+        print(json.dumps(gate.delivery.status(), indent=1, default=str))
+        return 0
+    reason = "outside" if args.action == "adopt" else args.reason
+    try:
+        gate.delivery.request(args.repo, args.target, reason, adopt=args.action == "adopt")
+    except KeyError as error:
+        print(f"cannot: {error}", file=sys.stderr)
+        return 1
+    print(f"recorded; the next pass applies it ({args.repo} {args.target}: {reason})")
     return 0
 
 
@@ -172,7 +213,7 @@ def _clean_rooms(rooms: object, ledger: object) -> None:
     stale, adopt = getattr(rooms, "stale_runs", None), getattr(rooms, "adopt", None)
     if stale is None or adopt is None:
         return
-    for role in (Role.WORK, Role.EXEC, Role.REVIEW):
+    for role in (Role.WORK, Role.EXEC, Role.REVIEW, Role.VERIFY_DEV, Role.VERIFY_PROD):
         for run_id in stale(role):
             adopt(role, run_id).close()
 
