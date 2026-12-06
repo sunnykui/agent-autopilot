@@ -60,6 +60,7 @@ DAY = 86_400.0
 MAX_REVERTS = 2  # SPEC §6.2: the same ticket withdrawn twice after merging goes to the owner
 HISTORY = 50
 HISTORY_KEPT = 1000  # older verified versions kept while a later target still needs them
+STALL_SECONDS = 3600  # a later target behind with nothing to do for this long: the owner hears of it
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,8 @@ class Delivery:
             )
             return
         sha = self._candidate(cfg, target, index, main, facts)
+        if index > 0:
+            self._watch_stall(cfg, target, index, facts, moving=sha is not None)
         if sha is None or (known is not None and known["sha"] == sha):
             return
         digest = cfg.builder.build(cfg.repo, sha)
@@ -208,6 +211,38 @@ class Delivery:
         if not self._migrations_ok(cfg, target, sha, rollback=False):
             return
         self._start(cfg, target, "release", {"digest": digest, "sha": sha}, _version(facts.get("verified")))
+
+    def _watch_stall(self, cfg: DeliveryConfig, target: Target, index: int, facts: Mapping[str, object],
+                     *, moving: bool) -> None:  # fmt: skip
+        """A later target that stays behind what the target before it verified, with nothing frozen and
+        nothing under way, is a wedge the owner hears about (once per verified version)."""
+        tid = target_id(cfg.repo, target.name)
+        verified = _version(self._facts(target_id(cfg.repo, cfg.targets[index - 1].name)).get("verified"))
+        known = _version(facts.get("known"))
+        behind = (
+            verified is not None
+            and (known is None or known.get("sha") != verified["sha"])
+            and not moving
+            and not self._facts(repo_id(cfg.repo)).get("revert")
+        )
+        if not behind:
+            if facts.get("stalled_since"):
+                self._save(tid, stalled_since=None)
+            return
+        assert verified is not None
+        since = _float(facts.get("stalled_since"))
+        if not since:
+            self._save(tid, stalled_since=self.clock())
+        elif self.clock() - since >= STALL_SECONDS:
+            self._notify(
+                f"{cfg.repo}:{target.name}:stalled:{verified['sha']}",
+                f"{cfg.repo}: {target.name} is not catching up",
+                f"{cfg.targets[index - 1].name} verified {str(verified['sha'])[:12]} "
+                f"{int((self.clock() - since) // 60)} minutes ago and {target.name} has nothing it may release "
+                f"(it runs {str((known or {}).get('sha') or 'an unknown commit')[:12]}). The owner looks: "
+                "autopilot delivery status shows both.",
+                True,
+            )
 
     def _same_artifact(self, cfg: DeliveryConfig, target: Target, index: int, sha: str, digest: str) -> bool:
         """SPEC §6.1: a later target gets the very artifact the target before it verified."""
@@ -290,6 +325,11 @@ class Delivery:
             # records the migration: then that code would be older than the database, so the batch runs up
             # to the migration commit itself.
             ahead = position == 0 or self._already_applied(cfg, commit, applied)
+            # Nothing before the migration was verified upstream (the target before this one went straight
+            # to the migration commit): the migration commit itself is the next step, or this target would
+            # wait for something that can never come.
+            if not ahead and not any(c in ready for c in line[:position]):
+                ahead = True
             limit = line[: position + 1] if ahead else line[:position]
             break
         choices = [c for c in limit if c in ready]

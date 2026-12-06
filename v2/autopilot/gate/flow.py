@@ -680,7 +680,7 @@ class TicketFlow:
 
     def _wait_human(self, ticket: str, why: str) -> Step:
         self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}")
-        self._notify(ticket, "waiting_human", f"{why}. {resume_hint(ticket)}", urgent=False)
+        self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=False)
         return Step.WAITING
 
     def _notify(self, ticket: str, cause: str, text: str, *, urgent: bool) -> None:

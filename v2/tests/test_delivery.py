@@ -393,7 +393,11 @@ class DeliveryTest(unittest.TestCase):
 
     def test_production_gets_the_artifact_dev_verified_or_nothing(self) -> None:
         real = self.builder.build
-        self.builder.build = lambda repo, sha: real(repo, sha) if not self.facts("dev").get("verified") else f"x-{sha}"  # type: ignore[method-assign]  # noqa: E501
+
+        def rebuild(repo: str, sha: str) -> str:  # a different artifact once Dev has verified the first
+            return real(repo, sha) if not self.facts("dev").get("verified") else f"x-{sha}"
+
+        self.builder.build = rebuild  # type: ignore[method-assign]
         self.merged_ticket({"a.py": "A = 2\n"})
         self.passes(3)
         self.assertIn("artifact", self.freezes("prod"))
@@ -420,6 +424,38 @@ class DeliveryTest(unittest.TestCase):
         self.targets.targets["dev"] = TargetVersion("hotfix", 8)  # someone deploys by hand again
         self.passes(2)
         self.assertIn("outside", self.freezes("dev"))  # the earlier request is not applied a second time
+
+    def test_production_is_not_stranded_when_dev_never_verified_the_code_before_a_migration(self) -> None:
+        # Found in the step-5 migration drill: Dev went from an adopted version straight to the migration
+        # commit, so production had nothing verified before the migration to take, and waited silently.
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.write({"b.py": "B = 9\n"})
+        self.commit("someone else's change")
+        self.targets.targets["dev"] = TargetVersion("hand-deployed", 7)
+        self.passes(1)
+        self.delivery.release(REPO, "dev", "outside", adopt=True)
+        self.write({"migrations/0001_add.sql": "ALTER TABLE t ADD c INT;\n"})
+        migration = self.commit("owner: migration")
+        self.targets.migrations["dev"] = frozenset({"0001_add.sql"})
+        self.passes(2)
+        self.assertEqual(self.facts("dev")["verified"]["sha"], migration)  # type: ignore[index]
+        self.passes(2)
+        self.assertIn("migration", self.freezes("prod"))  # it moves towards the migration and waits for it
+        self.targets.migrations["prod"] = frozenset({"0001_add.sql"})
+        self.passes(3)
+        self.assertEqual(self.facts("prod")["verified"]["sha"], migration)  # type: ignore[index]
+
+    def test_a_later_target_left_behind_with_nothing_to_do_is_reported(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.targets["prod"] = TargetVersion("hand-deployed", 7)
+        self.passes(1)
+        self.delivery.release(REPO, "prod", "outside", adopt=True)  # unknown content: waits for a newer one
+        self.passes(1)
+        self.assertFalse(any("not catching up" in n.title for n in self.notifier.sent))
+        self.passes(2, step=4000)
+        self.assertTrue(any("not catching up" in n.title for n in self.notifier.sent))
 
     def test_history_keeps_what_a_later_target_still_needs(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})
