@@ -8021,6 +8021,7 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
             dur_sec: int,
             state: str = "released",
             run_dir: str = "",
+            unit: str | None = None,
         ) -> None:
             rel = (created + dt.timedelta(seconds=dur_sec)).isoformat() if state == "released" else None
             db._conn.execute(
@@ -8033,7 +8034,7 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
                 ) VALUES (?, ?, ?, 'o/r', '["s1"]', ?, '/tmp/cg', 'aaaaaaa', 'main', 'agent/x',
                           'v1', 'T1', '["src/**"]', '[]', 'SQUASH', ?, ?, ?, ?, ?, ?)
                 """,
-                (epoch, f"{pid}#1", pid, f"u-{epoch}.service", ukind, run_dir, state, outcome, created.isoformat(), rel),
+                (epoch, unit or f"{pid}#1", pid, f"u-{epoch}.service", ukind, run_dir, state, outcome, created.isoformat(), rel),
             )
 
         try:
@@ -8119,7 +8120,11 @@ class TestThreeFamilyCrossReviewAndTelemetry(unittest.TestCase):
             with db.immediate_tx():
                 for i in range(1, 9):
                     out_v = None if i <= 3 else ("failed:needs-human" if i <= 6 else "succeeded")
-                    _insert_claim(200 + i, "p-unhealthy", "issue", out_v, ref_now - dt.timedelta(hours=12) + dt.timedelta(minutes=i * 30), 600)
+                    # One unit per claim: the failure rate is per unit (a single issue retrying is not eight failures).
+                    _insert_claim(
+                        200 + i, "p-unhealthy", "issue", out_v, ref_now - dt.timedelta(hours=12) + dt.timedelta(minutes=i * 30), 600,
+                        unit=f"p-unhealthy#{i}",
+                    )
 
             # 3. Delegated project with short (<3m) spins + missing telemetry + WORKFLOW.md for adjust_cooldown apply & auto-rollback!
             wf_spin_path = croot / "projects" / "p-spin" / "WORKFLOW.md"

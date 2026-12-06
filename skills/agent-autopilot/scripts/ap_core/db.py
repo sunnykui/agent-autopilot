@@ -51,6 +51,10 @@ OPERATOR_RESOLVABLE_TERMINAL_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+# Written when a human gives a unit another go; `lifetime_review_attempts` counts reviews after the newest one.
+REVIEW_BUDGET_RESET_EVENT = "review_budget_reset"
+ZERO_TOKEN_REBASE_RAW_PATH = "zero-token-clean-rebase"
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS meta_counters (
     name TEXT PRIMARY KEY,
@@ -2322,6 +2326,7 @@ class AutopilotDB:
             if not urow:
                 raise AutopilotError(f"Unknown unit_key: {unit_key}")
             self._resume_blockers_in_tx(unit_key, urow, expected_pause_at)
+            self._reset_review_budget_in_tx(unit_key, "operator resume")
             # A unit whose PR already merged was parked by a failed post-merge Dev acceptance: it must go back to
             # `awaiting_dev_acceptance`, never to `queued` (that would make autopilot implement the issue a second time).
             merged = bool(urow["merged_at"])
@@ -2434,6 +2439,7 @@ class AutopilotDB:
             )
             ts = now_iso()
             if resumed:
+                self._reset_review_budget_in_tx(unit_key, "operator approved protected paths")
                 self._conn.execute(
                     """
                     UPDATE work_units
@@ -2722,6 +2728,34 @@ class AutopilotDB:
                 "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, ?, ?, ?)",
                 (now_iso(), kind, unit_key, str(detail or "")[:400]),
             )
+
+    def lifetime_review_attempts(self, unit_key: str) -> int:
+        """Settled reviews (approved or revise) this unit has had since a human last reset its budget.
+
+        `review_rounds_used` is a per-cycle counter: recovery cycles, PR follow-ups and refunds reset or lower it, which let one
+        issue be reviewed 13 times under a "max 3 rounds" cap. This count only moves forward; `REVIEW_BUDGET_RESET_EVENT` (written
+        when an operator resumes the unit or approves its protected paths) is the only thing that starts it again."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(ts) AS ts FROM autopilot_events WHERE kind = ? AND unit_key = ?", (REVIEW_BUDGET_RESET_EVENT, unit_key)
+            ).fetchone()
+            since = str(row["ts"] or "") if row else ""
+            # A zero-token clean-rebase approval is recorded as an attempt but no referee ran: it is not a review.
+            cnt = self._conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM review_attempts ra
+                WHERE ra.unit_key = ? AND ra.state IN ('approved', 'revise') AND ra.created_at > ?
+                  AND NOT EXISTS (SELECT 1 FROM review_receipts r WHERE r.attempt_id = ra.attempt_id AND r.raw_path = ?)
+                """,
+                (unit_key, since, ZERO_TOKEN_REBASE_RAW_PATH),
+            ).fetchone()
+        return int(cnt["n"] or 0)
+
+    def _reset_review_budget_in_tx(self, unit_key: str, why: str) -> None:
+        self._conn.execute(
+            "INSERT INTO autopilot_events(ts, kind, unit_key, detail) VALUES (?, ?, ?, ?)",
+            (now_iso(), REVIEW_BUDGET_RESET_EVENT, unit_key, str(why)[:400]),
+        )
 
     def auto_recover_or_exhaust(
         self,
