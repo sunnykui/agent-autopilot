@@ -151,7 +151,7 @@ class Delivery:
         ]
         for target in cfg.targets:
             batch = self._facts(target_id(repo, target.name)).get("batch")
-            if isinstance(batch, dict) and batch.get("phase") == "failed":
+            if isinstance(batch, dict) and (batch.get("phase") == "failed" or batch.get("blame")):
                 reasons.append(f"a failed release on {target.name} is being handled")
         revert = self._facts(repo_id(repo)).get("revert")
         if isinstance(revert, dict):
@@ -171,6 +171,9 @@ class Delivery:
 
     def _target(self, cfg: DeliveryConfig, target: Target, index: int, main: str) -> None:
         tid = target_id(cfg.repo, target.name)
+        for reason, entry in self._freezes(tid).items():  # first, whatever happens below
+            if isinstance(entry, dict):
+                self._freeze_notice(cfg, target, reason, entry)
         if not self._reconcile(cfg, target):
             return
         facts = self._facts(tid)
@@ -179,9 +182,6 @@ class Delivery:
             self._advance(cfg, target, batch)
             return
         if facts.get("freezes"):
-            for reason, entry in self._freezes(tid).items():
-                if isinstance(entry, dict):
-                    self._freeze_notice(cfg, target, reason, entry)
             self._check_migration_freeze(cfg, target)
             return
         observed = cfg.driver.observe(target.name)
@@ -772,7 +772,8 @@ class Delivery:
 
     def _check_rollbacks(self, cfg: DeliveryConfig, target: Target) -> None:
         recent = self._recent_rollbacks(cfg, target)
-        if len(recent) >= cfg.max_rollbacks_per_day:
+        lifted = _float(self._facts(target_id(cfg.repo, target.name)).get("rollbacks_lifted"))
+        if len(recent) >= cfg.max_rollbacks_per_day and recent[-1] > lifted:
             self._freeze(
                 cfg,
                 target,
@@ -1224,6 +1225,8 @@ class Delivery:
                 self._save(tid, known=adopted, batch=None, adopted_at=self.clock(), verified=None)
         # Release-time re-verification (SPEC §6.3): the failed digests may be tried again.
         self._save(tid, failed=[])
+        if reason == "rollbacks":  # the rollbacks the owner has seen do not freeze the target again
+            self._save(tid, rollbacks_lifted=max(self._recent_rollbacks(cfg, chosen), default=0.0))
         self._unfreeze(cfg, chosen, reason, "released by the owner")
         return f"{repo} {target}: {reason} lifted"
 
@@ -1281,9 +1284,10 @@ class Delivery:
                 )
             except Exception as error:  # noqa: BLE001 - told to the owner; the next request is not held up
                 note = f"not applied: {type(error).__name__}: {error}"[:500]
-            # Requests are consumed in ledger order, so an old one can never come back and lift a later freeze.
-            self._save("delivery", handled_seq=event.seq)
             self._notify(f"delivery-request:{payload.get('id')}", "owner request applied", note, False)
+            # Consumed in ledger order, after the owner was told (a crash in between repeats the request,
+            # which then reports that there is nothing to lift), so an old request never lifts a later freeze.
+            self._save("delivery", handled_seq=event.seq)
 
     def status(self) -> list[dict[str, Any]]:
         out = []

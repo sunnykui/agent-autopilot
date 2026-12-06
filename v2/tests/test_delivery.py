@@ -576,6 +576,26 @@ class DeliveryTest(unittest.TestCase):
         self.passes(3, step=2000)
         self.assertTrue(any("not catching up" in n.title for n in self.notifier.sent))
 
+    def test_a_lifted_rollbacks_freeze_does_not_come_back_for_the_same_rollbacks(self) -> None:
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.targets.stuck.add("dev")
+        for n in range(2):
+            if "unclear" in self.freezes("dev"):
+                self.delivery.release(REPO, "dev", "unclear")
+            self.write({"a.py": f"A = {10 + n}\n"})
+            self.commit(f"outside {n}")
+            self.passes(1)
+            self.now[0] += 61
+            if n == 1:
+                self.targets.down.add("dev")  # the second rollback is written but has not come up yet
+            self.passes(1)
+        self.assertIn("rollbacks", self.freezes("dev"))
+        self.delivery.release(REPO, "dev", "rollbacks")  # the owner lifts it while the rollback runs
+        self.targets.down.discard("dev")
+        self.passes(1)  # the rollback lands
+        self.assertNotIn("rollbacks", self.freezes("dev"))  # the owner saw those two; they do not count again
+
     def test_a_release_that_never_comes_up_is_charged_after_the_rollback_works(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})
         self.deliver_fully()
