@@ -44,6 +44,15 @@ class FakesConformTest(unittest.TestCase):
             delivery.write("dev", v3, expected=v1)
         self.assertEqual(delivery.observe("dev").declared, v2)
 
+    def test_sandbox_lifecycle(self) -> None:
+        isolation = fakes.FakeIsolation(exit_code=5)
+        sandbox = isolation.open(api.Role.EXEC)
+        outcome = sandbox.run(["true"], timeout_seconds=5, stdin=b"in")
+        self.assertEqual((outcome.exit_code, outcome.stdout), (5, b"in"))
+        sandbox.close()
+        with self.assertRaises(RuntimeError):
+            sandbox.run(["true"], timeout_seconds=5)
+
     def test_same_cause_is_notified_once(self) -> None:
         notifier = fakes.FakeNotifier()
         for _ in range(2):

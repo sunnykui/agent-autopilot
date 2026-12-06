@@ -1,0 +1,178 @@
+"""Isolation backend that talks to the root-side launcher (``install/launch.py``).
+
+The gate's only elevated right is running that launcher. ``command`` is how to
+invoke it, for example ``("sudo", "-n", "/usr/local/libexec/autopilot-launch")``;
+it comes from host configuration.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import subprocess
+import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import IO
+
+from autopilot.kernel.interfaces import IsolationError, Role, RunOutcome, SandboxBusy
+
+# Exit statuses of the launcher itself (see install/launch.py). A command that exits with
+# one of these on its own is read the same way, which only ever errs towards "not passed".
+_EX_USAGE, _EX_SOFTWARE, _EX_TEMPFAIL, _EX_TIMEOUT = 64, 70, 75, 124
+_RUN_ID = re.compile(r"^[0-9a-f]{16}$")
+# Slack for the launcher to enforce the timeout itself before the gate gives up on it.
+_GRACE_SECONDS = 30
+
+_ROLE_NAMES: Mapping[Role, str] = {
+    Role.WORK: "work",
+    Role.EXEC: "exec",
+    Role.REVIEW: "review",
+    Role.VERIFY_DEV: "verify-dev",
+    Role.VERIFY_PROD: "verify-prod",
+    Role.CUSTODIAN: "custodian",
+}
+
+
+@dataclass
+class LauncherSandbox:
+    command: tuple[str, ...]
+    role_name: str
+    run_id: str
+    max_output_bytes: int
+    closed: bool = False
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+        stdin: bytes = b"",
+    ) -> RunOutcome:
+        """``env`` values are not secret (visible on the host); pass secrets through ``stdin``."""
+        if self.closed:
+            raise IsolationError("sandbox is closed")
+        if not argv:
+            raise IsolationError("empty command")
+        call = [*self.command, "run", self.role_name, self.run_id, "--timeout", str(timeout_seconds)]
+        for name, value in (env or {}).items():
+            call += ["--env", f"{name}={value}"]
+        call += ["--", *argv]
+        # Always pipes, never the gate's own terminal or files.
+        proc = subprocess.Popen(call, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stop = _StopOnce(proc)
+        out = _Collector(proc.stdout, self.max_output_bytes, stop)
+        err = _Collector(proc.stderr, self.max_output_bytes, stop)
+        feeder = threading.Thread(target=_feed, args=(proc.stdin, stdin), daemon=True)
+        for thread in (out, err, feeder):
+            thread.start()
+        try:
+            code = proc.wait(timeout=timeout_seconds + _GRACE_SECONDS)
+        except subprocess.TimeoutExpired as error:
+            stop()
+            raise IsolationError("the launcher did not return in time") from error
+        finally:
+            if stop.requested:
+                # Give the launcher time to kill the run; ``close`` verifies nothing is left.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=_GRACE_SECONDS)
+            for thread in (out, err):
+                thread.join(timeout=_GRACE_SECONDS)
+        if out.overflowed or err.overflowed:
+            # An untrusted run must not be able to exhaust the gate's memory.
+            raise IsolationError(f"run produced more than {self.max_output_bytes} bytes of output")
+        if code in (_EX_USAGE, _EX_SOFTWARE):
+            raise IsolationError(_tail(err.data()))
+        return RunOutcome(exit_code=code, timed_out=code == _EX_TIMEOUT, stdout=out.data(), stderr=err.data())
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        done = subprocess.run(
+            [*self.command, "destroy", self.role_name, self.run_id], capture_output=True, check=False
+        )
+        if done.returncode != 0:
+            raise IsolationError(f"could not destroy run {self.run_id}: {_tail(done.stderr)}")
+        self.closed = True
+
+
+class _StopOnce:
+    """Asks the launcher to stop, exactly once however many parties want it."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self._proc = proc
+        self._lock = threading.Lock()
+        self.requested = False
+
+    def __call__(self) -> None:
+        with self._lock:
+            if not self.requested:
+                self.requested = True
+                self._proc.terminate()
+
+
+class _Collector(threading.Thread):
+    """Reads a stream up to a limit; past it, stops the launcher (which kills the run)."""
+
+    def __init__(self, stream: IO[bytes], limit: int, stop: _StopOnce) -> None:
+        super().__init__(daemon=True)
+        self._stream, self._limit, self._stop = stream, limit, stop
+        self._chunks: list[bytes] = []
+        self.overflowed = False
+
+    def run(self) -> None:
+        size = 0
+        while chunk := self._stream.read(65536):
+            size += len(chunk)
+            if size > self._limit:
+                self.overflowed = True
+                self._stop()
+                break
+            self._chunks.append(chunk)
+        self._stream.close()
+
+    def data(self) -> bytes:
+        return b"".join(self._chunks)
+
+
+def _feed(stream: IO[bytes], data: bytes) -> None:
+    with contextlib.suppress(BrokenPipeError, ValueError):
+        stream.write(data)
+    with contextlib.suppress(BrokenPipeError, ValueError):
+        stream.close()
+
+
+@dataclass
+class LauncherIsolation:
+    command: tuple[str, ...]
+    name: str = "launcher"
+    max_output_bytes: int = 64 * 1024 * 1024
+
+    def stale_runs(self, role: Role) -> list[str]:
+        """Run ids that exist for the role; after a restart the gate destroys those it does not know."""
+        done = subprocess.run([*self.command, "list", _ROLE_NAMES[role]], capture_output=True, check=False)
+        if done.returncode != 0:
+            raise IsolationError(f"could not list runs: {_tail(done.stderr)}")
+        return [line for line in done.stdout.decode("ascii", "replace").split() if _RUN_ID.match(line)]
+
+    def adopt(self, role: Role, run_id: str) -> LauncherSandbox:
+        """A handle on an existing run, to destroy it."""
+        if not _RUN_ID.match(run_id):
+            raise IsolationError("bad run id")
+        return LauncherSandbox(self.command, _ROLE_NAMES[role], run_id, self.max_output_bytes)
+
+    def open(self, role: Role) -> LauncherSandbox:
+        role_name = _ROLE_NAMES[role]
+        done = subprocess.run([*self.command, "create", role_name], capture_output=True, check=False)
+        if done.returncode == _EX_TEMPFAIL:
+            raise SandboxBusy(role_name)
+        run_id = done.stdout.decode("ascii", "replace").strip()
+        if done.returncode != 0 or not _RUN_ID.match(run_id):
+            raise IsolationError(f"could not create a run for {role_name}: {_tail(done.stderr)}")
+        return LauncherSandbox(self.command, role_name, run_id, self.max_output_bytes)
+
+
+def _tail(data: bytes) -> str:
+    return data.decode("utf-8", "replace").strip()[-500:]

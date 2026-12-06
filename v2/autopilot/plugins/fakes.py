@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,8 +20,8 @@ from autopilot.kernel.interfaces import (
     Notice,
     Outcome,
     PreconditionFailed,
+    Role,
     RunOutcome,
-    RunSpec,
     Severity,
     TargetObservation,
     TargetVersion,
@@ -121,14 +121,39 @@ class FakeVerifier:
 
 
 @dataclass
+class FakeSandbox:
+    role: Role
+    exit_code: int
+    commands: list[tuple[str, ...]] = field(default_factory=list)
+    closed: bool = False
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+        stdin: bytes = b"",
+    ) -> RunOutcome:
+        if self.closed:
+            raise RuntimeError("sandbox is closed")
+        self.commands.append(tuple(argv))
+        return RunOutcome(self.exit_code, timed_out=False, stdout=stdin, stderr=b"")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
 class FakeIsolation:
     name: str = "fake-isolation"
     exit_code: int = 0
-    runs: list[RunSpec] = field(default_factory=list)
+    opened: list[FakeSandbox] = field(default_factory=list)
 
-    def run(self, spec: RunSpec) -> RunOutcome:
-        self.runs.append(spec)
-        return RunOutcome(self.exit_code, timed_out=False, stdout="", stderr="", leftover_processes=0)
+    def open(self, role: Role) -> FakeSandbox:
+        sandbox = FakeSandbox(role, self.exit_code)
+        self.opened.append(sandbox)
+        return sandbox
 
 
 @dataclass

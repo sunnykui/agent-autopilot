@@ -12,6 +12,7 @@
 set -euo pipefail
 
 ROLES=(gate work exec review verify-dev verify-prod custodian)
+MARKER=.autopilot-install
 
 action="${1:-}"
 prefix="${2:-autopilot}"
@@ -36,6 +37,19 @@ need_root() {
 create() {
     need_root
     install -d -m 0755 -o root -g root "$base"
+    # Role users must not be able to swap any directory on the way to their homes.
+    dir="$base"
+    while :; do
+        if [[ "$(stat -c '%u' "$dir")" != 0 || -L "$dir" || -n "$(find "$dir" -maxdepth 0 -perm /022)" ]]; then
+            echo "$dir must be a root-owned directory that others cannot write" >&2
+            exit 2
+        fi
+        [[ "$dir" == "/" ]] && break
+        dir="$(dirname "$dir")"
+    done
+    # Marks the directory as ours; "remove" deletes nothing without it.
+    echo "$prefix" >"$base/$MARKER"
+    chmod 0644 "$base/$MARKER"
     for role in "${ROLES[@]}"; do
         user="$prefix-$role"
         home="$base/$role"
@@ -50,6 +64,14 @@ create() {
 
 remove() {
     need_root
+    if [[ -L "$base" || "$(cat "$base/$MARKER" 2>/dev/null)" != "$prefix" ]]; then
+        echo "refusing to remove: $base was not created by '$0 create $prefix'" >&2
+        exit 2
+    fi
+    if [[ -e /etc/sudoers.d/autopilot-$prefix ]]; then
+        echo "remove the launcher first (launcher.sh remove $prefix)" >&2
+        exit 2
+    fi
     for role in "${ROLES[@]}"; do
         user="$prefix-$role"
         if id "$user" >/dev/null 2>&1; then

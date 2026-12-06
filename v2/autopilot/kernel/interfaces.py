@@ -252,36 +252,51 @@ class Verifier(Protocol):
 
 
 @dataclass(frozen=True)
-class RunSpec:
-    role: Role
-    argv: tuple[str, ...]
-    cwd: Path
-    timeout_seconds: float
-    env: Mapping[str, str] = field(default_factory=dict)
-    needs_model_login: bool = False
-
-
-@dataclass(frozen=True)
 class RunOutcome:
     """Read by the gate as the parent process; nothing self-reported by the run counts."""
 
-    exit_code: int | None
+    exit_code: int
     timed_out: bool
-    stdout: str
-    stderr: str
-    leftover_processes: int
+    stdout: bytes
+    stderr: bytes
+
+
+class IsolationError(Exception):
+    """The backend itself failed. Never to be read as a verdict about the command."""
+
+
+class SandboxBusy(IsolationError):
+    """The role allows one run at a time and one exists. Record as waiting for a resource."""
+
+
+class Sandbox(Protocol):
+    """One run: a throw-away home directory under one isolated identity.
+
+    Files go in and out as streams handled inside the sandbox (``stdin`` /
+    ``stdout``), never by the gate reading the sandbox's files. When ``run``
+    returns, every process the command started is gone. ``close`` destroys the
+    home; nothing carries over to the next run.
+    """
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+        stdin: bytes = b"",
+    ) -> RunOutcome: ...
+
+    def close(self) -> None: ...
 
 
 @runtime_checkable
 class IsolationBackend(Protocol):
-    """Runs a command under an isolated identity with a throw-away home directory.
-
-    When ``run`` returns, every process the run started is gone.
-    """
-
     name: str
 
-    def run(self, spec: RunSpec) -> RunOutcome: ...
+    def open(self, role: Role) -> Sandbox:
+        """Raises ``SandboxBusy`` or ``IsolationError``."""
+        ...
 
 
 # -- notifications and routines ----------------------------------------------
