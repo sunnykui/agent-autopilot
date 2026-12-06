@@ -203,7 +203,7 @@ class TicketFlow:
         facts = self.ledger.facts(ticket)
         cfg = self.repos[self.ledger.ticket_repo(ticket)]
         mirror = self.mirrors(cfg.repo)
-        if "base" not in facts:
+        if not facts.get("base"):
             try:
                 base = self.forge.fetch(cfg.repo, cfg.base_branch, mirror.git_dir)
             except ForgeTemporaryError as error:
@@ -220,7 +220,12 @@ class TicketFlow:
                 self._notify(ticket, "exhausted", f"used up its review rounds or writer runs. {resume_hint(ticket)}",
                              urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
-            step = self._write(ticket, cfg, facts)
+            if facts.get("rejudge"):
+                # Resumed by the owner: judge the candidate as it stands before asking the writer for more.
+                self._fact(ticket, rejudge=False)
+                step = None
+            else:
+                step = self._write(ticket, cfg, facts)
             if step is Step.AGAIN:
                 continue
             if step is not None:
@@ -277,7 +282,7 @@ class TicketFlow:
                 ticket, facts, f"writer ended with {result.end_reason.value}: {result.detail[:300]}"
             )
         if not patch.strip():
-            if "head" in facts:
+            if facts.get("head"):
                 return self._retry_or_human(ticket, facts, "the writer changed nothing in response to the feedback")
             return self._wait_human(ticket, "the writer found nothing to change")
         executor = self.executors(cfg.repo)
@@ -300,7 +305,7 @@ class TicketFlow:
 
     def _judge(self, ticket: str, cfg: RepoConfig) -> Step | None:
         facts = self.ledger.facts(ticket)
-        if "head" not in facts:
+        if not facts.get("head"):
             return None
         base, head = str(facts["base"]), str(facts["head"])
         mirror = self.mirrors(cfg.repo)
@@ -458,12 +463,14 @@ class TicketFlow:
         self.ledger.move_ticket(ticket, State.WAITING_RESOURCE, reason=why, wake=wake)
         return Step.WAITING
 
-    def resume(self, ticket: str) -> State:
+    def resume(self, ticket: str, *, fresh: bool = False) -> State:
         """The owner sends a paused ticket back to work (SPEC §5 rule 11: every pause has a way back).
 
         A ticket waiting for the owner goes back to where it waited, one that used up its budget goes back to
         work. Each resume grants ``review.rounds_on_resume`` more review rounds (and twice as many writer
-        runs) and starts the writer's failure count over.
+        runs) and starts the writer's failure count over. The candidate is judged again as it stands, since
+        the rules or the world may have changed (resuming re-checks the preconditions); ``fresh`` drops it
+        and starts again from the current base branch.
         """
         current = self.ledger.ticket(ticket)
         if current.state is State.WAITING_HUMAN:
@@ -473,9 +480,15 @@ class TicketFlow:
         else:
             raise ResumeError(f"{ticket} is {current.state.value}, not waiting for the owner")
         assert target is not None
+        if fresh and target is not State.RUNNING:
+            raise ResumeError(f"{ticket} waits at {target.value}; only work in progress can start again")
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
         self.ledger.move_ticket(ticket, target, reason="owner resumed", by_owner=True, slot_limit=self.limits.slots)
-        self._fact(ticket, owner_resumes=resumes, writer_failures=0)
+        if fresh:
+            self._fact(ticket, owner_resumes=resumes, writer_failures=0, head="", base="", feedback=[], hints=[],
+                       rejudge=False)  # fmt: skip
+        else:
+            self._fact(ticket, owner_resumes=resumes, writer_failures=0, rejudge=target is State.RUNNING)
         return target
 
     def _wait_human(self, ticket: str, why: str) -> Step:

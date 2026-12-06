@@ -38,13 +38,14 @@ def parser() -> argparse.ArgumentParser:
     resume = ticket.add_parser("resume", help="send a ticket that waits for the owner back to work")
     resume.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     resume.add_argument("ticket", help="ticket id, for example owner/name#12")
+    resume.add_argument("--fresh", action="store_true", help="drop the current candidate and start from the base")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.command == "ticket":
-        return _ticket(args.config, args.action, getattr(args, "ticket", ""))
+        return _ticket(args.config, args.action, getattr(args, "ticket", ""), fresh=getattr(args, "fresh", False))
     if args.command == "run":
         return _run(args.config, once=args.once, interval=args.interval)
     try:
@@ -92,7 +93,7 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         time.sleep(interval)
 
 
-def _ticket(config: Path, action: str, ticket: str) -> int:
+def _ticket(config: Path, action: str, ticket: str, *, fresh: bool) -> int:
     from autopilot.gate.flow import ResumeError
     from autopilot.kernel.ledger import LedgerError
     from autopilot.kernel.states import TransitionError
@@ -105,7 +106,7 @@ def _ticket(config: Path, action: str, ticket: str) -> int:
             print(f"{name}\t{current.state.value}\t{current.wake or ''}")
         return 0
     try:
-        target = gate.flow.resume(ticket)
+        target = gate.flow.resume(ticket, fresh=fresh)
     except (ResumeError, TransitionError, LedgerError) as error:
         print(f"cannot resume: {error}", file=sys.stderr)
         return 1

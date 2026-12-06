@@ -196,6 +196,31 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(len(self.writer.started), 4 + 2)  # max_writer_runs, then 2 per granted round
         self.assertEqual(len(self.notifier.sent), 2)
 
+    def test_resume_judges_the_candidate_again_before_asking_the_writer(self) -> None:
+        # Found on the testbed: the candidate was right, a gate rule was wrong; after the rule was fixed
+        # the writer had nothing left to change, so asking it again only paused the ticket again.
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"
+        flow = self.flow()
+        flow.run_once()
+        runs = len(self.writer.started)
+        self.checker.rules = TestRules(timeout_seconds=60, needs_proof=frozenset())  # the rule is fixed
+        flow.resume("o/r#1")
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(self.writer.started), runs)
+
+    def test_a_fresh_resume_drops_the_candidate_and_starts_from_the_base(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && echo junk > junk.txt"
+        flow = self.flow()
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.writer.script = FIX
+        flow.resume("o/r#1", fresh=True)
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        head = self.head_of("o/r#1")
+        base = str(self.ledger.facts("o/r#1")["base"])
+        paths = {c.path for c in self.mirror.changes(self.mirror.tree_of(base), self.mirror.tree_of(head))}
+        self.assertEqual(paths, {"calc.py", "test_calc.py"})
+
     def test_only_a_paused_ticket_can_be_resumed(self) -> None:
         flow = self.flow()
         flow.run_once()
