@@ -628,6 +628,17 @@ def effective_max_review_rounds(base_max_rounds: int, extra: Any, unit_row: Any)
     return base_max_rounds
 
 
+def max_total_review_attempts(base_max_rounds: int, extra: Any) -> int:
+    """How many settled reviews ONE issue may have in total, across every claim, recovery cycle and PR follow-up, before the pipeline
+    stops and hands it to a human. Default: twice the per-cycle round cap. `extra.max_total_review_attempts` overrides it."""
+    raw = (extra or {}).get("max_total_review_attempts") if isinstance(extra, dict) else None
+    if raw is None:
+        return 2 * int(base_max_rounds)
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise PolicyFreezeError(f"extra.max_total_review_attempts={raw!r} must be an integer >= 1")
+    return raw
+
+
 def _issue_hash(issue_summary: str) -> str:
     import hashlib
 
@@ -644,12 +655,18 @@ def _grant_reuse(db: Any, unit_key: str, candidate_sha: str, issue_summary: str,
         )
 
 
-def _note_review_degraded(db: Any, unit_key: str, seen: set[str], families: Any) -> None:
-    """A high-risk review went without extra referee families. Recorded once per family per run; the unit is published as a Draft only."""
+def _note_review_degraded(db: Any, unit_key: str, seen: set[str], families: Any, reasons: Any = None) -> None:
+    """A high-risk review went without extra referee families. Recorded once per family per run; the unit is published as a Draft only.
+    `reasons` ({family: why}) is what the host actually knows; the event used to say "login unusable" for every cause, which sent
+    a week of debugging after a login that was fine."""
     new = {str(f) for f in families} - seen
     if new:
         seen.update(new)
-        db.record_event("review_degraded", unit_key, f"high-risk review ran without {sorted(new)}: login unusable by the sandbox")
+        why = "; ".join(
+            f"{f}: {sanitize_terminal_text(str((reasons or {}).get(f) or 'unavailable (no usable login, out of quota, or CLI missing)'), 160)}"
+            for f in sorted(new)
+        )
+        db.record_event("review_degraded", unit_key, f"high-risk review ran without {sorted(new)} ({why})")
 
 
 UNCONVERGED_PUBLISH_MAX_DEFECTS = 3
@@ -765,8 +782,12 @@ def _park_unit(
     defect_trajectory: list[int],
     category: str = "convergence",
     environment: bool = False,
+    no_recovery: bool = False,
 ) -> dict[str, Any]:
     """The ONE way the pipeline stops a unit it could not finish.
+
+    `no_recovery=True`: the unit has spent a budget that a fresh recovery cycle must not refill (the issue-wide review budget), so
+    when no human is asked it stops on its own right away instead of starting another cycle.
 
     `environment=True`: the unit did not fail on its own work, the environment did (the base is red, the sandbox could not reach
     something). That must not spend the agent's recovery budget (two infrastructure faults used to exhaust it before the agent ever
@@ -790,7 +811,7 @@ def _park_unit(
     res = db.auto_recover_or_exhaust(
         unit_key,
         reason,
-        max_cycles=human_gate.AUTO_RECOVERY_MAX_CYCLES,
+        max_cycles=0 if no_recovery else human_gate.AUTO_RECOVERY_MAX_CYCLES,
         backoff_sec_for_cycle=human_gate.auto_recovery_backoff_sec,
     )
     return {
@@ -1130,6 +1151,8 @@ def _execute_chef_issue_pipeline_body(
     if raw_direct is not None and not isinstance(raw_direct, bool):
         raise PolicyFreezeError(f"extra.direct_writer must be boolean, got {type(raw_direct).__name__}")
     urow_init = db.get_unit(unit_key)
+    total_review_cap = max_total_review_attempts(max_rounds, cfg.extra)
+    review_budget_spent = False
     max_rounds = effective_max_review_rounds(max_rounds, cfg.extra, urow_init)
     if urow_init and int(urow_init["review_rounds_used"]) >= max_rounds:
         return _park_unit(db, cfg, unit_key, f"Persistent review_rounds_used already reached {max_rounds}",
@@ -1492,6 +1515,10 @@ def _execute_chef_issue_pipeline_body(
                 eff_max_rounds = min(manifest_max_rounds, eff_max_rounds + 1)
                 bonus_round_granted = True
             if used_so_far >= eff_max_rounds:
+                break
+            # The per-cycle counter above is reset by recovery / follow-up cycles; this one is not (see db.lifetime_review_attempts).
+            if db.lifetime_review_attempts(unit_key) >= total_review_cap:
+                review_budget_spent = True
                 break
             iter_seq += 1
             attempt_num = used_so_far + 1
@@ -1934,7 +1961,10 @@ def _execute_chef_issue_pipeline_body(
                 unavailable_families=unavail_fams,
             )
             if dyn_plan.get("degraded_families"):
-                _note_review_degraded(db, unit_key, review_degraded_fams, dyn_plan["degraded_families"])
+                _note_review_degraded(
+                    db, unit_key, review_degraded_fams, dyn_plan["degraded_families"],
+                    reasons=preflight.broken_families(default_state_root()),
+                )
             round_referee_models = dict(referee_models)
             round_referee_models.update(dyn_plan["models"])
 
@@ -2213,7 +2243,10 @@ def _execute_chef_issue_pipeline_body(
                     add_fams_all = tuple(f for f in ("claude", "codex", "agy") if f not in all_invoked_fams)
                     add_fams = tuple(f for f in add_fams_all if f not in unavail_fams)
                     if len(add_fams) != len(add_fams_all):
-                        _note_review_degraded(db, unit_key, review_degraded_fams, tuple(f for f in add_fams_all if f in unavail_fams))
+                        _note_review_degraded(
+                            db, unit_key, review_degraded_fams, tuple(f for f in add_fams_all if f in unavail_fams),
+                            reasons=preflight.broken_families(default_state_root()),
+                        )
                     need_fable_upgrade = (
                         all_invoked_fams == ("claude",)
                         and valid_outcomes
@@ -2426,6 +2459,18 @@ def _execute_chef_issue_pipeline_body(
                 waiver_ok = True
             except AutopilotError:
                 waiver_ok = False  # not publishable (e.g. the candidate is no longer current): fall back to the normal park
+        if review_budget_spent and (fallback_gate is None or not waiver_ok):
+            budget_reason = (
+                f"Review budget for this issue is spent: {db.lifetime_review_attempts(unit_key)} settled reviews "
+                f"(cap {total_review_cap}) without an approved candidate (trajectory={defect_trajectory}). "
+                "`agent-autopilot resume` grants a fresh budget."
+            )
+            db.record_event("review_budget_exhausted", unit_key, budget_reason)
+            # `no_recovery`: another recovery cycle is exactly the loop this budget ends.
+            return _park_unit(
+                db, cfg, unit_key, budget_reason,
+                result_reason="review_budget_exhausted", defect_trajectory=defect_trajectory, no_recovery=True,
+            )
         if fallback_gate is None or not waiver_ok:
             return _park_unit(
                 db, cfg, unit_key,

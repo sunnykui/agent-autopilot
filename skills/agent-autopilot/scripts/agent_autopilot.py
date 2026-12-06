@@ -284,6 +284,41 @@ def _resolve_strict_project_gh_transport(
     return LiveGitHubCliTransport(token=None, cache_dir=cache_dir, require_explicit_token=False)
 
 
+AGY_NOTICE_MAX_FILES = 400
+
+
+def agy_headless_readonly_notice(review_bundle_real: str) -> str:
+    """Prepended to an agy referee prompt on the host. agy in print mode cannot ask for a permission: the first read outside the
+    allow-list is auto-denied and agy then drops its WHOLE answer ("no output produced"). On the host it can see the user's global
+    rules, skills and the repository checkout, and it went looking there on every real review (measured 2026-12-05: reading
+    `~/.agents/skills/.../SKILL.md` or the checkout killed the turn; widening the allow-list made it wander through skills and spawn
+    subagents instead of reviewing). Telling it the hard limit and listing what exists keeps it inside the bundle."""
+    root = Path(review_bundle_real)
+    files: list[str] = []
+    with contextlib.suppress(OSError):
+        files = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+    # Paths under files/ come from the writer's change: a name with a newline or angle bracket could close the listing and plant
+    # instructions in this trusted preamble, so such names are left out (the file is still readable, just not advertised).
+    files = [f for f in files if not any(ord(ch) < 32 or ch in "<>" for ch in f)]
+    shown = files[:AGY_NOTICE_MAX_FILES]
+    more = f"\n... and {len(files) - len(shown)} more files under {review_bundle_real}" if len(files) > len(shown) else ""
+    return (
+        f"HEADLESS TOOL LIMITS (hard, enforced by the host): the ONLY tool that works is read_file on files under {review_bundle_real}. "
+        "Reading anything else (the repository checkout, skills, rule files, your home directory), running a command, or starting a "
+        "subagent is auto-denied, and a single denied read ABORTS this review with no output at all. Do not load skills. Judge from the "
+        "bundle alone; if you would need a file that is not in it, say so in `uncertainties` instead of trying to read it.\n"
+        f"<bundle_files root=\"{review_bundle_real}\">\n" + "\n".join(shown) + more + "\n</bundle_files>\n\n"
+    )
+
+
+def agy_denied_action_reason(text: str, raw_stderr: str) -> str:
+    """Non-empty when an agy turn produced nothing because headless mode auto-denied a tool. Without this the caller only saw
+    "No valid JSON object found in model output" and the family was written off as having a broken login."""
+    if str(text or "").strip() or "auto-denied" not in str(raw_stderr or ""):
+        return ""
+    return "agy produced no output: it tried a tool or a file outside the review bundle, which headless mode auto-denies"
+
+
 def _thin_inner_cmd(
     family: str,
     role_key: str,
@@ -465,6 +500,8 @@ class LiveSandboxedModelRunner:
                     return out.replace("/ap-review-bundle", real_rb) if real_rb is not None else out
 
                 eff_prompt = _real(prompt)
+                if family == "agy" and role_key.endswith(":readonly_model") and real_rb is not None:
+                    eff_prompt = agy_headless_readonly_notice(real_rb) + eff_prompt
 
             stdin_payload = eff_prompt
             if family == "codex":
@@ -694,6 +731,10 @@ class LiveSandboxedModelRunner:
                 eff_stderr = (eff_stderr + "\n" + str(parsed["error_detail"])).strip()
             if obox_err:
                 eff_stderr = (eff_stderr + "\n" + obox_err).strip()
+            denied_why = agy_denied_action_reason(str(parsed["text"]), raw_err) if family == "agy" else ""
+            if denied_why:
+                eff_ok = False
+                eff_stderr = (eff_stderr + "\n" + denied_why).strip()
             return ModelTurnResult(
                 raw_stdout=str(parsed["text"]),
                 raw_stderr=eff_stderr,

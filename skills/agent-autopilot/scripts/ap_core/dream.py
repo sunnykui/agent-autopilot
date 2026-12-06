@@ -35,6 +35,29 @@ _STALE_CACHE_AGE_DAYS = 7
 _PITFALL_TTL_DAYS = 30
 
 
+HIGH_ROUND_UNITS_SQL = """
+    SELECT project_id, COUNT(*) AS high_round_units FROM (
+        SELECT u.project_id AS project_id, ra.unit_key AS unit_key
+        FROM review_attempts ra
+        JOIN work_units u ON u.unit_key = ra.unit_key
+        WHERE ra.created_at >= ? AND ra.state IN ('approved', 'revise')
+          AND NOT EXISTS (SELECT 1 FROM review_receipts r WHERE r.attempt_id = ra.attempt_id AND r.raw_path = 'zero-token-clean-rebase')
+        GROUP BY u.project_id, ra.unit_key
+        HAVING COUNT(*) >= 3
+    )
+    GROUP BY project_id
+"""
+
+
+def is_terminal_failure_outcome(outcome: Any) -> bool:
+    """Did a released claim end in a real failure or a hand-off to a human? `failed:auto-retry` is the pipeline retrying on its own
+    and `waiting_quota:*` is a wait: neither is a failure of the unit."""
+    o = str(outcome or "").strip()
+    if o.startswith("failed:auto-retry"):
+        return False
+    return o.startswith("failed") or "needs-human" in o
+
+
 def _parse_iso_utc(raw: Any) -> dt.datetime | None:
     if not raw:
         return None
@@ -399,15 +422,10 @@ def _compute_system_metrics(
     ).fetchall()
     rev_by_proj = {str(r["project_id"]): (int(r["total"]), int(r["rejected"] or 0)) for r in rev_rows}
 
-    wu_rework_rows = db._conn.execute(
-        """
-        SELECT project_id, COUNT(*) AS high_round_units
-        FROM work_units
-        WHERE updated_at >= ? AND review_rounds_used >= 3
-        GROUP BY project_id
-        """,
-        (cutoff_7d,),
-    ).fetchall()
+    # Units that went through >= 3 settled reviews INSIDE the window. Counted from the attempts themselves: `review_rounds_used` is
+    # reset by recovery / PR follow-up cycles (so it under-counts a unit reviewed 13 times) and `updated_at` moves on any touch
+    # (so an old unit parked weeks ago was counted again every time something else updated its row).
+    wu_rework_rows = db._conn.execute(HIGH_ROUND_UNITS_SQL, (cutoff_7d,)).fetchall()
     high_round_by_proj = {str(r["project_id"]): int(r["high_round_units"]) for r in wu_rework_rows}
 
     pub_24h_rows = db._conn.execute(
@@ -444,12 +462,18 @@ def _compute_system_metrics(
         null_cnt_7d = sum(1 for c in rel_7d if not str(c.get("outcome") or "").strip())
         null_rate_7d = (null_cnt_7d / len(rel_7d)) if rel_7d else 0.0
 
-        fail_or_nh_7d = sum(
-            1
-            for c in rel_7d
-            if str(c.get("outcome") or "").startswith("failed") or "needs-human" in str(c.get("outcome") or "")
-        )
-        fail_rate_7d = (fail_or_nh_7d / len(rel_7d)) if rel_7d else 0.0
+        # Failure / needs-human rate is per UNIT, judged by where each unit ended up (its latest released claim in the window).
+        # Per claim it was dominated by one unit retrying (21 of 36 claims were one issue), and it counted `failed:auto-retry`
+        # (the pipeline already decided to try again) and `waiting_quota` as failures.
+        latest_by_unit: dict[str, dict[str, Any]] = {}
+        for c in rel_7d:
+            ukey = str(c.get("unit_key") or "")
+            prev = latest_by_unit.get(ukey)
+            if prev is None or int(c.get("claim_epoch") or 0) > int(prev.get("claim_epoch") or 0):
+                latest_by_unit[ukey] = c
+        released_units_7d = len(latest_by_unit)
+        fail_or_nh_7d = sum(1 for c in latest_by_unit.values() if is_terminal_failure_outcome(c.get("outcome")))
+        fail_rate_7d = (fail_or_nh_7d / released_units_7d) if released_units_7d else 0.0
 
         dur_24h: list[float] = []
         productive_24h = 0
@@ -566,6 +590,7 @@ def _compute_system_metrics(
             "clean_matured_runs": clean_matured,
             "staircase_min_clean": min_clean,
             "released_7d": len(rel_7d),
+            "released_units_7d": released_units_7d,
             "null_outcome_cnt_7d": null_cnt_7d,
             "null_outcome_rate_7d": round(null_rate_7d, 4),
             "fail_or_nh_cnt_7d": fail_or_nh_7d,
@@ -989,15 +1014,22 @@ def run_system_efficiency_audit(
             )
 
         # 3. High failure / needs-human rate
-        if pm["released_7d"] >= 4 and pm["fail_or_nh_rate_7d"] >= 0.35:
+        if pm["released_units_7d"] >= 4 and pm["fail_or_nh_rate_7d"] >= 0.35:
             add_finding(
                 project_id=pid,
                 kind="needs_human_or_failure_rate",
                 severity="high",
                 metric_name="fail_or_nh_rate_7d",
                 baseline_value=pm["fail_or_nh_rate_7d"],
-                summary=f"{pid} failure/needs-human rate is {pm['fail_or_nh_cnt_7d']}/{pm['released_7d']} ({round(100 * pm['fail_or_nh_rate_7d'], 1)}%) in 7d",
-                evidence={"fail_or_nh_cnt_7d": pm["fail_or_nh_cnt_7d"], "released_7d": pm["released_7d"]},
+                summary=(
+                    f"{pid} failure/needs-human rate is {pm['fail_or_nh_cnt_7d']}/{pm['released_units_7d']} units "
+                    f"({round(100 * pm['fail_or_nh_rate_7d'], 1)}%) in 7d"
+                ),
+                evidence={
+                    "fail_or_nh_cnt_7d": pm["fail_or_nh_cnt_7d"],
+                    "released_units_7d": pm["released_units_7d"],
+                    "released_7d": pm["released_7d"],
+                },
                 action_kind="investigate_failures",
                 action_payload={"command": "agent-autopilot top"},
             )
