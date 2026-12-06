@@ -11,10 +11,21 @@ import enum
 import fnmatch
 import posixpath
 import re
-from collections.abc import Callable, Sequence
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from autopilot.gate.mirror import EXECUTABLE, REGULAR, SYMLINK, Change, Identity, Mirror, PatchDoesNotApply
+from autopilot.gate.mirror import (
+    EXECUTABLE,
+    REGULAR,
+    SUBMODULE,
+    SYMLINK,
+    Change,
+    Identity,
+    Mirror,
+    PatchDoesNotApply,
+    TooLarge,
+)
 from autopilot.gate.text import closing_keyword
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
@@ -30,11 +41,12 @@ class Reason(enum.Enum):
     SYMLINK_ESCAPE = "symlink_escape"
     SECRET = "secret"
     BAD_MESSAGE = "bad_message"
+    BAD_PATH = "bad_path"
 
 
 class PatchRejected(Exception):
     def __init__(self, reason: Reason, paths: Sequence[str] = (), detail: str = "") -> None:
-        super().__init__(f"{reason.value}: {detail or ', '.join(paths)}")
+        super().__init__(f"{reason.value}: {detail or ', '.join(printable(path) for path in paths)}")
         self.reason = reason
         self.paths = tuple(paths)
         self.detail = detail
@@ -47,7 +59,10 @@ class PatchRules:
     protected: tuple[str, ...]
     max_patch_bytes: int = 2_000_000
     max_files: int = 300
+    max_file_bytes: int = 5_000_000
     max_symlink_bytes: int = 4096
+    max_symlinks: int = 2000
+    max_scan_bytes: int = 50_000_000
 
 
 @dataclass(frozen=True)
@@ -82,14 +97,46 @@ def is_protected(path: str, patterns: Sequence[str]) -> bool:
     return False
 
 
-def symlink_stays_inside(path: str, target: str) -> bool:
-    """A relative link that, resolved from its own directory, stays inside the repository."""
+def printable(path: str) -> str:
+    """A path as it may be written to the ledger and to messages."""
+    return path.encode("utf-8", "backslashreplace").decode("ascii", "backslashreplace")
+
+
+def plain_path(path: str) -> bool:
+    """Valid UTF-8 without control characters: what tools downstream can carry without surprises."""
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return not any(ord(char) < 32 or ord(char) == 127 for char in path)
+
+
+def link_landing(path: str, target: str | None, links: Mapping[str, object]) -> str | None:
+    """Where the link at ``path`` lands inside the repository, walked the way a file system would.
+
+    ``links`` holds the paths of every symbolic link in the same tree. Returns
+    ``None`` when the link leaves the repository, points into ``.git``, is
+    absolute, or goes through or onto another link: a path that crosses a link cannot
+    be judged from its text ("d/.." is not the parent when "d" is a link).
+    """
     if not target or target.startswith("/") or "\x00" in target or "\\" in target:
-        return False
-    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
-    if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
-        return False
-    return resolved.split("/")[0] != ".git"
+        return None
+    at = [part for part in posixpath.dirname(path).split("/") if part]
+    for part in target.split("/"):
+        if "/".join(at) in links:
+            return None
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not at:
+                return None
+            at.pop()
+        else:
+            at.append(part)
+    # Also where it ends: a link onto another link is only as good as that one, so it is not accepted.
+    if "/".join(at) in links or (at and at[0].casefold() == ".git"):
+        return None
+    return "/".join(at) or "."
 
 
 class WriteExecutor:
@@ -122,7 +169,7 @@ class WriteExecutor:
                     "gate": PATCH_GATE,
                     "decision": "rejected",
                     "reason": rejected.reason.value,
-                    "paths": list(rejected.paths),
+                    "paths": [printable(path) for path in rejected.paths],
                     "detail": rejected.detail,
                     "base_sha": base_sha,
                 },
@@ -152,8 +199,17 @@ class WriteExecutor:
             raise PatchRejected(Reason.EMPTY, detail="patch changes nothing")
         if len(changes) > rules.max_files:
             raise PatchRejected(Reason.TOO_LARGE, detail=f"{len(changes)} files changed")
+        odd = [c.path for c in changes if not plain_path(c.path)]
+        if odd:
+            raise PatchRejected(Reason.BAD_PATH, odd)
+        # A small patch can unpack into very large files; sizes come from object headers, before any reading.
+        sizes = self._mirror.sizes([c.new_blob for c in changes if c.status != "D" and c.new_mode != SUBMODULE])
+        huge = [c.path for c in changes if sizes.get(c.new_blob, 0) > rules.max_file_bytes]
+        if huge:
+            raise PatchRejected(Reason.TOO_LARGE, huge, f"a file is larger than {rules.max_file_bytes} bytes")
         self._check_paths(changes)
-        self._check_secrets(base, tree)
+        self._check_links(base, tree, changes)
+        self._check_secrets(changes)
         head = self._mirror.commit(tree, base, message, self._identity, when=int(self._clock()))
         return Candidate(ticket_id, base, head, tuple(change.path for change in changes))
 
@@ -165,28 +221,67 @@ class WriteExecutor:
         bad_mode = [c.path for c in changes if c.status != "D" and c.new_mode not in (REGULAR, EXECUTABLE, SYMLINK)]
         if bad_mode:
             raise PatchRejected(Reason.BAD_MODE, bad_mode, "only regular files, executables and symlinks are accepted")
-        escaping = []
-        for change in changes:
-            if change.status == "D" or change.new_mode != SYMLINK:
-                continue
-            try:
-                target = self._mirror.blob(change.new_blob, max_bytes=rules.max_symlink_bytes).decode("utf-8")
-            except (UnicodeDecodeError, RuntimeError):
-                escaping.append(change.path)
-                continue
-            # A link into a protected area would let later edits "through" it dodge the path gate.
-            landing = posixpath.normpath(posixpath.join(posixpath.dirname(change.path), target))
-            if not symlink_stays_inside(change.path, target) or is_protected(landing, rules.protected):
-                escaping.append(change.path)
+
+    def _check_links(self, base: str, tree: str, changes: Sequence[Change]) -> None:
+        """Every link must land inside the repository, outside protected areas, without crossing a link.
+
+        Judged on the whole candidate tree, not only on the links the patch
+        touches: turning a directory into a link changes where existing links
+        that pass through it land.
+        """
+        if not any(c.status != "D" and c.new_mode == SYMLINK for c in changes):
+            return
+        rules = self._rules
+        limits = {"max_links": rules.max_symlinks, "max_target_bytes": rules.max_symlink_bytes}
+        try:
+            after = self._mirror.symlinks(tree, **limits)
+            before = self._mirror.symlinks(base, **limits)
+        except TooLarge as error:
+            raise PatchRejected(Reason.TOO_LARGE, detail=str(error)) from error
+
+        def bad(path: str, links: Mapping[str, str | None]) -> bool:
+            landing = link_landing(path, links[path], links)
+            return landing is None or is_protected(landing, rules.protected)
+
+        changed = {c.path for c in changes}
+        # A link that was already bad before this patch and is not touched by it is not this patch's doing.
+        inherited = {path for path in before if path not in changed and bad(path, before)}
+        escaping = sorted(path for path in after if path not in inherited and bad(path, after))
         if escaping:
             raise PatchRejected(Reason.SYMLINK_ESCAPE, escaping)
 
-    def _check_secrets(self, base: str, tree: str) -> None:
+    def _check_secrets(self, changes: Sequence[Change]) -> None:
+        """Scan every line the patch adds, read from the files themselves.
+
+        Not from diff text: there a content line starting with "++" looks like a
+        file header, and a file git considers binary shows no lines at all.
+        """
+        present = [c for c in changes if c.status != "D"]
+        wanted = [c.new_blob for c in present] + [c.old_blob for c in present if c.status != "A"]
+        try:
+            blobs = self._mirror.blobs(wanted, max_total_bytes=self._rules.max_scan_bytes)
+        except TooLarge as error:
+            raise PatchRejected(Reason.TOO_LARGE, detail=str(error)) from error
         hits: dict[str, str] = {}
-        for path, line in self._mirror.added_lines(base, tree):
+        for change in present:
+            text = blobs[change.new_blob].decode("utf-8", "replace")
+            suspicious: dict[int, str] = {}  # start of the line -> what it looks like
             for label, pattern in _SECRET_PATTERNS:
-                if pattern.search(line):
-                    hits.setdefault(path, label)
+                for found in pattern.finditer(text):
+                    suspicious.setdefault(text.rfind("\n", 0, found.start()) + 1, label)
+            if not suspicious:
+                continue
+            # Lines the previous version already had are not this patch's doing — once per copy it had.
+            previous = blobs[change.old_blob].decode("utf-8", "replace") if change.status != "A" else ""
+            allowance = Counter(item.rstrip("\r") for item in previous.split("\n"))
+            for start, label in sorted(suspicious.items()):
+                end = text.find("\n", start)
+                line = text[start : end if end != -1 else len(text)].rstrip("\r")
+                if allowance[line] > 0:
+                    allowance[line] -= 1
+                else:
+                    hits.setdefault(change.path, label)
+                    break
         if hits:
             kinds = ", ".join(sorted(set(hits.values())))
             raise PatchRejected(Reason.SECRET, sorted(hits), f"looks like: {kinds}")

@@ -50,9 +50,14 @@ for name, login in spec.items():
         sys.exit(f"{name}: dest must be a relative path inside the run home")
     if not os.path.isabs(login["source"]) or not login["keep"] or login["expiry"]["unit"] not in ("s", "ms", "jwt"):
         sys.exit(f"{name}: bad source, keep or expiry")
-    if not set(login["roles"]) <= set(launcher["roles"]) - {"custodian"}:
-        sys.exit(f"{name}: unknown role")
-    sync[name] = {k: login[k] for k in ("source", "keep", "expiry")}
+    if not set(login["roles"]) <= set(launcher["roles"]) - {"custodian"} - set(launcher.get("exclusive_roles", [])):
+        sys.exit(f"{name}: unknown role, or a code-execution room (those hold no credentials)")
+    sync[name] = {"source": login["source"], "keep": login["keep"], "expiry": login["expiry"]}
+    for action in ("drop", "blank"):
+        paths = login.get(action, [])
+        if not all(isinstance(p, list) and p and all(isinstance(k, str) for k in p) for p in paths):
+            sys.exit(f"{name}: {action} must be a list of key paths")
+        sync[name][action] = paths
     handoff[name] = {"dest": dest, "roles": login["roles"]}
 json.dump({"custodian_user": f"{prefix}-custodian", "seeds_dir": seeds, "logins": sync},
           open(f"{out}/logins.json", "w"), indent=2)

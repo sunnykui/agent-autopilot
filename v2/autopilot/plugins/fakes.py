@@ -225,15 +225,21 @@ class FakeForge:
             self.branches[(repo, branch)] = sha
             for key, pull in list(self.pulls.items()):
                 if key[0] == repo and pull.head_branch == branch and not pull.merged:
-                    self.pulls[key] = PullRequest(pull.number, branch, sha)
+                    self.pulls[key] = PullRequest(pull.number, branch, sha, False, pull.base_branch)
 
         self._write(f"push {repo} {branch} {sha}", effect)
 
     def find_pull_request(self, repo: str, head_branch: str) -> PullRequest | None:
         for (owner, _), pull in self.pulls.items():
-            if owner == repo and pull.head_branch == head_branch:
+            if owner == repo and pull.head_branch == head_branch and not pull.merged:
                 return pull
         return None
+
+    def pull_request(self, repo: str, number: int) -> PullRequest | None:
+        return self.pulls.get((repo, number))
+
+    def pull_requests(self, repo: str, head_branch: str) -> Sequence[PullRequest]:
+        return tuple(p for (owner, _), p in self.pulls.items() if owner == repo and p.head_branch == head_branch)
 
     def open_pull_request(self, repo: str, head_branch: str, base_branch: str, title: str, body: str) -> PullRequest:
         head = self.branches.get((repo, head_branch))
@@ -242,7 +248,7 @@ class FakeForge:
         number = len(self.pulls) + 1
 
         def effect() -> None:
-            self.pulls[(repo, number)] = PullRequest(number, head_branch, head)
+            self.pulls[(repo, number)] = PullRequest(number, head_branch, head, False, base_branch)
             self.bodies[(repo, number)] = body
 
         self._write(f"open {repo} {head_branch}", effect)
@@ -254,13 +260,11 @@ class FakeForge:
     def comment(self, repo: str, number: int, body: str) -> None:
         self._write(f"comment {repo} #{number}", lambda: self.notes.setdefault((repo, number), []).append(body))
 
-    def merge(self, repo: str, number: int, *, expected_head: str) -> str:
+    def merge(self, repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
         pull = self.pulls.get((repo, number))
-        if pull is None or pull.merged or pull.head_sha != expected_head:
-            raise ForgeRejected("pull request is not at the expected head")
+        if pull is None or pull.merged or pull.head_sha != expected_head or pull.base_branch != expected_base:
+            raise ForgeRejected("pull request is not at the expected head or target")
         merge_sha = f"merge-of-{expected_head}"
-        self._write(
-            f"merge {repo} #{number}",
-            lambda: self.pulls.__setitem__((repo, number), PullRequest(number, pull.head_branch, pull.head_sha, True)),
-        )
+        merged = PullRequest(number, pull.head_branch, pull.head_sha, True, pull.base_branch)
+        self._write(f"merge {repo} #{number}", lambda: self.pulls.__setitem__((repo, number), merged))
         return merge_sha

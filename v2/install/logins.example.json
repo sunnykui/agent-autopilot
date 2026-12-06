@@ -3,6 +3,7 @@
     "claude": {
       "source": "/home/OWNER/.claude/.credentials.json",
       "keep": ["claudeAiOauth"],
+      "drop": [["claudeAiOauth", "refreshToken"]],
       "expiry": {"path": ["claudeAiOauth", "expiresAt"], "unit": "ms"},
       "dest": ".claude/.credentials.json",
       "roles": ["work", "review"]
@@ -10,6 +11,7 @@
     "codex": {
       "source": "/home/OWNER/.codex/auth.json",
       "keep": ["auth_mode", "OPENAI_API_KEY", "tokens", "last_refresh"],
+      "blank": [["tokens", "refresh_token"]],
       "expiry": {"path": ["tokens", "access_token"], "unit": "jwt"},
       "dest": ".codex/auth.json",
       "roles": ["work", "review"]

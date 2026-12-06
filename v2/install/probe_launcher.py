@@ -292,6 +292,33 @@ def main():
             code == 0 and out.split()[-2:] == ["600", f"{prefix}-work"],
             out,
         )
+        code, out, _ = sh(
+            "work", second, "find . -name '*.new.*'; grep -l expires_at $(find . -type f -name '*.json') /dev/null"
+        )
+        check(
+            "seed is one file; the hand-off writes then renames",
+            "the run home holds the login only: no half-written copy, no seed metadata",
+            not out.strip(),
+            out,
+        )
+        scan = (
+            "import json,glob\n"
+            "def walk(x):\n"
+            "    if isinstance(x, dict):\n"
+            "        for k, v in x.items():\n"
+            "            if 'refresh' in k.lower() and 'token' in k.lower() and isinstance(v, str) and v: print(k)\n"
+            "            walk(v)\n"
+            "for f in glob.glob('.*/*.json'): walk(json.load(open(f)))\n"
+        )
+        for login in configured:
+            launch("login", "work", second, login, "--min-valid", "0")
+        code, out, _ = launch("run", "work", second, "--timeout", "30", "--", "python3", "-c", scan)
+        check(
+            "sync drops or blanks refresh tokens",
+            "a run cannot renew (and thereby replace) the login it was given a copy of",
+            code == 0 and not out.strip(),
+            out,
+        )
         code, out, _ = launch("login", "exec", again, name, "--min-valid", "0")
         check("launcher config", "the exec room gets no model login", code == 64 and not out.strip(), f"exit={code}")
         for bad in ("-1", "abc", "99999999"):

@@ -338,6 +338,7 @@ class PullRequest:
     head_branch: str
     head_sha: str
     merged: bool = False
+    base_branch: str = ""
 
 
 class ForgeTemporaryError(Exception):
@@ -365,7 +366,17 @@ class Forge(Protocol):
         """Set ``branch`` to ``sha`` if it currently is at ``expected_head`` (``None`` = absent)."""
         ...
 
-    def find_pull_request(self, repo: str, head_branch: str) -> PullRequest | None: ...
+    def find_pull_request(self, repo: str, head_branch: str) -> PullRequest | None:
+        """The open pull request for ``head_branch``, if there is one."""
+        ...
+
+    def pull_request(self, repo: str, number: int) -> PullRequest | None:
+        """The pull request with this number, open or not."""
+        ...
+
+    def pull_requests(self, repo: str, head_branch: str) -> Sequence[PullRequest]:
+        """Every pull request ever opened from ``head_branch``, open or not."""
+        ...
 
     def open_pull_request(
         self, repo: str, head_branch: str, base_branch: str, title: str, body: str
@@ -375,8 +386,10 @@ class Forge(Protocol):
 
     def comment(self, repo: str, number: int, body: str) -> None: ...
 
-    def merge(self, repo: str, number: int, *, expected_head: str) -> str:
-        """Merge the pull request if its head still is ``expected_head``; returns the merge commit."""
+    def merge(self, repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
+        """Merge the pull request if its head still is ``expected_head`` and it still goes into
+        ``expected_base``; returns the merge commit. An implementation whose code host cannot
+        check the target as part of the merge must refuse instead of merging unchecked."""
         ...
 
 

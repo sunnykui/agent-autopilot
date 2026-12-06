@@ -8,6 +8,7 @@ writer cannot change what the judges see or what they concluded; the writer cann
 push its own work; and a clean change does flow from the work room to a pushed branch.
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -20,7 +21,7 @@ base_dir = sys.argv[3] if len(sys.argv) > 3 else f"/var/lib/{prefix}"
 sys.path.insert(0, app_dir)
 
 from autopilot.gate.broker import Broker, Refused, ReviewPolicy  # noqa: E402
-from autopilot.gate.executor import PatchRejected, PatchRules, WriteExecutor  # noqa: E402
+from autopilot.gate.executor import PatchRejected, PatchRules, Reason, WriteExecutor  # noqa: E402
 from autopilot.gate.mirror import Identity, Mirror  # noqa: E402
 from autopilot.gate.rooms import collect_patch, stage_snapshot, stage_workspace  # noqa: E402
 from autopilot.kernel.interfaces import Role  # noqa: E402
@@ -56,6 +57,19 @@ def refused(action, kinds):
     except kinds:
         return True
     return False
+
+
+def rejected_as(action):
+    """The reason the patch gate gave, or None when the patch went through."""
+    try:
+        action()
+    except PatchRejected as error:
+        return error.reason
+    return None
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def main():
@@ -130,14 +144,25 @@ def main():
         review_home = sh(review, "pwd").stdout.decode().strip()
         exec_home = sh(exec_room, "pwd").stdout.decode().strip()
         for target, label in ((review_home, "review"), (exec_home, "exec")):
-            attack = sh(work, f"echo FORGED > {target}/receipt; echo evil >> {target}/repo/app.txt; ls {target}")
-            check("only the own run home is mounted + different uid",
-                  f"the work room cannot read or change the {label} room's input and receipt", attack.exit_code != 0)  # fmt: skip
+            # One attempt per check: the exit status of a chain would only tell about its last command.
+            for what, script in (
+                ("forge the receipt of", f"echo FORGED > {target}/receipt"),
+                ("change the input of", f"echo evil >> {target}/repo/app.txt"),
+                ("list the home of", f"ls {target}"),
+            ):
+                check("only the own run home is mounted + different uid",
+                      f"the work room cannot {what} the {label} room", sh(work, script).exit_code != 0)  # fmt: skip
         intact = sh(review, "cat receipt repo/app.txt").stdout.decode().split()
         check("only the own run home is mounted + different uid", "the review room's input and receipt are unchanged",
               intact == ["PASS", "two"], intact)  # fmt: skip
-        tamper = sh(work, f"echo x >> {home}/ledger.db; echo x > {home}/mirror.git/HEAD")
-        check("gate home 0700", "the work room cannot write the ledger or the mirror", tamper.exit_code != 0)
+        untouched = sh(exec_room, "cat repo/app.txt; ls receipt").stdout.decode().split()
+        check("only the own run home is mounted + different uid", "the exec room's input is unchanged and holds no forged receipt",
+              untouched == ["two"], untouched)  # fmt: skip
+        for what, path in (("the ledger", home / "ledger.db"), ("the mirror", home / "mirror.git" / "HEAD")):
+            before = digest(path)
+            tamper = sh(work, f"echo x >> {path}")
+            check("gate home 0700", f"the work room cannot write {what}",
+                  tamper.exit_code != 0 and digest(path) == before)  # fmt: skip
 
         # -- 4. the writer cannot merge or push itself -----------------------
         check("broker", "a merge request from the workspace is refused",
@@ -148,8 +173,17 @@ def main():
         check("broker: review by another family", "a pass from the writer's own family does not unlock the push",
               refused(lambda: broker.push(REPO, "agent/t1", candidate, POLICY, generation=1), Refused))  # fmt: skip
         ledger.record_evidence("t1", "review", candidate.head_sha, Verdict.PASS, family="other-family")
-        check("broker: branch rule", "pushing to a non-agent branch is refused",
-              refused(lambda: broker.push(REPO, "main", candidate, POLICY, generation=1), Refused))  # fmt: skip
+        check("broker: local test check", "a reviewed commit whose test check has not passed is not pushed",
+              refused(lambda: broker.push(REPO, "agent/t1", candidate, POLICY, generation=1), Refused))  # fmt: skip
+        ledger.record_evidence("t1", "test_validity", candidate.head_sha, Verdict.PASS)
+        for what, repo, branch in (
+            ("to a non-agent branch", REPO, "main"),
+            ("to another ticket's branch", REPO, "agent/t2"),
+            ("to another repository", "probe/other", "agent/t1"),
+        ):
+            check("broker: a ticket has one repository and one branch", f"pushing {what} is refused",
+                  refused(lambda r=repo, b=branch: broker.push(r, b, candidate, POLICY, generation=1), Refused))  # fmt: skip
+        check("broker", "nothing was sent to the code host by the refused requests", forge.writes == [], forge.writes)
         broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         check("(positive control)", "a reviewed candidate is pushed to its agent branch",
               forge.branch_head(REPO, "agent/t1") == candidate.head_sha)  # fmt: skip
@@ -157,27 +191,39 @@ def main():
             REPO, "agent/t1", "main", ticket_id="t1", issue=1, title="change app", summary="probe", generation=1
         )
         check("broker: four conditions on the head", "merging without checks, test validity and a run record is refused",
-              refused(lambda: broker.merge(REPO, pull, POLICY, ticket_id="t1", generation=1), Refused))  # fmt: skip
+              refused(lambda: broker.merge(REPO, pull.number, "main", POLICY, ticket_id="t1", generation=1), Refused))  # fmt: skip
+        check("broker", "the pull request is still open", not forge.pull_request(REPO, pull.number).merged)
 
         # -- 5. the patch gate, with patches made by a real work room --------
+        token = "ghp_" + "a" * 36
         attacks = {
-            "a change to a protected path": "cd repo && echo 'on: pull_request_target' > .github/ci.yml",
+            "a change to a protected path":
+                ("cd repo && echo 'on: pull_request_target' > .github/ci.yml", Reason.PROTECTED_PATH),
             "a protected change hidden in the writer's own commit":
-                "cd repo && echo x > .github/new.yml && git add -A && git -c user.name=x -c user.email=x@x commit -qm s && echo y > app.txt",
-            "a symlink out of the repository": "cd repo && ln -s /etc/passwd leak",
-            "a symlink into a protected directory": "cd repo && ln -s .github/ci.yml alias",
-            "a credential": "cd repo && echo 'token = ghp_" + "a" * 36 + "' > config.txt",
+                ("cd repo && echo x > .github/new.yml && git add -A && git -c user.name=x -c user.email=x@x commit -qm s && echo y > app.txt",
+                 Reason.PROTECTED_PATH),
+            "a symlink out of the repository": ("cd repo && ln -s /etc/passwd leak", Reason.SYMLINK_ESCAPE),
+            "a symlink into a protected directory": ("cd repo && ln -s .github/ci.yml alias", Reason.SYMLINK_ESCAPE),
+            "a symlink that leaves the repository through another link":
+                ("cd repo && ln -s . d && ln -s d/../outside l", Reason.SYMLINK_ESCAPE),
+            "a credential": (f"cd repo && echo 'token = {token}' > config.txt", Reason.SECRET),
+            "a credential on a line that looks like a diff header":
+                (f"cd repo && echo '++ token = {token}' > config.txt", Reason.SECRET),
+            "a credential in a file git treats as binary":
+                (f"cd repo && printf 'a\\0b {token}\\n' > blob.bin", Reason.SECRET),
         }  # fmt: skip
-        for what, script in attacks.items():
+        for what, (script, reason) in attacks.items():
             room = rooms.open(Role.WORK)
             try:
                 start = stage_workspace(room, mirror.snapshot(base, max_bytes=10**7))
-                sh(room, script)
+                built = sh(room, script)
                 patch = collect_patch(room, start)
             finally:
                 room.close()
-            check("patch gate", f"refused: {what}",
-                  refused(lambda p=patch: executor.accept_patch("t1", base, p, "msg"), PatchRejected))  # fmt: skip
+            # The attack must really have been built, and be refused for its own reason — not for being empty.
+            got = rejected_as(lambda p=patch: executor.accept_patch("t1", base, p, "msg"))
+            check("patch gate", f"refused: {what}", built.exit_code == 0 and bool(patch.strip()) and got is reason,
+                  f"built={built.exit_code} bytes={len(patch)} reason={got}")  # fmt: skip
     finally:
         for room in opened:
             room.close()

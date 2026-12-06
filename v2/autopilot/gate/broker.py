@@ -1,16 +1,20 @@
 """The broker: every write to the code host goes through here (SPEC §4.1, §4.3, §5.1).
 
-* Only ``agent/`` branches are pushed, and only commits that passed the patch
-  gate and the required independent reviews.
+* Only a ticket's own ``agent/`` branch in the ticket's own repository is
+  pushed, and only commits that passed the patch gate, the local test check
+  and the required independent reviews.
 * Merging is decided by the gate from evidence bound to the head commit; a
   merge request coming from the workspace is refused and logged.
 * Every write is an intent first, handed to the sender exactly once, and a
   result afterwards. If the outcome is unknown, nothing is sent again until
-  reconciliation against the code host has settled it.
+  reconciliation against the code host has settled it. "Not there" is only
+  believed once the code host had time to show the write (its reads can lag
+  behind its writes).
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,9 +24,21 @@ from autopilot.gate.text import closing_keyword, marker_of, with_marker
 from autopilot.kernel.interfaces import Forge, ForgeRejected, ForgeTemporaryError, PullRequest
 from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, Verdict
 
-BRANCH = re.compile(r"^agent/[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity", "run_record"
 ABSENT = "absent"
+_SLUG_LENGTH = 60
+
+
+def branch_of(ticket_id: str) -> str:
+    """The one branch a ticket's work is pushed to. Derived, never chosen by a caller."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", ticket_id).strip("-")
+    if slug == ticket_id and len(slug) <= _SLUG_LENGTH:
+        return f"agent/{slug}"
+    # The readable part lost something (characters or length): a digest of the whole id keeps
+    # two different tickets from ever sharing a branch.
+    digest = hashlib.sha256(ticket_id.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+    return f"agent/{slug[:_SLUG_LENGTH].rstrip('-') or 't'}-{digest}"
 
 
 class Refused(Exception):
@@ -46,8 +62,11 @@ class ReviewPolicy:
 
 
 class Broker:
-    def __init__(self, forge: Forge, ledger: Ledger, *, max_reconcile_tries: int = 5) -> None:
+    def __init__(
+        self, forge: Forge, ledger: Ledger, *, max_reconcile_tries: int = 5, settle_seconds: float = 60.0
+    ) -> None:
         self._forge, self._ledger, self._max_tries = forge, ledger, max_reconcile_tries
+        self._settle = settle_seconds
 
     # -- requests from the workspace --------------------------------------
 
@@ -71,12 +90,29 @@ class Broker:
                 f" has: {sorted(passed) or 'none'}"
             )
 
+    def _require_repo(self, ticket_id: str, repo: str) -> None:
+        if self._ledger.ticket_repo(ticket_id) != repo:
+            raise Refused(f"ticket {ticket_id} does not belong to {repo}")
+
+    def _require_target(self, ticket_id: str, repo: str, branch: str) -> None:
+        """Evidence belongs to a ticket; a ticket has exactly one repository and one branch."""
+        if not BRANCH.fullmatch(branch) or branch != branch_of(ticket_id):
+            raise Refused(f"ticket {ticket_id} is only written to {branch_of(ticket_id)}, not {branch!r}")
+        self._require_repo(ticket_id, repo)
+
+    def _require_passed(self, ticket_id: str, head_sha: str, kinds: tuple[str, ...]) -> None:
+        evidence = self._ledger.latest_evidence(ticket_id, head_sha)
+        missing = [kind for kind in kinds if evidence.get((kind, None)) is not Verdict.PASS]
+        if missing:
+            raise Refused(f"evidence missing or not passed on {head_sha}: {', '.join(missing)}")
+
     # -- writes -----------------------------------------------------------
 
     def push(self, repo: str, branch: str, candidate: Candidate, policy: ReviewPolicy, *, generation: int) -> None:
-        if not BRANCH.match(branch):
-            raise Refused(f"only agent/ branches are pushed, not {branch!r}")
+        """Push a candidate that passed the patch gate, the local test check and the reviews (SPEC §4.1)."""
+        self._require_target(candidate.ticket_id, repo, branch)
         self._require_reviews(candidate.ticket_id, candidate.head_sha, policy)
+        self._require_passed(candidate.ticket_id, candidate.head_sha, (TEST_VALIDITY,))
         current = self._forge.branch_head(repo, branch)
         if current == candidate.head_sha:
             return
@@ -98,17 +134,24 @@ class Broker:
         body = f"{summary.rstrip()}\n\nRefs #{issue}"
         if closing_keyword(title) or closing_keyword(body):
             raise Refused("pull request text must not contain an issue-closing keyword")
-        if not BRANCH.match(branch):
-            raise Refused(f"only agent/ branches get pull requests, not {branch!r}")
+        self._require_target(ticket_id, repo, branch)
         existing = self._forge.find_pull_request(repo, branch)
         if existing is not None:
+            if existing.base_branch != base_branch:
+                raise Refused(f"{branch} already has a pull request into {existing.base_branch!r}")
             return existing
         op_id = self._ledger.prepare_intent(
             "open_pr",
             f"{repo}:{branch}",
             generation=generation,
             ticket_id=ticket_id,
-            detail={"repo": repo, "branch": branch},
+            # Pull requests this branch already had: reconciliation looks for one that is not among them.
+            detail={
+                "repo": repo,
+                "branch": branch,
+                "base": base_branch,
+                "known": [pull.number for pull in self._forge.pull_requests(repo, branch)],
+            },
         )
         pull = self._send(op_id, lambda: self._forge.open_pull_request(repo, branch, base_branch, title, body))
         self._ledger.complete_intent(op_id, {"number": pull.number})
@@ -117,6 +160,7 @@ class Broker:
     def comment(self, repo: str, number: int, body: str, *, ticket_id: str, generation: int) -> None:
         if closing_keyword(body):
             raise Refused("comment text must not contain an issue-closing keyword")
+        self._require_repo(ticket_id, repo)
         op_id = self._ledger.prepare_intent(
             "comment",
             f"{repo}#{number}",
@@ -127,25 +171,34 @@ class Broker:
         self._send(op_id, lambda: self._forge.comment(repo, number, with_marker(body, op_id)))
         self._ledger.complete_intent(op_id, {})
 
-    def merge(self, repo: str, pull: PullRequest, policy: ReviewPolicy, *, ticket_id: str, generation: int) -> str:
-        """Merge when all four conditions hold on exactly this head (SPEC §5.1)."""
+    def merge(
+        self, repo: str, number: int, base_branch: str, policy: ReviewPolicy, *, ticket_id: str, generation: int
+    ) -> str:
+        """Merge when all four conditions hold on exactly the head the code host shows (SPEC §5.1).
+
+        The pull request is looked up by number; what a caller believes about
+        its head or branches is not used.
+        """
+        pull = self._forge.pull_request(repo, number)
+        if pull is None or pull.merged:
+            raise Refused(f"{repo}#{number} is not an open pull request")
+        self._require_target(ticket_id, repo, pull.head_branch)
+        if pull.base_branch != base_branch:
+            raise Refused(f"{repo}#{number} goes into {pull.base_branch!r}, not {base_branch!r}")
         head = pull.head_sha
         self._require_reviews(ticket_id, head, policy)
-        evidence = self._ledger.latest_evidence(ticket_id, head)
-        missing = [
-            kind for kind in (CHECKS, TEST_VALIDITY, RUN_RECORD) if evidence.get((kind, None)) is not Verdict.PASS
-        ]
-        if missing:
-            raise Refused(f"evidence missing or not passed on {head}: {', '.join(missing)}")
+        self._require_passed(ticket_id, head, (CHECKS, TEST_VALIDITY, RUN_RECORD))
         op_id = self._ledger.prepare_intent(
             "merge",
-            f"{repo}#{pull.number}",
+            f"{repo}#{number}",
             generation=generation,
             precondition=head,
             ticket_id=ticket_id,
-            detail={"repo": repo, "number": pull.number, "branch": pull.head_branch},
+            detail={"repo": repo, "number": number, "branch": pull.head_branch},
         )
-        merge_sha = self._send(op_id, lambda: self._forge.merge(repo, pull.number, expected_head=head))
+        merge_sha = self._send(
+            op_id, lambda: self._forge.merge(repo, number, expected_head=head, expected_base=base_branch)
+        )
         self._ledger.complete_intent(op_id, {"merge_sha": merge_sha})
         return merge_sha
 
@@ -166,7 +219,9 @@ class Broker:
 
         An intent that was never handed to the sender is closed as not executed.
         For the others the code host is asked; if it cannot answer, the intent
-        stays open and, after too many attempts, goes to the owner.
+        stays open and, after too many attempts, goes to the owner. An answer
+        of "not there" shortly after sending is not believed yet: the intent is
+        left as it is, without using up an attempt.
         """
         settled: dict[str, IntentStatus] = {}
         for intent in self._ledger.open_intents():
@@ -176,13 +231,15 @@ class Broker:
                 continue
             try:
                 happened = self._happened(intent)
-            except ForgeTemporaryError:
+            except Exception:  # noqa: BLE001 - one intent that cannot be checked must not block the others
                 happened = None
             if happened is None:
                 settled[intent.op_id] = self._ledger.reconcile_undecided(intent.op_id, max_tries=self._max_tries)
             elif happened:
                 self._ledger.complete_intent(intent.op_id, {"found_on_remote": True})
                 settled[intent.op_id] = IntentStatus.DONE
+            elif (self._ledger.seconds_since_send(intent.op_id) or 0.0) < self._settle:
+                settled[intent.op_id] = intent.status
             else:
                 self._ledger.fail_intent(intent.op_id, {"reason": "not found on remote"})
                 settled[intent.op_id] = IntentStatus.FAILED
@@ -199,16 +256,22 @@ class Broker:
             # Still at the state seen before the write: it did not happen. Anything else: cannot tell.
             return False if head == before else None
         if intent.kind == "open_pr":
-            return self._forge.find_pull_request(repo, str(detail["branch"])) is not None
+            known = detail["known"]
+            assert isinstance(known, list)
+            # Any state counts: it may have been merged or closed since.
+            fresh = [p for p in self._forge.pull_requests(repo, str(detail["branch"])) if p.number not in known]
+            if not fresh:
+                return False
+            return True if all(p.base_branch == detail["base"] for p in fresh) else None
         if intent.kind == "comment":
             number = detail["number"]
             assert isinstance(number, int)
             return any(marker_of(body) == intent.op_id for body in self._forge.comments(repo, number))
         if intent.kind == "merge":
-            pull = self._forge.find_pull_request(repo, str(detail["branch"]))
-            if pull is None:
-                return None
-            if pull.merged:
-                return True
-            return False if pull.head_sha == intent.precondition else None
+            number = detail["number"]
+            assert isinstance(number, int)
+            pull = self._forge.pull_request(repo, number)
+            if pull is None or pull.head_sha != intent.precondition:
+                return None  # the head moved, or the pull request is gone: someone has to look
+            return pull.merged
         return None

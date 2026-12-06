@@ -33,6 +33,7 @@ the launcher at another one.
 
 import fcntl
 import json
+import math
 import os
 import pwd
 import re
@@ -56,6 +57,9 @@ NAME = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 # Cloud metadata services live on link-local addresses; runs must never reach them.
 DENIED_ADDRESSES = "169.254.0.0/16 fe80::/10 fd00:ec2::/32"
 TRASH = ".trash"
+
+
+SEED_MAX_BYTES = 1 << 20
 
 
 class Refused(Exception):
@@ -136,6 +140,9 @@ def load_config():
             or not set(allowed) <= set(roles)
         ):
             raise RuntimeError(f"bad login entry {name!r}")
+        # Rooms that run repository code hold no credentials at all (SPEC §4.1).
+        if set(allowed) & (set(exclusive) | {custodian}):
+            raise RuntimeError(f"login {name!r} may not go to a code-execution room or the custodian")
     return {
         "custodian": custodian,
         "seeds_dir": seeds_dir,
@@ -409,7 +416,7 @@ def open_seed(cfg, name):
     finally:
         os.close(parent)
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != custodian.pw_uid or st.st_nlink != 1 or st.st_size > 1 << 20:
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != custodian.pw_uid or st.st_nlink != 1 or st.st_size > SEED_MAX_BYTES:
         os.close(fd)
         raise RuntimeError(f"seed {name!r} is not a plain file owned by the custodian")
     return fd
@@ -434,28 +441,36 @@ def cmd_login(cfg, args):
     if not wanted.isascii() or not wanted.isdigit() or int(wanted) > cfg["max_timeout"] * 2:
         raise Refused("bad --min-valid")
 
-    meta_fd = open_seed(cfg, f"{name}.meta.json")
+    # One file holds the login and its expiry, so the two always belong to the same sync.
     seed_fd = open_seed(cfg, f"{name}.json")
+    if seed_fd is None:
+        print(f"login {name!r} has no seed", file=sys.stderr)
+        return EX_TEMPFAIL
+    with os.fdopen(seed_fd, encoding="utf-8") as handle:
+        seed = json.loads(handle.read(SEED_MAX_BYTES + 1))
+    expires_at, content = (seed.get("expires_at"), seed.get("login")) if isinstance(seed, dict) else (None, None)
+    if (
+        isinstance(expires_at, bool)
+        or not isinstance(expires_at, (int, float))
+        or not math.isfinite(expires_at)  # "NaN" would compare as never expired
+        or not isinstance(content, dict)
+    ):
+        raise RuntimeError("the seed has no expiry or no login")
+    remaining = expires_at - time.time()
+    if remaining < int(wanted):
+        print(f"login {name!r} stays valid for {max(0, int(remaining))}s, {wanted}s needed", file=sys.stderr)
+        return EX_TEMPFAIL
+    dest = login["dest"]
+    # Written next to the destination and renamed, so a run never sees half a login.
+    script = 'umask 077 && mkdir -p -- "$1" && cat > "$2.new.$$" && mv -f -- "$2.new.$$" "$2"'
+    argv = ["/usr/bin/sh", "-c", script, "sh", os.path.dirname(dest) or ".", dest]
+    payload = os.memfd_create("login", os.MFD_CLOEXEC)
     try:
-        if meta_fd is None or seed_fd is None:
-            print(f"login {name!r} has no seed", file=sys.stderr)
-            return EX_TEMPFAIL
-        with os.fdopen(os.dup(meta_fd), encoding="utf-8") as handle:
-            expires_at = json.load(handle).get("expires_at")
-        if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
-            raise RuntimeError("seed metadata has no expiry")
-        remaining = expires_at - time.time()
-        if remaining < int(wanted):
-            print(f"login {name!r} stays valid for {max(0, int(remaining))}s, {wanted}s needed", file=sys.stderr)
-            return EX_TEMPFAIL
-        dest = login["dest"]
-        script = 'umask 077 && mkdir -p -- "$1" && cat > "$2"'
-        argv = ["/usr/bin/sh", "-c", script, "sh", os.path.dirname(dest) or ".", dest]
-        status = start_unit(cfg, role, run_id, user, home, 30, {}, argv, stdin=seed_fd)
+        os.write(payload, json.dumps(content).encode())
+        os.lseek(payload, 0, os.SEEK_SET)
+        status = start_unit(cfg, role, run_id, user, home, 30, {}, argv, stdin=payload)
     finally:
-        for fd in (meta_fd, seed_fd):
-            if fd is not None:
-                os.close(fd)
+        os.close(payload)
     if status != 0:
         raise RuntimeError(f"could not place the login in the run home (status {status})")
     return 0

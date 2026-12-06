@@ -10,16 +10,24 @@ Configuration: /etc/autopilot/logins.json, root-owned:
 
     {"custodian_user": "...", "seeds_dir": "...",
      "logins": {"NAME": {"source": "/abs/path.json", "keep": ["topLevelKey", ...],
+                         "drop": [["topLevelKey", "nestedKey"], ...],
+                         "blank": [["topLevelKey", "nestedKey"], ...],
                          "expiry": {"path": ["a", "b"], "unit": "ms" | "s" | "jwt"}}}}
 
 ``keep`` lists the top-level keys to copy; everything else in the source (for
-example tokens of unrelated services) is left behind. ``expiry`` says where the
+example tokens of unrelated services) is left behind. ``drop`` removes nested
+entries from what was kept, ``blank`` replaces them with an empty string (for
+programs that insist on the entry being there) — use one of them for refresh
+tokens: a run then holds a
+login that ends with the access token, and cannot renew (and thereby replace)
+the login of the account it was copied from. ``expiry`` says where the
 access token's expiry is: a number in seconds or milliseconds, or a JWT whose
 ``exp`` claim is read. Nothing secret is ever printed.
 """
 
 import base64
 import json
+import math
 import os
 import pwd
 import stat
@@ -27,6 +35,7 @@ import sys
 import tempfile
 
 CONFIG_PATH = "/etc/autopilot/logins.json"
+SOURCE_MAX_BYTES = 1 << 20
 
 
 def expiry_of(data, spec):
@@ -38,9 +47,32 @@ def expiry_of(data, spec):
         payload = value.split(".")[1]
         value = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"]
         unit = "s"
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("expiry is not a number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("expiry is not a finite number")
     return value / 1000 if unit == "ms" else float(value)
+
+
+def long_lived(node):
+    """True if a non-empty refresh token is left anywhere in what would be handed out."""
+    if isinstance(node, dict):
+        return any(
+            ("refresh" in key.lower() and "token" in key.lower() and isinstance(value, str) and value != "")
+            or long_lived(value)
+            for key, value in node.items()
+        )
+    if isinstance(node, list):
+        return any(long_lived(item) for item in node)
+    return False
+
+
+def read_source(path):
+    """The login file as its owner left it: a plain file, never a link to something else."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > SOURCE_MAX_BYTES:
+            raise ValueError("source is not a plain file of sensible size")
+        return json.load(handle)
 
 
 def write_as(user, directory, name, text):
@@ -57,6 +89,9 @@ def write_as(user, directory, name, text):
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
             os.replace(tmp, os.path.join(directory, name))
+            stale = os.path.join(directory, name[: -len(".json")] + ".meta.json")  # layout of earlier versions
+            if os.path.lexists(stale):
+                os.unlink(stale)
             os._exit(0)
         except BaseException:
             os._exit(1)
@@ -78,14 +113,25 @@ def main():
     failed = 0
     for name, login in sorted(cfg["logins"].items()):
         try:
-            with open(login["source"], encoding="utf-8") as handle:
-                data = json.load(handle)
+            data = read_source(login["source"])
             kept = {key: data[key] for key in login["keep"] if key in data}
             if not kept:
                 raise ValueError("none of the allow-listed keys is present")
+            for action in ("drop", "blank"):
+                for path in login.get(action, []):
+                    node = kept
+                    for key in path[:-1]:
+                        node = node.get(key) if isinstance(node, dict) else None
+                    if isinstance(node, dict) and path[-1] in node:
+                        if action == "drop":
+                            del node[path[-1]]
+                        else:
+                            node[path[-1]] = ""
+            if long_lived(kept):
+                raise ValueError("a refresh token would be handed out; list it under drop or blank")
             expires_at = expiry_of(data, login["expiry"])
-            write_as(user, cfg["seeds_dir"], f"{name}.json", json.dumps(kept))
-            write_as(user, cfg["seeds_dir"], f"{name}.meta.json", json.dumps({"expires_at": expires_at}))
+            # One file, replaced atomically: the login and its expiry always belong together.
+            write_as(user, cfg["seeds_dir"], f"{name}.json", json.dumps({"expires_at": expires_at, "login": kept}))
             print(f"{name}: synced, access token expires at {int(expires_at)}")
         except Exception as error:  # noqa: BLE001 - one broken login must not stop the others
             failed += 1

@@ -361,6 +361,21 @@ class Ledger:
             self._db.execute("UPDATE meta SET value = ? WHERE key = 'generation'", (str(new),))
         return new
 
+    def ticket_repo(self, ticket_id: str) -> str:
+        row = self._db.execute("SELECT repo FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
+        if row is None:
+            raise LedgerError(f"no such ticket: {ticket_id}")
+        return str(row[0])
+
+    def seconds_since_send(self, op_id: str) -> float | None:
+        """How long ago the intent was handed to the sender; ``None`` if it never was."""
+        row = self._db.execute(
+            "SELECT ts FROM events WHERE kind = ? AND json_extract(payload, '$.op_id') = ?"
+            " AND json_extract(payload, '$.event') = 'sending' ORDER BY seq LIMIT 1",
+            (EventKind.INTENT.value, op_id),
+        ).fetchone()
+        return None if row is None else max(0.0, self._clock() - float(row[0]))
+
     def prepare_intent(
         self,
         kind: str,

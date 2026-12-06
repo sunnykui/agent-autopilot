@@ -1,0 +1,265 @@
+"""The built-in option registry: every configurable item, declared once (SPEC §4.4).
+
+Each entry states its type, default, range, which layers may set it, which
+direction is "stricter" and what changing it affects. Adding an option means
+adding one entry here; nothing else needs to know the key exists.
+
+Options a repository's own policy may set are marked ``ANY_LAYER``. Everything
+that names a location on the host or bounds the host's resources stays
+host-only. Nothing in this file is ever executed.
+"""
+
+from __future__ import annotations
+
+from autopilot.kernel.config import ANY_LAYER, Kind, Option, Schema, Stricter
+
+RISK_CLASSES = ("normal", "high")
+
+BUILTIN = Schema(
+    (
+        # -- intake -----------------------------------------------------------
+        Option(
+            "intake.require_label",
+            Kind.BOOL,
+            False,
+            "Besides being assigned to the owner, a ticket must carry the opt-in label to be picked up.",
+            stricter=Stricter.TRUE,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "intake.label",
+            Kind.STR,
+            "autopilot",
+            "Name of the opt-in label (used when intake.require_label is on).",
+            settable_in=ANY_LAYER,
+        ),
+        # -- work in progress -------------------------------------------------
+        Option(
+            "slots.max",
+            Kind.INT,
+            1,
+            "Tickets worked on at the same time on this host. More slots: more parallel model and CPU use.",
+            minimum=1,
+            maximum=8,
+            stricter=Stricter.LOWER,
+        ),
+        Option(
+            "repo.max_published_open",
+            Kind.INT,
+            3,
+            "Per repository: tickets pushed to the remote and not yet closed. When reached, no new ticket is claimed.",
+            minimum=1,
+            maximum=20,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        # -- review -----------------------------------------------------------
+        Option(
+            "review.families",
+            Kind.INT,
+            1,
+            "Model families that must pass an independent review before a push (ordinary tickets).",
+            minimum=1,
+            maximum=3,
+            stricter=Stricter.HIGHER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "review.families_high_risk",
+            Kind.INT,
+            2,
+            "Model families that must pass an independent review before a push (high-risk tickets).",
+            minimum=2,
+            maximum=3,
+            stricter=Stricter.HIGHER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "review.max_rounds",
+            Kind.INT,
+            6,
+            "Review rounds per ticket over its whole life; when used up the ticket goes to the owner.",
+            minimum=1,
+            maximum=12,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "review.rounds_on_resume",
+            Kind.INT,
+            3,
+            "Extra review rounds granted when the owner resumes a ticket that ran out of rounds.",
+            minimum=1,
+            maximum=6,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "review.max_refreshes",
+            Kind.INT,
+            3,
+            "Incremental re-reviews per ticket for head changes that only fix CI or follow the main branch.",
+            minimum=0,
+            maximum=6,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        # -- patch gate -------------------------------------------------------
+        Option(
+            "paths.protected_extra",
+            Kind.STR_LIST,
+            (),
+            "Paths protected in addition to the built-in list; a patch touching them goes to the owner.",
+            stricter=Stricter.SUPERSET,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "patch.max_bytes",
+            Kind.INT,
+            2_000_000,
+            "Largest patch the gate accepts from the workspace.",
+            minimum=10_000,
+            maximum=50_000_000,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "patch.max_file_bytes",
+            Kind.INT,
+            5_000_000,
+            "Largest single file a patch may add or change (a small patch can unpack into a very large file).",
+            minimum=10_000,
+            maximum=500_000_000,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "patch.max_files",
+            Kind.INT,
+            300,
+            "Most files one patch may change.",
+            minimum=1,
+            maximum=5000,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "snapshot.max_bytes",
+            Kind.INT,
+            200_000_000,
+            "Largest repository snapshot handed to a room. Bounds the gate's memory use.",
+            minimum=1_000_000,
+            maximum=2_000_000_000,
+            stricter=Stricter.LOWER,
+        ),
+        # -- writes to the code host ------------------------------------------
+        Option(
+            "reconcile.max_tries",
+            Kind.INT,
+            5,
+            "Attempts to settle a write of unknown outcome before it goes to the owner.",
+            minimum=1,
+            maximum=50,
+        ),
+        Option(
+            "reconcile.settle_seconds",
+            Kind.INT,
+            60,
+            "How long after sending a write the code host's answer 'not there' is not yet believed.",
+            minimum=0,
+            maximum=3600,
+        ),
+        # -- rooms ------------------------------------------------------------
+        Option(
+            "work.timeout_seconds",
+            Kind.INT,
+            3600,
+            "Longest single writing session.",
+            minimum=60,
+            maximum=14400,
+            stricter=Stricter.LOWER,
+            tunable=True,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "review.timeout_seconds",
+            Kind.INT,
+            1200,
+            "Longest single review session.",
+            minimum=60,
+            maximum=7200,
+            stricter=Stricter.LOWER,
+            tunable=True,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "exec.timeout_seconds",
+            Kind.INT,
+            1800,
+            "Longest single test run in the execution room.",
+            minimum=30,
+            maximum=14400,
+            stricter=Stricter.LOWER,
+            tunable=True,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "work.retries",
+            Kind.INT,
+            1,
+            "Times a failed writing session is started again before the ticket goes to the owner.",
+            minimum=0,
+            maximum=5,
+            stricter=Stricter.LOWER,
+            tunable=True,
+            settable_in=ANY_LAYER,
+        ),
+        # -- talking to the owner ---------------------------------------------
+        Option(
+            "notify.digest_hour",
+            Kind.INT,
+            9,
+            "Local hour at which the daily digest is sent.",
+            minimum=0,
+            maximum=23,
+        ),
+        Option(
+            "notify.owner_idle_days",
+            Kind.INT,
+            3,
+            "Days without an owner reaction after which the digest pins a reminder (nothing is released).",
+            minimum=1,
+            maximum=30,
+        ),
+        # -- verification -----------------------------------------------------
+        Option(
+            "verify.undetermined_minutes",
+            Kind.INT,
+            30,
+            "Total time production verification may stay 'cannot tell' before it is treated as unverified.",
+            minimum=5,
+            maximum=240,
+            stricter=Stricter.LOWER,
+        ),
+        # -- retrospective ----------------------------------------------------
+        Option(
+            "retro.max_minutes",
+            Kind.INT,
+            5,
+            "Longest per-ticket retrospective.",
+            minimum=1,
+            maximum=30,
+            stricter=Stricter.LOWER,
+            tunable=True,
+        ),
+        Option(
+            "retro.max_cost_share",
+            Kind.FLOAT,
+            0.05,
+            "Largest share of a ticket's cost its retrospective may spend.",
+            minimum=0.0,
+            maximum=0.25,
+            stricter=Stricter.LOWER,
+        ),
+    )
+)

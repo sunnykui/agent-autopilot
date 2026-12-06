@@ -1,23 +1,25 @@
 from __future__ import annotations
 
 import io
+import os
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 
-from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy
+from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import Candidate, PatchRejected, PatchRules, Reason, WriteExecutor, is_protected
-from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.rooms import collect_patch, stage_snapshot, stage_workspace
 from autopilot.gate.text import closing_keyword
-from autopilot.kernel.interfaces import IsolationError, Role
+from autopilot.kernel.interfaces import ForgeRejected, IsolationError, PullRequest, Role
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, Verdict
 from autopilot.plugins.fakes import FakeForge
 from autopilot.plugins.isolation_local import LocalIsolation
 
 RULES = PatchRules(protected=(".github/**", ".autopilot/**", "*.pem"))
+
 POLICY = ReviewPolicy(required_families=1, writer_family="fam-writer")
 REPO = "owner/repo"
 
@@ -52,7 +54,8 @@ class GateCase(unittest.TestCase):
         self.base = git(self.work, "rev-parse", "HEAD").decode().strip()
         self.mirror = Mirror.init(root / "mirror.git")
         git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
-        self.ledger = Ledger(root / "ledger.db", clock=lambda: 1000.0)
+        self.now = [1000.0]
+        self.ledger = Ledger(root / "ledger.db", clock=lambda: self.now[0])
         self.addCleanup(self.ledger.close)
         self.ledger.create_ticket("t1", REPO)
         self.executor = WriteExecutor(
@@ -76,6 +79,7 @@ class GateCase(unittest.TestCase):
     def reviewed(self) -> Candidate:
         candidate = self.accepted()
         self.ledger.record_evidence("t1", "review", candidate.head_sha, Verdict.PASS, family="fam-other")
+        self.ledger.record_evidence("t1", "test_validity", candidate.head_sha, Verdict.PASS)
         return candidate
 
 
@@ -121,6 +125,50 @@ class ExecutorTest(GateCase):
         tar = tarfile.open(fileobj=io.BytesIO(self.mirror.snapshot(candidate.head_sha, max_bytes=10**6)))
         self.assertTrue(tar.getmember("link").issym())
 
+    def test_link_through_another_link_is_judged_on_where_it_really_lands(self) -> None:
+        # Text-wise "d/../outside" stays inside; on disk "d" is the root, so it lands one level above.
+        (self.work / "d").symlink_to(".")
+        (self.work / "l").symlink_to("d/../outside")
+        self.assertEqual(self.assert_rejected(Reason.SYMLINK_ESCAPE).paths, ("l",))
+        # An existing, harmless link changes its landing when a directory on its way becomes a link.
+        (self.work / "d").mkdir()
+        (self.work / "d" / "keep").write_text("x\n")
+        (self.work / "l").symlink_to("d/../app.py")
+        base = self.executor.accept_patch("t1", self.base, self.patch(), "msg").head_sha
+        git(self.work, "fetch", "-q", str(self.mirror.git_dir), f"refs/candidates/{base}")
+        git(self.work, "reset", "-q", "--hard", base)
+        (self.work / "d" / "keep").unlink()
+        (self.work / "d").rmdir()
+        (self.work / "d").symlink_to(".github")
+        git(self.work, "add", "-A")
+        patch = git(self.work, "diff", "--cached", "--binary", base)
+        with self.assertRaises(PatchRejected) as caught:
+            self.executor.accept_patch("t1", base, patch, "msg")
+        self.assertIs(caught.exception.reason, Reason.SYMLINK_ESCAPE)
+        self.assertEqual(set(caught.exception.paths), {"d", "l"})
+
+    def test_new_link_onto_an_inherited_bad_link_is_refused(self) -> None:
+        # The base already carries a link out of the repository (from before the gate existed).
+        (self.work / "old").symlink_to("/etc")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "inherited")
+        base = git(self.work, "rev-parse", "HEAD").decode().strip()
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        for target in ("old", "old/", "./old", "old/passwd"):
+            with self.subTest(target=target):
+                (self.work / "fresh").symlink_to(target)
+                git(self.work, "add", "-A")
+                patch = git(self.work, "diff", "--cached", "--binary", base)
+                git(self.work, "reset", "-q", "--hard", base)
+                with self.assertRaises(PatchRejected) as caught:
+                    self.executor.accept_patch("t1", base, patch, "msg")
+                self.assertIs(caught.exception.reason, Reason.SYMLINK_ESCAPE)
+                self.assertEqual(caught.exception.paths, ("fresh",))
+        # The inherited link itself does not block an unrelated link.
+        (self.work / "fine").symlink_to("app.py")
+        git(self.work, "add", "-A")
+        self.executor.accept_patch("t1", base, git(self.work, "diff", "--cached", "--binary", base), "msg")
+
     def test_hand_written_patch_cannot_reach_outside_the_repository(self) -> None:
         evil = (
             b"diff --git a/../outside b/../outside\nnew file mode 100644\n"
@@ -144,6 +192,8 @@ class ExecutorTest(GateCase):
             "key = 'AKIA" + "ABCDEFGHIJKLMNOP'",
             "token: ghp_" + "a" * 36,
             "fetch('https://user:hunter2pass@host.example/x')",
+            "++ token: ghp_" + "b" * 36,  # in a diff this line starts with "+++", like a file header
+            "\x00binary\x00 ghp_" + "c" * 36,  # git calls the file binary; it is scanned all the same
         ]
         for sample in samples:
             with self.subTest(sample=sample[:12]):
@@ -152,6 +202,62 @@ class ExecutorTest(GateCase):
                 self.assertNotIn(sample, str(rejected))
         (self.work / "conf.txt").write_text("see https://example.com/docs and token: <your token>\n")
         self.executor.accept_patch("t1", self.base, self.patch(), "msg")
+
+    def test_secret_that_was_already_there_does_not_block_other_edits(self) -> None:
+        old = "token: ghp_" + "d" * 36
+        (self.work / "legacy.txt").write_text(old + "\nline\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "legacy")
+        base = git(self.work, "rev-parse", "HEAD").decode().strip()
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        (self.work / "legacy.txt").write_text(old + "\nline changed\n")
+        git(self.work, "add", "-A")
+        patch = git(self.work, "diff", "--cached", "--binary", base)
+        self.executor.accept_patch("t1", base, patch, "msg")
+        # A second copy of the same line is an addition, even though the line itself is not new.
+        (self.work / "legacy.txt").write_text(old + "\nline\n" + old + "\n")
+        git(self.work, "add", "-A")
+        patch = git(self.work, "diff", "--cached", "--binary", base)
+        with self.assertRaises(PatchRejected) as caught:
+            self.executor.accept_patch("t1", base, patch, "msg")
+        self.assertIs(caught.exception.reason, Reason.SECRET)
+
+    def test_patch_that_unpacks_into_a_huge_file_is_refused(self) -> None:
+        (self.work / "zeros.bin").write_bytes(b"\0" * 8_000_000)  # compresses to a few kilobytes of patch
+        patch = self.patch()
+        self.assertLess(len(patch), 100_000)
+        with self.assertRaises(PatchRejected) as caught:
+            self.executor.accept_patch("t1", self.base, patch, "msg")
+        self.assertIs(caught.exception.reason, Reason.TOO_LARGE)
+
+    def test_paths_that_are_not_plain_text_are_refused_and_the_refusal_is_recorded(self) -> None:
+        for name in (b"bad\xff.txt", b".github/bad\xff.yml", b"new\nline.txt"):
+            with self.subTest(name=name):
+                with open(os.path.join(os.fsencode(self.work), name), "wb") as handle:
+                    handle.write(b"x\n")
+                patch = self.patch()
+                with self.assertRaises(PatchRejected) as caught:
+                    self.executor.accept_patch("t1", self.base, patch, "msg")
+                self.assertIs(caught.exception.reason, Reason.BAD_PATH)
+                decisions = self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id="t1")
+                self.assertEqual(decisions[-1].payload["reason"], "bad_path")
+
+    def test_snapshot_size_is_checked_before_anything_is_read(self) -> None:
+        (self.work / "big.bin").write_bytes(b"x" * 400_000)
+        for index in range(50):
+            (self.work / f"empty{index}").write_text("")
+        candidate = self.executor.accept_patch("t1", self.base, self.patch(), "msg")
+        with self.assertRaises(GitError):
+            self.mirror.snapshot(candidate.head_sha, max_bytes=300_000)
+        with self.assertRaises(GitError):  # many empty files still cost archive space
+            self.mirror.snapshot(candidate.head_sha, max_bytes=410_000)
+        with self.assertRaises(GitError):
+            self.mirror.snapshot(candidate.head_sha, max_bytes=10**7, max_entries=10)
+        self.mirror.snapshot(candidate.head_sha, max_bytes=10**7)
+        # What comes back never exceeds the limit, also for tiny trees (archives are padded).
+        with self.assertRaises(GitError):
+            self.mirror.snapshot(self.base, max_bytes=3000)
+        self.assertLessEqual(len(self.mirror.snapshot(self.base, max_bytes=20_480)), 20_480)
 
     def test_limits_empty_and_message(self) -> None:
         self.assert_rejected(Reason.EMPTY)
@@ -167,6 +273,12 @@ class ExecutorTest(GateCase):
         with self.assertRaises(PatchRejected) as caught:
             self.executor.accept_patch("t1", self.base, text, "msg")
         self.assertIs(caught.exception.reason, Reason.DOES_NOT_APPLY)
+
+    def test_closing_keywords(self) -> None:
+        for text in ("Fixes #1", "closes: o/r#3", "resolved GH-12", "fix https://example.com/o/r/pull/5"):
+            self.assertTrue(closing_keyword(text), text)
+        for text in ("Refs #5; fixes the parser", "closing remarks", "prefixes #3"):
+            self.assertFalse(closing_keyword(text), text)
 
     def test_helpers(self) -> None:
         self.assertTrue(is_protected(".github", RULES.protected))
@@ -185,11 +297,24 @@ class BrokerTest(GateCase):
         with self.assertRaises(Refused):
             self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.ledger.record_evidence("t1", "review", candidate.head_sha, Verdict.PASS, family="fam-other")
+        # Reviewed, but the local test check has not passed on this commit (SPEC §4.1).
+        with self.assertRaises(Refused):
+            self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
+        self.ledger.record_evidence("t1", "test_validity", candidate.head_sha, Verdict.FAIL)
+        with self.assertRaises(Refused):
+            self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
+        self.ledger.record_evidence("t1", "test_validity", candidate.head_sha, Verdict.PASS)
+        # High risk needs more families.
+        with self.assertRaises(Refused):
+            self.broker.push(REPO, "agent/t1", candidate, ReviewPolicy(3, "fam-writer"), generation=1)
+        self.assertEqual(self.forge.writes, [])
         self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.assertEqual(self.forge.branch_head(REPO, "agent/t1"), candidate.head_sha)
-        # High risk needs two families.
+        # A later failure of the test check on the same commit withdraws the permission.
+        self.ledger.record_evidence("t1", "test_validity", candidate.head_sha, Verdict.FAIL)
+        self.forge.branches.clear()
         with self.assertRaises(Refused):
-            self.broker.push(REPO, "agent/t2", candidate, ReviewPolicy(3, "fam-writer"), generation=1)
+            self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.assertEqual(self.forge.writes, [f"push {REPO} agent/t1 {candidate.head_sha}"])
 
     def test_commit_that_skipped_the_patch_gate_is_not_pushed(self) -> None:
@@ -197,6 +322,41 @@ class BrokerTest(GateCase):
         self.ledger.record_evidence("t1", "review", self.base, Verdict.PASS, family="fam-other")
         with self.assertRaises(Refused):
             self.broker.push(REPO, "agent/t1", forged, POLICY, generation=1)
+
+    def test_evidence_only_counts_for_the_tickets_own_repository_and_branch(self) -> None:
+        candidate = self.reviewed()
+        self.ledger.create_ticket("t2", REPO)
+        for repo, branch in (("other/repo", "agent/t1"), (REPO, "agent/t2"), (REPO, "agent/t1-x")):
+            with self.subTest(repo=repo, branch=branch), self.assertRaises(Refused):
+                self.broker.push(repo, branch, candidate, POLICY, generation=1)
+        with self.assertRaises(Refused):
+            self.broker.open_pull_request(
+                "other/repo", "agent/t1", "main", ticket_id="t1", issue=7, title="t", summary="s", generation=1
+            )
+        self.assertEqual(self.forge.writes, [])
+        self.assertRegex(branch_of("owner/name#12"), r"\Aagent/owner-name-12-[0-9a-f]{10}\Z")
+        # Different tickets never share a branch, however long or similar their ids are.
+        long = "o/" + "r" * 100
+        names = {branch_of(t) for t in (f"{long}#1", f"{long}#2", "a/b#1", "a-b-1", "a.b.1", "t1")}
+        self.assertEqual(len(names), 6)
+        self.assertIn("agent/t1", names)
+        self.assertTrue(all(len(name) <= 100 for name in names))
+
+    def test_evidence_of_one_ticket_does_not_serve_another(self) -> None:
+        candidate = self.reviewed()
+        self.ledger.create_ticket("t2", REPO)
+        borrowed = Candidate("t2", candidate.base_sha, candidate.head_sha, candidate.paths)
+        with self.assertRaises(Refused):
+            self.broker.push(REPO, "agent/t2", borrowed, POLICY, generation=1)
+        self.assertEqual(self.forge.writes, [])
+
+    def test_branch_names(self) -> None:
+        for ticket in ("x\n", "a..b", "a.lock", "x.", "-", "a/b"):
+            with self.subTest(ticket=ticket):
+                self.assertRegex(branch_of(ticket), r"\Aagent/[A-Za-z0-9][A-Za-z0-9-]*\Z")
+        self.ledger.create_ticket("x\n", REPO)
+        with self.assertRaises(Refused):  # a caller-chosen spelling of the branch is not accepted
+            self.broker.push(REPO, "agent/x\n", Candidate("x\n", self.base, self.base, ()), POLICY, generation=1)
 
     def test_only_agent_branches(self) -> None:
         candidate = self.reviewed()
@@ -250,26 +410,37 @@ class BrokerTest(GateCase):
 
     def test_merge_needs_all_four_conditions_on_this_head(self) -> None:
         candidate, number = self.published()
-        pull = self.forge.pulls[(REPO, number)]
-        for kind in ("checks", "test_validity"):
-            self.ledger.record_evidence("t1", kind, candidate.head_sha, Verdict.PASS)
         with self.assertRaises(Refused):
-            self.broker.merge(REPO, pull, POLICY, ticket_id="t1", generation=1)
+            self.broker.merge(REPO, number, "main", POLICY, ticket_id="t1", generation=1)
+        self.ledger.record_evidence("t1", "checks", candidate.head_sha, Verdict.PASS)
         self.ledger.record_evidence("t1", "run_record", "another-head", Verdict.PASS)
         with self.assertRaises(Refused):
-            self.broker.merge(REPO, pull, POLICY, ticket_id="t1", generation=1)
+            self.broker.merge(REPO, number, "main", POLICY, ticket_id="t1", generation=1)
         self.ledger.record_evidence("t1", "run_record", candidate.head_sha, Verdict.PASS)
-        self.broker.merge(REPO, pull, POLICY, ticket_id="t1", generation=1)
+        # Everything is there, but for another target branch, another ticket, or a number that is not ours.
+        self.ledger.create_ticket("t2", REPO)
+        for base, ticket, pr in (("release", "t1", number), ("main", "t2", number), ("main", "t1", number + 1)):
+            with self.subTest(base=base, ticket=ticket, pr=pr), self.assertRaises(Refused):
+                self.broker.merge(REPO, pr, base, POLICY, ticket_id=ticket, generation=1)
+        # Retargeted between the gate's look and the merge itself: the code host must refuse, not the gate's memory.
+        seen = self.forge.pull_request
+        self.forge.pull_request = lambda repo, n: PullRequest(n, "agent/t1", candidate.head_sha, False, "main")  # type: ignore[method-assign, assignment]
+        self.forge.pulls[(REPO, number)] = PullRequest(number, "agent/t1", candidate.head_sha, False, "release")
+        with self.assertRaises(Refused):
+            self.broker.merge(REPO, number, "main", POLICY, ticket_id="t1", generation=1)
+        self.assertFalse(self.forge.pulls[(REPO, number)].merged)
+        self.forge.pull_request = seen  # type: ignore[method-assign]
+        self.forge.pulls[(REPO, number)] = PullRequest(number, "agent/t1", candidate.head_sha, False, "main")
+        self.broker.merge(REPO, number, "main", POLICY, ticket_id="t1", generation=1)
         self.assertTrue(self.forge.pulls[(REPO, number)].merged)
 
     def test_head_that_moved_after_the_evidence_is_not_merged(self) -> None:
         candidate, number = self.published()
         for kind in ("checks", "test_validity", "run_record"):
             self.ledger.record_evidence("t1", kind, candidate.head_sha, Verdict.PASS)
-        stale = self.forge.pulls[(REPO, number)]
         self.forge.push(REPO, "agent/t1", "someone-else", expected_head=candidate.head_sha)
         with self.assertRaises(Refused):
-            self.broker.merge(REPO, stale, POLICY, ticket_id="t1", generation=1)
+            self.broker.merge(REPO, number, "main", POLICY, ticket_id="t1", generation=1)
         self.assertFalse(self.forge.pulls[(REPO, number)].merged)
 
     def test_remote_succeeded_but_gate_never_heard_back(self) -> None:
@@ -303,15 +474,82 @@ class BrokerTest(GateCase):
             self.ledger.record_evidence("t1", kind, candidate.head_sha, Verdict.PASS)
         self.forge.fail_next(after_effect=True)
         with self.assertRaises(OutcomeUnknown):
-            self.broker.merge(REPO, pull, POLICY, ticket_id="t1", generation=1)
+            self.broker.merge(REPO, pull.number, "main", POLICY, ticket_id="t1", generation=1)
         self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.DONE})
         self.assertEqual(self.ledger.open_intents(), [])
+
+    def test_merge_is_settled_by_its_own_pull_request_not_by_an_older_one_of_the_same_branch(self) -> None:
+        candidate, first = self.published()
+        for kind in ("checks", "run_record"):
+            self.ledger.record_evidence("t1", kind, candidate.head_sha, Verdict.PASS)
+        self.broker.merge(REPO, first, "main", POLICY, ticket_id="t1", generation=1)
+        second = self.broker.open_pull_request(
+            REPO, "agent/t1", "main", ticket_id="t1", issue=7, title="again", summary="s", generation=1
+        ).number
+        self.assertNotEqual(first, second)
+        self.forge.fail_next(after_effect=False)  # the merge request never reaches the code host
+        with self.assertRaises(OutcomeUnknown):
+            self.broker.merge(REPO, second, "main", POLICY, ticket_id="t1", generation=1)
+        self.now[0] += 120
+        self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.FAILED})
+        self.assertFalse(self.forge.pulls[(REPO, second)].merged)
+
+    def test_comment_quoting_an_older_marker_is_still_recognised_as_sent(self) -> None:
+        _, number = self.published()
+        self.broker.comment(REPO, number, "first", ticket_id="t1", generation=1)
+        quoted = self.forge.comments(REPO, number)[0]
+        self.forge.fail_next(after_effect=True)
+        with self.assertRaises(OutcomeUnknown):
+            self.broker.comment(REPO, number, f"as said before:\n{quoted}", ticket_id="t1", generation=1)
+        self.now[0] += 120
+        self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.DONE})
+        self.assertEqual(len(self.forge.comments(REPO, number)), 2)
+        self.assertEqual(self.forge.comments(REPO, number)[1].count("<!-- op:"), 1)
+
+    def test_comments_go_to_the_tickets_own_repository_only(self) -> None:
+        with self.assertRaises(Refused):
+            self.broker.comment("other/repo", 1, "hello", ticket_id="t1", generation=1)
+        self.assertEqual(self.forge.writes, [])
+
+    def test_pull_request_opened_then_closed_before_reconciliation_is_not_opened_twice(self) -> None:
+        candidate = self.reviewed()
+        self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
+        self.forge.fail_next(after_effect=True)
+        with self.assertRaises(OutcomeUnknown):
+            self.broker.open_pull_request(
+                REPO, "agent/t1", "main", ticket_id="t1", issue=7, title="t", summary="s", generation=1
+            )
+        (key,) = self.forge.pulls
+        self.forge.pulls[key] = PullRequest(key[1], "agent/t1", candidate.head_sha, True, "main")  # merged meanwhile
+        self.now[0] += 120
+        self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.DONE})
+
+    def test_one_intent_that_cannot_be_checked_does_not_block_the_others(self) -> None:
+        candidate, number = self.published()
+        self.forge.fail_next(after_effect=True)
+        with self.assertRaises(OutcomeUnknown):
+            self.broker.comment(REPO, number, "status", ticket_id="t1", generation=1)
+        self.ledger.create_ticket("t2", REPO)
+        other = Candidate("t2", candidate.base_sha, candidate.head_sha, candidate.paths)
+        for kind, family in (("patch_gate", None), ("review", "fam-other"), ("test_validity", None)):
+            self.ledger.record_evidence("t2", kind, candidate.head_sha, Verdict.PASS, family=family)
+        self.forge.fail_next(after_effect=True)
+        with self.assertRaises(OutcomeUnknown):
+            self.broker.push(REPO, "agent/t2", other, POLICY, generation=1)
+        self.forge.comments = lambda repo, number: (_ for _ in ()).throw(ForgeRejected("gone"))  # type: ignore[method-assign]
+        settled = sorted(status.value for status in self.broker.reconcile().values())
+        self.assertEqual(settled, ["done", "reconciling"])
 
     def test_write_that_did_not_happen_is_closed_and_can_be_issued_again(self) -> None:
         candidate = self.reviewed()
         self.forge.fail_next(after_effect=False)
         with self.assertRaises(OutcomeUnknown):
             self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
+        # The code host's reads can lag behind its writes: "not there" is not believed right away,
+        # and waiting for it does not use up reconciliation attempts.
+        for _ in range(5):
+            self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.SENDING})
+        self.now[0] += 61
         self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.FAILED})
         self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.assertEqual(self.forge.branch_head(REPO, "agent/t1"), candidate.head_sha)
@@ -358,6 +596,7 @@ class FlowTest(GateCase):
         self.assertNotIn(".git\n", seen)
 
         self.ledger.record_evidence("t1", "review", candidate.head_sha, Verdict.PASS, family="fam-other")
+        self.ledger.record_evidence("t1", "test_validity", candidate.head_sha, Verdict.PASS)
         self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.assertEqual(self.forge.branch_head(REPO, "agent/t1"), candidate.head_sha)
 

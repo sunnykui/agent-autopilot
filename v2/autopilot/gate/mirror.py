@@ -10,14 +10,27 @@ from __future__ import annotations
 
 import io
 import os
+import resource
 import subprocess
 import tarfile
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 REGULAR, EXECUTABLE, SYMLINK, SUBMODULE = "100644", "100755", "120000", "160000"
 ABSENT = "000000"
+_TAR_BLOCK = 512
+
+
+GIT_TIMEOUT_SECONDS = 300
+GIT_MEMORY_BYTES = 4 << 30
+
+
+def _limit_git() -> None:
+    """Runs in the git child before it starts: cap its memory and CPU time."""
+    resource.setrlimit(resource.RLIMIT_AS, (GIT_MEMORY_BYTES, GIT_MEMORY_BYTES))
+    resource.setrlimit(resource.RLIMIT_CPU, (GIT_TIMEOUT_SECONDS, GIT_TIMEOUT_SECONDS))
 
 
 class GitError(RuntimeError):
@@ -25,6 +38,10 @@ class GitError(RuntimeError):
 
 
 class PatchDoesNotApply(GitError):
+    pass
+
+
+class TooLarge(GitError):
     pass
 
 
@@ -68,7 +85,18 @@ class Mirror:
             "LC_ALL": "C",
         }
         command = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args]
-        done = subprocess.run(command, input=stdin, capture_output=True, env={**base_env, **(env or {})}, check=False)
+        try:
+            done = subprocess.run(
+                command,
+                input=stdin,
+                capture_output=True,
+                env={**base_env, **(env or {})},
+                check=False,
+                timeout=GIT_TIMEOUT_SECONDS,
+                preexec_fn=_limit_git,  # noqa: PLW1509 - single-threaded here; bounds what hostile input can use
+            )
+        except subprocess.TimeoutExpired as error:
+            raise GitError(f"git {args[0]} took longer than {GIT_TIMEOUT_SECONDS}s") from error
         if done.returncode != 0:
             raise GitError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[-400:]}")
         return done.stdout
@@ -105,16 +133,56 @@ class Mirror:
             out.append(Change(path.decode("utf-8", "surrogateescape"), old_mode, new_mode, old_blob, new_blob, status))
         return out
 
-    def added_lines(self, base_commit: str, tree: str) -> list[tuple[str, str]]:
-        """(path, line) for every added text line."""
-        text = self._git("diff-tree", "-r", "-p", "--no-renames", "--unified=0", "--no-color", base_commit, tree)
-        path = ""
-        out: list[tuple[str, str]] = []
-        for raw in text.decode("utf-8", "replace").splitlines():
-            if raw.startswith("+++ "):
-                path = raw[6:] if raw.startswith("+++ b/") else ""
-            elif raw.startswith("+") and not raw.startswith("+++"):
-                out.append((path, raw[1:]))
+    def sizes(self, ids: Sequence[str]) -> dict[str, int]:
+        """Size of each blob, from the object headers (nothing is unpacked)."""
+        wanted = sorted(set(ids))
+        if not wanted:
+            return {}
+        request = "".join(f"{blob}\n" for blob in wanted).encode()
+        out: dict[str, int] = {}
+        for line in self._git("cat-file", "--batch-check", stdin=request).decode().splitlines():
+            fields = line.split(" ")
+            if len(fields) != 3 or fields[1] != "blob":
+                raise GitError(f"not a blob: {fields[0]}")
+            out[fields[0]] = int(fields[2])
+        return out
+
+    def blobs(self, ids: Sequence[str], *, max_total_bytes: int) -> dict[str, bytes]:
+        """Contents of several blobs. Sizes are checked before anything is read into memory."""
+        wanted = sorted(set(ids))
+        if not wanted:
+            return {}
+        request = "".join(f"{blob}\n" for blob in wanted).encode()
+        total = sum(self.sizes(wanted).values())
+        if total > max_total_bytes:
+            raise TooLarge(f"{len(wanted)} files hold {total} bytes, more than {max_total_bytes}")
+        raw = self._git("cat-file", "--batch", stdin=request)
+        out: dict[str, bytes] = {}
+        position = 0
+        for _ in wanted:
+            end = raw.index(b"\n", position)
+            blob, _kind, size = raw[position:end].decode().split(" ")
+            out[blob] = raw[end + 1 : end + 1 + int(size)]
+            position = end + 1 + int(size) + 1
+        return out
+
+    def symlinks(self, treeish: str, *, max_links: int, max_target_bytes: int) -> dict[str, str | None]:
+        """Every symbolic link in the tree with its target (``None``: too long or not text)."""
+        found: dict[str, str] = {}
+        for entry in self._git("ls-tree", "-r", "-z", "--full-tree", treeish).split(b"\0"):
+            if entry.startswith(SYMLINK.encode() + b" "):
+                meta, raw_path = entry.split(b"\t", 1)
+                found[raw_path.decode("utf-8", "surrogateescape")] = meta.decode().split(" ")[2]
+        if len(found) > max_links:
+            raise TooLarge(f"{len(found)} symbolic links, more than {max_links}")
+        small = [blob for blob, size in self.sizes(list(found.values())).items() if size <= max_target_bytes]
+        contents = self.blobs(small, max_total_bytes=max_links * max_target_bytes)
+        out: dict[str, str | None] = {}
+        for path, blob in found.items():
+            try:
+                out[path] = contents[blob].decode("utf-8") if blob in contents else None
+            except UnicodeDecodeError:
+                out[path] = None
         return out
 
     def blob(self, blob: str, *, max_bytes: int) -> bytes:
@@ -138,29 +206,37 @@ class Mirror:
         self._git("update-ref", f"refs/candidates/{sha}", sha)
         return sha
 
-    def snapshot(self, commit: str, *, max_bytes: int) -> bytes:
+    def snapshot(self, commit: str, *, max_bytes: int, max_entries: int = 50_000) -> bytes:
         """A tar of the commit's files for a judging room.
 
         Built entry by entry from the object store: symlinks stay symlinks (never
         followed), submodules are skipped, and in-tree attributes cannot hide a
-        file from the snapshot the way ``git archive`` would let them.
+        file from the snapshot the way ``git archive`` would let them. The size
+        of the archive is worked out from the listing first; nothing is read
+        when it would exceed ``max_bytes``.
         """
-        listing = self._git("ls-tree", "-r", "-z", "--full-tree", commit)
+        entries: list[tuple[str, str, str]] = []
+        budget = tarfile.RECORDSIZE  # end-of-archive marker and padding to a whole record
+        if budget > max_bytes:
+            raise TooLarge(f"snapshot is larger than {max_bytes} bytes")
+        for entry in self._git("ls-tree", "-r", "-z", "-l", "--full-tree", commit).split(b"\0"):
+            if not entry:
+                continue
+            meta, raw_path = entry.split(b"\t", 1)
+            mode, kind, blob, size = meta.decode().split()
+            if kind != "blob":
+                continue
+            entries.append((mode, blob, raw_path.decode("utf-8", "surrogateescape")))
+            # Header, content rounded up to whole blocks, and room for a long-name record.
+            budget += 4 * _TAR_BLOCK + len(raw_path) + -(-int(size) // _TAR_BLOCK) * _TAR_BLOCK
+            if len(entries) > max_entries or budget > max_bytes:
+                raise TooLarge(f"snapshot is larger than {max_bytes} bytes or {max_entries} files")
+        contents = self.blobs([blob for _, blob, _ in entries], max_total_bytes=max_bytes)
         buffer = io.BytesIO()
-        total = 0
         with tarfile.open(fileobj=buffer, mode="w", format=tarfile.PAX_FORMAT) as tar:
-            for entry in listing.split(b"\0"):
-                if not entry:
-                    continue
-                meta, raw_path = entry.split(b"\t", 1)
-                mode, kind, blob = meta.decode().split(" ")
-                if kind != "blob":
-                    continue
-                data = self._git("cat-file", "blob", blob)
-                total += len(data)
-                if total > max_bytes:
-                    raise GitError(f"snapshot is larger than {max_bytes} bytes")
-                info = tarfile.TarInfo(raw_path.decode("utf-8", "surrogateescape"))
+            for mode, blob, path in entries:
+                data = contents[blob]
+                info = tarfile.TarInfo(path)
                 info.mtime = 0
                 if mode == SYMLINK:
                     info.type = tarfile.SYMTYPE
@@ -170,4 +246,6 @@ class Mirror:
                     info.mode = 0o755 if mode == EXECUTABLE else 0o644
                     info.size = len(data)
                     tar.addfile(info, io.BytesIO(data))
+        if buffer.tell() > max_bytes:  # the estimate above is meant to be generous; this is the hard stop
+            raise TooLarge(f"snapshot is larger than {max_bytes} bytes")
         return buffer.getvalue()
