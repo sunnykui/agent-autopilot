@@ -10,9 +10,12 @@ from pathlib import Path
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy
 from autopilot.gate.executor import Candidate, PatchRejected, PatchRules, Reason, WriteExecutor, is_protected
 from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.rooms import collect_patch, stage_snapshot, stage_workspace
 from autopilot.gate.text import closing_keyword
+from autopilot.kernel.interfaces import IsolationError, Role
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, Verdict
 from autopilot.plugins.fakes import FakeForge
+from autopilot.plugins.isolation_local import LocalIsolation
 
 RULES = PatchRules(protected=(".github/**", ".autopilot/**", "*.pem"))
 POLICY = ReviewPolicy(required_families=1, writer_family="fam-writer")
@@ -331,6 +334,61 @@ class BrokerTest(GateCase):
         with self.assertRaises(Exception):  # noqa: B017
             self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.assertEqual(self.forge.writes, [])
+
+
+class FlowTest(GateCase):
+    """Snapshot into the work room, patch back out, through the gates, onto the code host."""
+
+    def test_workspace_round_trip(self) -> None:
+        rooms = LocalIsolation()
+        work = rooms.open(Role.WORK)
+        self.addCleanup(work.close)
+        baseline = stage_workspace(work, self.mirror.snapshot(self.base, max_bytes=10**6))
+        edit = "cd repo && echo \"print('three')\" > app.py && echo new > added.txt && ln -s app.py alias"
+        self.assertEqual(work.run(["sh", "-c", edit], timeout_seconds=30).exit_code, 0)
+        candidate = self.executor.accept_patch("t1", self.base, collect_patch(work, baseline), "change app")
+        self.assertEqual(sorted(candidate.paths), ["added.txt", "alias", "app.py"])
+
+        # The judging room sees exactly the candidate, and nothing of the writer's room.
+        review = rooms.open(Role.REVIEW)
+        self.addCleanup(review.close)
+        stage_snapshot(review, self.mirror.snapshot(candidate.head_sha, max_bytes=10**6))
+        seen = review.run(["sh", "-c", "cat repo/app.py; ls -a repo"], timeout_seconds=30).stdout.decode()
+        self.assertIn("print('three')", seen)
+        self.assertNotIn(".git\n", seen)
+
+        self.ledger.record_evidence("t1", "review", candidate.head_sha, Verdict.PASS, family="fam-other")
+        self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
+        self.assertEqual(self.forge.branch_head(REPO, "agent/t1"), candidate.head_sha)
+
+    def test_writer_cannot_smuggle_protected_changes_or_history(self) -> None:
+        rooms = LocalIsolation()
+        work = rooms.open(Role.WORK)
+        self.addCleanup(work.close)
+        baseline = stage_workspace(work, self.mirror.snapshot(self.base, max_bytes=10**6))
+        # The writer commits a protected edit on its own and then hands over a harmless-looking tree.
+        tricks = (
+            "cd repo && echo 'on: pull_request_target' > .github/ci.yml"
+            " && git -c user.name=x -c user.email=x@invalid commit -qam sneaky"
+            " && git config core.hooksPath /tmp/evil && echo ok > app.py"
+        )
+        self.assertEqual(work.run(["sh", "-c", tricks], timeout_seconds=30).exit_code, 0)
+        # The patch is taken against the baseline the gate remembers, so the earlier commit is in it.
+        with self.assertRaises(PatchRejected) as caught:
+            self.executor.accept_patch("t1", self.base, collect_patch(work, baseline), "msg")
+        self.assertIs(caught.exception.reason, Reason.PROTECTED_PATH)
+        # A writer that destroys the baseline gets an error, not a silently smaller patch.
+        work.run(["sh", "-c", "rm -rf repo/.git && cd repo && git init -q"], timeout_seconds=30)
+        with self.assertRaises(IsolationError):
+            collect_patch(work, baseline)
+
+    def test_exec_room_is_exclusive(self) -> None:
+        rooms = LocalIsolation()
+        first = rooms.open(Role.EXEC)
+        with self.assertRaises(Exception):  # noqa: B017
+            rooms.open(Role.EXEC)
+        first.close()
+        rooms.open(Role.EXEC).close()
 
 
 if __name__ == "__main__":
