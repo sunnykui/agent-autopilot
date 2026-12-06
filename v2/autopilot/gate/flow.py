@@ -13,7 +13,7 @@ import fnmatch
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
-from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request
+from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
 from autopilot.gate.mirror import Mirror
@@ -47,6 +47,7 @@ from autopilot.kernel.options import HIGH_RISK_DIRS
 from autopilot.kernel.states import State, TransitionError
 
 CHECKS = "checks"
+HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
 HIGH_RISK_PATHS = (
     "setup.py", "setup.cfg", "pyproject.toml", "requirements*.txt", "package.json", "*lock*", "Makefile",
     "Dockerfile", "*.toml", "*.cfg", "*.ini", "conftest.py", "tox.ini", "noxfile.py",
@@ -132,16 +133,6 @@ class ResumeError(Exception):
     """The ticket is not paused for the owner."""
 
 
-def approve_hint(action: str, *args: str) -> str:
-    """The one place the approval command is spelled; a contract test checks the command exists."""
-    words = " ".join(f"'{a}'" if "#" in a or " " in a else a for a in args)
-    return (
-        f"To approve: autopilot approve ask --config <host file> {action} {words}, sign the text it prints "
-        "on your own device (ssh-keygen -Y sign -n autopilot-approval), then: autopilot approve give "
-        "--config <host file> ID < signature"
-    )
-
-
 def resume_hint(ticket: str) -> str:
     """How the owner sends a paused ticket back to work: a signed approval (SPEC §3)."""
     return approve_hint("resume", ticket)
@@ -179,12 +170,14 @@ class TicketFlow:
     retro_agent: AgentAdapter | None = None  # asks for lessons after rework (SPEC §7); None: numbers only
     retro_seconds: int = 300
     merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
+    _holds: dict[str, frozenset[int] | None] = field(default_factory=dict, repr=False)
 
     # -- scheduler ----------------------------------------------------------
 
     def run_once(self) -> list[tuple[str, Step]]:
         """One pass: settle unknown writes, wake due waits, follow published work, continue, take new work."""
         done: list[tuple[str, Step]] = []
+        self._holds = {}  # hold labels are read afresh each pass
         self.broker.reconcile()
         self._wake_due()
         # First: what the owner approved or merged goes on in this same pass.
@@ -215,7 +208,19 @@ class TicketFlow:
 
     def _held(self, ticket: str) -> bool:
         cfg = self.repos.get(self.ledger.ticket_repo(ticket))
-        return cfg is None or bool(cfg.hold)
+        return cfg is None or bool(cfg.hold) or self._label_held(cfg, ticket)
+
+    def _label_held(self, cfg: RepoConfig, ticket: str) -> bool:
+        """The owner paused this ticket with the hold label on its issue (SPEC §3: labels only tighten). Read
+        once per pass; when the labels cannot be read, every ticket of the repository waits for this pass."""
+        if cfg.repo not in self._holds:
+            try:
+                issues = self.forge.issues(cfg.repo, assignee=cfg.assignee)
+                self._holds[cfg.repo] = frozenset(i.number for i in issues if HOLD_LABEL in i.labels)
+            except ForgeTemporaryError:
+                self._holds[cfg.repo] = None
+        held = self._holds[cfg.repo]
+        return held is None or _int(self.ledger.facts(ticket).get("issue")) in held
 
     def _retrospect_one(self) -> None:
         """At most one retrospective per pass, for a finished ticket that has none yet. It never fails the pass."""
@@ -284,6 +289,8 @@ class TicketFlow:
             return None
         for issue in issues:
             if cfg.require_label and cfg.require_label not in issue.labels:
+                continue
+            if HOLD_LABEL in issue.labels:
                 continue
             ticket = f"{cfg.repo}#{issue.number}"
             try:

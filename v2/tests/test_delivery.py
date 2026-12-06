@@ -462,7 +462,8 @@ class DeliveryTest(unittest.TestCase):
         self.delivery.release(REPO, "dev", "outside", adopt=True, subject=approved)
         self.assertEqual(self.facts("dev")["known"]["digest"], "hotfix")  # type: ignore[index]
 
-    def test_the_freeze_notice_names_a_real_approval_command(self) -> None:
+    def test_every_command_a_freeze_notice_names_exists(self) -> None:
+        import re
         import shlex
 
         from autopilot.__main__ import parser
@@ -472,11 +473,14 @@ class DeliveryTest(unittest.TestCase):
         self.targets.targets["dev"] = TargetVersion("hotfix", 7)
         self.passes(1)
         body = next(n.body for n in self.notifier.sent if "frozen (outside)" in n.title)
-        asked = body.split("approve it: ", 1)[1].split(", sign")[0].replace("<host file>", "h.toml")
-        args = parser().parse_args(shlex.split(asked)[1:])
-        self.assertEqual(
-            (args.action, args.what, args.repo, args.target, args.reason), ("ask", "release", REPO, "dev", "outside")
-        )
+        commands = re.findall(r"autopilot (approve ask [^,]*|approve give [^<]*)", body.replace("<host file>", "h.toml"))
+        self.assertEqual(len(commands), 4)  # ask and give, to adopt and to release
+        asked = []
+        for command in commands:
+            args = parser().parse_args(shlex.split(command))
+            asked.append((args.action, getattr(args, "what", None)))
+        self.assertEqual(sorted(asked), [("ask", "adopt"), ("ask", "release"), ("give", None), ("give", None)])
+        self.assertNotIn("delivery adopt", body)
 
     def test_an_old_owner_request_never_lifts_a_later_freeze(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})

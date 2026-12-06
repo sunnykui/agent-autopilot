@@ -10,7 +10,7 @@ import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autopilot.gate.approvals import ApprovalError, Approvals
+from autopilot.gate.approvals import ApprovalError, Approvals, approve_hint
 from autopilot.gate.approve import apply, ask, give
 from autopilot.gate.broker import Broker, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import Candidate, PatchRules, WriteExecutor
@@ -20,7 +20,6 @@ from autopilot.gate.flow import (
     ResumeError,
     Step,
     TicketFlow,
-    approve_hint,
     is_high_risk,
     resume_hint,
 )
@@ -276,6 +275,25 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(len(apply(gate)), 1)
         self.assertIs(self.ledger.ticket("o/r#1").state, State.RUNNING)
         self.assertEqual(apply(gate), [])
+
+    def test_the_hold_label_stops_a_ticket_and_removing_it_lets_it_go_on(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        issue = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = Issue(issue.number, issue.title, issue.body, issue.labels | {"autopilot-hold"},
+                                                issue.assignees)  # fmt: skip
+        self.assertEqual(flow.run_once(), [])
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        self.forge.open_issues[REPO][0] = issue
+        self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+
+    def test_a_held_issue_is_not_taken(self) -> None:
+        self.forge.open_issues[REPO] = []
+        self.issue(2, "add() subtracts", labels=frozenset({"autopilot-hold"}))
+        self.assertEqual(self.flow().run_once(), [])
+        self.assertEqual(self.writer.started, [])
 
     def test_a_pause_for_another_reason_is_not_resumed_by_an_old_approval(self) -> None:
         flow, head = self.rule_change()

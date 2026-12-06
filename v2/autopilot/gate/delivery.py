@@ -34,6 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from autopilot.gate.approvals import approve_hint
 from autopilot.gate.broker import CHECKS, PURE_REVERT, Broker, OutcomeUnknown, Refused, revert_branch_of
 from autopilot.gate.features import Feature, FeatureMapError, affected, load
 from autopilot.gate.mirror import GitError, Identity, Mirror, PatchDoesNotApply
@@ -192,8 +193,8 @@ class Delivery:
                 target,
                 "outside",
                 "the target declares a version the gate did not write "
-                f"({_show(observed.declared)}; the gate wrote {_show(known)}). To accept it: "
-                f"autopilot delivery adopt --config <host file> {cfg.repo} {target.name}",
+                f"({_show(observed.declared)}; the gate wrote {_show(known)}). To accept it as the gate's record: "
+                + approve_hint("adopt", cfg.repo, target.name),
             )
             return
         sha = self._candidate(cfg, target, index, main, facts)
@@ -1138,9 +1139,7 @@ class Delivery:
         release = (
             "It lifts by itself."
             if reason == "migration"
-            else "To lift it, approve it: autopilot approve ask --config <host file> release "
-            f"{cfg.repo} {target.name} {reason}, sign the text it prints on your own device (ssh-keygen -Y sign "
-            "-n autopilot-approval), then: autopilot approve give --config <host file> ID < signature"
+            else approve_hint("release", cfg.repo, target.name, reason)
         )
         self._notify(
             f"{cfg.repo}:{target.name}:freeze:{reason}:{int(_float(entry.get('since')))}",

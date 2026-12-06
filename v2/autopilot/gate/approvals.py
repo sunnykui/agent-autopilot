@@ -43,6 +43,16 @@ ACTIONS = {
 _KEY = "approval:"
 
 
+def approve_hint(action: str, *args: str) -> str:
+    """The one place the approval command is spelled; a contract test checks the command exists."""
+    words = " ".join(f"'{a}'" if "#" in a or " " in a else a for a in args)
+    return (
+        f"To approve: autopilot approve ask --config <host file> {action} {words}, sign the text it prints "
+        "on your own device (ssh-keygen -Y sign -n autopilot-approval), then: autopilot approve give "
+        "--config <host file> ID < signature"
+    )
+
+
 class ApprovalError(Exception):
     """The approval is not accepted. Nothing was approved."""
 

@@ -22,7 +22,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from autopilot.gate.flow import TicketFlow, approve_hint
+from autopilot.gate.approvals import approve_hint
+from autopilot.gate.flow import TicketFlow
 from autopilot.gate.retro import RETRO
 from autopilot.kernel.interfaces import Notice, Notifier
 from autopilot.kernel.ledger import Event, EventKind, Ledger
