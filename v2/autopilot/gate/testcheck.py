@@ -1,0 +1,267 @@
+"""Test validity and the run record, decided on the gate's side (SPEC §4.1, §5.1 conditions 3 and 4).
+
+Which tests must run is decided here, not by the candidate: the tests the base
+already has plus the ones the candidate adds or changes. They run in the
+execution room three times — base code with base tests, candidate code with
+candidate tests, base code with the candidate's tests — with a runner the gate
+sends in on stdin (not one from the repository), and every expected test is
+checked one by one. "The process exited 0" is never evidence.
+
+What this does not claim: code under test runs in the same process as the
+runner, so a hostile candidate could fake results. That is the reviewers' job
+(they check the assertions); this catches tests that do not test, tests that
+were dropped, and configuration that stops tests from being collected.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import json
+import posixpath
+import secrets
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+
+from autopilot.gate.mirror import Mirror
+from autopilot.gate.rooms import REPO_DIR, stage_snapshot
+from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role
+from autopilot.kernel.ledger import Ledger, Verdict
+
+TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
+VERIFY_PATH = ".autopilot/verify"
+
+PASSED, FAILED, MISSING, ERROR, SKIPPED = "passed", "failed", "missing", "error", "skipped"
+
+# Runs inside the execution room with ``python3 -I``. Reads a nonce on stdin and frames its report
+# with it, so whatever the tests print cannot be taken for the report.
+RUNNER = r"""
+import io, json, os, sys, unittest
+nonce = sys.stdin.readline().strip()
+root, pattern = os.path.abspath(sys.argv[1]), sys.argv[2]
+report_fd = os.dup(1)
+null = os.open(os.devnull, os.O_WRONLY)
+os.dup2(null, 1); os.dup2(null, 2)
+sys.stdout = sys.stderr = io.StringIO()
+os.chdir(root); sys.path.insert(0, root)
+MISSING = (ImportError, AttributeError, NameError)
+results = {}
+def kind_of(err):
+    return "missing" if issubclass(err[0], MISSING) else "error"
+class Result(unittest.TestResult):
+    def addSuccess(self, test): results[test.id()] = ["passed", ""]
+    def addFailure(self, test, err): results[test.id()] = ["failed", str(err[1])[:300]]
+    def addError(self, test, err): results[test.id()] = [kind_of(err), f"{err[0].__name__}: {err[1]}"[:300]]
+    def addSkip(self, test, reason): results[test.id()] = ["skipped", str(reason)[:300]]
+    def addExpectedFailure(self, test, err): results[test.id()] = ["skipped", "expected failure"]
+    def addUnexpectedSuccess(self, test): results[test.id()] = ["failed", "unexpected success"]
+    def addSubTest(self, test, sub, err):
+        if err is not None:
+            failed = issubclass(err[0], test.failureException)
+            results[test.id()] = ["failed" if failed else kind_of(err), str(err[1])[:300]]
+def walk(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from walk(item)
+        else:
+            yield item
+try:
+    suite = unittest.TestLoader().discover(root, pattern=pattern, top_level_dir=root)
+    for test in walk(suite):
+        name = test.id()
+        if name.startswith("unittest.loader._FailedTest."):
+            module = name.rsplit(".", 1)[1]
+            err = getattr(test, "_exception", None)
+            kind = "missing" if isinstance(err, MISSING) else "error"
+            results["module:" + module] = [kind, f"{type(err).__name__}: {err}"[:300]]
+            continue
+        result = Result()
+        test.run(result)
+        if name in results and results[name][0] == "passed" and result.failures + result.errors:
+            results[name] = ["failed", "a subtest failed"]
+except BaseException as error:
+    results["discovery"] = ["error", f"{type(error).__name__}: {error}"[:300]]
+os.write(report_fd, ("\n" + nonce + json.dumps(results) + nonce + "\n").encode())
+"""
+
+
+@dataclass(frozen=True)
+class TestRun:
+    results: Mapping[str, tuple[str, str]]  # test id -> (outcome, message)
+    ok: bool = True
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class Judgement:
+    verdict: Verdict
+    reasons: tuple[str, ...]
+    proving: tuple[str, ...] = ()  # new or changed tests that fail on the base and pass on the candidate
+
+
+@dataclass(frozen=True)
+class TestRules:
+    pattern: str = "test*.py"
+    timeout_seconds: int = 900
+    # "fix" and "feature": at least one new or changed test must fail on the base and pass on the candidate.
+    # "refactor": no such test is needed, but nothing the base passed may be lost.
+    needs_proof: frozenset[str] = frozenset({"fix", "feature"})
+
+
+def module_of(test_id: str) -> str:
+    """``pkg.test_mod.Class.test_x`` -> ``pkg.test_mod``; ``module:pkg.test_mod`` -> ``pkg.test_mod``."""
+    if test_id.startswith("module:"):
+        return test_id.removeprefix("module:")
+    return ".".join(test_id.split(".")[:-2])
+
+
+def module_file(module: str) -> str:
+    return module.replace(".", "/") + ".py"
+
+
+def test_paths(paths: Sequence[str], pattern: str) -> list[str]:
+    """Changed paths that are test files under the discovery pattern."""
+    return [p for p in paths if p.endswith(".py") and fnmatch.fnmatchcase(posixpath.basename(p), pattern)]
+
+
+def judge(
+    base: TestRun, candidate: TestRun, mixed: TestRun, changed_tests: Sequence[str], kind: str, rules: TestRules
+) -> Judgement:
+    """Pure decision from the three runs (base/base, candidate/candidate, base code with candidate tests)."""
+    reasons: list[str] = []
+    for label, run in (("base", base), ("candidate", candidate), ("base code with the new tests", mixed)):
+        if not run.ok:
+            reasons.append(f"the {label} run did not produce a report: {run.note}")
+    if reasons:
+        return Judgement(Verdict.FAIL, tuple(reasons))
+    if "discovery" in candidate.results:
+        return Judgement(Verdict.FAIL, (f"tests could not be collected: {candidate.results['discovery'][1]}",))
+
+    before = {t for t, (outcome, _) in base.results.items() if outcome == PASSED and not t.startswith("module:")}
+    after = candidate.results
+    lost = sorted(t for t in before if after.get(t, (MISSING, ""))[0] != PASSED)
+    if lost:
+        reasons.append(f"{len(lost)} test(s) that pass on the base do not pass on the candidate: {', '.join(lost[:5])}")
+    broken = sorted(t for t, (outcome, _) in after.items() if outcome not in (PASSED, SKIPPED))
+    if broken:
+        reasons.append(f"failing on the candidate: {', '.join(broken[:5])}")
+    newly_skipped = sorted(t for t, (outcome, _) in after.items() if outcome == SKIPPED and t in before)
+    if newly_skipped:
+        reasons.append(f"skipped on the candidate but passing on the base: {', '.join(newly_skipped[:5])}")
+    if not after:
+        reasons.append("no tests were collected on the candidate")
+
+    changed_modules = {m for m in (_module_for_path(p) for p in changed_tests) if m}
+    targets = sorted(
+        t for t, (outcome, _) in after.items()
+        if outcome == PASSED and (t not in base.results or module_of(t) in changed_modules)
+    )  # fmt: skip
+    proving = []
+    for test in targets:
+        own = mixed.results.get(test)
+        whole_module = mixed.results.get(f"module:{module_of(test)}")
+        # On the base the new test must fail by assertion, or because what it tests does not exist yet.
+        if (own is not None and own[0] in (FAILED, MISSING)) or (
+            own is None and whole_module is not None and whole_module[0] == MISSING
+        ):
+            proving.append(test)
+    if kind in rules.needs_proof and not proving:
+        reasons.append(
+            "no new or changed test fails on the base and passes on the candidate"
+            f" (candidates looked at: {', '.join(targets[:5]) or 'none'})"
+        )
+    verdict = Verdict.FAIL if reasons else Verdict.PASS
+    return Judgement(verdict, tuple(reasons) or ("all expected tests ran with the expected results",), tuple(proving))
+
+
+def _module_for_path(path: str) -> str | None:
+    if not path.endswith(".py"):
+        return None
+    return path[: -len(".py")].replace("/", ".")
+
+
+@dataclass
+class TestChecker:
+    mirror: Mirror
+    ledger: Ledger
+    rooms: IsolationBackend
+    rules: TestRules = field(default_factory=TestRules)
+    snapshot_bytes: int = 200_000_000
+    nonce: Callable[[], str] = lambda: secrets.token_hex(16)
+
+    def _run(self, tree: str) -> TestRun:
+        room = self.rooms.open(Role.EXEC)
+        try:
+            stage_snapshot(room, self.mirror.snapshot(tree, max_bytes=self.snapshot_bytes))
+            nonce = self.nonce()
+            outcome = room.run(
+                ["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern],
+                timeout_seconds=self.rules.timeout_seconds,
+                stdin=f"{nonce}\n".encode(),
+            )
+        finally:
+            room.close()
+        if outcome.timed_out:
+            return TestRun({}, ok=False, note="timed out")
+        text = outcome.stdout.decode("utf-8", "replace")
+        start, end = text.rfind(f"\n{nonce}"), text.rfind(f"{nonce}\n")
+        if start == -1 or end <= start:
+            return TestRun({}, ok=False, note=f"no report (exit {outcome.exit_code})")
+        try:
+            raw = json.loads(text[start + 1 + len(nonce) : end])
+        except json.JSONDecodeError:
+            return TestRun({}, ok=False, note="unreadable report")
+        if not isinstance(raw, dict):
+            return TestRun({}, ok=False, note="unreadable report")
+        results = {
+            str(k): (str(v[0]), str(v[1])) for k, v in raw.items() if isinstance(v, list) and len(v) == 2
+        }
+        return TestRun(results)
+
+    def check(self, ticket_id: str, base: str, head: str, paths: Sequence[str], kind: str) -> Judgement:
+        """Run the three test runs and record ``test_validity`` evidence on ``head``."""
+        changed = test_paths(paths, self.rules.pattern)
+        try:
+            base_run = self._run(self.mirror.tree_of(base))
+            candidate_run = self._run(self.mirror.tree_of(head))
+            mixed_run = self._run(self.mirror.overlay(base, head, changed)) if changed else base_run
+        except IsolationError as error:
+            raise IsolationError(f"test runs could not be done: {error}") from error
+        judgement = judge(base_run, candidate_run, mixed_run, changed, kind, self.rules)
+        self.ledger.record_evidence(
+            ticket_id,
+            TEST_VALIDITY,
+            head,
+            judgement.verdict,
+            detail={"reasons": list(judgement.reasons), "proving": list(judgement.proving), "ticket_kind": kind},
+        )
+        return judgement
+
+    def run_record(self, ticket_id: str, base: str, head: str) -> Verdict:
+        """Condition 4: run ``.autopilot/verify`` — taken from the base — against the candidate."""
+        script = self._verify_script(base)
+        if script is None:
+            verdict = Verdict.FAIL
+            detail: dict[str, object] = {"reason": f"the base has no {VERIFY_PATH}"}
+        else:
+            room = self.rooms.open(Role.EXEC)
+            try:
+                stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
+                outcome = room.run(
+                    ["sh", "-c", f"cd {REPO_DIR} && exec sh -s"],
+                    timeout_seconds=self.rules.timeout_seconds,
+                    stdin=script,
+                )
+            finally:
+                room.close()
+            verdict = Verdict.PASS if outcome.exit_code == 0 and not outcome.timed_out else Verdict.FAIL
+            detail = {
+                "exit": outcome.exit_code,
+                "timed_out": outcome.timed_out,
+                "output_tail": outcome.stdout.decode("utf-8", "replace")[-1500:],
+            }
+        self.ledger.record_evidence(ticket_id, RUN_RECORD, head, verdict, detail=detail)
+        return verdict
+
+    def _verify_script(self, base: str) -> bytes | None:
+        blob = self.mirror.file_blob(base, VERIFY_PATH)
+        return None if blob is None else self.mirror.blob(blob, max_bytes=100_000)

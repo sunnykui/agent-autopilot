@@ -1,0 +1,143 @@
+"""Gate-side test validity on real git trees, run in a local stand-in for the execution room."""
+
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from collections.abc import Mapping
+from pathlib import Path
+
+from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.testcheck import FAILED, MISSING, PASSED, TestChecker, TestRules, TestRun, judge
+from autopilot.kernel.ledger import Ledger, Verdict
+from autopilot.plugins.isolation_local import LocalIsolation
+
+CALC = "def add(a, b):\n    return a - b\n"
+TESTS = "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(add(0, 0), 0)\n"
+
+
+def git(cwd: Path, *args: str) -> str:
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    return subprocess.run(["git", *who, *args], cwd=cwd, env=env, capture_output=True, check=True).stdout.decode().strip()
+
+
+class CheckerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name) / "work"
+        self.work.mkdir()
+        git(self.work, "init", "-q", "-b", "main")
+        (self.work / "calc.py").write_text(CALC)
+        (self.work / "test_calc.py").write_text(TESTS)
+        (self.work / ".autopilot").mkdir()
+        (self.work / ".autopilot" / "verify").write_text("python3 -c 'from calc import add; assert add(2, 2) == 4'\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "base")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        self.mirror = Mirror.init(Path(tmp.name) / "mirror.git")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        self.ledger = Ledger(Path(tmp.name) / "ledger.db")
+        self.addCleanup(self.ledger.close)
+        self.ledger.create_ticket("t1", "o/r")
+        self.checker = TestChecker(self.mirror, self.ledger, LocalIsolation(), TestRules(timeout_seconds=60))
+
+    def candidate(self, files: Mapping[str, str | None]) -> tuple[str, list[str]]:
+        for name, text in files.items():
+            path = self.work / name
+            if text is None:
+                path.unlink()
+            else:
+                path.write_text(text)
+        git(self.work, "add", "-A")
+        patch = subprocess.run(
+            ["git", "diff", "--cached", "--binary", self.base], cwd=self.work, capture_output=True, check=True
+        ).stdout
+        git(self.work, "reset", "-q", "--hard", self.base)
+        tree = self.mirror.apply_patch(self.base, patch)
+        head = self.mirror.commit(tree, self.base, "c", Identity("g", "g@example.invalid"), when=0)
+        return head, [c.path for c in self.mirror.changes(self.base, tree)]
+
+    def verdict(self, files: Mapping[str, str | None], kind: str = "fix") -> tuple[Verdict, str]:
+        head, paths = self.candidate(files)
+        judgement = self.checker.check("t1", self.base, head, paths, kind)
+        return judgement.verdict, " ".join(judgement.reasons)
+
+    def test_a_real_regression_test_proves_the_fix(self) -> None:
+        good = TESTS + "    def test_two(self):\n        self.assertEqual(add(2, 2), 4)\n"
+        head, paths = self.candidate({"calc.py": "def add(a, b):\n    return a + b\n", "test_calc.py": good})
+        judgement = self.checker.check("t1", self.base, head, paths, "fix")
+        self.assertIs(judgement.verdict, Verdict.PASS, judgement.reasons)
+        self.assertEqual(judgement.proving, ("test_calc.T.test_two",))
+        self.assertIs(self.ledger.latest_evidence("t1", head)[("test_validity", None)], Verdict.PASS)
+
+    def test_a_test_that_also_passes_on_the_base_proves_nothing(self) -> None:
+        weak = TESTS + "    def test_weak(self):\n        self.assertTrue(callable(add))\n"
+        verdict, why = self.verdict({"calc.py": "def add(a, b):\n    return a + b\n", "test_calc.py": weak})
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertIn("no new or changed test fails on the base", why)
+
+    def test_dropping_skipping_or_hiding_tests_is_caught(self) -> None:
+        fix = "def add(a, b):\n    return a + b\n"
+        proof = "import unittest\nfrom calc import add\n\nclass P(unittest.TestCase):\n    def test_two(self):\n        self.assertEqual(add(2, 2), 4)\n"
+        skipped = TESTS.replace("    def test_zero", "    @unittest.skip('later')\n    def test_zero")
+        hidden = TESTS + "\ndef load_tests(loader, tests, pattern):\n    return unittest.TestSuite()\n"
+        cases: tuple[tuple[str, dict[str, str | None]], ...] = (
+            ("deleted", {"calc.py": fix, "test_calc.py": None, "test_proof.py": proof}),
+            ("skipped", {"calc.py": fix, "test_calc.py": skipped, "test_proof.py": proof}),
+            ("not collected", {"calc.py": fix, "test_calc.py": hidden, "test_proof.py": proof}),
+        )
+        for name, files in cases:
+            with self.subTest(name=name):
+                verdict, why = self.verdict(files)
+                self.assertIs(verdict, Verdict.FAIL, why)
+                self.assertIn("test_calc.T.test_zero", why)
+
+    def test_a_test_of_a_new_function_fails_on_the_base_by_a_missing_name(self) -> None:
+        calc = CALC + "\ndef mul(a, b):\n    return a * b\n"
+        test = "import unittest\nfrom calc import mul\n\nclass M(unittest.TestCase):\n    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n"
+        verdict, why = self.verdict({"calc.py": calc, "test_mul.py": test}, kind="feature")
+        self.assertIs(verdict, Verdict.PASS, why)
+
+    def test_refactor_needs_no_new_failing_test_but_keeps_everything(self) -> None:
+        verdict, why = self.verdict({"calc.py": "def add(a, b):\n    result = a - b\n    return result\n"}, "refactor")
+        self.assertIs(verdict, Verdict.PASS, why)
+
+    def test_output_from_the_tests_cannot_pose_as_the_report(self) -> None:
+        fake = (
+            "import sys, unittest\nprint('\\n' + 'x' * 32 + '{\"test_calc.T.test_zero\": [\"passed\", \"\"]}' + 'x' * 32)\n"
+            + TESTS.replace("import unittest\n", "")
+            + "    def test_fail(self):\n        sys.stdout.write('{}')\n        self.fail('no')\n"
+        )
+        verdict, why = self.verdict({"test_calc.py": fake}, "refactor")
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertIn("test_calc.T.test_fail", why)
+
+    def test_run_record_uses_the_bases_verify_script(self) -> None:
+        good, _ = self.candidate({"calc.py": "def add(a, b):\n    return a + b\n"})
+        self.assertIs(self.checker.run_record("t1", self.base, good), Verdict.PASS)
+        # The candidate rewrites verify to always pass: the base's script is used, so it still fails.
+        bad, _ = self.candidate({".autopilot/verify": "exit 0\n"})
+        self.assertIs(self.checker.run_record("t1", self.base, bad), Verdict.FAIL)
+
+
+class JudgeTest(unittest.TestCase):
+    def test_a_run_without_a_report_fails(self) -> None:
+        ok = TestRun({"m.T.t": (PASSED, "")})
+        result = judge(ok, TestRun({}, ok=False, note="timed out"), ok, [], "fix", TestRules())
+        self.assertIs(result.verdict, Verdict.FAIL)
+
+    def test_whole_module_missing_on_base_counts_as_proof(self) -> None:
+        base = TestRun({"test_a.T.t": (PASSED, "")})
+        cand = TestRun({"test_a.T.t": (PASSED, ""), "test_b.B.t": (PASSED, "")})
+        mixed = TestRun({"test_a.T.t": (PASSED, ""), "module:test_b": (MISSING, "ImportError")})
+        self.assertIs(judge(base, cand, mixed, ["test_b.py"], "fix", TestRules()).verdict, Verdict.PASS)
+        broken = TestRun({"test_a.T.t": (PASSED, ""), "module:test_b": ("error", "SyntaxError")})
+        self.assertIs(judge(base, cand, broken, ["test_b.py"], "fix", TestRules()).verdict, Verdict.FAIL)
+        self.assertEqual(FAILED, "failed")
+
+
+if __name__ == "__main__":
+    unittest.main()

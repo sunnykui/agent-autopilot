@@ -121,6 +121,32 @@ class Mirror:
                 raise PatchDoesNotApply(str(error)) from error
             return self._git("write-tree", env=env).decode().strip()
 
+    def file_blob(self, treeish: str, path: str) -> str | None:
+        """The blob of a regular file at ``path``, or ``None`` (absent, a link, a directory)."""
+        found = self._git("ls-tree", "-z", "--full-tree", treeish, "--", path).split(b"\0")[0]
+        if not found:
+            return None
+        mode, kind, blob = found.split(b"\t", 1)[0].decode().split(" ")
+        return blob if kind == "blob" and mode in (REGULAR, EXECUTABLE) else None
+
+    def overlay(self, base: str, source: str, paths: Sequence[str]) -> str:
+        """The tree of ``base`` with ``paths`` taken from ``source`` (added, replaced or removed)."""
+        with tempfile.TemporaryDirectory(prefix="index.", dir=self.git_dir) as scratch:
+            env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
+            self._git("read-tree", base, env=env)
+            lines = []
+            for path in paths:
+                found = self._git("ls-tree", "-z", "--full-tree", source, "--", path).split(b"\0")[0]
+                if found:
+                    meta, _ = found.split(b"\t", 1)
+                    mode, _kind, blob = meta.decode().split(" ")
+                    lines.append(f"{mode} {blob}\t".encode() + path.encode("utf-8", "surrogateescape") + b"\0")
+                else:
+                    lines.append(b"0 " + b"0" * 40 + b"\t" + path.encode("utf-8", "surrogateescape") + b"\0")
+            if lines:
+                self._git("update-index", "-z", "--index-info", stdin=b"".join(lines), env=env)
+            return self._git("write-tree", env=env).decode().strip()
+
     def changes(self, base_commit: str, tree: str) -> list[Change]:
         """What differs between the base and the new tree, as git itself sees it."""
         raw = self._git("diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", base_commit, tree)

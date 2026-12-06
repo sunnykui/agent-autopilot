@@ -23,3 +23,4 @@ select = ["E", "F", "I", "B", "UP", "SIM"]
 "tests/*.py" = ["SIM115"]
 # Canned code-host answers read better one per line.
 "tests/test_forge_github.py" = ["SIM115", "E501"]
+"tests/test_testcheck.py" = ["SIM115", "E501"]
