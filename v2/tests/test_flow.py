@@ -742,6 +742,11 @@ class RiskTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(is_high_risk([path], dirs))
 
+    def test_a_large_change_is_high_risk(self) -> None:
+        # Shadow run 2026-12-06: v1 leaves changes over 25 files to the owner; v2 merged them after one review.
+        self.assertFalse(is_high_risk([f"src/f{n}.py" for n in range(25)], ()))
+        self.assertTrue(is_high_risk([f"src/f{n}.py" for n in range(26)], ()))
+
 
 if __name__ == "__main__":
     unittest.main()

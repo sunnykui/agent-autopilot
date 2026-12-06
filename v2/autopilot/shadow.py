@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from autopilot.gate.executor import is_protected
-from autopilot.gate.flow import HOLD_LABEL, RepoConfig, is_high_risk
+from autopilot.gate.flow import HOLD_LABEL, LARGE_CHANGE_FILES, RepoConfig, is_high_risk
 from autopilot.kernel.interfaces import ChangedFile, ForgeRejected, ForgeTemporaryError, Issue
 from autopilot.kernel.options import HIGH_RISK_DIRS
 
@@ -502,7 +502,7 @@ def v1_disposition(unit: V1Unit, files: Sequence[ChangedFile], project: V1Projec
         return OWNER_MERGES, _flatten(classes), source
     if not project.auto_merge:
         return OWNER_MERGES, ["no_auto_merge: v1 leaves every merge in this repository to the owner"], source
-    lines = sum(1 for f in files for line in (f.patch or "").splitlines() if line[:1] in "+-" and line[:1])
+    lines = _v1_lines(files)
     if len(files) > project.max_files or lines > project.max_lines:
         limits = f"v1 merges at most {project.max_files} and {project.max_lines}"
         size = f"{len(files)} files, {lines} changed lines; {limits}"
@@ -510,18 +510,23 @@ def v1_disposition(unit: V1Unit, files: Sequence[ChangedFile], project: V1Projec
     return AUTO, [], source
 
 
+def _v1_lines(files: Sequence[ChangedFile]) -> int:
+    return sum(1 for f in files for line in (f.patch or "").splitlines() if line[:1] in "+-" and line[:1])
+
+
 def v2_disposition(paths: Sequence[str], cfg: RepoConfig) -> tuple[str, int, list[str]]:
     """(who merges, review families, why)."""
     migrations = [p for p in paths if any(p.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)]
     protected = [p for p in paths if is_protected(p, cfg.protected)]
     risky = [p for p in paths if is_high_risk([p], cfg.high_risk_dirs)]
-    families = 2 if risky or protected else 1
+    large = len(set(paths)) > LARGE_CHANGE_FILES
+    families = 2 if risky or protected or large else 1
     why = [f"migration: {p}" for p in migrations] + [f"rule change: {p}" for p in protected]
     if migrations:
         return OWNER_MERGES, families, why
     if protected:
         return OWNER_FIRST, families, why
-    return AUTO, families, [f"high risk: {p}" for p in risky]
+    return AUTO, families, [f"high risk: {p}" for p in risky] + ([f"large change: {len(paths)} files"] if large else [])
 
 
 def compare_gate(
@@ -555,7 +560,11 @@ def compare_gate(
         paths = _paths(files)
         v1_who, v1_why, source = v1_disposition(unit, files, project)
         v2_who, families, v2_why = v2_disposition(paths, cfg)
-        agree, explained = _judge(v1_who, v1_why, v2_who, families, [w.split(": ", 1)[1] for w in v2_why])
+        v2_paths = [w.removeprefix("high risk: ") for w in v2_why if w.startswith("high risk: ")]
+        # v1's size limit is the same thing as v2's large change only when v1 stopped on the number of
+        # files (not lines, which v2 does not count) and that number, renames counted once, is over v2's.
+        by_files = len(files) > max(project.max_files, LARGE_CHANGE_FILES) and _v1_lines(files) <= project.max_lines
+        agree, explained = _judge(v1_who, v1_why, v2_who, families, v2_paths, by_files)
         hand = accepted.get(str(unit.pr_number))
         if not agree and not explained and v1_who is not None and hand and list(hand["v1_why"]) == v1_why:
             explained = f"checked by hand: {hand['reason']}"
@@ -578,7 +587,12 @@ PATH_CLASSES = {"money", "access_control", "privacy", "prod_change", "supply_cha
 
 
 def _judge(
-    v1_who: str | None, v1_why: Sequence[str], v2_who: str, families: int, v2_paths: Sequence[str] = ()
+    v1_who: str | None,
+    v1_why: Sequence[str],
+    v2_who: str,
+    families: int,
+    v2_paths: Sequence[str] = (),
+    large_by_files: bool = False,
 ) -> tuple[bool, str]:
     """Whether the two agree, and if not, the known reason ("" when there is none)."""
     if v1_who is None:
@@ -595,6 +609,8 @@ def _judge(
             return True, ""
         if v2_who == OWNER_FIRST:
             return False, "both wait for the owner: v1 leaves the merge, v2 asks for approval first"
+        if reasons == {"size_limit"} and families == 2 and large_by_files:
+            return False, "large change: v1 leaves it for the owner; v2 merges after two review families"
         if reasons & {"no_auto_merge", "size_limit"}:
             return False, ""  # v1 would not merge it by itself, v2 would: a decision the switch has to make
         if reasons <= set(REVIEW_NOTES):
@@ -759,6 +775,8 @@ def summary(out: Path) -> list[str]:
     days = sorted(p for p in out.iterdir() if p.is_dir()) if out.is_dir() else []
     observed = 0
     unexplained: dict[str, dict[str, Any]] = {}
+    latest: list[Mapping[str, Any]] = []  # the decisions of the latest complete pass
+    since: set[str] = set()  # differences seen in passes after it, which no complete pass has checked yet
     for day in days:
         passes = []
         for path in sorted(day.glob("*.json")):
@@ -770,6 +788,11 @@ def summary(out: Path) -> list[str]:
             continue
         full = [p for p in passes if not p.get("errors") and p.get("decisions")]
         observed += bool(full)
+        for p in passes:
+            if p in full:
+                latest, since = p["decisions"], set()
+            else:
+                since |= {_key(d) for d in p.get("decisions", []) if not d["agree"] and not d["explained"]}
         if full:
             s = _count(full[-1]["decisions"])
             lines.append(
@@ -783,15 +806,28 @@ def summary(out: Path) -> list[str]:
             for d in p.get("decisions", []):
                 if d["agree"] or d["explained"]:
                     continue
-                key = f"{d['kind']} {d['ticket']}" + (f" pull {d['pull']}" if "pull" in d else "")
-                key += ": " + json.dumps({"v1": d["v1"], "v2": d["v2"]}, ensure_ascii=False, sort_keys=True)
-                seen = unexplained.setdefault(key, {"first": p.get("at"), "last": p.get("at")})
+                seen = unexplained.setdefault(_key(d), {"first": p.get("at"), "last": p.get("at")})
                 seen["last"] = p.get("at")
+    now = {_key(d) for d in latest if not d["agree"] and not d["explained"]}
     lines.append(f"days observed (a complete pass): {observed}; the switch needs at least 7")
-    lines.append(f"unexplained differences: {len(unexplained)}")
-    for key, seen in sorted(unexplained.items()):
+    lines.append(f"unexplained differences in the latest complete pass: {len(now)}")
+    for key in sorted(now):
+        seen = unexplained[key]
         lines.append(f"- {key} (seen {_day(seen['first'])} .. {_day(seen['last'])})")
+    since -= now
+    if since:
+        lines.append(f"seen after the latest complete pass, not yet confirmed by one: {len(since)}")
+        lines += [f"- {key} (last seen {_day(unexplained[key]['last'])})" for key in sorted(since)]
+    gone = sorted(set(unexplained) - now - since)
+    if gone:
+        lines.append(f"seen earlier, gone from the latest complete pass: {len(gone)}")
+        lines += [f"- {key} (last seen {_day(unexplained[key]['last'])})" for key in gone]
     return lines
+
+
+def _key(d: Mapping[str, Any]) -> str:
+    key = f"{d['kind']} {d['ticket']}" + (f" pull {d['pull']}" if "pull" in d else "")
+    return key + ": " + json.dumps({"v1": d["v1"], "v2": d["v2"]}, ensure_ascii=False, sort_keys=True)
 
 
 def _errors(record: Mapping[str, Any]) -> str:

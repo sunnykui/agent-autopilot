@@ -54,9 +54,15 @@ HIGH_RISK_PATHS = (
 )  # fmt: skip
 
 
+LARGE_CHANGE_FILES = 25  # v1 never merged more than this by itself; v2 has two families review it
+
+
 def is_high_risk(paths: Sequence[str], dirs: Sequence[str]) -> bool:
     """High risk by mechanical rules only (SPEC §5 rule 14): a build, dependency or test-configuration file,
-    or any path running through a directory the configuration names (``paths.high_risk_dirs``)."""
+    any path running through a directory the configuration names (``paths.high_risk_dirs``), or a change
+    to more than ``LARGE_CHANGE_FILES`` files."""
+    if len(set(paths)) > LARGE_CHANGE_FILES:
+        return True
     wanted = {d.lower() for d in dirs}
     for path in paths:
         *folders, name = path.split("/")

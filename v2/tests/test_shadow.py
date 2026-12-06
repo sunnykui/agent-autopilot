@@ -207,8 +207,18 @@ class ShadowTest(unittest.TestCase):
 
     def test_v1s_size_limit_on_merging_by_itself(self) -> None:
         big = self.gate(tuple(changed(f"src/f{n}.ts") for n in range(26)))
-        self.assertEqual((big["v1"]["who"], big["explained"]), (OWNER_MERGES, ""))
+        self.assertEqual((big["v1"]["who"], big["v2"]["families"]), (OWNER_MERGES, 2))
         self.assertIn("size_limit: 26 files", big["v1"]["why"][0])
+        self.assertIn("v2 merges after two review families", big["explained"])
+        mixed = self.gate((changed("pyproject.toml"), *(changed(f"src/f{n}.ts") for n in range(25))))
+        self.assertIn("v2 merges after two review families", mixed["explained"])  # a risky file among them
+        both = self.gate(tuple(changed(f"src/f{n}.ts", "@@\n" + "+x\n" * 50) for n in range(26)))
+        self.assertEqual(both["explained"], "")  # v1 also stopped on lines, which v2 does not count
+        files = (changed("26 files"), *(changed(f"src/f{n}.ts") for n in range(25)))
+        named = self.gate(files, {"privacy": ["26 files"]})
+        self.assertEqual(named["explained"], "")  # a file named like the count is not a risky path to v2
+        long = self.gate((changed("src/a.ts", "@@\n" + "+x\n" * 1201),))  # v2 counts files, not lines
+        self.assertEqual((long["v1"]["who"], long["v2"]["families"], long["explained"]), (OWNER_MERGES, 1, ""))
 
     def test_a_guard_v2_would_lose_is_unexplained(self) -> None:
         lost = self.gate((changed("api/x/fees.ts"),), {"money": ["api/x/fees.ts"], "review_degraded": ["x"]})
@@ -281,8 +291,29 @@ class ShadowTest(unittest.TestCase):
         self.assertIn("2026-12-08: 1 passes, none complete", lines[1])
         self.assertIn("2026-12-09: 1 passes, none complete: v1 has no enabled issue projects", lines[2])
         self.assertIn("days observed (a complete pass): 1; the switch needs at least 7", lines)
-        self.assertIn("unexplained differences: 1", lines)
+        self.assertIn("unexplained differences in the latest complete pass: 1", lines)
         self.assertTrue(any(x.startswith("- gate o/app#40 pull 400:") and "fees.ts" in x for x in lines))
+        self.units([("o/app", 40, "done", 400, json.dumps({"money": ["api/guards/fees.ts"]}), None)], fresh=True)
+        self.state["projects"] = [{"name": "app", "kind": "issue", "enabled": True}]
+        self.v1.write_text(json.dumps(self.state))
+        reader = Reader(files={400: (changed("api/guards/fees.ts"),)})
+        run_once(self.v1, self.out, reader, clock=lambda: AT + 3 * 86_400)
+        lines = summary(self.out)
+        self.assertIn("unexplained differences in the latest complete pass: 0", lines)
+        self.assertIn("seen earlier, gone from the latest complete pass: 1", lines)
+        self.units(
+            [
+                ("o/app", 40, "done", 400, json.dumps({"money": ["api/guards/fees.ts"]}), None),
+                ("o/app", 41, "done", 410, json.dumps({"money": ["api/x/fees.ts"]}), None),
+            ],
+            fresh=True,
+        )
+        reader = Reader(files={410: (changed("api/x/fees.ts"),)})  # 400 cannot be read: an incomplete pass
+        run_once(self.v1, self.out, reader, clock=lambda: AT + 3 * 86_400 + 3600)
+        lines = summary(self.out)
+        self.assertIn("unexplained differences in the latest complete pass: 0", lines)
+        self.assertIn("seen after the latest complete pass, not yet confirmed by one: 1", lines)
+        self.assertTrue(any(x.startswith("- gate o/app#41 pull 410:") for x in lines))
 
     def test_a_pass_that_cannot_start_is_recorded(self) -> None:
         self.v1.unlink()
