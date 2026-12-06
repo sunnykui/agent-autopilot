@@ -101,8 +101,14 @@
     - **agy 宿主机裁判**：登录没问题。`execution_isolation: host` 下 agy 会去读审查包以外的文件（本机技能文件、仓库目录），无人值守模式自动拒绝后整轮输出为空，表现为“No valid JSON object”，事件又写死成“login unusable by the sandbox”。现在提示开头写明硬限制并列出审查包文件（过滤带换行或尖括号的文件名）；被拒绝时报真实原因；`review_degraded` 事件写真实原因。
     - **自进化指标**：失败或转人工率按工单算（每个工单最后一次已释放认领的结局，`failed:auto-retry` 与 `waiting_quota` 不算失败）；“审了 3 轮以上”按 7 天窗口内真实审查次数算。
     - **验证**：`python3 -B -m unittest discover -s tests -p "test_*.py"` 257 个里仅 `test_round22_all_codex_closures` 1 个旧失败；新增 `tests/test_review_loop_fixes.py` 10 个测试。agy 加提示后在一份真实审查包上手动实跑两次，都给出完整结论、读取全部在包内。独立对抗性审查一轮提 4 条，修 3 条，修后未再复审。上线后第一轮调度正常；只读重跑 `audit`，“失败或转人工率高”不再触发，“审查返工高”仍触发（17 次审查 16 次打回）。
-    - **线上代码不等于 `master`**：线上是 PR #16 分支（`sunnykui/delegated-thin-guard`，未合并）加新 `master` 的本地合并（本地分支 `local/install-16-plus-17`，未推送）。从 `master` 直接重装会回滚 #16。重装前先 `diff -rq -x __pycache__ ~/.claude/skills/agent-autopilot <源>/skills/agent-autopilot`。上一份线上代码备份在 `~/.cache/agent-work/review-loop-fixes/live-backup-before-17`。
+    - **线上代码不等于 `master`**：线上是 PR #16 分支（`sunnykui/delegated-thin-guard`，未合并）加新 `master` 的本地合并（本地分支 `local/install-16-plus-17`，未推送）。从 `master` 直接重装会回滚 #16。重装前先 `diff -rq -x __pycache__ ~/.claude/skills/agent-autopilot <源>/skills/agent-autopilot`。上一份线上代码备份位置见第 14 条。
     - **未闭环**：①agy 裁判上线后还没有在真实高风险工单上跑过；②codex 裁判近 7 天 18 次审查 18 次打回，是严格还是吹毛求疵没有核过；③额外裁判出错仍让整轮作废重跑，应就地降级继续；④“第二轮起只核对上轮缺陷和增量”仍只是提示加低级别意见降级，功能性缺陷换文件挑不会被拦；⑤移除 `agent:needs-human` 标签会自动恢复并重置审查额度（按人的操作处理）。
+
+14. **改不了的缺陷不再耗轮次 + 要求写手按类修（2026-12-05，PR #19 已合入 `master` `1aadcff`，已 `./install.sh` 上线）**：起因是核实“codex 裁判一周 18 次审查 18 次打回”。抽查它 50 条缺陷里的 12 条，对着候选提交和业务仓库主干核对：9 条属实且最终被修或做法被弃，1 条属实但低价值，1 条偏推测，1 条未判定，0 条说错。结论是裁判不放松，改另外两处。
+    - **缺陷落在写手不能改的文件上**：一轮打回后，若全部缺陷都指向写入范围之外的文件，立即经 `_park_unit(no_recovery=True)` 停下（原因 `defect_outside_write_scope`，写明文件）；若只有一部分，继续修能修的，并在写手意见里注明哪些文件不归它管（中途的范围、验证重试也保留这段）。判定 `defect_outside_write_scope` 故意保守：`location` 必须是一个存在于候选树里的普通相对路径、被范围门拒绝、且 `failure_case` 与 `minimal_fix` 里没有点到写手可改的现有文件；判断不了一律当可修。
+    - **按类修**：`build_defect_feedback` 在打回意见里要求写手说明根因、找同类情况、用一个机制处理并补覆盖这一类的测试；同一文件连续两轮被指出问题时追加升级提示；裁判提示要求在 `minimal_fix` 里写明根因类别。
+    - **验证**：全量 263 个测试仅 `test_round22_all_codex_closures` 1 个旧失败；新增 6 个测试先红后绿；独立对抗性审查一轮提 5 条全部修复并补测试，修后未复审。上线后第一轮调度正常。
+    - **未闭环**：①上线后还没有新的审查发生，#17 的 agy 修复和本条两项都没有在真实工单上跑过；②“按类修”只是提示词，是否有效要看同一文件被连续打回的次数；③大工单拆分、中低级别缺陷不阻塞合并两项未做；④线上代码仍是 PR #16 分支加 `master`，重装方法见第 13 条，备份现为 `~/.cache/agent-work/review-loop-fixes/live-backup-before-19`。
 
 ## 2. 支持的三类工作流模式
 
