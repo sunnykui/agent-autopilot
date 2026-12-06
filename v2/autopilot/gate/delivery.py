@@ -628,16 +628,17 @@ class Delivery:
         """What the batch holds, kept with it: every change since the last verified version (SPEC §6.2)."""
         mirror = self.mirrors(cfg.repo)
         start = previous["sha"] if previous is not None else None
-        commits = mirror.first_parents(start, sha)
+        # First release to a target: no history to blame, so nothing in it can be charged to one ticket.
+        commits = mirror.first_parents(start, sha) if start else [sha]
         by_merge = self._merges(cfg)
         tickets: dict[str, list[str]] = {}
         external: list[str] = []
         for commit in commits:
             paths = self._own_paths(cfg, commit)
-            if commit in by_merge:
+            if commit in by_merge and start:
                 tickets[by_merge[commit]] = paths
             elif commit not in self._revert_commits(cfg):
-                external.append(commit)
+                external.append(commit)  # on a first release: everything before it counts as unexplained
         changed = mirror.changed_paths(start, sha) if start else None
         return {"from": start, "commits": commits, "tickets": tickets, "external": external, "changed": changed}
 
