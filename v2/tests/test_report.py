@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from autopilot.gate import checklist
 from autopilot.gate.flow import Limits, RepoConfig
 from autopilot.gate.report import DAY, WEEK, Digest, Reports
 from autopilot.gate.retro import RETRO
@@ -59,6 +60,33 @@ class ReportTest(unittest.TestCase):
             self.ledger.move_ticket(name, state, reason=state.value, slot_limit=9)
         self.ledger.record(EventKind.FACT, name, {RETRO: {"seconds": seconds, "rework": {"review": 2}}})
         return name
+
+    def reviewed(self, number: int, category: str) -> None:
+        """A finished ticket whose change in a.py a reviewer found a blocking problem of ``category`` in."""
+        name = f"{REPO}#{number}"
+        self.ledger.create_ticket(name, REPO)
+        found = [{"severity": "high", "path": "a.py", "message": "x", "category": category}]
+        self.ledger.record_evidence(name, "review", "h", Verdict.FAIL, family="f", detail={"findings": found})
+        checklist.observe(self.ledger, name, REPO, ["a.py"], "h")
+
+    def test_a_ready_checklist_batch_is_asked_for_about_once_a_month(self) -> None:
+        lessons = [{"category": "tests", "scope": "", "text": "Assert the result.", "source": f"{REPO}#{n}"}
+                   for n in (1, 2)]  # fmt: skip
+        checklist.propose(self.ledger, REPO, lessons)
+        self.assertNotIn("checklist batch", self.reports.daily())  # report only, nothing ready yet
+        for n in range(3, 6):
+            self.reviewed(n, "tests")
+        report = self.reports.daily()
+        self.assertIn(f"- {REPO}: this month's checklist batch, 1 change(s), one signature for all", report)
+        self.assertIn(f"approve ask --config <host file> checklist {REPO}", report)
+        changes = checklist.batch(self.ledger, REPO)
+        checklist.apply_batch(self.ledger, REPO, checklist.subject(changes), "req1")
+        checklist.propose(self.ledger, REPO, [{**lessons[0], "category": "scope"}, {**lessons[1], "category": "scope"}])
+        for n in range(6, 9):
+            self.reviewed(n, "scope")
+        self.assertNotIn("checklist batch", self.reports.daily())  # signed less than a month ago: it collects
+        self.now[0] += checklist.BATCH_DAYS * DAY
+        self.assertIn("this month's checklist batch, 1 change(s)", self.reports.daily())
 
     def test_urgent_notices_go_out_at_once_and_the_rest_wait_for_the_report(self) -> None:
         digest = Digest(self.ledger, self.channel)

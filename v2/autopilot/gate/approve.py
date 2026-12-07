@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from autopilot.gate import checklist
 from autopilot.gate.approvals import RULES, UNCONVERGED, ApprovalError, Approvals, Request
 from autopilot.gate.executor import APPROVAL
 from autopilot.gate.flow import ResumeError
@@ -47,6 +48,14 @@ def ask(gate: Any, args: argparse.Namespace) -> Request:
         return approvals.ask(
             UNCONVERGED, action, repo, "-", subject, ticket=args.ticket,
             what=f"send {args.ticket} back to work ({subject.split(':')[0]}) and {again}",
+        )  # fmt: skip
+    if what == "checklist":
+        changes = checklist.batch(gate.ledger, args.repo)
+        if not changes:
+            raise ApprovalError(f"no checklist change of {args.repo} waits for a signature")
+        return approvals.ask(
+            RULES, "checklist", args.repo, "-", checklist.subject(changes),
+            what=f"checklist of {args.repo}: {checklist.describe(changes)}",
         )  # fmt: skip
     delivery = _delivery(gate)
     reason = "outside" if what == "adopt" else args.reason
@@ -113,6 +122,8 @@ def _current(gate: Any, request: Request) -> str:
         return str(head)
     if request.action in ("resume", "resume-fresh"):
         return str(gate.flow.resume_subject(request.ticket))
+    if request.action == "checklist":
+        return checklist.subject(checklist.batch(gate.ledger, request.repo))
     reason = request.subject.split(" ", 1)[0]
     subject = _delivery(gate).release_subject(request.repo, request.target, reason, adopt=request.action == "adopt")
     return f"{reason} {subject}"
@@ -140,6 +151,11 @@ def _apply(gate: Any, request: Request) -> str:
             raise ApprovalError(f"{request.ticket} has moved on since the approval was asked for")
         target = gate.flow.resume(request.ticket, fresh=request.action == "resume-fresh", approval=request.id)
         return f"approved: {request.ticket} goes back to {target.value}"
+    if request.action == "checklist":
+        try:
+            return checklist.apply_batch(ledger, request.repo, request.subject, request.id)
+        except ValueError as error:
+            raise ApprovalError(str(error)) from None
     delivery = _delivery(gate)
     if any(
         e.payload.get("action") == "delivery_release" and e.payload.get("approval") == request.id

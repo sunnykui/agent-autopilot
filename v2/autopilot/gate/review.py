@@ -12,8 +12,10 @@ from __future__ import annotations
 import enum
 import json
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from autopilot.gate.checklist import Entry, questions
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.rooms import stage_snapshot
 from autopilot.kernel.interfaces import AgentAdapter, Budget, EndReason, IsolationBackend, Role, TaskPackage
@@ -50,7 +52,7 @@ Judge the change against the ticket and the conventions of the code around it. S
   unusual file names or encodings. Also low: a weakness the neighbouring code already has and the
   change merely shares, style, naming and alternatives.
 Every high or medium finding names a concrete input or scenario and what goes wrong.
-
+{questions}
 End your answer with exactly one JSON object and nothing after it:
 {{"verdict": "pass" | "fail", "findings": [{{"severity": "high" | "medium" | "low",
   "category": {categories}, "path": "...", "message": "..."}}]}}
@@ -97,6 +99,18 @@ def parse_verdict(text: str) -> tuple[str, tuple[Finding, ...]] | None:
     Only the very end counts: an example verdict quoted earlier, or a verdict followed by more text,
     is not a verdict. A malformed object is a reviewer fault, never a pass.
     """
+    parsed = parse_answer(text, {})
+    return None if parsed is None else parsed[:2]
+
+
+Answers = dict[str, dict[str, object]]
+
+
+def parse_answer(text: str, required: Mapping[str, str]) -> tuple[str, tuple[Finding, ...], Answers] | None:
+    """As ``parse_verdict``; when checklist questions were asked (``required``: id -> category), the verdict
+    must answer every one of them under "checklist", and nothing else, and an answer that reports a problem
+    needs a high or medium finding of that category (so the review fails): otherwise it is a reviewer fault,
+    never a pass."""
     tail = text.rstrip()
     if tail.endswith("```"):
         tail = tail[:-3].rstrip()
@@ -107,8 +121,33 @@ def parse_verdict(text: str) -> tuple[str, tuple[Finding, ...]] | None:
             continue
         if end != len(tail):
             continue
-        return _verdict_of(value)
+        if not isinstance(value, dict):
+            return None
+        answers = _answers_of(value.pop("checklist", None), required)
+        verdict = _verdict_of(value)
+        if verdict is None or answers is None:
+            return None
+        found = {f.category for f in verdict[1] if f.severity in BLOCKING}
+        if any(a["problem"] and required[key] not in found for key, a in answers.items()):
+            return None  # a problem said in passing (or as a low finding), with nothing that blocks
+        return (*verdict, answers)
     return None
+
+
+def _answers_of(raw: object, required: Mapping[str, str]) -> Answers | None:
+    if not required:
+        return {} if raw is None else None
+    if not isinstance(raw, dict) or set(raw) != set(required):
+        return None
+    out: Answers = {}
+    for key, answer in raw.items():
+        if not isinstance(answer, dict) or not isinstance(answer.get("problem"), bool):
+            return None
+        note = answer.get("note")
+        if not isinstance(note, str) or not note.strip():
+            return None
+        out[key] = {"problem": answer["problem"], "note": note[:500]}
+    return out
 
 
 def _verdict_of(value: object) -> tuple[str, tuple[Finding, ...]] | None:
@@ -122,10 +161,11 @@ def _verdict_of(value: object) -> tuple[str, tuple[Finding, ...]] | None:
         if not isinstance(item, dict) or not {"severity", "path", "message"} <= set(item):
             return None
         severity, path, message = item["severity"], item["path"], item["message"]
-        if severity not in SEVERITIES or not isinstance(path, str) or not isinstance(message, str):
-            return None
+        if not all(isinstance(x, str) for x in (severity, path, message)) or severity not in SEVERITIES:
+            return None  # checked as text first: a list or object here is malformed, never a crash
         category = item.get("category", "other")
-        findings.append(Finding(severity, path, message[:2000], category if category in CATEGORIES else "other"))
+        known = isinstance(category, str) and category in CATEGORIES
+        findings.append(Finding(severity, path, message[:2000], category if known else "other"))
     if verdict == "fail" and not any(f.severity in BLOCKING for f in findings):
         return None  # a rejection with nothing blocking gives the writer nothing to act on
     return verdict, tuple(findings)
@@ -141,8 +181,9 @@ class Reviewer:
     snapshot_bytes: int = 200_000_000
 
     def review(
-        self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str
-    ) -> ReviewResult:
+        self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
+        checklist: Sequence[Entry] = (),
+    ) -> ReviewResult:  # fmt: skip
         family = agent.capabilities().family
         diff = self.mirror.diff(base, head, max_bytes=self.max_diff_bytes)
         prompt = PROMPT.format(
@@ -152,6 +193,7 @@ class Reviewer:
             diff=diff,
             fence=fence_for(diff),
             categories=" | ".join(f'"{c}"' for c in CATEGORIES),
+            questions=questions(checklist),
         )
         room = self.rooms.open(Role.REVIEW)
         try:
@@ -168,13 +210,15 @@ class Reviewer:
             ticket_id,
             {"stage": REVIEW, "agent": agent.name, "tokens": result.usage.total_tokens, "usd": result.usage.cost_usd},
         )
-        parsed = parse_verdict(result.final_text) if result.end_reason is EndReason.COMPLETED else None
+        asked = {e.id: e.category for e in checklist}
+        parsed = parse_answer(result.final_text, asked) if result.end_reason is EndReason.COMPLETED else None
         if parsed is None:
-            note = f"{result.end_reason.value}: {result.detail or 'no verdict in the answer'}"[:500]
+            missing = "no verdict (or a checklist question left unanswered)" if asked else "no verdict in the answer"
+            note = f"{result.end_reason.value}: {result.detail or missing}"[:500]
             fault = {"gate": REVIEW, "decision": "reviewer_fault", "family": family, "note": note}
             self.ledger.record(EventKind.GATE_DECISION, ticket_id, fault)
             return ReviewResult(Outcome.REVIEWER_FAULT, family, note=note)
-        verdict, findings = parsed
+        verdict, findings, answers = parsed
         blocking = [f for f in findings if f.severity in BLOCKING]
         passed = verdict == "pass" and not blocking
         self.ledger.record_evidence(
@@ -183,6 +227,9 @@ class Reviewer:
             head,
             Verdict.PASS if passed else Verdict.FAIL,
             family=family,
-            detail={"findings": [f.__dict__ for f in findings][:50], "agent": agent.name},
+            # Blocking findings first, so the ones kept are the ones that count (checklist blocks, hits).
+            detail={"findings": [f.__dict__ for f in sorted(findings, key=lambda f: f.severity not in BLOCKING)][:50],
+                    "agent": agent.name,
+                    **({"checklist": answers} if answers else {})},  # fmt: skip
         )
         return ReviewResult(Outcome.PASSED if passed else Outcome.DEFECTS, family, findings)

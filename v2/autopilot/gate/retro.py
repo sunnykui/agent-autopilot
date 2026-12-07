@@ -225,6 +225,16 @@ def learn(
     return lessons
 
 
+def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
+    """Every lesson learned in ``repo``, oldest first (for the checklist, SPEC §7 upgrade ladder)."""
+    out = []
+    for event in ledger.events(kind=EventKind.FACT):
+        raw = event.payload.get(LESSON)
+        if isinstance(raw, dict) and raw.get("repo") == repo:
+            out.append({k: str(raw[k]) for k in ("category", "scope", "text", "source")})
+    return out
+
+
 def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS) -> list[Lesson]:
     """The newest lessons learned in ``repo``."""
     found: list[Lesson] = []

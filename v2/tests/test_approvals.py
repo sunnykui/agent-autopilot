@@ -111,6 +111,14 @@ class ApprovalsTest(unittest.TestCase):
         with self.assertRaisesRegex(ApprovalError, "cannot go into"):
             self.approvals.ask("rules", "merge", "o/r", "main\nsubject: " + "b" * 40, HEAD, what="x")
 
+    def test_a_long_summary_is_cut_but_a_long_checklist_batch_is_refused(self) -> None:
+        request = self.approvals.ask("rules", "merge", "o/r", "main", HEAD, ticket="o/r#1", what="w " * 400)
+        self.assertEqual(300, len(request.what))
+        shown = self.approvals.ask("rules", "checklist", "o/r", "-", "1 " + "d" * 64, what="c " * 1000)
+        self.assertEqual(len(("c " * 1000).strip()), len(shown.what))  # signed in full
+        with self.assertRaisesRegex(ApprovalError, "cannot go into"):
+            self.approvals.ask("rules", "checklist", "o/r", "-", "1 " + "d" * 64, what="c " * 4000)
+
     def test_two_uses_at_the_same_time_only_one_wins(self) -> None:
         request = self.ask()
         checked = self.approvals.check(request.id, sign(self.owner, request.text()))

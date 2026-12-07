@@ -13,11 +13,12 @@ import fnmatch
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
+from autopilot.gate import checklist
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
 from autopilot.gate.mirror import Mirror
-from autopilot.gate.retro import RETRO, learn, lessons_for
+from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import Outcome as ReviewOutcome
 from autopilot.gate.review import Reviewer
@@ -248,10 +249,18 @@ class TicketFlow:
                     mirror = self.mirrors(self.ledger.ticket_repo(ticket))
                     paths = [c.path for c in mirror.changes(str(facts["base"]), mirror.tree_of(str(facts["head"])))]
                 figures = retro_numbers(self.ledger, ticket, paths)
+                repo = self.ledger.ticket_repo(ticket)
+                if paths:  # before this ticket's own lessons count; only reviews of its final head
+                    checklist.observe(self.ledger, ticket, repo, paths, str(facts["head"]))
                 if self.retro_agent is None:
                     self._fact(ticket, **{RETRO: asdict(figures)})
                 else:
                     learn(figures, self.retro_agent, self.rooms, self.ledger, seconds=self.retro_seconds)
+                    for entry in checklist.propose(self.ledger, repo, lessons_in(self.ledger, repo)):
+                        self._notify(ticket, f"checklist {entry.id}", (
+                            f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
+                            f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
+                        ), urgent=False)  # fmt: skip
             except Exception as error:  # noqa: BLE001 - learning is best effort; the ticket is already done
                 # Kept apart from the numbers, and tried again on a later pass (a login may be back by then).
                 self._fact(ticket, retro_failures=_int(facts.get("retro_failures")) + 1,
@@ -461,7 +470,7 @@ class TicketFlow:
                 return Step.AGAIN
         required = self._required_families(paths, cfg)
         writer_family = self.writer.capabilities().family
-        step = self._review(ticket, cfg, base, head, required, writer_family)
+        step = self._review(ticket, cfg, base, head, required, writer_family, paths)
         if step is not None:
             return step
         if self._mark_rules(ticket, cfg, head, paths):
@@ -472,19 +481,22 @@ class TicketFlow:
             ))  # fmt: skip
         return self._publish(ticket, cfg, Candidate(ticket, base, head, tuple(paths)), required, writer_family)
 
-    def _review(self, ticket: str, cfg: RepoConfig, base: str, head: str, required: int, family: str) -> Step | None:
+    def _review(
+        self, ticket: str, cfg: RepoConfig, base: str, head: str, required: int, family: str, paths: Sequence[str]
+    ) -> Step | None:
         """Get the required independent reviews of ``head``; ``None`` when they all passed."""
         facts = self.ledger.facts(ticket)
+        asked = checklist.required(self.ledger, cfg.repo, paths)  # owner-approved questions this change triggers
         findings: list[str] = []
         for agent in self._pick_reviewers(required, family):
-            if self._reviewed(ticket, head, agent.capabilities().family):
+            if self._reviewed(ticket, head, agent.capabilities().family, asked):
                 continue
             reviewer = self.reviewers(cfg.repo)
             title, body = str(facts.get("title", "")), str(facts.get("body", ""))
             try:
-                result = reviewer.review(agent, ticket, base, head, title, body)
+                result = reviewer.review(agent, ticket, base, head, title, body, asked)
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
-                    result = reviewer.review(agent, ticket, base, head, title, body)
+                    result = reviewer.review(agent, ticket, base, head, title, body, asked)
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
@@ -500,6 +512,13 @@ class TicketFlow:
             note = "Reviewers found problems; they are listed in the reference material."
             self._fact(ticket, feedback=[note], hints=findings[:40])
             return Step.AGAIN
+        passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
+        if not ReviewPolicy(required, family, frozenset(e.id for e in asked)).satisfied_by(passed):
+            # Too few reviewer families configured for what this change now needs: no caller may go on as if
+            # it passed (the migration branch would tell the owner it passed every check).
+            got = ", ".join(sorted(passed)) or "none"
+            why = f"needs {required} review families, one not the writer's; passed: {got}"
+            return self._wait_human(ticket, why + ": configure more reviewers")
         return None
 
     def _publish(self, ticket: str, cfg: RepoConfig, candidate: Candidate, required: int, writer_family: str) -> Step:
@@ -509,7 +528,8 @@ class TicketFlow:
         if closing_keyword(title):
             title = f"change for issue {number}"
         branch = branch_of(ticket)
-        policy = ReviewPolicy(required, writer_family)
+        asked = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, candidate.paths))
+        policy = ReviewPolicy(required, writer_family, asked)
         generation = self.ledger.generation()
         try:
             self.broker.push(cfg.repo, branch, candidate, policy, generation=generation)
@@ -583,6 +603,18 @@ class TicketFlow:
         migrations = [p for p in paths if any(p.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)]
         if self._mark_rules(ticket, cfg, head, paths):
             return self._wait_approval(ticket, RULES, head, "the change touches the rules and was not approved")
+        required = max(int(str(facts["review_families"])), self._required_families(paths, cfg))
+        asked = checklist.required(self.ledger, cfg.repo, paths)
+        # More families now, or checklist questions signed in since the reviews: review again before merging
+        # (or before telling the owner a migration passed every check).
+        if required > int(str(facts["review_families"])) or asked:
+            step = self._review(ticket, cfg, base, head, required, str(facts["writer_family"]), paths)
+            if step is Step.AGAIN:
+                now = self.ledger.facts(ticket)
+                return self._rework(ticket, _texts(now.get("feedback")), _texts(now.get("hints")))
+            if step is not None:
+                return step
+            self._fact(ticket, review_families=required)
         if migrations:
             # First version (SPEC §6.4): the system merges and runs no migration that needs approval; the
             # owner merges it by hand. The mark keeps the broker from ever merging this head.
@@ -601,18 +633,9 @@ class TicketFlow:
             return Step.WAITING
         if self.merge_hold(cfg.repo):
             return Step.PENDING  # delivery holds merges (a failed release is being withdrawn): SPEC §6.2
-        required = max(int(str(facts["review_families"])), self._required_families(paths, cfg))
-        if required > int(str(facts["review_families"])):
-            step = self._review(ticket, cfg, base, head, required, str(facts["writer_family"]))
-            if step is Step.AGAIN:
-                now = self.ledger.facts(ticket)
-                return self._rework(ticket, _texts(now.get("feedback")), _texts(now.get("hints")))
-            if step is not None:
-                return step
-            self._fact(ticket, review_families=required)
         if state is State.PUBLISHED:
             self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
-        policy = ReviewPolicy(required, str(facts["writer_family"]))
+        policy = ReviewPolicy(required, str(facts["writer_family"]), frozenset(e.id for e in asked))
         try:
             merge_sha = self.broker.merge(
                 cfg.repo, number, cfg.base_branch, policy, ticket_id=ticket, generation=self.ledger.generation()
@@ -677,8 +700,8 @@ class TicketFlow:
                 families.add(agent.capabilities().family)
         return (picked + same)[:required]
 
-    def _reviewed(self, ticket: str, head: str, family: str) -> bool:
-        return family in self.ledger.review_families_passed(ticket, head)
+    def _reviewed(self, ticket: str, head: str, family: str, asked: Sequence[checklist.Entry]) -> bool:
+        return family in checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
 
     def _rounds(self, ticket: str) -> int:
         """Review rounds over the ticket's whole life: each candidate head that got a verdict."""

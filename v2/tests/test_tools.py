@@ -9,6 +9,7 @@ from pathlib import Path
 from tools import check_install, check_private
 
 INSTALL = Path(__file__).resolve().parent.parent / "install"
+REAL = "acme"  # a made-up owner that is not a placeholder; spliced in so this file passes its own check
 
 
 class InstallCheckTest(unittest.TestCase):
@@ -52,16 +53,16 @@ class PrivateCheckTest(unittest.TestCase):
 
     def test_a_real_repository_in_code_is_caught(self) -> None:
         files = [
-            self.file("a.py", 'ticket = "acme/shop#3"\n'),
-            self.file("b.py", 'url = "https://github.com/acme/shop"\n'),
-            self.file("c.py", 'path = "repos/acme/shop/pulls"\n'),
+            self.file("a.py", f'ticket = "{REAL}/shop#3"\n'),
+            self.file("b.py", f'url = "https://github.com/{REAL}/shop"\n'),
+            self.file("c.py", f'path = "repos/{REAL}/shop/pulls"\n'),
         ]
         self.assertEqual(len(check_private.findings(files, self.root, [])), 3)
 
     def test_placeholders_and_prose_pass(self) -> None:
         files = [
             self.file("a.py", 'x = ["o/r#1", "o/app#2", "repos/o/r", "owner/name#12", "a/b#1", "x.py/y#1"]\n'),
-            self.file("notes.md", "see acme/shop#3\n"),
+            self.file("notes.md", f"see {REAL}/shop#3\n"),
         ]
         self.assertEqual(check_private.findings(files, self.root, []), [])
 

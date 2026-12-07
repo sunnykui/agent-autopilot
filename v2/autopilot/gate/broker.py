@@ -19,6 +19,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from autopilot.gate import checklist
 from autopilot.gate.approvals import RULES
 from autopilot.gate.executor import APPROVAL, PATCH_GATE, Candidate
 from autopilot.gate.text import closing_keyword, marker_of, with_marker
@@ -68,6 +69,11 @@ class ReviewPolicy:
 
     required_families: int
     writer_family: str
+    questions: frozenset[str]  # owner-approved checklist questions every counted review answered (may be empty)
+
+    def satisfied_by(self, passed: frozenset[str]) -> bool:
+        """The one rule for enough reviews: ``required_families`` families passed, one not the writer's."""
+        return len(passed) >= self.required_families and bool(passed - {self.writer_family})
 
 
 class Broker:
@@ -92,8 +98,8 @@ class Broker:
         evidence = self._ledger.latest_evidence(ticket_id, head_sha)
         if evidence.get((PATCH_GATE, None)) is not Verdict.PASS:
             raise Refused("this commit did not come through the patch gate")
-        passed = self._ledger.review_families_passed(ticket_id, head_sha)
-        if len(passed) < policy.required_families or not passed - {policy.writer_family}:
+        passed = checklist.families_passed(self._ledger, ticket_id, head_sha, policy.questions)
+        if not policy.satisfied_by(passed):
             raise Refused(
                 f"needs {policy.required_families} passed review(s), one from a family other than the writer's;"
                 f" has: {sorted(passed) or 'none'}"

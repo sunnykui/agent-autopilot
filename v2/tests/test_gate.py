@@ -20,7 +20,7 @@ from autopilot.plugins.isolation_local import LocalIsolation
 
 RULES = PatchRules(protected=(".github/**", ".autopilot/**", "*.pem"))
 
-POLICY = ReviewPolicy(required_families=1, writer_family="fam-writer")
+POLICY = ReviewPolicy(required_families=1, writer_family="fam-writer", questions=frozenset())
 REPO = "owner/repo"
 
 
@@ -306,7 +306,7 @@ class BrokerTest(GateCase):
         self.ledger.record_evidence("t1", "test_validity", candidate.head_sha, Verdict.PASS)
         # High risk needs more families.
         with self.assertRaises(Refused):
-            self.broker.push(REPO, "agent/t1", candidate, ReviewPolicy(3, "fam-writer"), generation=1)
+            self.broker.push(REPO, "agent/t1", candidate, ReviewPolicy(3, "fam-writer", frozenset()), generation=1)
         self.assertEqual(self.forge.writes, [])
         self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
         self.assertEqual(self.forge.branch_head(REPO, "agent/t1"), candidate.head_sha)

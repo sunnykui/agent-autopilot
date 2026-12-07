@@ -64,6 +64,11 @@ def parser() -> argparse.ArgumentParser:
     shadow_fail.add_argument("why", help="what went wrong")
     shadow_sum = shadow.add_parser("summary", help="days observed and every unexplained difference")
     shadow_sum.add_argument("--out", type=Path, required=True, help="folder with the shadow's records")
+    checks = commands.add_parser("checklist", help="checks learned from recurring lessons (SPEC §7)").add_subparsers(
+        dest="action", required=True
+    )
+    checks_list = checks.add_parser("list", help="every entry: trigger, status, hits; and what waits to be signed")
+    checks_list.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     approve = commands.add_parser("approve", help="the owner's signed approvals (SPEC §3)").add_subparsers(
         dest="action", required=True
     )
@@ -80,10 +85,13 @@ def parser() -> argparse.ArgumentParser:
         ("resume", "send a ticket that waits for the owner back to work"),
         ("release", "lift a freeze of a deployment target"),
         ("adopt", "accept the version a target declares now (someone else deployed it)"),
+        ("checklist", "the repository's checklist batch: checks that start or stop blocking (SPEC §7)"),
     ):
         sub = ask.add_parser(name, help=text)
         if name in ("merge", "resume"):
             sub.add_argument("ticket", help="ticket id, for example owner/name#12")
+        elif name == "checklist":
+            sub.add_argument("repo", help="repository, for example owner/name")
         else:
             sub.add_argument("repo", help="repository, for example owner/name")
             sub.add_argument("target", help="target name, for example prod")
@@ -106,6 +114,8 @@ def main(argv: list[str] | None = None) -> int:
         return _delivery(args)
     if args.command == "approve":
         return _approve(args)
+    if args.command == "checklist":
+        return _checklist(args.config)
     if args.command == "shadow":
         return _shadow(args)
     if args.command == "report":
@@ -200,6 +210,31 @@ def _tickets(config: Path) -> int:
     for name in gate.ledger.tickets():
         current = gate.ledger.ticket(name)
         print(f"{name}\t{current.state.value}\t{current.wake or ''}")
+    return 0
+
+
+def _checklist(config: Path) -> int:
+    from autopilot.gate import checklist
+    from autopilot.wiring import build
+
+    gate = build(config)
+    entries = checklist.entries(gate.ledger)
+    if not entries:
+        print("no checklist entries yet: one appears when lessons of one category come from two tickets")
+    repos = sorted({e.repo for e in entries})
+    reviews = checklist.reviews_by_ticket(gate.ledger)
+    for entry in entries:
+        s = checklist.stats(gate.ledger, entry, reviews)
+        print(f"{entry.id}\t{entry.repo}\t{entry.category}\t{entry.where()}\t{entry.status}\t"
+              f"hits {s.hits}, relevant {s.relevant}, blocks {s.blocks}, overturned {s.overturned}"
+              f"\tfrom {', '.join(entry.sources)}")
+        for sentence in entry.examples:
+            print(f"\t- {sentence}")
+    for repo in repos:
+        changes = checklist.batch(gate.ledger, repo)
+        if changes:
+            print(f"waiting for your signature ({repo}): {checklist.describe(changes)}")
+            print(f"  autopilot approve ask --config {config} checklist {repo}")
     return 0
 
 

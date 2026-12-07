@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from autopilot.gate import checklist
 from autopilot.gate.approvals import approve_hint
 from autopilot.gate.flow import TicketFlow
 from autopilot.gate.retro import RETRO
@@ -115,6 +116,7 @@ class Reports:
         if pinned:
             lines += ["", f"== Waiting for you more than {self.pin_days} days (kept safe, not approved)"]
             lines += pinned
+        waiting += self._checklist_due(now)
         lines += ["", "== Waiting for you"] + (waiting or ["- nothing"])
         stopped = self._intake_stopped()
         if stopped:
@@ -123,6 +125,19 @@ class Reports:
         lines += ["", "== Notices since the last report"] + (self._notices_since(window) or ["- none"])
         lines += ["", "== The last 7 days"] + self._numbers(now)
         return "\n".join(lines) + "\n"
+
+    def _checklist_due(self, now: float) -> list[str]:
+        """A repository's checklist batch, when one is ready and none was signed in the last month (SPEC §7)."""
+        out = []
+        for repo in sorted({e.repo for e in checklist.entries(self.ledger)}):
+            last = checklist.last_batch_at(self.ledger, repo)
+            if last is not None and now - last < checklist.BATCH_DAYS * DAY:
+                continue  # signed this month: no need to count anything
+            changes = checklist.batch(self.ledger, repo)
+            if changes:
+                out.append(f"- {repo}: this month's checklist batch, {len(changes)} change(s), one signature for all:"
+                           f" {checklist.describe(changes)}. {approve_hint('checklist', repo)}")  # fmt: skip
+        return out
 
     def _waiting(self, now: float) -> tuple[list[str], list[str]]:
         pinned: list[str] = []

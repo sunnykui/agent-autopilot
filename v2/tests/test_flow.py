@@ -11,6 +11,7 @@ import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from autopilot.gate import checklist
 from autopilot.gate.approvals import ApprovalError, Approvals, Request, approve_hint
 from autopilot.gate.approve import apply, ask, give
 from autopilot.gate.broker import Broker, Refused, ReviewPolicy, branch_of
@@ -45,7 +46,7 @@ from autopilot.kernel.interfaces import (
     TaskPackage,
     Usage,
 )
-from autopilot.kernel.ledger import Ledger
+from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeAgent, FakeForge, FakeNotifier
 from autopilot.plugins.isolation_local import LocalIsolation
@@ -182,7 +183,9 @@ class FlowTest(unittest.TestCase):
 
     def test_protected_change_goes_to_the_owner(self) -> None:
         self.writer.script = FIX + " && echo 'on: pull_request_target' > ../repo/.github/ci.yml"
-        self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
+        flow = self.flow()
+        flow.review_agents = [self.review_agent, ScriptedReviewer("fam-third", [PASS], name="second")]  # high risk
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertEqual(self.forge.writes, [])
         self.assertEqual(len(self.notifier.sent), 1)
@@ -203,7 +206,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.forge.writes, [])
         candidate = Candidate(ticket, str(self.ledger.facts(ticket)["base"]), head, (".autopilot/verify",))
         with self.assertRaisesRegex(Refused, "signed approval"):  # nothing leaves the host before it
-            flow.broker.push(REPO, branch_of(ticket), candidate, ReviewPolicy(2, "writer-family"), generation=1)
+            flow.broker.push(REPO, branch_of(ticket), candidate, ReviewPolicy(2, "writer-family", frozenset()), generation=1)
         self.assertEqual(flow.run_once(), [])  # waiting: the scheduler does not touch it
         gate = self.gate(flow)
         request = ask(gate, argparse.Namespace(what="merge", ticket=ticket))
@@ -218,6 +221,77 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
         with self.assertRaisesRegex(ApprovalError, "used already"):
             give(gate, request.id, SIGNATURE)
+
+    def test_a_signed_checklist_question_must_be_answered_by_every_reviewer(self) -> None:
+        lessons = [{"category": "edge_cases", "scope": "", "text": "Check empty inputs.", "source": f"o/r#{n}"}
+                   for n in (90, 91)]  # fmt: skip
+        (entry,) = checklist.propose(self.ledger, REPO, lessons)
+        for n in range(92, 95):  # three earlier tickets where reviewers caught such a problem in calc.py
+            self.ledger.create_ticket(f"o/r#{n}", REPO)
+            found = [{"severity": "high", "path": "calc.py", "message": "x", "category": "edge_cases"}]
+            self.ledger.record_evidence(f"o/r#{n}", "review", "h", Verdict.FAIL, family="f", detail={"findings": found})
+            checklist.observe(self.ledger, f"o/r#{n}", REPO, ["calc.py"], "h")
+        flow = self.flow()
+        gate = self.gate(flow)
+        request = ask(gate, argparse.Namespace(what="checklist", repo=REPO))
+        self.assertEqual((request.category, request.action), ("rules", "checklist"))
+        self.assertIn(f"[{entry.id}] edge_cases in whole repository: report -> block", request.text())
+        self.assertIn(f"question: {checklist.QUESTIONS['edge_cases']} examples: Check empty inputs.", request.text())
+        give(gate, request.id, SIGNATURE)
+        self.assertEqual(apply(gate), [f"approved: 1 checklist change(s) of {REPO} are in effect"])
+        with self.assertRaisesRegex(ApprovalError, "no checklist change"):
+            ask(gate, argparse.Namespace(what="checklist", repo=REPO))  # nothing left to sign
+        # A reviewer that leaves the question out gives no verdict: the change is not passed.
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        prompt = self.review_agent.seen[-1].instructions
+        self.assertIn(f'"{entry.id}" (edge_cases, anywhere in the repository): {checklist.QUESTIONS["edge_cases"]}',
+                      prompt)  # fmt: skip
+        self.assertNotIn("Check empty inputs.", prompt)  # lesson text is for the owner, never the reviewer
+        self.assertEqual(self.ledger.review_families_passed("o/r#1", self.head_of("o/r#1")), set())
+        answer = {"verdict": "pass", "findings": [],
+                  "checklist": {entry.id: {"problem": False, "note": "add() has no empty input"}}}  # fmt: skip
+        self.review_agent.answers = [json.dumps(answer)]
+        self.now[0] += 3600
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        reviews = [e.payload for e in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id="o/r#1")
+                   if e.payload.get("kind") == "review"]  # fmt: skip
+        self.assertEqual(reviews[-1]["checklist"], {entry.id: {"problem": False, "note": "add() has no empty input"}})
+        self.assertEqual(checklist.stats(self.ledger, entry).blocks, 0)
+        # A reviewer that finds a problem through the question is counted for it (SPEC §7, measure 4).
+        crash = {"severity": "high", "path": "calc.py", "message": "empty", "category": "edge_cases"}
+        minor = [{**crash, "severity": "low", "message": f"style {n}"} for n in range(60)]
+        said = {"verdict": "fail", "findings": [*minor, crash],  # the one that counts is past the 50 kept
+                "checklist": {entry.id: {"problem": True, "note": "an empty list crashes"}}}  # fmt: skip
+        self.review_agent.answers = [json.dumps(said)]
+        reviewer = self.reviewer
+        reviewer.review(self.review_agent, "o/r#1", str(self.ledger.facts("o/r#1")["base"]), self.head_of("o/r#1"),
+                        "t", "", [entry])  # fmt: skip
+        self.assertEqual(checklist.stats(self.ledger, entry).blocks, 1)
+
+    def test_a_question_signed_in_after_publishing_is_answered_before_merging(self) -> None:
+        # Found in review: reviews passed before the owner signed a question still let the change merge.
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        ticket, head = "o/r#1", self.head_of("o/r#1")
+        lessons = [{"category": "edge_cases", "scope": "", "text": "Check empty inputs.", "source": f"o/r#{n}"}
+                   for n in (90, 91)]  # fmt: skip
+        (entry,) = checklist.propose(self.ledger, REPO, lessons)
+        for n in range(92, 95):
+            self.ledger.create_ticket(f"o/r#{n}", REPO)
+            found = [{"severity": "high", "path": "calc.py", "message": "x", "category": "edge_cases"}]
+            self.ledger.record_evidence(f"o/r#{n}", "review", "h", Verdict.FAIL, family="f", detail={"findings": found})
+            checklist.observe(self.ledger, f"o/r#{n}", REPO, ["calc.py"], "h")
+        checklist.apply_batch(self.ledger, REPO, checklist.subject(checklist.batch(self.ledger, REPO)), "req1")
+        self.forge.checks[(REPO, head)] = CheckState.PASSED
+        flow.run_once()  # the old pass does not answer the question: asked again, and this answer leaves it out
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        policy = ReviewPolicy(1, "writer-family", frozenset({entry.id}))
+        with self.assertRaisesRegex(Refused, "passed review"):  # the broker counts the same way
+            flow.broker.merge(REPO, 1, "main", policy, ticket_id=ticket, generation=self.ledger.generation())
+        answer = {"verdict": "pass", "findings": [], "checklist": {entry.id: {"problem": False, "note": "checked"}}}
+        self.review_agent.answers = [json.dumps(answer)]
+        self.now[0] += 3600
+        self.assertIn((ticket, Step.MERGED), flow.run_once())
 
     def test_an_approval_does_not_carry_over_to_another_head(self) -> None:
         flow, head = self.rule_change()
@@ -642,6 +716,8 @@ class FlowTest(unittest.TestCase):
         teacher = ScriptedReviewer("fam-other", [lesson], name="teacher")
         flow = self.flow()
         flow.retro_agent = teacher
+        earlier = {"category": "correctness", "scope": "", "text": "Test both signs.", "source": "o/r#77", "repo": REPO}
+        self.ledger.record(EventKind.FACT, None, {"lesson": earlier})  # the same kind of lesson, another ticket
         flow.run_once()
         ticket = "o/r#1"
         self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
@@ -653,6 +729,13 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(figures["defect_categories"], {"other": 1})
         self.assertIn('"review_rounds": 2', teacher.seen[0].instructions)
         self.assertNotIn("wrong", teacher.seen[0].instructions)  # the reviewer's own words never reach it
+        # Two tickets taught the same kind of lesson: a report-only check now watches, and the owner hears of it.
+        (entry,) = checklist.entries(self.ledger, REPO)
+        self.assertEqual((entry.category, entry.status, entry.sources), ("correctness", "report", ("o/r#1", "o/r#77")))
+        self.assertEqual(checklist.required(self.ledger, REPO, ["calc.py"]), [])  # it blocks nothing
+        notice = [n for n in self.notifier.sent if n.title.startswith(f"{ticket}: checklist")]
+        self.assertEqual(len(notice), 1)
+        self.assertFalse(notice[0].urgent)
         self.issue(2, "next")
         self.writer.script = FIX
         flow.run_once()
@@ -686,7 +769,7 @@ class FlowTest(unittest.TestCase):
         self.assertIn("merged and applied by the owner", self.notifier.sent[-1].body)
         number = int(str(self.ledger.facts(ticket)["pull"]))
         with self.assertRaisesRegex(Refused, "irreversible"):
-            flow.broker.merge(REPO, number, "main", ReviewPolicy(2, "writer-family"), ticket_id=ticket, generation=1)
+            flow.broker.merge(REPO, number, "main", ReviewPolicy(2, "writer-family", frozenset()), ticket_id=ticket, generation=1)
         with self.assertRaises(ApprovalError):
             ask(self.gate(flow), argparse.Namespace(what="merge", ticket=ticket))
 
@@ -709,6 +792,46 @@ class FlowTest(unittest.TestCase):
         flow.run_once()
         self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
         self.assertEqual(self.ledger.facts(ticket)["merge_sha"], "owner-sha")
+
+    def test_a_migration_answers_a_question_signed_in_after_publishing_before_the_owner_hears(self) -> None:
+        # Found in review: the migration branch told the owner "it passed every check" before the re-review.
+        self.writer.script = FIX + " && mkdir -p migrations && echo 'ALTER TABLE t ADD c INT;' > migrations/0001.sql"
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", migration_dirs=("migrations",))  # type: ignore[index]
+        flow.review_agents = [self.review_agent, ScriptedReviewer("fam-third", [PASS], name="second")]  # high risk
+        flow.run_once()
+        ticket = "o/r#1"
+        lessons = [{"category": "edge_cases", "scope": "", "text": "Check empty inputs.", "source": f"o/r#{n}"}
+                   for n in (90, 91)]  # fmt: skip
+        (entry,) = checklist.propose(self.ledger, REPO, lessons)
+        for n in range(92, 95):
+            self.ledger.create_ticket(f"o/r#{n}", REPO)
+            found = [{"severity": "high", "path": "calc.py", "message": "x", "category": "edge_cases"}]
+            self.ledger.record_evidence(f"o/r#{n}", "review", "h", Verdict.FAIL, family="f", detail={"findings": found})
+            checklist.observe(self.ledger, f"o/r#{n}", REPO, ["calc.py"], "h")
+        checklist.apply_batch(self.ledger, REPO, checklist.subject(checklist.batch(self.ledger, REPO)), "req1")
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        flow.run_once()  # the old passes do not answer the question
+        self.assertNotIn("migration", self.ledger.facts(ticket))
+        self.assertFalse(any("migration" in n.body for n in self.notifier.sent))
+        answer = {"verdict": "pass", "findings": [], "checklist": {entry.id: {"problem": False, "note": "checked"}}}
+        flow.review_agents = [ScriptedReviewer("fam-reviewer", [json.dumps(answer)]),
+                              ScriptedReviewer("fam-third", [json.dumps(answer)], name="second")]  # fmt: skip
+        self.now[0] += 3600
+        flow.run_once()
+        self.assertIn("migrations/0001.sql", self.notifier.sent[-1].body)
+
+    def test_too_few_reviewer_families_never_pass_for_a_migration(self) -> None:
+        # Found in review: with fewer reviewers configured than a change needs, the migration branch told the
+        # owner the change passed every check.
+        self.writer.script = FIX + " && mkdir -p migrations && echo 'ALTER TABLE t ADD c INT;' > migrations/0001.sql"
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", migration_dirs=("migrations",))  # type: ignore[index]
+        flow.run_once()  # high risk needs two families; only one reviewer is configured
+        ticket = "o/r#1"
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertNotIn("migration", self.ledger.facts(ticket))
+        self.assertIn("configure more reviewers", self.notifier.sent[-1].body)
 
     def test_merging_waits_while_delivery_holds_the_repository(self) -> None:
         flow = self.flow()

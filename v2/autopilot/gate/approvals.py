@@ -39,7 +39,11 @@ ACTIONS = {
     "resume-fresh": (UNCONVERGED,),
     "release": (UNCONVERGED,),
     "adopt": (UNCONVERGED,),
+    # The month's checklist batch (SPEC §7): checks that start or stop blocking change the rules.
+    "checklist": (RULES,),
 }
+# A checklist batch is shown in full: at most one entry per category, each with its question and examples.
+WHAT_CHARS = {"checklist": 6000}
 _KEY = "approval:"
 
 
@@ -108,9 +112,16 @@ def ssh_verify(signers: Path, text: str, signature: bytes) -> bool:
     return done.returncode == 0
 
 
-def _clean(value: str, field: str) -> str:
-    if not value or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value) or len(value) > 300:
-        raise ApprovalError(f"{field} cannot go into an approval: {value[:60]!r}")
+def _what(action: str, what: str) -> str:
+    """A summary is cut to fit; a checklist batch is the thing signed, so it is never cut (too long: refused)."""
+    text = " ".join(what.split())
+    return text if action in WHAT_CHARS else text[:300]
+
+
+def _clean(value: str, field: str, limit: int = 300) -> str:
+    """Refused, never cut: the owner signs exactly what they read."""
+    if not value or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value) or len(value) > limit:
+        raise ApprovalError(f"{field} cannot go into an approval ({len(value)} characters): {value[:60]!r}")
     return value
 
 
@@ -132,7 +143,7 @@ class Approvals:
         request = Request(
             id=nonce[:12], category=category, action=action, repo=_clean(repo, "repo"),
             target=_clean(target, "target"), subject=_clean(subject, "subject"), ticket=_clean(ticket, "ticket"),
-            what=_clean(" ".join(what.split())[:300], "what"), nonce=nonce,
+            what=_clean(_what(action, what), "what", WHAT_CHARS.get(action, 300)), nonce=nonce,
             expires=int(self.clock()) + LIFETIME_SECONDS,
         )  # fmt: skip
         self.ledger.record(EventKind.FACT, _KEY + request.id, {"request": asdict(request)})
