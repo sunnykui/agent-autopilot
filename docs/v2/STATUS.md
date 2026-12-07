@@ -425,7 +425,16 @@ Codex 和全新的 Claude 再各复核一遍：恢复、巡检已修；另有三
 - **v1**：派单定时器 `agent-autopilot-dispatch.timer` 已停用（`systemctl --user disable`），没有别的 v1 定时器；停之前等完了它最后一次 Prod 自动发布（把 #305 发上 Prod，kyrios #219）。v1 代码、数据库、配置原样保留到 2027-01-04，之后再删。回退：`systemctl --user enable --now agent-autopilot-dispatch.timer`，同时把主机配置换回 `/etc/autopilot/host.toml.bak-20261207-precutover` 并重启 `autopilot-gate`（两边的定时任务不能同时开）。
 - **v2 接管**：videoclaw（不再要标签，自动合并，合并后 Dev 验收再关单）、videoclaw-kyrios（只接 `agent:auto`，主人合并）、videoclaw-server（基线 `dev`，主人合并）、meme-sticker、videoclaw-ops（无测试，主人合并）；4 个定时任务（工作区同步、Dev 自动钉版本、Prod 自动发布、支付邮件巡检）以主人身份运行，失败会通知；v1 的自学习（dream）退役。重启后 1 分钟内四个任务的探测都跑过，结果都是"现在没事做"（退出 1），间隔与 v1 相同。
 - **首批三单**：#305 已上 Prod 并关单；#321 验收条件按主人同意收窄后从最新主干重做（主人签名恢复）；#322 在做。复盘见 `RETRO-2026-12-07.md`。
-- **切换后要做**：依赖缓存；审查不收拢的规则；重启前检查执行房间（这次等了 30 分钟没等到完全空闲，还是打断了一次写代码）；`approve ask` 直接输出要签的文件（这次第一次签名因为多截了一行提示语没通过）；发布改为事件触发（主机上的自托管 runner，需要主人给注册令牌）；one2x-playground 没有接入（#272 留给主人）。
+- **切换后要做**：~~依赖缓存~~（已做，见下节）；审查不收拢的规则；~~重启前检查执行房间~~（`app.sh install` 已改为等所有房间空闲再换代码重启，`FORCE=1` 跳过）；`approve ask` 直接输出要签的文件（这次第一次签名因为多截了一行提示语没通过）；发布改为事件触发（主机上的自托管 runner，需要主人给注册令牌）；one2x-playground 没有接入（#272 留给主人）。
+
+## 依赖缓存（2026-12-07，`a3a5347`）
+
+- **做了什么**：测试项目可写 `cache_inputs`（装依赖时读的文件）。装好的 `node_modules` 按这些文件、安装命令、Node 版本算哈希，存进 `/var/cache/ap2-deps`；之后键相同的房间直接复制，不再装。
+- **安全边界**：缓存只从主干代码、只装依赖不跑测试的房间生成，由启动器新命令 `keep` 以 root 收进只读目录（去掉写和 set-id 位，复制前先查大小和文件数，两条车道互斥）。候选代码永远写不进缓存。收存失败的键 6 小时内不重试；有多个 `node_modules` 的工作区不缓存。
+- **实测**（真实 videoclaw，真实房间）：web 建缓存 167 秒（每个 lockfile 一次），之后一轮测试连传代码共 52 秒（原来光装依赖就约 2.5 分钟，一次检查装 2 到 3 次）；api（pnpm、prisma）建缓存 60 秒，一轮测试 16 秒，都通过。启动器探针 `install/probe_deps_cache.py` 14/14。
+- **主机上**：`/etc/autopilot/launcher.json` 加 `deps_cache`（备份 `.bak-20261207-deps`），启动器已换新（旧版 `.bak-20261207-deps`）；`host.toml` 给 videoclaw web、api 和 videoclaw-server 加了 `cache_inputs`（备份 `host.toml.bak-20261207-deps`）。
+- **顺手修的**：`config check` 现在也校验 `tests` 表（以前写错要到重启才报错，调度器起不来）。
+- **#321 的新发现**：缩窄验收条件后又用尽轮数。最后一轮审查员拿 1024×400 说"必须滚动、违反验收条件"，而条件里明写了窗口高度 < 700px 允许滚动：是审查员没按验收条件判。之前那条"`scrollable={false}` 过不了类型检查"也是审查员错了（同一提交的类型检查通过）。下一步：审查意见必须对应某条验收条件，条件明确允许的情况不算问题。
 
 ## 整体替换 v1：切换清单（2026-12-07，主人已全权授权，中途不找主人）
 
