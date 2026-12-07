@@ -300,8 +300,8 @@ tests = ["tests/test_flow.py::test_a_policy_that_tightens_after_publishing_is_me
 id = "risk-classes-draft-only-and-human-first-tiers"
 source = "v1 tests/test_agent_autopilot.py::test_every_risk_class_and_hard_stop_category_has_exactly_one_tier; test_end_to_end_risky_pr_stays_draft_and_is_never_auto_merged_while_a_safe_one_is; test_policy_and_hard_stop_classification"
 lesson = "v1 kept money, access-control, privacy and production changes as Draft PRs that are never auto-merged, with three trust tiers (auto / draft only / human first)."
-status = "owner_decision"
-reason = "SPEC §3 and §4.2 (owner's three-category design): only irreversible operations, rule changes and non-convergence ask the owner; billing and auth code is merged automatically after two independent families review it (SPEC §5.1 condition 2). Deliberately removes the Draft-only tier."
+status = "dropped"
+reason = "Owner decided 2026-12-07: keep v2's way. SPEC §3 and §4.2 (owner's three-category design): only irreversible operations, rule changes and non-convergence ask the owner; billing and auth code is merged automatically after two independent families review it (SPEC §5.1 condition 2). Deliberately removes the Draft-only tier."
 
 [[lesson]]
 id = "risk-human-readied-risky-pr-not-escalated"
@@ -339,8 +339,8 @@ tests = ["tests/test_flow.py::test_the_owner_gives_an_exhausted_ticket_more_roun
 id = "review-unconverged-draft-waiver"
 source = "v1 tests/test_agent_autopilot.py::test_few_open_defects_publish_a_draft_that_lists_them_and_can_never_be_auto_merged; test_the_waiver_authorizes_a_draft_only_never_ready_enqueue_or_merge (class TestUnconvergedReviewPublishesDraft)"
 lesson = "v1 published the last candidate as a Draft listing up to 3 unresolved defects when rounds ran out."
-status = "owner_decision"
-reason = "SPEC §5.3 (no 'good enough' exit yet): with at most 3 medium defects left v2 does not push; it hands the owner the local patch and defect list, and the owner may resume one more round. Whether medium defects may ever stop blocking waits for review-exam data."
+status = "dropped"
+reason = "Owner decided 2026-12-07: keep v2's way. SPEC §5.3 (no 'good enough' exit yet): with at most 3 medium defects left v2 does not push; it hands the owner the local patch and defect list, and the owner may resume one more round. Whether medium defects may ever stop blocking waits for review-exam data."
 
 [[lesson]]
 id = "review-reviewer-fault-is-not-a-defect"
@@ -472,8 +472,8 @@ tests = ["tests/test_flow.py::test_a_broken_analysis_never_stops_the_work", "tes
 id = "writer-single-session-thin-harness"
 source = "v1 tests/test_agent_autopilot.py::test_thin_harness_direct_writer_verify_cli_and_observations; docs/BEST_PRACTICES.md section 1; V1_LESSONS_TRIAGE.md row 7"
 lesson = "With a deterministic verify command the writer works in one session and the harness still enforces scope, secrets, verify and independent review."
-status = "owner_decision"
-reason = "SPEC §8 'fixed process steps need not be kept': whether to keep or drop steps is decided by exam comparison, not asserted here; the gates themselves are covered by other rows."
+status = "dropped"
+reason = "Owner decided 2026-12-07: keep v2's way. SPEC §8 'fixed process steps need not be kept': whether to keep or drop steps is decided by exam comparison, not asserted here; the gates themselves are covered by other rows."
 
 [[lesson]]
 id = "writer-no-change-twice-goes-to-owner"
@@ -877,8 +877,8 @@ tests = ["tests/test_delivery.py::test_a_clear_failure_rolls_back_withdraws_the_
 id = "delivery-soak-window-and-merge-budget"
 source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (soak window, max_merges=0 defers rather than escalating, base unavailable defers)"
 lesson = "v1 delayed auto-merge during a soak window and under a merge budget so a human could still intervene."
-status = "owner_decision"
-reason = "SPEC §3/§5.1: v2 relies on four evidence conditions plus automatic rollback instead of a time delay; a soak delay would conflict with the speed goal (SPEC §1) and is not specified. The per-repository allowance of unclosed pushed tickets (SPEC §4.3) is covered by test_two_tickets_publishing_at_once_keep_the_repositorys_allowance."
+status = "dropped"
+reason = "Owner decided 2026-12-07: keep v2's way. SPEC §3/§5.1: v2 relies on four evidence conditions plus automatic rollback instead of a time delay; a soak delay would conflict with the speed goal (SPEC §1) and is not specified. The per-repository allowance of unclosed pushed tickets (SPEC §4.3) is covered by test_two_tickets_publishing_at_once_keep_the_repositorys_allowance."
 
 [[lesson]]
 id = "delivery-verification-map-per-feature"
@@ -1006,8 +1006,8 @@ tests = ["tests/test_flow.py::test_a_short_login_is_tried_again_after_the_login_
 id = "login-refresh-bounded-single-flight"
 source = "v1 tests/test_agent_autopilot.py::test_an_expired_login_is_refreshed_on_the_host_with_a_bounded_budget; test_one_refresh_per_family_at_a_time_and_one_budget_for_the_whole_host; test_a_refresh_that_cannot_extend_a_still_valid_login_waits_for_it_to_lapse_instead_of_burning_the_budget"
 lesson = "Refreshing a login is bounded per hour, single-flight per family, shared by all projects, and does not burn its budget when a refresh cannot extend a login that is still valid."
-status = "owner_decision"
-reason = "SPEC §4.1/§10: renewal belongs to the dedicated login custody user (one refresh under a lock before each run); the gate only schedules it. test_no_renewal_while_the_login_has_time_left covers only the no-needless-renewal half; the budget and single-flight policy are an open design choice recorded in SPEC 'real probes' list (two sessions across one renewal)."
+status = "dropped"
+reason = "Owner decided 2026-12-07: keep v2's way. SPEC §4.1/§10: renewal belongs to the dedicated login custody user (one refresh under a lock before each run); the gate only schedules it. test_no_renewal_while_the_login_has_time_left covers only the no-needless-renewal half; the budget and single-flight policy are an open design choice recorded in SPEC 'real probes' list (two sessions across one renewal)."
 
 [[lesson]]
 id = "login-backup-writer-when-primary-unavailable"
@@ -1467,8 +1467,8 @@ reason = "V1_LESSONS_TRIAGE.md (hand-written project rules table): such knowledg
 id = "ops-executor-model-independence-of-who-merges"
 source = "memory autopilot-v2-share-logins (shared subscription logins are accepted, no dedicated logins); SPEC §11 risk 4 (machine and owner share one GitHub identity)"
 lesson = "The machine shares the owner's model logins and GitHub identity, so audit relies on the ledger and approval only on the local signed approval entry."
-status = "owner_decision"
-reason = "Owner decisions of 2026-12-06/07 recorded in memory and SPEC §11 (risks 1, 4): shared logins, unrestricted Claude concurrency, accepted account-ban risk; nothing to build, only to remember."
+status = "dropped"
+reason = "Owner decided 2026-12-07: keep v2's way. Owner decisions of 2026-12-06/07 recorded in memory and SPEC §11 (risks 1, 4): shared logins, unrestricted Claude concurrency, accepted account-ban risk; nothing to build, only to remember."
 
 [[lesson]]
 id = "model-hard-unit-gets-the-stronger-writer-model"
@@ -1706,5 +1706,5 @@ reason = "This is a setting of the repository's own acceptance script (its Playw
 id = "ops-live-only-host-routines-are-not-in-any-repository"
 source = "LIVE-ONLY files ~/.local/share/agent-autopilot/routines/ (jp-dev-autopin.py, jp-prod-autopromote.py with its bridge _v2_merges_in_range_accepted that accepts a v2 pull request when its issue is closed, one2x-prep.py, videoclaw-e2e-heal.sh, videoclaw-workspace-sync.sh, notify-needs-human-mail.py, notify-digest-mail.py): none of them is in the repository on master, PR #16 or the v2 branch"
 lesson = "Host scripts that are edited in place and exist nowhere in version control, such as the Dev pin, the production promoter, the prep, the account healer and the mail senders, can lose hand-made fixes at the next reinstall."
-status = "owner_decision"
-reason = "Which of these survive the cutover is the owner's call: v2 replaces production promotion and acceptance with gate/delivery.py and gate/acceptance.py and takes routines as plugins (SPEC section 4.3), while the Dev image pin (jp-dev-autopin), the workspace sync, the e2e account healer (row lessons-seed-checks-from-v1-triage names its credit and language check) and the prep script have no v2 owner. Until decided they should be copied into a repository so a reinstall cannot drop their patches."
+status = "dropped"
+reason = "Owner confirmed 2026-12-07: the host routines live in a private repository of their project (scripts/autopilot-routines/), reviewed and versioned there. Which of these survive the cutover is the owner's call: v2 replaces production promotion and acceptance with gate/delivery.py and gate/acceptance.py and takes routines as plugins (SPEC section 4.3), while the Dev image pin (jp-dev-autopin), the workspace sync, the e2e account healer (row lessons-seed-checks-from-v1-triage names its credit and language check) and the prep script have no v2 owner. Until decided they should be copied into a repository so a reinstall cannot drop their patches."
