@@ -8,6 +8,7 @@ writer says is sent anywhere — pull request text is written by the gate.
 
 from __future__ import annotations
 
+import base64
 import enum
 import fnmatch
 from collections.abc import Callable, Mapping, Sequence
@@ -16,14 +17,14 @@ from dataclasses import asdict, dataclass, field
 from autopilot.gate import checklist, irreversible, ramp
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
-from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
-from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
+from autopilot.gate.broker import Broker, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
+from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, Reason, WriteExecutor, is_protected
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import Outcome as ReviewOutcome
 from autopilot.gate.review import Reviewer
-from autopilot.gate.rooms import collect_patch, stage_workspace
+from autopilot.gate.rooms import apply_seed, collect_patch, stage_workspace
 from autopilot.gate.testcheck import TestChecker
 from autopilot.gate.text import closing_keyword
 from autopilot.gate.workers import Workers, ticket_lock
@@ -44,6 +45,7 @@ from autopilot.kernel.interfaces import (
     Notice,
     Notifier,
     Role,
+    Sandbox,
     SandboxBusy,
     TaskPackage,
 )
@@ -60,6 +62,15 @@ HIGH_RISK_PATHS = (
     "Dockerfile", "*.toml", "*.cfg", "*.ini", "conftest.py", "tox.ini", "noxfile.py",
 )  # fmt: skip
 
+
+# Keeping up with the base (SPEC §5.1): the gate merges the moved base into a ticket's change itself, at most this
+# many times per ticket (an owner's resume allows as many again); after that the owner is asked.
+MAX_BASE_SYNCS = 3
+# A check that fails on the base branch as well is the base's fault: the ticket waits (not sent back to the
+# writer) this many times, each for ``Limits.base_red_wait_seconds``, and then goes to the owner.
+MAX_BASE_RED_WAITS = 3
+SEED_MAX_BYTES = 100_000  # the largest unfinished edit kept as the starting point of the next writer run
+DIFF_HINT_BYTES = 60_000  # how much of the earlier change a writer is shown when its change must be redone
 
 LARGE_CHANGE_FILES = 25  # v1 never merged more than this by itself; v2 has two families review it
 # A login that is missing or ends too soon is usually renewed on the host within minutes and copied over
@@ -187,6 +198,8 @@ class Limits:
     rounds_on_resume: int = 3
     work_timeout: int = 3600
     resource_wait_seconds: int = 1800
+    ci_pending_notice_seconds: int = 7200  # remote checks pending this long: the owner hears once (no state change)
+    base_red_wait_seconds: int = 3600  # a check red on the base branch too: how long the ticket waits each time
 
 
 @dataclass
@@ -597,7 +610,10 @@ class TicketFlow:
     ) -> Step | None:  # fmt: skip
         """The rest of :meth:`_write`: the writers in turn, then the candidate."""
         missing: list[tuple[str, str]] = []  # (agent, why) whose login was out
-        out_of_quota = ""
+        out_of_quota, salvage = "", ""
+        # Unfinished edits of an earlier run (timeout, quota, a refused patch) are the starting point of this one.
+        seed = _seed_of(facts, start)
+        partial, partial_writer = b"", None  # the latest unfinished edits of a writer that ran out of quota
         for writer in (self.writer, *self.backup_writers):
             try:
                 room = self.rooms.open(Role.WORK)
@@ -606,8 +622,10 @@ class TicketFlow:
                 return self._wait_resource(ticket, "no work room free", seconds=300)
             try:
                 baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=cfg.snapshot_bytes))
+                if seed and not apply_seed(room, seed):
+                    seed = b""  # does not apply here: this run starts from the plain snapshot
                 result = writer.run(room, task, Budget(self._lim(cfg).work_timeout))
-                patch = collect_patch(room, baseline) if result.end_reason is EndReason.COMPLETED else b""
+                patch = _collect(room, baseline, result.end_reason)
             except LoginUnavailable as error:
                 missing.append((writer.name, f"model login: {error}"))
                 continue
@@ -631,17 +649,27 @@ class TicketFlow:
             self._login_ok(ticket, writer.name)
             if result.end_reason is EndReason.QUOTA:
                 out_of_quota = out_of_quota or f"{writer.name}: {result.end_reason.value}"
+                if patch.strip():  # the next writer goes on from these edits instead of starting over
+                    seed, partial, partial_writer = patch, patch, writer
                 continue
             break
         else:
-            self._fact(ticket, writer_runs=runs)  # nobody could write: not counted as a run
-            if missing and not out_of_quota:
-                return self._wait_login(ticket, missing[0][0], "; ".join(why for _, why in missing))
-            return self._wait_resource(ticket, out_of_quota or missing[0][1])
-        if result.end_reason is not EndReason.COMPLETED:
-            return self._retry_or_human(
-                ticket, facts, f"writer ended with {result.end_reason.value}: {result.detail[:300]}"
-            )
+            if partial and partial_writer is not None:
+                # Nobody could finish, but one writer got some way: its edits become the candidate (SPEC §5.4
+                # rule 9); the run counts. If they do not pass the patch gate they are kept for the next run.
+                patch, writer, salvage = partial, partial_writer, "ran out of quota"
+            else:
+                self._fact(ticket, writer_runs=runs)  # nobody could write: not counted as a run
+                if missing and not out_of_quota:
+                    return self._wait_login(ticket, missing[0][0], "; ".join(why for _, why in missing))
+                return self._wait_resource(ticket, out_of_quota or missing[0][1])
+        if not salvage and result.end_reason is not EndReason.COMPLETED:
+            if result.end_reason is EndReason.TIMEOUT and patch.strip():
+                salvage = "timed out"  # the writer's own timeout is no defect: what it did is judged like any work
+            else:
+                return self._retry_or_human(
+                    ticket, facts, f"writer ended with {result.end_reason.value}: {result.detail[:300]}"
+                )
         if not patch.strip():
             if facts.get("head"):
                 return self._retry_or_human(ticket, facts, "the writer changed nothing in response to the feedback")
@@ -655,13 +683,21 @@ class TicketFlow:
                 ticket, start, patch, f"autopilot: change for issue {number}\n\nRefs #{number}", allow_protected=True
             )
         except PatchRejected as rejected:
-            self._fact(
-                ticket, feedback=[f"The gate refused the change ({rejected.reason.value}): {rejected}"], hints=[]
-            )
+            said = f"The gate refused the change ({rejected.reason.value}): {rejected}"
+            # Unfinished edits that the gate refused stay the starting point of the next run (never one with a secret).
+            keep = bool(salvage) and rejected.reason is not Reason.SECRET and len(patch) <= SEED_MAX_BYTES
+            if keep:
+                said = f"Your previous run {salvage}; its edits are in your working tree. {said}"
+            self._fact(ticket, feedback=[said], hints=[], seed_start=start if keep else None,
+                       seed_patch=base64.b64encode(patch).decode("ascii") if keep else None)  # fmt: skip
             return Step.AGAIN
+        if salvage:
+            note = f"the writer {salvage}; its edits were kept"
+            salvaged = {"gate": "writer", "decision": "salvaged", "note": note}
+            self.ledger.record(EventKind.GATE_DECISION, ticket, salvaged)
         # A new candidate is progress: earlier failures of the writer no longer count against it.
         self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0,
-                   head_writer_family=writer.capabilities().family)  # fmt: skip
+                   head_writer_family=writer.capabilities().family, seed_patch=None, seed_start=None)  # fmt: skip
         return None
 
     def _judge(self, ticket: str, cfg: RepoConfig) -> Step | None:
@@ -679,6 +715,8 @@ class TicketFlow:
             except IsolationError as error:
                 return self._retry_or_human(ticket, facts, f"test runs failed: {error}")
             if judgement.verdict is not Verdict.PASS:
+                if judgement.base_red:  # the base branch fails the same check: not the change's doing
+                    return self._wait_base_red(ticket, cfg, "base_red_waits", judgement.reasons[0], running=True)
                 self._fact(ticket, feedback=list(judgement.reasons), hints=[])
                 return Step.AGAIN
         required = self._required_families(paths, cfg)
@@ -709,10 +747,15 @@ class TicketFlow:
             analysis = self._analysis(facts)
             if analysis is not None:
                 body = f"{body}\n\n{analysis.for_review()}"
+            delta = self._sync_delta(ticket, head, agent.capabilities().family)
             try:
-                result = reviewer.review(agent, ticket, base, head, title, body, asked)
-                if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
+                try:
+                    result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta)
+                except TooLarge:
+                    delta = None  # the update is too large to show alone: a full review, counted as one
                     result = reviewer.review(agent, ticket, base, head, title, body, asked)
+                if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
+                    result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta)
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
@@ -808,20 +851,35 @@ class TicketFlow:
         except ForgeRejected as error:
             return self._wait_human(ticket, f"the code host refused a read: {error}")
         if checks is CheckState.PENDING:
+            self._ci_pending(ticket, head)
             return Step.PENDING
         if checks is CheckState.NONE_REQUIRED:
             return self._wait_human(ticket, f"{cfg.base_branch} requires no checks; condition 1 cannot be met")
         if checks is CheckState.FAILED:
+            try:
+                base_red = self._base_checks_failed(cfg)
+            except ForgeTemporaryError:
+                return Step.PENDING
+            if base_red:  # the base branch fails the required checks too: the writer cannot fix that
+                why = f"the required CI checks fail on {cfg.base_branch} as well as on this change"
+                return self._wait_base_red(ticket, cfg, "ci_base_waits", why, running=False)
+            if _int(facts.get("ci_base_waits")) and self._base_moved(ticket, cfg):
+                # It waited for the base to recover, and the base has moved: the change is brought up to it first
+                # (its own checks then run again) before the writer is blamed.
+                return self._sync_base(ticket, cfg, running=False, why="")
             self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL)
             return self._rework(ticket, ["The required CI checks failed on your change. Make them pass."])
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
         evidence = self.ledger.latest_evidence(ticket, head)
         if evidence.get(("run_record", None)) is not Verdict.PASS:
             try:
-                verdict = self.checkers(cfg.repo).run_record(ticket, str(facts["base"]), head)
+                verdict, inherited = self.checkers(cfg.repo).run_record_judged(ticket, str(facts["base"]), head)
             except SandboxBusy:
                 return Step.PENDING
             if verdict is not Verdict.PASS:
+                if inherited:  # the base branch fails the main flow the same way: not the change's doing
+                    why = "the application's main flow (.autopilot/verify) fails on the base branch the same way"
+                    return self._wait_base_red(ticket, cfg, "base_red_waits", why, running=False)
                 return self._rework(
                     ticket, ["Running the application's main flow (.autopilot/verify) failed on your change."]
                 )
@@ -900,6 +958,8 @@ class TicketFlow:
             )
         except OutcomeUnknown:
             return Step.PENDING  # reconciliation settles it; the ticket stays enqueued
+        except NotMergeable as error:  # out of date or conflicting: the gate brings it up to date itself
+            return self._sync_base(ticket, cfg, running=False, why=f"merge refused: {error}")
         except Refused as error:
             return self._wait_human(ticket, f"merge refused: {error}")
         self._fact(ticket, merge_sha=merge_sha)
@@ -939,6 +999,168 @@ class TicketFlow:
             return Step.PENDING
         return Step.REWORK
 
+    # -- keeping up with the base, a red base, remote CI (SPEC §5.1, §5.4) ---------------------------------
+
+    def _ci_pending(self, ticket: str, head: str) -> None:
+        """Remote checks that stay pending: the owner hears once after ``ci_pending_notice_seconds``; the ticket
+        keeps waiting as before (a slow or stuck CI is not the ticket's state to change)."""
+        facts = self.ledger.facts(ticket)
+        seen = facts.get("ci_pending")
+        now = self.clock()
+        if not isinstance(seen, dict) or seen.get("head") != head:
+            self._fact(ticket, ci_pending={"head": head, "since": now})
+            return
+        since, limit = float(str(seen.get("since") or now)), self.limits.ci_pending_notice_seconds
+        if now - since >= limit and not seen.get("told"):
+            self._fact(ticket, ci_pending={**seen, "told": True})
+            self._notify(ticket, f"ci pending {head[:12]}", (
+                f"the required checks of {head[:12]} have been pending for {(now - since) / 3600:.1f} h; nothing"
+                " is wrong on the gate's side. The ticket keeps waiting; look at the CI runs if it stays stuck"
+            ), urgent=False)  # fmt: skip
+
+    def _base_checks_failed(self, cfg: RepoConfig) -> bool:
+        """The checks the base branch requires fail on the base branch's own head (the code host does not say
+        which check, so any failing required check there counts: a failure of the base's own makes the change
+        not the one to blame, and the wait is bounded)."""
+        head = self.forge.branch_head(cfg.repo, cfg.base_branch)
+        return head is not None and self.forge.check_state(cfg.repo, head, cfg.base_branch) is CheckState.FAILED
+
+    def _wait_base_red(self, ticket: str, cfg: RepoConfig, counter: str, why: str, *, running: bool) -> Step:
+        """A check the base branch fails as well: do not charge the writer and do not call the owner yet. If the
+        base moved meanwhile, bring the change up to it first; otherwise wait, a few times, and tell the owner once."""
+        if self._base_moved(ticket, cfg):
+            return self._sync_base(ticket, cfg, running=running, why="")
+        waits = _int(self.ledger.facts(ticket).get(counter)) + 1
+        self._fact(ticket, **{counter: waits})
+        if waits > MAX_BASE_RED_WAITS:
+            return self._wait_human(ticket, f"{why[:250]}; it has stayed so for {MAX_BASE_RED_WAITS} waits")
+        self._notify(ticket, f"base red {counter}", (
+            f"{why[:300]}. It is the base branch's own failure, so the ticket waits (up to {MAX_BASE_RED_WAITS}"
+            f" times {self.limits.base_red_wait_seconds // 60} min) for it to be fixed and is not sent back to the"
+            " writer"
+        ), urgent=False)  # fmt: skip
+        return self._wait_resource(ticket, f"waiting for the base branch to recover: {why[:200]}",
+                                   seconds=self.limits.base_red_wait_seconds)
+
+    def _base_moved(self, ticket: str, cfg: RepoConfig) -> bool:
+        """The base branch is not where the ticket's change was made from any more."""
+        base = self.mirrors(cfg.repo).fetch(self.forge, cfg.repo, cfg.base_branch)
+        return base != str(self.ledger.facts(ticket).get("base"))
+
+    def _sync_base(self, ticket: str, cfg: RepoConfig, *, running: bool, why: str) -> Step:
+        """Bring a ticket's change up to the moved base branch, in the gate's own mirror, with no agent.
+
+        Clean: the change is made again on the new base (through the patch gate like any candidate), the tests
+        run again and the reviews are incremental (``_sync_delta``) or carried over when the update touched no
+        file the change touches; none of it counts as a review round (SPEC §5.1). Conflicting: a writer round
+        with the conflicting files and the new base. ``running``: called in the ticket's own work (the state stays
+        and the work goes on), otherwise from ``settle`` (the ticket goes back to work). A base that did not move
+        asks the owner with ``why`` (the merge was refused for another cause)."""
+        facts = self.ledger.facts(ticket)
+        mirror = self.mirrors(cfg.repo)
+        old_base, old_head = str(facts["base"]), str(facts["head"])
+        new_base = mirror.fetch(self.forge, cfg.repo, cfg.base_branch)
+        if new_base == old_base:
+            return self._wait_human(ticket, why)
+        syncs = _int(facts.get("base_syncs"))
+        if syncs >= MAX_BASE_SYNCS:
+            return self._wait_human(ticket, f"{cfg.base_branch} moved {MAX_BASE_SYNCS} times since the change was"
+                                            " made; the gate stops keeping up with it by itself")  # fmt: skip
+        tree, conflicts = mirror.merge_trees(old_base, new_base, old_head)
+        if conflicts:
+            return self._redo_on_base(ticket, mirror, new_base, running, "conflicts with it in "
+                                      + ", ".join(conflicts[:10]) + (" and more" if len(conflicts) > 10 else ""))
+        number = int(str(facts["issue"]))
+        try:
+            candidate = self.executors(cfg.repo).accept_patch(
+                ticket, new_base, mirror.patch_between(new_base, tree),
+                f"autopilot: change for issue {number}\n\nRefs #{number}", allow_protected=True,
+            )  # fmt: skip
+        except PatchRejected as rejected:
+            if rejected.reason is Reason.EMPTY:
+                return self._wait_human(ticket, f"{cfg.base_branch} now has everything this change does; close the"
+                                                " ticket, or resume it to have the change made again")  # fmt: skip
+            return self._redo_on_base(ticket, mirror, new_base, running, f"cannot be applied to it ({rejected})")
+        head = candidate.head_sha
+        before = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(old_base, mirror.tree_of(old_head))}
+        after = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(new_base, mirror.tree_of(head))}
+        touched = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        if not touched:  # the update touched no file of the change: what was reviewed is what is there
+            mode = "carry"
+            self._carry_reviews(ticket, old_head, head)
+        elif is_high_risk(touched, cfg.high_risk_dirs) or any(is_protected(p, cfg.protected) for p in touched):
+            mode = "full"  # a build, dependency, test-configuration or protected file: the whole review again
+        else:
+            mode = "incremental"
+        update: dict[str, object] = {
+            "head": head, "base": new_base, "feedback": [], "hints": [], "writer_failures": 0,
+            "base_syncs": syncs + 1, "sync": {"head": head, "from": old_head, "mode": mode, "touched": touched[:300]},
+        }  # fmt: skip
+        return self._adopt(ticket, update, f"{cfg.base_branch} moved: change merged into it ({mode} review)", running)
+
+    def _adopt(self, ticket: str, update: dict[str, object], reason: str, running: bool) -> Step:
+        """Record ``update`` and send the ticket on: in its own work the loop goes on, from ``settle`` it goes back to
+        running (one write with the move, so a full slot never leaves the facts of one state with another's state)."""
+        if running:
+            self._fact(ticket, **update)
+            return Step.AGAIN
+        try:
+            self.ledger.move_ticket(ticket, State.RUNNING, reason=reason, slot_limit=self.limits.slots,
+                                    along=[(EventKind.FACT, update)])  # fmt: skip
+        except SlotsFull:
+            return Step.PENDING
+        return Step.REWORK
+
+    def _redo_on_base(self, ticket: str, mirror: Mirror, new_base: str, running: bool, what: str) -> Step:
+        """The change cannot be put on the new base mechanically: a writer round starts from the new base and is
+        shown the change it made before (counted as a writer run like any other)."""
+        facts = self.ledger.facts(ticket)
+        old_base, old_head = str(facts["base"]), str(facts["head"])
+        try:
+            shown = mirror.diff(old_base, old_head, max_bytes=DIFF_HINT_BYTES)
+        except TooLarge:
+            shown = "(too large to show here; it touched: " + ", ".join(c.path for c in mirror.changes(
+                old_base, mirror.tree_of(old_head))[:30]) + ")"  # fmt: skip
+        feedback = [
+            f"The base branch moved ({old_base[:12]} -> {new_base[:12]}) and your change {what}. The working tree is "
+            "the new base. Make your change again on top of it: keep what the base has now and what your change did."
+        ]
+        hint = f"Your earlier change, as a diff against the old base:\n{shown}"
+        update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": 0,
+                                     "hints": [hint]}  # fmt: skip
+        return self._adopt(ticket, update, f"{new_base[:12]}: the change conflicts with the moved base", running)
+
+    def _carry_reviews(self, ticket: str, old_head: str, head: str) -> None:
+        """The reviews that passed ``old_head`` also stand for ``head``, the same change on a newer base (the
+        gate checked that the update touched no file of the change). Marked, and not a review round."""
+        latest: dict[str, Mapping[str, object]] = {}
+        for event in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+            payload, family = event.payload, event.payload.get("family")
+            if payload.get("kind") == "review" and payload.get("head_sha") == old_head and isinstance(family, str):
+                latest[family] = payload
+        for family, old in latest.items():
+            if old.get("verdict") != Verdict.PASS.value:
+                continue
+            kept = {k: v for k, v in old.items() if k not in ("kind", "head_sha", "verdict", "family")}
+            self.ledger.record_evidence(ticket, "review", head, Verdict.PASS, family=family,
+                                        detail={**kept, "incremental": True, "carried_from": old_head})  # fmt: skip
+
+    def _sync_delta(self, ticket: str, head: str, family: str) -> tuple[str, str] | None:
+        """For a head made by a base sync (mode ``incremental``) that ``family`` reviewed before the sync: the two
+        trees whose difference is all that family looks at now, the files of the change as they were and as
+        they are. ``None``: a full review."""
+        sync = self.ledger.facts(ticket).get("sync")
+        if not isinstance(sync, dict) or sync.get("head") != head or sync.get("mode") != "incremental":
+            return None
+        earlier = str(sync.get("from"))
+        if family not in self.ledger.review_families_passed(ticket, earlier):
+            return None
+        touched = [str(p) for p in sync.get("touched", [])] if isinstance(sync.get("touched"), list) else []
+        if not touched:
+            return None
+        mirror = self.mirrors(self.ledger.ticket_repo(ticket))
+        return earlier, mirror.overlay(earlier, head, touched)
+
     # -- helpers ------------------------------------------------------------
 
     def _required_families(self, paths: Sequence[str], cfg: RepoConfig) -> int:
@@ -970,7 +1192,7 @@ class TicketFlow:
     def _rounds(self, ticket: str) -> int:
         """Review rounds over the ticket's whole life: each candidate head that got a verdict."""
         heads = {e.payload.get("head_sha") for e in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket)
-                 if e.payload.get("kind") == "review"}  # fmt: skip
+                 if e.payload.get("kind") == "review" and not e.payload.get("incremental")}  # fmt: skip
         return len(heads)
 
     def _reviewer_fault(self, ticket: str, why: str) -> Step:
@@ -1043,7 +1265,8 @@ class TicketFlow:
         self._reread(ticket)  # the owner often edits the ticket (its acceptance criteria) before resuming it
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
         reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "reviewer_faults": 0,
-                                    "feedback": [], "hints": []}  # fmt: skip
+                                    "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
+                                    "ci_base_waits": 0}  # fmt: skip
         if fresh:
             reset.update(head="", base="")
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
@@ -1194,6 +1417,30 @@ _PROOF_FIRST = ("fix", "feature", "refactor")  # when labels disagree, the kind 
 def _kind(issue: Issue) -> str:
     kinds = {KIND_LABELS[label.lower()] for label in issue.labels if label.lower() in KIND_LABELS}
     return next((k for k in _PROOF_FIRST if k in kinds), "fix")
+
+
+def _collect(room: Sandbox, baseline: str, end: EndReason) -> bytes:
+    """What the writer left in its room. A run that ended early (its own timeout, no quota left) is collected
+    too, as far as the room still answers: its unfinished edits are not thrown away (SPEC §5.4 rule 9)."""
+    if end is EndReason.COMPLETED:
+        return collect_patch(room, baseline)
+    if end in (EndReason.TIMEOUT, EndReason.QUOTA):
+        try:
+            return collect_patch(room, baseline)
+        except IsolationError:
+            return b""
+    return b""
+
+
+def _seed_of(facts: Mapping[str, object], start: str) -> bytes:
+    """The unfinished edits kept from an earlier run, if they were made on the commit this run starts from."""
+    raw = facts.get("seed_patch")
+    if not isinstance(raw, str) or not raw or facts.get("seed_start") != start:
+        return b""
+    try:
+        return base64.b64decode(raw, validate=True)
+    except ValueError:
+        return b""
 
 
 def _int(value: object) -> int:

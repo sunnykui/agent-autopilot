@@ -89,6 +89,17 @@ def stage_workspace(sandbox: Sandbox, snapshot: bytes) -> str:
     return baseline
 
 
+def apply_seed(sandbox: Sandbox, patch: bytes) -> bool:
+    """Put an earlier, unfinished run's edits (patch text) into the working tree after ``stage_workspace``,
+    so a new writer run goes on from them. Applied on top of the baseline commit, they stay part of the
+    change collected later. ``False``: they did not apply (the run then starts from the plain snapshot)."""
+    outcome = sandbox.run(
+        ["sh", "-c", f"cd {REPO_DIR} && git apply --whitespace=nowarn --binary -"], timeout_seconds=_STAGE_SECONDS,
+        stdin=patch,
+    )  # fmt: skip
+    return outcome.exit_code == 0
+
+
 def collect_patch(sandbox: Sandbox, baseline: str) -> bytes:
     """Everything that differs from the baseline, as patch text. Untrusted: goes to the patch gate."""
     if not _COMMIT_ID.match(baseline):

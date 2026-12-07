@@ -186,6 +186,8 @@ def build(path: Path) -> Gate:
             max_rounds=number(values, "review.max_rounds"),
             rounds_on_resume=number(values, "review.rounds_on_resume"),
             work_timeout=number(values, "work.timeout_seconds"),
+            ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
+            base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
         )
 
     def configure(
@@ -278,6 +280,8 @@ def build(path: Path) -> Gate:
         max_rounds=number(host, "review.max_rounds"),
         rounds_on_resume=number(host, "review.rounds_on_resume"),
         work_timeout=number(host, "work.timeout_seconds"),
+        ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
+        base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
     )
     broker = Broker(
         forge, ledger,

@@ -30,6 +30,7 @@ from pathlib import Path
 from autopilot.kernel.interfaces import (
     ChangedFile,
     CheckState,
+    ForgeNotMergeable,
     ForgeRejected,
     ForgeTemporaryError,
     Issue,
@@ -358,9 +359,15 @@ class GitHubForge:
         current = self.pull_request(repo, number)
         if current is None or current.merged or current.base_branch != expected_base:
             raise ForgeRejected(f"#{number} is not an open pull request into {expected_base}")
-        reply = self._write(
-            "PUT", f"/repos/{_repo(repo)}/pulls/{int(number)}/merge", {"sha": expected_head, "merge_method": "squash"}
-        )
+        try:
+            reply = self._write(
+                "PUT", f"/repos/{_repo(repo)}/pulls/{int(number)}/merge",
+                {"sha": expected_head, "merge_method": "squash"},
+            )  # fmt: skip
+        except ForgeRejected as error:
+            if re.search(r": (405|409)\b", str(error)):  # not mergeable: out of date or conflicting
+                raise ForgeNotMergeable(str(error)) from error
+            raise
         if not isinstance(reply, dict) or reply.get("merged") is not True or not isinstance(reply.get("sha"), str):
             raise ForgeTemporaryError("the code host did not confirm the merge")
         return str(reply["sha"])

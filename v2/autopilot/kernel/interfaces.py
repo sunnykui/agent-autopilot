@@ -423,6 +423,11 @@ class ForgeRejected(Exception):
     """The forge refused the write (precondition failed, not allowed). Nothing was written."""
 
 
+class ForgeNotMergeable(ForgeRejected):
+    """The forge refused a merge because the branch is out of date or conflicts with its base (405/409).
+    The remedy is to bring the branch up to date, not to wait for the owner."""
+
+
 @runtime_checkable
 class Forge(Protocol):
     """The code host as the gate uses it. Only the gate holds its credentials.
