@@ -167,6 +167,7 @@ def build(path: Path) -> Gate:
     def limits_of(values: Mapping[str, Value]) -> Limits:
         return Limits(
             slots=number(host, "slots.max"),
+            ramp=bool(host["slots.ramp"]),
             max_published_open=number(values, "repo.max_published_open"),
             review_families=number(values, "review.families"),
             review_families_high_risk=number(values, "review.families_high_risk"),
@@ -254,6 +255,7 @@ def build(path: Path) -> Gate:
 
     limits = Limits(
         slots=number(host, "slots.max"),
+        ramp=bool(host["slots.ramp"]),
         max_published_open=number(host, "repo.max_published_open"),
         review_families=number(host, "review.families"),
         review_families_high_risk=number(host, "review.families_high_risk"),

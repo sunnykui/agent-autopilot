@@ -171,6 +171,7 @@ def resume_hint(ticket: str) -> str:
 @dataclass(frozen=True)
 class Limits:
     slots: int = 1
+    ramp: bool = True  # earn slots one at a time (gate/ramp.py); off: always ``slots``
     max_published_open: int = 3
     review_families: int = 1
     review_families_high_risk: int = 2
@@ -280,7 +281,7 @@ class TicketFlow:
 
     def _ramp(self) -> None:
         """The throughput ramp (``ramp``): one step a pass; a change is news for the owner."""
-        change = ramp.step(self.ledger, self.limits.slots)
+        change = (ramp.step if self.limits.ramp else ramp.fixed)(self.ledger, self.limits.slots)
         if change:
             level = ramp.current(self.ledger)
             self.notifier.notify(Notice(f"ramp:{level.since}", f"slots: {level.level}", change, False))

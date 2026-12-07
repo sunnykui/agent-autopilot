@@ -81,3 +81,12 @@ def step(ledger: Ledger, ceiling: int) -> str | None:
             return None  # something happened meanwhile (perhaps an incident): decided again next pass
         return f"up to {now.level + 1} slots: {done} tickets closed at {now.level} slot(s) without an incident"
     return None
+
+
+def fixed(ledger: Ledger, ceiling: int) -> str | None:
+    """The owner turned the ramp off (``slots.ramp = false``): always ``slots.max``, whatever happened."""
+    ceiling = max(1, ceiling)
+    if ledger.slot_cap() == ceiling:
+        return None
+    ledger.set_slot_cap(ceiling, {"reason": "the owner turned the ramp off", "from": current(ledger).level})
+    return f"{ceiling} slots: the owner turned the ramp off"

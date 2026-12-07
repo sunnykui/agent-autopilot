@@ -71,6 +71,13 @@ BUILTIN = Schema(
             stricter=Stricter.LOWER,
         ),
         Option(
+            "slots.ramp",
+            Kind.BOOL,
+            True,
+            "Earn slots one at a time and fall back to one after an incident. Off: always slots.max.",
+            stricter=Stricter.TRUE,
+        ),
+        Option(
             "repo.max_published_open",
             Kind.INT,
             3,

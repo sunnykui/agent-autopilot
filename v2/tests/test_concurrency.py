@@ -173,6 +173,17 @@ class RampTest(Base):
         self.assertIsNone(ramp.step(self.ledger, 3))
         self.assertEqual(self.ledger.slot_cap(), 1)
 
+    def test_with_the_ramp_off_it_stays_at_the_ceiling_through_incidents(self) -> None:
+        ramp.step(self.ledger, 3)
+        self.assertEqual(self.ledger.slot_cap(), 1)
+        self.assertIn("ramp off", ramp.fixed(self.ledger, 3) or "")
+        self.assertEqual(self.ledger.slot_cap(), 3)
+        self.ledger.record(EventKind.GATE_DECISION, "o/r#7", {"gate": "flow", "decision": "fault", "note": "boom"})
+        self.assertIsNone(ramp.fixed(self.ledger, 3))
+        self.assertEqual(self.ledger.slot_cap(), 3)
+        ramp.fixed(self.ledger, 2)  # the owner lowered slots.max
+        self.assertEqual(self.ledger.slot_cap(), 2)
+
     def test_an_event_that_came_in_while_deciding_is_never_skipped(self) -> None:
         # Found in review: a fault written between the read and the level change was never looked at again.
         ramp.step(self.ledger, 3)

@@ -140,7 +140,7 @@ class FlowTest(unittest.TestCase):
             repos={REPO: RepoConfig(REPO, assignee="me")},
             notifier=self.notifier,
             clock=lambda: self.now[0],
-            limits=Limits(**{"max_writer_runs": 4, **limits}),
+            limits=Limits(**{"max_writer_runs": 4, **limits}),  # type: ignore[arg-type]
         )
 
     def issue(self, number: int, title: str, body: str = "", labels: frozenset[str] = frozenset()) -> None:
