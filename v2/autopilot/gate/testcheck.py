@@ -162,7 +162,14 @@ def judge(
     lost = sorted(t for t in before if after.get(t, (MISSING, ""))[0] != PASSED)
     if lost:
         reasons.append(f"{len(lost)} test(s) that pass on the base do not pass on the candidate: {', '.join(lost[:5])}")
-    broken = sorted(t for t, (outcome, _) in after.items() if outcome not in (PASSED, SKIPPED))
+    changed_modules = {m for m in (_module_for_path(p) for p in changed_tests) if m}
+    # A test that already fails on the base, in a file the change leaves alone, is not the change's doing (a
+    # repository whose main branch has failing tests would otherwise block every change related to them).
+    inherited = {
+        t for t, (outcome, _) in base.results.items()
+        if outcome not in (PASSED, SKIPPED) and module_of(t) not in changed_modules
+    }  # fmt: skip
+    broken = sorted(t for t, (outcome, _) in after.items() if outcome not in (PASSED, SKIPPED) and t not in inherited)
     if broken:
         reasons.append(f"failing on the candidate: {', '.join(broken[:5])}")
     newly_skipped = sorted(t for t, (outcome, _) in after.items() if outcome == SKIPPED and t in before)
@@ -171,7 +178,6 @@ def judge(
     if not after:
         reasons.append("no tests were collected on the candidate")
 
-    changed_modules = {m for m in (_module_for_path(p) for p in changed_tests) if m}
     targets = sorted(
         t for t, (outcome, _) in after.items()
         if outcome == PASSED and (t not in base.results or module_of(t) in changed_modules)
@@ -192,7 +198,11 @@ def judge(
             f" (candidates looked at: {', '.join(targets[:5]) or 'none'})"
         )
     verdict = Verdict.FAIL if reasons else Verdict.PASS
-    return Judgement(verdict, tuple(reasons) or ("all expected tests ran with the expected results",), tuple(proving))
+    passed = "all expected tests ran with the expected results"
+    still = sorted(t for t in inherited if after.get(t, (PASSED, ""))[0] not in (PASSED, SKIPPED))
+    if still:
+        passed += f" ({len(still)} already failing on the base, not counted: {', '.join(still[:3])})"
+    return Judgement(verdict, tuple(reasons) or (passed,), tuple(proving))
 
 
 def _module_for_path(path: str) -> str | None:

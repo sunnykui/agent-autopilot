@@ -181,5 +181,20 @@ class JudgeTest(unittest.TestCase):
         self.assertEqual(FAILED, "failed")
 
 
+    def test_a_test_already_failing_on_the_base_is_not_the_changes_doing(self) -> None:
+        # Found on a real repository: its main branch had failing tests, and every related change was blocked.
+        base = TestRun({"test_a.T.ok": (PASSED, ""), "test_a.T.flaky": (FAILED, "x")})
+        cand = TestRun({"test_a.T.ok": (PASSED, ""), "test_a.T.flaky": (FAILED, "x"), "test_b.B.t": (PASSED, "")})
+        mixed = TestRun({"test_b.B.t": (FAILED, "")})
+        result = judge(base, cand, mixed, ["test_b.py"], "fix", TestRules())
+        self.assertIs(result.verdict, Verdict.PASS, result.reasons)
+        self.assertIn("1 already failing on the base", result.reasons[0])
+        # But not when the change edits that very file: then its failure is the change's.
+        result = judge(base, cand, mixed, ["test_a.py", "test_b.py"], "fix", TestRules())
+        self.assertIs(result.verdict, Verdict.FAIL)
+        # And a test that newly fails still counts.
+        worse = TestRun({**cand.results, "test_a.T.new": (FAILED, "")})
+        self.assertIs(judge(base, worse, mixed, ["test_b.py"], "fix", TestRules()).verdict, Verdict.FAIL)
+
 if __name__ == "__main__":
     unittest.main()

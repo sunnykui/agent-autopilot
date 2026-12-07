@@ -393,7 +393,19 @@ Codex 和全新的 Claude 再各复核一遍：恢复、巡检已修；另有三
 - **额外停住标签**（`intake.hold_labels`，仓库策略只能加不能减）：和 `autopilot-hold` 一样，只认有写权限的人加的，标签名不分大小写。影子运行把 v1 的跳过标签映射成它，`skip_labels_become_hold` 设置项删掉了。
 - **审查**：Codex 和全新 Claude 子代理各一轮，修了：折行命令、带引号或模板变量的表名、UTF-16 文件、运行脚本不在扩展名白名单、文件改成可执行、符号链接和子模块、主人合并到别的分支也被当成交付、返工去掉命中行后 `owner_merge` 残留。**没修、记下**：工单在 worker 里跑时被加停住标签，仍可能推送一次（合并前会再查，不会合并，这一点 `autopilot-hold` 原本就这样）；影子运行里 GitHub 不给补丁的纯改名按 0 行算。
 
-**videoclaw 实战的硬阻塞**（2026-12-06 发现）：v2 的测试校验只支持 Python `unittest`（`gate/testcheck.py` 的 `TestRules.pattern = "test*.py"`），执行沙箱里也没有装好依赖的 Node 环境。videoclaw 主体是 TypeScript（web、api 用 npm/pnpm 跑测试），另有 Go 和 Python。v2 现在接 videoclaw 的单，会因为找不到能证明修复的测试而反复返工，最后转给主人。影子运行只比对决策，不执行任务，所以之前没暴露。主人已同意 videoclaw 试跑时由 v2 自己合并（与 v1 相同），测试支持补上后再接。
+**videoclaw 实战的硬阻塞（已解决，见下节）**（2026-12-06 发现）：v2 的测试校验只支持 Python `unittest`（`gate/testcheck.py` 的 `TestRules.pattern = "test*.py"`），执行沙箱里也没有装好依赖的 Node 环境。videoclaw 主体是 TypeScript（web、api 用 npm/pnpm 跑测试），另有 Go 和 Python。v2 现在接 videoclaw 的单，会因为找不到能证明修复的测试而反复返工，最后转给主人。影子运行只比对决策，不执行任务，所以之前没暴露。主人已同意 videoclaw 试跑时由 v2 自己合并（与 v1 相同），测试支持补上后再接。
+
+## TypeScript 测试与 videoclaw 试跑（2026-12-06）
+
+- **主机声明测试项目**（`gate/jsprojects.py`，主机文件 `[repos."o/r".tests]`）：目录、Node 版本、安装命令、vitest 或 jest、可选的主流程检查命令、给写手的提示。只跑和改动相关的测试（`vitest related` / `jest --findRelatedTests`），整套 web 测试要 10 分钟，相关测试约 20 秒。读工具自带的 JSON 报告，沿用三次运行的证明逻辑。报告文件名随机且先删，运行器异常退出不收报告；同名测试取更差结果；整个测试文件失败单独记；改动里的测试文件必须真的被运行。主流程检查：基线没有 `.autopilot/verify` 时，跑改动涉及项目的 `verify`（videoclaw 用 `tsc --noEmit`）。
+- **Node 工具链**：`install/node.sh` 把固定版本的 Node 22、26 装到 `/opt/ap2/node/<主版本>`，校验 sha256。
+- **仓库级迁移目录**：没配交付的仓库也能写 `migration_dirs`。
+- **快照大小**：写手、审查、验证的沙箱都按 `snapshot.max_bytes` 取（之前写手写死 200MB，videoclaw 287MB 导致三单都出错），有静态测试防复发。
+- **闸门故障自动重试**：闸门自身异常让工单停下等主人，现在新版本装上后自动重试，最多 2 次；其他暂停仍要主人签名。worker 记录调度器的版本号，不自己算。
+- **videoclaw 试跑配置**：v2 只接分配给主人且带 `autopilot-v2` 标签的单；v1 的跳过标签加了 `autopilot-v2`（备份 `WORKFLOW.md.bak-20261206-v2label`）；主机配置备份 `/etc/autopilot/host.toml.bak-20261206b`。v2 自己合并，部署走 videoclaw 原有流程。首批：#321、#305、#322。
+- **首单实测**（#321）：自动重试后写手 3 分钟、测试校验 7 分钟（通过，新测试在主干失败、改后通过）、Codex 审查找出真实问题（横屏手机菜单超出屏幕），返工 9.5 分钟后第二轮进行中。
+- **第二轮**（#321）：测试校验 24 分钟后不通过，原因是改了侧栏（很多测试引用），相关测试变多，其中有主干本来就失败的测试被算到改动头上。已修：主干上就失败、且改动没碰其测试文件的测试，不再算改动的错（结论里注明有几个）；新失败或原本通过变失败的仍然挡住。之后等 Claude 登录续期（共用登录，自动继续）。
+- **已知未做**：三次运行各自重新装依赖，测试校验是最慢的一环，待实测数据后优化；新项目的第一个测试无法自证；跨项目受影响的测试不跑（CI 兜底）；改动不碰任何项目时主流程检查直接通过。
 
 ## 下一步
 
