@@ -472,6 +472,8 @@ v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T
 - **补上的能力**（细节见 SPEC“评审通过后的变更”2026-12-07 各行）：开工前分析（三家模型依次）、读评论与链接与附件图片、基础分支自动同步、半成品接力与种子、CI 与审查轮次规则、额度等待、端到端测试要求与上线后修复、环境类故障退避、质量刹车与主机体检、执行间条数可配、房间低优先级。
 - **三方对抗审查**：同一批改动分三片（流转与状态 / 链接、额度、审查、CI / 主机与安全），Codex（GPT-6.2 Sol）、Claude、Gemini（4 Carbon High）各审三片。Codex 39 条、Claude 18 条、Gemini 42 条；逐条核实后真问题都先写失败测试再修，驳回的写明理由（如基础分支同步按机械差异决定是 SPEC §5.1 的设计）。合并后全量检查通过。
 - **已知未做**：验收回执还不核对评论作者（Forge 评论不带作者）；转给主人那一刻若崩溃提醒可能丢一次；上线后修复的 PR 若只改应用代码而测试已在前一个 PR 合并，端到端测试检查可能误退回（未验证）；依赖缓存键不跟随指向 `cache_inputs` 之外的符号链接内容。
+- **真机全流程（2026-12-07）**：videoclaw #327（脚本编辑页返回按钮无可访问名称）由 v2 接单 → 开工前分析给出 `[browser]` 用例 → 写手补组件测试与 Playwright 规格 `jp-uat/22-ideas-scripts-flows.spec.ts` → 审查 → PR #328（`Verify-E2E-Spec:`、`Refs #327`）→ 09:23 合并 `f15b96374` → Dev 部署前验收推迟一轮 → 09:39 Dev 用 e2e 测试账号跑 `02-all-routes-ja-audit` 与 `22-ideas-scripts-flows` 通过、回执贴到 issue → 关单，ticket `closed`。途中抓到两个真问题并修复上线：Codex 写手沙箱不能联网时报 ENVIRONMENT 空等（提示词改为跑不了测试也要完成改动，Codex 写命令放开网络，`046e9de`）；e2e 规格只在验收时跑却被测试检查判“未运行”（`607e393`，`TestRules.live_specs` 取自验收表 `e2e_specs`）。这两处各花了一次主人签名批准恢复。
+- **付款例行任务**：自切换（05:51）起探测一直 exit 2，原因是 `payments-ops/precheck.sh` 查询已删除的 Orca 自动化报 “Automation not found”；已改为找不到即视为没有在跑（备份 `precheck.sh.bak-20261207-v2`，该目录不在任何仓库里），08:38 起正常运行。
 - **videoclaw 配置**：Dev 验收表新增 `e2e_specs`、`e2e_examples`、`e2e_note`、`e2e_strip_prefix = "apps/web/"`、`fixture_patterns`、`max_fix_forwards = 2`。videoclaw 与测试仓库都不要求人工批准，新的体检规则不影响它们。
 
 ## 下一步
