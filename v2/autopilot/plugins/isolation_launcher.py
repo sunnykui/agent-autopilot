@@ -165,6 +165,9 @@ def _feed(stream: IO[bytes], data: bytes) -> None:
         stream.close()
 
 
+MAX_LANES = 8  # as install/launcher.sh allows
+
+
 @dataclass
 class LauncherIsolation:
     command: tuple[str, ...]
@@ -172,9 +175,15 @@ class LauncherIsolation:
     max_output_bytes: int = 64 * 1024 * 1024
     # Test rooms side by side: one launcher role (its own system user, exclusive) per lane, so two
     # candidates never share a user and cannot reach each other's runs. Each must exist in the launcher.
-    exec_lanes: tuple[str, ...] = ("exec",)
+    # "auto": every lane the launcher has (exec, exec2, ... up to exec8), so more lanes installed with
+    # EXEC_LANES=N need no change here.
+    exec_lanes: tuple[str, ...] | str = ("exec",)
 
     def __post_init__(self) -> None:
+        if self.exec_lanes == "auto":
+            self.exec_lanes = ("exec", *(f"exec{n}" for n in range(2, MAX_LANES + 1) if self._knows(f"exec{n}")))
+        elif isinstance(self.exec_lanes, str):
+            raise IsolationError('exec_lanes: a list of launcher roles, or "auto"')
         self.exec_lanes = tuple(self.exec_lanes)
         if not self.exec_lanes or self.exec_lanes[0] != "exec" or len(set(self.exec_lanes)) != len(self.exec_lanes):
             raise IsolationError("exec_lanes: distinct launcher roles, the first one exec")
@@ -182,11 +191,23 @@ class LauncherIsolation:
             self._list(lane)  # a lane the launcher does not know fails here, at start, not under load
 
     def _names(self, role: Role) -> tuple[str, ...]:
-        return self.exec_lanes if role is Role.EXEC else (_ROLE_NAMES[role],)
+        lanes = self.exec_lanes
+        assert isinstance(lanes, tuple)  # resolved at start
+        return lanes if role is Role.EXEC else (_ROLE_NAMES[role],)
 
     def capacity(self, role: Role) -> int:
         """Rooms of ``role`` that may exist at once (the exclusive test role: one per lane)."""
         return len(self._names(role))
+
+    def _knows(self, role_name: str) -> bool:
+        """Whether the launcher has this role. Only its own "not allowed" answer means no: any other failure
+        stops the start, so a passing fault never quietly leaves a lane out."""
+        done = subprocess.run([*self.command, "list", role_name], capture_output=True, check=False)
+        if done.returncode == 0:
+            return True
+        if done.returncode == 64 and b"role not allowed" in done.stderr:
+            return False
+        raise IsolationError(f"could not ask the launcher for {role_name}: {_tail(done.stderr)}")
 
     def _list(self, role_name: str) -> list[str]:
         done = subprocess.run([*self.command, "list", role_name], capture_output=True, check=False)

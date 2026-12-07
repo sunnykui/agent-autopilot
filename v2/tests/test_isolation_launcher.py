@@ -34,6 +34,8 @@ elif cmd == "run":
     env = {a.split("=", 1)[0]: a.split("=", 1)[1] for f, a in zip(args, args[1:]) if f == "--env"}
     sys.exit(subprocess.run(argv, env={**os.environ, **env}).returncode)
 elif cmd == "list":
+    if args[0] not in ("work", "exec", "exec2", "review"):
+        print("refused: role not allowed", file=sys.stderr); sys.exit(64)  # as the real launcher answers
     print("\n".join(["0123456789abcdef"] if os.path.exists(state + "/" + args[0]) else []))
 elif cmd == "destroy":
     os.remove(state + "/" + args[0])
@@ -106,7 +108,9 @@ class LauncherBackendTest(unittest.TestCase):
         self.assertEqual(len(backend.stale_runs(api.Role.EXEC)), 2)
         backend.adopt(api.Role.EXEC, "0123456789abcdef").close()  # found in its lane and destroyed
         self.assertEqual(len(backend.stale_runs(api.Role.EXEC)), 1)
-        for bad in ((), ("exec2",), ("exec", "exec")):
+        auto = LauncherIsolation(self.backend.command, exec_lanes="auto")  # what the launcher has, no list kept here
+        self.assertEqual(auto.exec_lanes, ("exec", "exec2"))
+        for bad in ((), ("exec2",), ("exec", "exec"), "exec"):
             with self.subTest(bad=bad), self.assertRaises(api.IsolationError):
                 LauncherIsolation(self.backend.command, exec_lanes=bad)
 

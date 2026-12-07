@@ -4,6 +4,7 @@
 #   sudo ./identities.sh create [PREFIX] [BASE_DIR]
 #   sudo ./identities.sh remove [PREFIX] [BASE_DIR]
 #   ./identities.sh check  [PREFIX] [BASE_DIR]     # no root needed
+#   EXEC_LANES=N (1-8, default 2): how many test lanes (exec, exec2, ... execN)
 #
 # PREFIX defaults to "autopilot"; users are named PREFIX-ROLE. BASE_DIR defaults to /var/lib/PREFIX.
 # Each user gets its own group, a home directory only it can enter, and no login shell.
@@ -11,7 +12,20 @@
 # "create" is safe to run again. "remove" deletes the users and BASE_DIR.
 set -euo pipefail
 
-ROLES=(gate work exec exec2 review verify-dev verify-prod custodian)
+# Test lanes: one exclusive system user each (exec, exec2, ... execN). EXEC_LANES sets how many (1-8, default 2):
+# a bigger machine takes more test runs at once by running this again with a larger number.
+lanes() {
+    local n="${EXEC_LANES:-2}" i
+    if [[ ! "$n" =~ ^[1-8]$ ]]; then
+        echo "EXEC_LANES must be 1 to 8" >&2
+        exit 2
+    fi
+    echo exec
+    for ((i = 2; i <= n; i++)); do echo "exec$i"; done
+}
+lanes >/dev/null  # a bad EXEC_LANES stops here, not in the subshell below
+mapfile -t LANES < <(lanes)
+ROLES=(gate work "${LANES[@]}" review verify-dev verify-prod custodian)
 MARKER=.autopilot-install
 
 action="${1:-}"
@@ -72,7 +86,8 @@ remove() {
         echo "remove the launcher first (launcher.sh remove $prefix)" >&2
         exit 2
     fi
-    for role in "${ROLES[@]}"; do
+    mapfile -t installed < <(getent passwd | cut -d: -f1 | sed -n "s/^$prefix-\\(exec[0-9]*\\)$/\\1/p")
+    for role in "${ROLES[@]}" "${installed[@]}"; do
         user="$prefix-$role"
         if id "$user" >/dev/null 2>&1; then
             pkill -KILL -u "$user" 2>/dev/null || true

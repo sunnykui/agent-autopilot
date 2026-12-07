@@ -3,6 +3,7 @@
 #
 #   sudo ./launcher.sh install [PREFIX] [BASE_DIR] [EXTRA_PATH]
 #   sudo ./launcher.sh remove  [PREFIX] [BASE_DIR]
+#   EXEC_LANES=N (1-8, default 2): test lanes, as for identities.sh (run that first with the same N)
 #
 # Run identities.sh first. EXTRA_PATH is a root-owned directory with the model CLIs
 # (prepended to PATH inside runs). One launcher per host.
@@ -14,7 +15,20 @@
 #   /etc/sudoers.d/autopilot-PREFIX          PREFIX-gate may run the launcher, nothing else
 set -euo pipefail
 
-LAUNCHABLE=(work exec exec2 review verify-dev verify-prod custodian)
+# Test lanes: one exclusive system user each (exec, exec2, ... execN). EXEC_LANES sets how many (1-8, default 2):
+# a bigger machine takes more test runs at once by running this again with a larger number.
+lanes() {
+    local n="${EXEC_LANES:-2}" i
+    if [[ ! "$n" =~ ^[1-8]$ ]]; then
+        echo "EXEC_LANES must be 1 to 8" >&2
+        exit 2
+    fi
+    echo exec
+    for ((i = 2; i <= n; i++)); do echo "exec$i"; done
+}
+lanes >/dev/null  # a bad EXEC_LANES stops here, not in the subshell below
+mapfile -t LANES < <(lanes)
+LAUNCHABLE=(work "${LANES[@]}" review verify-dev verify-prod custodian)
 LAUNCHER=/usr/local/libexec/autopilot-launch
 CONFIG_DIR=/etc/autopilot
 
@@ -111,7 +125,7 @@ print(json.dumps(kept | {
     "runs_dir": f"{base}/runs",
     "hidden_dirs": [base],
     "roles": roles,
-    "exclusive_roles": ["exec", "exec2"],  # test rooms: one run per user; a second lane is a second user
+    "exclusive_roles": [r for r in roles if r == "exec" or (r.startswith("exec") and r[4:].isdigit())],
     "max_timeout_seconds": 7200,
     "max_tasks": 4096,
     "max_memory_mb": max(1024, memory_mb * 2 // 5),
