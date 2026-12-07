@@ -18,6 +18,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from autopilot.kernel import locks
+from autopilot.kernel.interfaces import Forge, ForgeTemporaryError
+
+FETCH_TURN_SECONDS = 600  # a fetch waits this long for another process's fetch, then counts as the host busy
+
 REGULAR, EXECUTABLE, SYMLINK, SUBMODULE = "100644", "100755", "120000", "160000"
 ABSENT = "000000"
 _TAR_BLOCK = 512
@@ -67,10 +72,25 @@ class Mirror:
 
     @classmethod
     def init(cls, git_dir: Path) -> Mirror:
-        git_dir.mkdir(parents=True, exist_ok=True)
+        git_dir.parent.mkdir(parents=True, exist_ok=True)
         mirror = cls(git_dir)
-        mirror._git("init", "--bare", "--quiet", str(git_dir))
+        with locks.held(mirror._refs_lock()):
+            git_dir.mkdir(exist_ok=True)
+            mirror._git("init", "--bare", "--quiet", str(git_dir))
         return mirror
+
+    def _refs_lock(self) -> Path:
+        return self.git_dir.with_name(self.git_dir.name + ".refs.lock")
+
+    def fetch(self, forge: Forge, repo: str, branch: str) -> str:
+        """Fetch ``branch`` into the mirror and return its commit. The only way to fetch: the gate's
+        processes share the mirror, and another fetch between the update and the read of the branch would
+        hand back someone else's commit."""
+        try:
+            with locks.held(self._refs_lock(), wait=FETCH_TURN_SECONDS):
+                return forge.fetch(repo, branch, self.git_dir)
+        except locks.Busy:
+            raise ForgeTemporaryError(f"fetch {repo} {branch}: the mirror is busy") from None
 
     # -- plumbing ---------------------------------------------------------
 

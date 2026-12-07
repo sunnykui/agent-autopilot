@@ -6,7 +6,11 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from autopilot.gate.workers import Workers
+    from autopilot.wiring import Gate
 
 from autopilot.kernel.config import ConfigError
 from autopilot.kernel.options import BUILTIN
@@ -34,6 +38,9 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     run.add_argument("--once", action="store_true", help="one pass, then exit")
     run.add_argument("--interval", type=int, default=300, help="seconds between passes")
+    worker = commands.add_parser("work-ticket", help="internal: the scheduler's worker for one ticket")
+    worker.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    worker.add_argument("ticket")
     exam = commands.add_parser("exam", help="run the review exam: detection and false-positive rate per reviewer")
     exam.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     exam.add_argument("--questions", type=Path, required=True, help="folder of question files")
@@ -110,6 +117,8 @@ def main(argv: list[str] | None = None) -> int:
         return _tickets(args.config)
     if args.command == "run":
         return _run(args.config, once=args.once, interval=args.interval)
+    if args.command == "work-ticket":
+        return _work_ticket(args.config, args.ticket)
     if args.command == "delivery":
         return _delivery(args)
     if args.command == "approve":
@@ -181,8 +190,13 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
     if lock is None:
         print("another gate is running on this ledger; not starting a second one", file=sys.stderr)
         return 75
-    _clean_rooms(gate.rooms, gate.ledger)  # safe only now: no other scheduler can own a room
+    workers = gate.flow.workers = _workers(config, gate)
+    if not _any_ticket_worked(gate):
+        _clean_rooms(gate.rooms, gate.ledger)  # safe only now: no scheduler or worker can own a room
     while True:
+        for ticket, step in gate.flow.reap_workers():  # first: nothing below may wait on a hung worker
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
+        gate.flow.ramp_step()  # before the approvals, which may fill slots too
         gate.refresh()
         try:
             for note in apply_approvals(gate):
@@ -191,6 +205,9 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
             print(f"approvals: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         for ticket, step in gate.flow.run_once():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
+        if once:  # one pass: the workers it started finish within it
+            for ticket, what in workers.wait_all():
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
         if gate.delivery is not None:
             gate.delivery.run_once()
         if gate.reports is not None:
@@ -325,6 +342,48 @@ def _hold_lock(ledger_path: Path) -> IO[str] | None:
         handle.close()
         return None
     return handle
+
+
+WORKER_DEADLINE_SECONDS = 12 * 3600
+APP_DIR = Path(__file__).resolve().parent.parent  # the folder that holds the autopilot package
+_BOOT = "import sys; sys.path.insert(0, sys.argv[1]); from autopilot.__main__ import main; sys.exit(main(sys.argv[2:]))"
+
+
+def _workers(config: Path, gate: Gate) -> Workers:
+    """Ticket workers for the scheduler: each a fresh ``python3 -I`` of this same code (SPEC §4.1)."""
+    import time
+
+    from autopilot.gate.workers import Workers
+
+    flow = gate.flow
+    return Workers(
+        ledger=gate.ledger,
+        command=lambda ticket: [sys.executable, "-I", "-c", _BOOT, str(APP_DIR), "work-ticket", "--config",
+                                str(config), ticket],  # fmt: skip
+        clock=time.monotonic,
+        # Only for a worker that hangs: each stage (writer, tests, reviews) has its own time limit already.
+        deadline_seconds=WORKER_DEADLINE_SECONDS,
+        on_too_many=flow.worker_failed,
+        clean_rooms=lambda: _clean_rooms(gate.rooms, gate.ledger),
+    )
+
+
+def _work_ticket(config: Path, ticket: str) -> int:
+    """One ticket's work, by a worker the scheduler started: with the policies read as the scheduler does.
+    A failure here exits non-zero, which the scheduler counts against the worker."""
+    from autopilot.wiring import build
+
+    gate = build(config)
+    print(f"{ticket} {gate.flow.work_owned(ticket, gate.refresh).value}", flush=True)
+    return 0
+
+
+def _any_ticket_worked(gate: Gate) -> bool:
+    """Whether some process (a worker left from before) still holds a ticket's lock."""
+    from autopilot.gate.workers import ticket_lock
+    from autopilot.kernel import locks
+
+    return any(locks.is_held(ticket_lock(gate.ledger, t)) for t in gate.ledger.tickets())
 
 
 def _clean_rooms(rooms: object, ledger: object) -> None:

@@ -27,6 +27,7 @@ from autopilot.gate import checklist
 from autopilot.gate.approvals import approve_hint
 from autopilot.gate.flow import TicketFlow
 from autopilot.gate.retro import RETRO
+from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Notice, Notifier
 from autopilot.kernel.ledger import Event, EventKind, Ledger
 from autopilot.kernel.states import State
@@ -50,18 +51,22 @@ class Digest:
     _seen: set[str] | None = field(default=None, repr=False)
 
     def notify(self, notice: Notice) -> None:
-        if self._seen is None:
-            self._seen = {str(e.payload.get("key")) for e in _notices(self.ledger)}
-        if notice.dedupe_key in self._seen:
+        if self._seen is not None and notice.dedupe_key in self._seen:
             return
-        if notice.urgent:
-            self.inner.notify(notice)  # sent before it is recorded: a crash between repeats it, never loses it
-        self.ledger.record(
-            EventKind.GATE_DECISION, None,
-            {"gate": NOTICE, "key": notice.dedupe_key, "title": notice.title, "body": notice.body[:2000],
-             "urgent": notice.urgent},
-        )  # fmt: skip
-        self._seen.add(notice.dedupe_key)
+        # The scheduler and its ticket workers each have a digest: the check and the record are made under
+        # one lock, against the ledger as it is now, so a notice goes out once whoever sends it.
+        with locks.held(self.ledger.lock_path("notice")):
+            self._seen = {str(e.payload.get("key")) for e in _notices(self.ledger)}
+            if notice.dedupe_key in self._seen:
+                return
+            if notice.urgent:
+                self.inner.notify(notice)  # sent before it is recorded: a crash between repeats it, never loses it
+            self.ledger.record(
+                EventKind.GATE_DECISION, None,
+                {"gate": NOTICE, "key": notice.dedupe_key, "title": notice.title, "body": notice.body[:2000],
+                 "urgent": notice.urgent},
+            )  # fmt: skip
+            self._seen.add(notice.dedupe_key)
 
 
 def _notices(ledger: Ledger) -> list[Event]:

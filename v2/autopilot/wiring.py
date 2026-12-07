@@ -43,14 +43,25 @@ from autopilot.gate.flow import Limits, RepoConfig, TicketFlow
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.report import Digest, Reports
 from autopilot.gate.review import Reviewer
+from autopilot.gate.rooms import QueuedRooms
 from autopilot.gate.testcheck import TestChecker, TestRules
 from autopilot.gate.verify import Environment, RoomVerifier
 from autopilot.kernel.config import ConfigError, Value
-from autopilot.kernel.interfaces import AgentAdapter, Forge, ForgeTemporaryError, IsolationBackend, Notice, Notifier
+from autopilot.kernel.interfaces import (
+    AgentAdapter,
+    Forge,
+    ForgeTemporaryError,
+    IsolationBackend,
+    Notice,
+    Notifier,
+    Role,
+)  # fmt: skip
 from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.policy import PolicyDecision, decide
 from autopilot.settings import Selection, host_layers, policy_values, read_toml, validate_host, validate_policy
+
+ROOM_TURN_SECONDS = 1800  # how long a worker waits for the test room before waiting as a resource
 
 BUILT_IN_PROTECTED = (".github/**", ".autopilot/**")
 _AGENT_PLUGIN = "autopilot.plugins.agent_cli"
@@ -128,7 +139,10 @@ def build(path: Path) -> Gate:
         return mirror_cache[repo]
 
     forge: Forge = _plugin(gate, "forge", mirrors=lambda repo: mirror(repo).git_dir)
-    rooms: IsolationBackend = _plugin(gate, "isolation")
+    # Ticket workers run side by side: they take the exclusive test room in turn (SPEC §4.1).
+    rooms: IsolationBackend = QueuedRooms(
+        _plugin(gate, "isolation"), lambda role: ledger.lock_path(f"room-{role.value}"), {Role.EXEC}, ROOM_TURN_SECONDS
+    )
     channel: Notifier = _plugin(gate, "notifier")
     notifier: Notifier = Digest(ledger, channel)  # urgent notices at once, the rest in the daily report
     author = _table(gate, "author", "gate")
@@ -267,7 +281,7 @@ def build(path: Path) -> Gate:
 
     def refresh_one(name: str) -> None:
         try:
-            tip = forge.fetch(name, repos[name].base_branch, mirror(name).git_dir)
+            tip = mirror(name).fetch(forge, name, repos[name].base_branch)
         except ForgeTemporaryError:
             return  # keep the last known configuration (held if there is none yet)
         decisions = {

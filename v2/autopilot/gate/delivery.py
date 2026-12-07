@@ -161,7 +161,7 @@ class Delivery:
 
     def _repo(self, cfg: DeliveryConfig) -> None:
         mirror = self.mirrors(cfg.repo)
-        main = self.forge.fetch(cfg.repo, cfg.base_branch, mirror.git_dir)
+        main = mirror.fetch(self.forge, cfg.repo, cfg.base_branch)
         self._guarded(cfg, "merge-shas", lambda: self._fill_merge_shas(cfg))
         self._guarded(cfg, "revert", lambda: self._revert_step(cfg, main))
         for index, target in enumerate(cfg.targets):

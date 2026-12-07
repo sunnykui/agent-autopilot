@@ -14,15 +14,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from autopilot.gate import checklist
 from autopilot.gate.approvals import RULES
 from autopilot.gate.executor import APPROVAL, PATCH_GATE, Candidate
 from autopilot.gate.text import closing_keyword, marker_of, with_marker
+from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Forge, ForgeRejected, ForgeTemporaryError, PullRequest
 from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, Verdict
 
@@ -76,12 +79,46 @@ class ReviewPolicy:
         return len(passed) >= self.required_families and bool(passed - {self.writer_family})
 
 
+def _one_writer[**P, T](method: Callable[P, T]) -> Callable[P, T]:
+    """Hold the broker lock from the remote read before a write until its intent is settled.
+
+    The scheduler and its ticket workers each have a broker; reconciliation (which takes the same lock,
+    without waiting) then never settles an intent that a live process is still sending.
+    """
+
+    @functools.wraps(method)
+    def locked(*args: P.args, **kwargs: P.kwargs) -> T:
+        broker = args[0]
+        assert isinstance(broker, Broker)
+        with broker._writing():
+            return method(*args, **kwargs)
+
+    return locked
+
+
 class Broker:
     def __init__(
         self, forge: Forge, ledger: Ledger, *, max_reconcile_tries: int = 5, settle_seconds: float = 60.0
     ) -> None:
         self._forge, self._ledger, self._max_tries = forge, ledger, max_reconcile_tries
         self._settle = settle_seconds
+        self._depth = 0  # writes nested in this broker already hold the lock
+
+    @contextlib.contextmanager
+    def _writing(self, *, wait: float | None = None) -> Iterator[None]:
+        if self._depth:
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+            return
+        with locks.held(self._ledger.lock_path("broker"), wait=wait):
+            self._depth = 1
+            try:
+                yield
+            finally:
+                self._depth = 0
 
     # -- requests from the workspace --------------------------------------
 
@@ -147,6 +184,7 @@ class Broker:
 
     # -- writes -----------------------------------------------------------
 
+    @_one_writer
     def push(self, repo: str, branch: str, candidate: Candidate, policy: ReviewPolicy, *, generation: int) -> None:
         """Push a candidate that passed the patch gate, the local test check and the reviews (SPEC §4.1)."""
         self._require_target(candidate.ticket_id, repo, branch)
@@ -168,6 +206,7 @@ class Broker:
         self._send(op_id, lambda: self._forge.push(repo, branch, candidate.head_sha, expected_head=current))
         self._ledger.complete_intent(op_id, {"head": candidate.head_sha})
 
+    @_one_writer
     def push_revert(self, repo: str, ticket_id: str, sha: str, *, generation: int) -> None:
         """Push a commit the gate checked to be a pure revert of the ticket's merge (SPEC §6.3: light gate)."""
         branch = revert_branch_of(ticket_id)
@@ -183,6 +222,7 @@ class Broker:
         self._send(op_id, lambda: self._forge.push(repo, branch, sha, expected_head=current))
         self._ledger.complete_intent(op_id, {"head": sha})
 
+    @_one_writer
     def merge_revert(self, repo: str, number: int, base_branch: str, *, ticket_id: str, generation: int) -> str:
         """Merge a revert: required checks green and the pure-revert check, both on the head shown now."""
         pull = self._forge.pull_request(repo, number)
@@ -203,6 +243,7 @@ class Broker:
         self._ledger.complete_intent(op_id, {"merge_sha": merge_sha})
         return merge_sha
 
+    @_one_writer
     def open_pull_request(
         self, repo: str, branch: str, base_branch: str, *, ticket_id: str, issue: int, title: str, summary: str,
         generation: int, revert: bool = False,
@@ -233,6 +274,7 @@ class Broker:
         self._ledger.complete_intent(op_id, {"number": pull.number})
         return pull
 
+    @_one_writer
     def comment(self, repo: str, number: int, body: str, *, ticket_id: str, generation: int) -> None:
         if closing_keyword(body):
             raise Refused("comment text must not contain an issue-closing keyword")
@@ -247,6 +289,7 @@ class Broker:
         self._send(op_id, lambda: self._forge.comment(repo, number, with_marker(body, op_id)))
         self._ledger.complete_intent(op_id, {})
 
+    @_one_writer
     def merge(
         self, repo: str, number: int, base_branch: str, policy: ReviewPolicy, *, ticket_id: str, generation: int
     ) -> str:
@@ -300,6 +343,13 @@ class Broker:
         of "not there" shortly after sending is not believed yet: the intent is
         left as it is, without using up an attempt.
         """
+        try:
+            with self._writing(wait=0):  # a write in flight elsewhere: settle on a later pass
+                return self._reconcile()
+        except locks.Busy:
+            return {}
+
+    def _reconcile(self) -> dict[str, IntentStatus]:
         settled: dict[str, IntentStatus] = {}
         for intent in self._ledger.open_intents():
             if intent.kind not in KINDS:
@@ -334,6 +384,7 @@ class Broker:
         pull = self._forge.pull_request(str(detail["repo"]), number)
         return {"merge_sha": pull.merge_sha} if pull is not None and pull.merge_sha else {}
 
+    @_one_writer
     def close_issue(self, repo: str, number: int, *, ticket_id: str, generation: int) -> None:
         """Close the ticket's issue. Only the gate closes issues, after production verification (SPEC §4.2)."""
         self._require_repo(ticket_id, repo)

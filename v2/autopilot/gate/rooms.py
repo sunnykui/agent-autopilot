@@ -7,9 +7,14 @@ under the room's own identity (SPEC §4.1).
 
 from __future__ import annotations
 
+import contextlib
 import re
+from collections.abc import Callable, Collection, Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
-from autopilot.kernel.interfaces import IsolationError, Sandbox
+from autopilot.kernel import locks
+from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 
 REPO_DIR = "repo"
 _STAGE_SECONDS = 300
@@ -66,3 +71,51 @@ def collect_patch(sandbox: Sandbox, baseline: str) -> bytes:
     if outcome.exit_code != 0:
         raise IsolationError(f"could not collect the patch ({outcome.exit_code}): {outcome.stderr[-300:]!r}")
     return outcome.stdout
+
+
+class QueuedRooms:
+    """Rooms of an exclusive role (the launcher refuses a second one) are taken in turn by the gate's
+    processes, waiting up to ``wait_seconds`` instead of being refused at once; others pass straight on.
+    The launcher stays the authority: this only spares a worker the long wait after a refusal."""
+
+    def __init__(
+        self, inner: IsolationBackend, lock_of: Callable[[Role], Path], roles: Collection[Role], wait_seconds: float
+    ) -> None:
+        self.inner, self.name = inner, inner.name
+        self._lock_of, self._roles, self._wait = lock_of, frozenset(roles), wait_seconds
+
+    def open(self, role: Role) -> Sandbox:
+        if role not in self._roles:
+            return self.inner.open(role)
+        turn = locks.held(self._lock_of(role), wait=self._wait)
+        try:
+            turn.__enter__()
+        except locks.Busy:
+            raise SandboxBusy(f"{role.value}: still taken after {self._wait:.0f}s") from None
+        try:
+            return _InTurn(self.inner.open(role), turn)
+        except BaseException:
+            turn.__exit__(None, None, None)
+            raise
+
+    def __getattr__(self, name: str) -> Any:  # stale_runs, adopt: the plugin's own extras
+        return getattr(self.inner, name)
+
+
+class _InTurn:
+    def __init__(self, sandbox: Sandbox, turn: contextlib.AbstractContextManager[None]) -> None:
+        self._sandbox, self._turn = sandbox, turn
+
+    def run(
+        self, argv: Sequence[str], *, timeout_seconds: int, env: Mapping[str, str] | None = None, stdin: bytes = b""
+    ) -> RunOutcome:
+        return self._sandbox.run(argv, timeout_seconds=timeout_seconds, env=env, stdin=stdin)
+
+    def login(self, name: str, *, min_valid_seconds: int) -> None:
+        self._sandbox.login(name, min_valid_seconds=min_valid_seconds)
+
+    def close(self) -> None:
+        try:
+            self._sandbox.close()
+        finally:
+            self._turn.__exit__(None, None, None)

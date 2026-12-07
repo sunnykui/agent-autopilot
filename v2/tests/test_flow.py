@@ -30,6 +30,7 @@ from autopilot.gate.flow import (
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.review import Reviewer
 from autopilot.gate.testcheck import TestChecker, TestRules
+from autopilot.gate.workers import Workers, ticket_lock
 from autopilot.kernel.interfaces import (
     AgentCapabilities,
     AgentResult,
@@ -832,6 +833,102 @@ class FlowTest(unittest.TestCase):
         self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
         self.assertNotIn("migration", self.ledger.facts(ticket))
         self.assertIn("configure more reviewers", self.notifier.sent[-1].body)
+
+    def held_elsewhere(self, ticket: str) -> subprocess.Popen[bytes]:
+        """Another process (a worker) at work on ``ticket``: it holds the ticket's lock until killed."""
+        code = ("import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(60)")  # fmt: skip
+        proc = subprocess.Popen(["python3", "-c", code, str(ticket_lock(self.ledger, ticket))], stdout=subprocess.PIPE)
+        assert proc.stdout is not None and proc.stdout.readline() == b"held\n"
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def test_workers_take_the_long_work_and_the_ramp_starts_at_one_slot(self) -> None:
+        self.issue(2, "add() subtracts again")
+        flow = self.flow(slots=2)
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def spawn(argv: object) -> subprocess.Popen[bytes]:
+            proc = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+            spawned.append(proc)
+            return proc
+
+        flow.workers = Workers(self.ledger, lambda t: [t], lambda: self.now[0], 3600, flow.worker_failed,
+                               lambda: None, spawn=spawn)  # fmt: skip
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.STARTED)])
+        self.assertEqual(self.writer.started, [])  # the scheduler itself did not write
+        self.assertEqual(flow.run_once(), [])  # the one slot the ramp allows is taken; the worker is still at it
+        self.ledger.set_slot_cap(2, {"reason": "test"})
+        self.assertEqual(flow.run_once(), [("o/r#2", Step.STARTED)])
+        self.assertEqual(len(spawned), 2)
+
+    def test_the_scheduler_leaves_a_ticket_another_process_is_at_alone(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        holder = self.held_elsewhere(ticket)
+        self.assertEqual(flow.run_once(), [(ticket, Step.IDLE)])
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        holder.kill()
+        holder.wait()
+        self.assertIn((ticket, Step.MERGED), flow.run_once())
+
+    def test_two_tickets_publishing_at_once_keep_the_repositorys_allowance(self) -> None:
+        # Found in the design review: intake checks the allowance, but two claimed tickets could both publish.
+        self.issue(2, "add() subtracts again")
+        flow = self.flow(max_published_open=1)
+        claimed = self.flow(max_published_open=3, slots=2)
+        self.ledger.set_slot_cap(2, {"reason": "test"})
+        self.assertEqual(claimed.intake(claimed.repos[REPO]), "o/r#1")
+        self.assertEqual(claimed.intake(claimed.repos[REPO]), "o/r#2")  # both claimed before either published
+        self.assertEqual(flow.work("o/r#1"), Step.PUBLISHED)
+        self.assertEqual(flow.work("o/r#2"), Step.WAITING)
+        self.assertIs(self.ledger.ticket("o/r#2").state, State.WAITING_RESOURCE)
+        self.assertIn("allowance", str(self.ledger.events(kind=EventKind.TICKET, ticket_id="o/r#2")[-1].payload["reason"]))
+
+    def test_a_push_that_did_not_finish_still_counts_against_the_allowance(self) -> None:
+        # Found in review: between the push and the move to published the ticket did not count.
+        self.issue(2, "add() subtracts again")
+        claimed = self.flow(slots=2)
+        self.ledger.set_slot_cap(2, {"reason": "test"})
+        claimed.intake(claimed.repos[REPO])
+        claimed.intake(claimed.repos[REPO])
+        flow = self.flow(max_published_open=1)
+        self.forge.fail_next(after_effect=True)  # the push landed, but nobody heard back
+        self.assertEqual(flow.work("o/r#1"), Step.WAITING)
+        self.assertEqual(flow.work("o/r#2"), Step.WAITING)
+        self.assertIn("allowance", str(self.ledger.events(kind=EventKind.TICKET, ticket_id="o/r#2")[-1].payload["reason"]))
+
+    def test_a_worker_prepares_only_with_the_ticket_in_hand(self) -> None:
+        # Found in review: a worker read the policies (fetching, maybe notifying) before taking the ticket.
+        flow = self.flow()
+        flow.intake(flow.repos[REPO])
+        prepared: list[int] = []
+        holder = self.held_elsewhere("o/r#1")
+        self.assertEqual(flow.work_owned("o/r#1", lambda: prepared.append(1)), Step.IDLE)
+        self.assertEqual(prepared, [])
+        holder.kill()
+        holder.wait()
+        self.assertEqual(flow.work_owned("o/r#1", lambda: prepared.append(1)), Step.PUBLISHED)
+        self.assertEqual(prepared, [1])
+
+    def test_a_ticket_waiting_for_a_slot_does_not_hold_up_the_others(self) -> None:
+        flow = self.flow()
+        for n, path in ((7, (State.CLAIMED, State.RUNNING)), (8, (State.CLAIMED, State.RUNNING, State.PUBLISHED)),
+                        (9, (State.CLAIMED,))):  # fmt: skip
+            self.ledger.create_ticket(f"o/r#{n}", REPO)
+            for state in path:
+                self.ledger.move_ticket(f"o/r#{n}", state, reason="x", slot_limit=9)
+        for n in (7, 8):
+            self.ledger.move_ticket(f"o/r#{n}", State.WAITING_RESOURCE, reason="x", wake="at:0")
+        flow._wake_due()  # o/r#9 holds the one slot: o/r#7 waits on, o/r#8 needs none and goes back
+        self.assertIs(self.ledger.ticket("o/r#7").state, State.WAITING_RESOURCE)
+        self.assertIs(self.ledger.ticket("o/r#8").state, State.PUBLISHED)
 
     def test_merging_waits_while_delivery_holds_the_repository(self) -> None:
         flow = self.flow()

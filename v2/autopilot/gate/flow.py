@@ -13,7 +13,7 @@ import fnmatch
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
-from autopilot.gate import checklist
+from autopilot.gate import checklist, ramp
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
@@ -25,6 +25,8 @@ from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import collect_patch, stage_workspace
 from autopilot.gate.testcheck import TestChecker
 from autopilot.gate.text import closing_keyword
+from autopilot.gate.workers import Workers, ticket_lock
+from autopilot.kernel import locks
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     Budget,
@@ -122,6 +124,8 @@ class Step(enum.Enum):
     WAITING = "waiting"
     EXHAUSTED = "exhausted"
     APPROVED = "approved"  # the owner's signed approval sent a waiting ticket on
+    STARTED = "started"  # handed to a ticket worker of its own
+    CRASHED = "crashed"  # its worker died or hung
     AGAIN = "again"  # internal: back to the writer within the same pass
 
 
@@ -182,6 +186,7 @@ class TicketFlow:
     retro_agent: AgentAdapter | None = None  # asks for lessons after rework (SPEC §7); None: numbers only
     retro_seconds: int = 300
     merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
+    workers: Workers | None = None  # None: tickets are worked in this process, one after another
     _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
 
     # -- scheduler ----------------------------------------------------------
@@ -190,6 +195,8 @@ class TicketFlow:
         """One pass: settle unknown writes, wake due waits, follow published work, continue, take new work."""
         done: list[tuple[str, Step]] = []
         self._holds = {}  # hold labels are read afresh each pass
+        done += self.reap_workers()
+        self._ramp()
         self.broker.reconcile()
         self._wake_due()
         # First: what the owner approved or merged goes on in this same pass.
@@ -197,15 +204,15 @@ class TicketFlow:
             if self._held(ticket):
                 continue
             if self._approved(ticket):
-                done.append((ticket, self._guarded(ticket, self._carry_on)))
+                done.append((ticket, self._owned(ticket, self._carry_on)))
             elif self.ledger.facts(ticket).get("migration"):
-                done.append((ticket, self._guarded(ticket, self._owner_merged)))
+                done.append((ticket, self._owned(ticket, self._owner_merged)))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
-                done.append((ticket, self._guarded(ticket, self.settle)))
+                done.append((ticket, self._owned(ticket, self.settle)))
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
             if not self._held(ticket):
-                done.append((ticket, self._guarded(ticket, self.work)))
+                done.append((ticket, self._begin(ticket)))
         self._retrospect_one()
         for repo in self.repos.values():
             try:
@@ -215,8 +222,50 @@ class TicketFlow:
                                             f"{type(error).__name__}: {error}"[:300], False))  # fmt: skip
                 continue
             if claimed is not None:
-                done.append((claimed, self._guarded(claimed, self.work)))
-        return done
+                done.append((claimed, self._begin(claimed)))
+        return [(t, step) for t, step in done if step is not Step.IDLE or self.workers is None]
+
+    def _owned(self, ticket: str, step: Callable[[str], Step]) -> Step:
+        """Run ``step`` holding the ticket's lock; a ticket another process is at is left alone this pass."""
+        try:
+            with locks.held(ticket_lock(self.ledger, ticket), wait=0):
+                return self._guarded(ticket, step)
+        except locks.Busy:
+            return Step.IDLE
+
+    def _begin(self, ticket: str) -> Step:
+        """Work on a ticket that holds a slot: in a worker of its own, or here."""
+        if self.workers is None:
+            return self._owned(ticket, self.work)
+        return Step.STARTED if self.workers.start(ticket) else Step.IDLE
+
+    def work_owned(self, ticket: str, prepare: Callable[[], None] = lambda: None) -> Step:
+        """What a ticket worker does (``autopilot work-ticket``): with the ticket's lock, ``prepare`` (read
+        the policies), then the ticket's work if it is still to do. Nothing happens without the lock."""
+
+        def owned(ticket: str) -> Step:
+            prepare()
+            return Step.IDLE if self._held(ticket) else self.work(ticket)
+
+        return self._owned(ticket, owned)
+
+    def worker_failed(self, ticket: str, why: str) -> None:
+        """A ticket whose worker keeps failing goes to the owner."""
+        self._try_wait(ticket, lambda: self._wait_human(ticket, why))
+
+    def ramp_step(self) -> None:
+        """Before anything that may fill a slot (also the owner's approvals)."""
+        self._ramp()
+
+    def reap_workers(self) -> list[tuple[str, Step]]:
+        return [] if self.workers is None else [(t, Step.CRASHED) for t, what in self.workers.reap() if what != "done"]
+
+    def _ramp(self) -> None:
+        """The throughput ramp (``ramp``): one step a pass; a change is news for the owner."""
+        change = ramp.step(self.ledger, self.limits.slots)
+        if change:
+            level = ramp.current(self.ledger)
+            self.notifier.notify(Notice(f"ramp:{level.since}", f"slots: {level.level}", change, False))
 
     def _held(self, ticket: str) -> bool:
         cfg = self.repos.get(self.ledger.ticket_repo(ticket))
@@ -294,11 +343,11 @@ class TicketFlow:
                 try:
                     self.ledger.move_ticket(ticket, current.resume_to, reason="wait over", slot_limit=self.limits.slots)
                 except SlotsFull:
-                    return
+                    continue  # this one waits for a slot; others may wake into states that take none
 
     def intake(self, cfg: RepoConfig) -> str | None:
         """Claim the oldest eligible issue, if a slot and the per-repository allowance are free (no model call)."""
-        if self.ledger.slots_in_use() >= self.limits.slots:
+        if self.ledger.slots_in_use() >= min(self.limits.slots, self.ledger.slot_cap()):
             return None
         if cfg.paused or cfg.hold:
             return None
@@ -344,7 +393,7 @@ class TicketFlow:
         mirror = self.mirrors(cfg.repo)
         if not facts.get("base"):
             try:
-                base = self.forge.fetch(cfg.repo, cfg.base_branch, mirror.git_dir)
+                base = mirror.fetch(self.forge, cfg.repo, cfg.base_branch)
             except ForgeTemporaryError as error:
                 return self._wait_resource(ticket, f"could not fetch: {error}")
             self._fact(ticket, base=base)
@@ -527,9 +576,22 @@ class TicketFlow:
         title = _one_line(str(facts.get("title", "")))
         if closing_keyword(title):
             title = f"change for issue {number}"
-        branch = branch_of(ticket)
         asked = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, candidate.paths))
         policy = ReviewPolicy(required, writer_family, asked)
+        # Publications go one at a time, so the repository's allowance of pushed, unfinished tickets holds
+        # with several workers too (intake checks it as well, but two claimed tickets may publish at once).
+        with locks.held(self.ledger.lock_path("publish")):
+            others = self.ledger.published_open(cfg.repo) - int(self.ledger.was_pushed(ticket))
+            if others >= self._lim(cfg).max_published_open:
+                return self._wait_resource(ticket, "the repository's allowance of open pull requests is full")
+            self.ledger.mark_pushed(ticket)
+            return self._push_and_open(ticket, cfg, candidate, policy, title, number, required, writer_family)
+
+    def _push_and_open(
+        self, ticket: str, cfg: RepoConfig, candidate: Candidate, policy: ReviewPolicy, title: str, number: int,
+        required: int, writer_family: str,
+    ) -> Step:  # fmt: skip
+        branch = branch_of(ticket)
         generation = self.ledger.generation()
         try:
             self.broker.push(cfg.repo, branch, candidate, policy, generation=generation)

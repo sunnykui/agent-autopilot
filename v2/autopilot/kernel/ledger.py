@@ -165,7 +165,9 @@ class Ledger:
         self.path = Path(path)
         self._clock = clock
         self._new_id = new_id
-        self._db = sqlite3.connect(str(path), isolation_level=None)
+        # Several processes share the file (the scheduler and its ticket workers): wait for a busy
+        # database instead of failing at once.
+        self._db = sqlite3.connect(str(path), isolation_level=None, timeout=60)
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.execute("PRAGMA journal_mode = WAL")
         self._db.execute("PRAGMA synchronous = FULL")
@@ -174,6 +176,10 @@ class Ledger:
 
     def close(self) -> None:
         self._db.close()
+
+    def lock_path(self, name: str) -> Path:
+        """The file of a lock the gate's processes share for this ledger (``autopilot.kernel.locks``)."""
+        return Path(f"{self.path}.{name}.lock")
 
     # -- transactions -----------------------------------------------------
 
@@ -226,17 +232,18 @@ class Ledger:
             self._append(EventKind.HUMAN_ACTION, ticket_id, payload)
             return True
 
-    def events(self, *, kind: EventKind | None = None, ticket_id: str | None = None) -> list[Event]:
+    def events(self, *, kind: EventKind | None = None, ticket_id: str | None = None, after: int = 0) -> list[Event]:
+        """Events in order; ``after``: only those with a greater sequence number."""
         sql = "SELECT seq, ts, kind, ticket_id, attempt_id, payload FROM events"
-        where, args = [], []
+        where: list[str] = ["seq > ?"]
+        args: list[object] = [after]
         if kind is not None:
             where.append("kind = ?")
             args.append(kind.value)
         if ticket_id is not None:
             where.append("ticket_id = ?")
             args.append(ticket_id)
-        if where:
-            sql += " WHERE " + " AND ".join(where)
+        sql += " WHERE " + " AND ".join(where)
         rows = self._db.execute(sql + " ORDER BY seq", args).fetchall()
         return [Event(r[0], r[1], EventKind(r[2]), r[3], r[4], json.loads(r[5])) for r in rows]
 
@@ -304,8 +311,9 @@ class Ledger:
             if occupies_slot(after) and not occupies_slot(before):
                 if slot_limit is None:
                     raise LedgerError(f"moving to {target.value} takes a slot; slot_limit is required")
-                if self.slots_in_use() >= slot_limit:
-                    raise SlotsFull(f"all {slot_limit} execution slot(s) are in use")
+                limit = min(slot_limit, self.slot_cap())  # the throughput ramp may allow fewer than configured
+                if self.slots_in_use() >= limit:
+                    raise SlotsFull(f"all {limit} execution slot(s) are in use")
             seq = self._append(
                 EventKind.TICKET,
                 ticket_id,
@@ -337,6 +345,15 @@ class Ledger:
     def slots_in_use(self) -> int:
         """Tickets holding an execution slot. Waiting tickets do not count."""
         return sum(1 for _, state in self._all_tickets() if occupies_slot(state))
+
+    def mark_pushed(self, ticket_id: str) -> None:
+        """Count the ticket as pushed from the moment a push is decided: if the push fails, its outcome is
+        unknown or the process dies, the branch may still be on the remote."""
+        self._db.execute("UPDATE tickets SET pushed = 1 WHERE ticket_id = ?", (ticket_id,))
+
+    def was_pushed(self, ticket_id: str) -> bool:
+        row = self._db.execute("SELECT pushed FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
+        return bool(row and row[0])
 
     def published_open(self, repo: str) -> int:
         """Tickets of ``repo`` that were pushed to the remote and are not finished yet."""
@@ -391,6 +408,24 @@ class Ledger:
         return [Attempt(*r) for r in rows]
 
     # -- outward writes ---------------------------------------------------
+
+    def slot_cap(self) -> int:
+        """The most slots any move may fill (the throughput ramp's level); no cap until one is set."""
+        row = self._db.execute("SELECT value FROM meta WHERE key = 'slot_cap'").fetchone()
+        return int(row[0]) if row else 1 << 30
+
+    def set_slot_cap(self, cap: int, payload: Payload, *, seen: int | None = None) -> bool:
+        """Set the cap and record why, in one transaction. ``seen``: the last event the decision read; if
+        anything was recorded since, nothing is set (False) and the caller decides again."""
+        if cap < 1:
+            raise LedgerError("the slot cap is at least 1")
+        with self._tx():
+            last = self._db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]
+            if seen is not None and last != seen:
+                return False
+            self._db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('slot_cap', ?)", (str(cap),))
+            self._append(EventKind.FACT, "ramp", {"ramp": {**payload, "level": cap}})
+        return True
 
     def generation(self) -> int:
         row = self._db.execute("SELECT value FROM meta WHERE key = 'generation'").fetchone()
