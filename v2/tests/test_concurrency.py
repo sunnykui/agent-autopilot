@@ -294,6 +294,17 @@ class RoomQueueTest(Base):
         first.close()
         rooms.open(Role.EXEC).close()
 
+    def test_one_turn_per_lane(self) -> None:
+        inner = FakeIsolation()
+        inner.capacity = lambda role: 2  # type: ignore[attr-defined]
+        rooms = QueuedRooms(inner, lambda role: self.dir / f"{role.value}.lock", {Role.EXEC}, 0.3, poll=0.05)
+        one, two = rooms.open(Role.EXEC), rooms.open(Role.EXEC)
+        with self.assertRaises(SandboxBusy):
+            rooms.open(Role.EXEC)
+        two.close()
+        rooms.open(Role.EXEC).close()
+        one.close()
+
 
 class NoticeTest(Base):
     def test_two_processes_send_a_notice_once(self) -> None:

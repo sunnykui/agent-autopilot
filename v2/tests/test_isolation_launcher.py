@@ -19,7 +19,7 @@ import os, subprocess, sys
 state = os.environ["STAND_IN_STATE"]
 cmd, args = sys.argv[1], sys.argv[2:]
 if cmd == "create":
-    if args[0] == "exec" and os.path.exists(state + "/exec"):
+    if args[0].startswith("exec") and os.path.exists(state + "/" + args[0]):
         sys.exit(75)
     if args[0] == "review":
         print("not-a-run-id"); sys.exit(0)
@@ -83,6 +83,20 @@ class LauncherBackendTest(unittest.TestCase):
             self.backend.open(api.Role.EXEC)
         first.close()
         self.backend.open(api.Role.EXEC).close()
+
+    def test_test_rooms_run_side_by_side_one_per_lane(self) -> None:
+        backend = LauncherIsolation(self.backend.command, exec_lanes=("exec", "exec2"))
+        self.assertEqual(backend.capacity(api.Role.EXEC), 2)
+        one, two = backend.open(api.Role.EXEC), backend.open(api.Role.EXEC)
+        self.assertEqual({one.role_name, two.role_name}, {"exec", "exec2"})  # never two runs under one user
+        with self.assertRaises(api.SandboxBusy):
+            backend.open(api.Role.EXEC)
+        self.assertEqual(len(backend.stale_runs(api.Role.EXEC)), 2)
+        backend.adopt(api.Role.EXEC, "0123456789abcdef").close()  # found in its lane and destroyed
+        self.assertEqual(len(backend.stale_runs(api.Role.EXEC)), 1)
+        for bad in ((), ("exec2",), ("exec", "exec")):
+            with self.subTest(bad=bad), self.assertRaises(api.IsolationError):
+                LauncherIsolation(self.backend.command, exec_lanes=bad)
 
     def test_runaway_output_is_cut_off(self) -> None:
         backend = LauncherIsolation(self.backend.command, max_output_bytes=100_000)

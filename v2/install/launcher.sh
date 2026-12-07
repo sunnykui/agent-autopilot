@@ -14,7 +14,7 @@
 #   /etc/sudoers.d/autopilot-PREFIX          PREFIX-gate may run the launcher, nothing else
 set -euo pipefail
 
-LAUNCHABLE=(work exec review verify-dev verify-prod custodian)
+LAUNCHABLE=(work exec exec2 review verify-dev verify-prod custodian)
 LAUNCHER=/usr/local/libexec/autopilot-launch
 CONFIG_DIR=/etc/autopilot
 
@@ -109,7 +109,7 @@ print(json.dumps(kept | {
     "runs_dir": f"{base}/runs",
     "hidden_dirs": [base],
     "roles": roles,
-    "exclusive_roles": ["exec"],
+    "exclusive_roles": ["exec", "exec2"],  # test rooms: one run per user; a second lane is a second user
     "max_timeout_seconds": 7200,
     "max_tasks": 4096,
     "max_memory_mb": max(1024, memory_mb * 2 // 5),

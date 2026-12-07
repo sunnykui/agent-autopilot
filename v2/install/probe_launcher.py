@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 LAUNCHER = "/usr/local/libexec/autopilot-launch"
-ROLES = ["work", "exec", "review", "verify-dev", "verify-prod", "custodian"]
+ROLES = ["work", "exec", "exec2", "review", "verify-dev", "verify-prod", "custodian"]
 
 prefix = sys.argv[1]
 base = sys.argv[2] if len(sys.argv) > 2 else f"/var/lib/{prefix}"

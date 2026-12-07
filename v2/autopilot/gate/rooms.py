@@ -12,6 +12,7 @@ import io
 import re
 import shlex
 import tarfile
+import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -104,19 +105,38 @@ class QueuedRooms:
     The launcher stays the authority: this only spares a worker the long wait after a refusal."""
 
     def __init__(
-        self, inner: IsolationBackend, lock_of: Callable[[Role], Path], roles: Collection[Role], wait_seconds: float
-    ) -> None:
+        self, inner: IsolationBackend, lock_of: Callable[[Role], Path], roles: Collection[Role], wait_seconds: float,
+        poll: float = 1.0,
+    ) -> None:  # fmt: skip
         self.inner, self.name = inner, inner.name
-        self._lock_of, self._roles, self._wait = lock_of, frozenset(roles), wait_seconds
+        self._lock_of, self._roles, self._wait, self._poll = lock_of, frozenset(roles), wait_seconds, poll
+
+    def _turns(self, role: Role) -> list[Path]:
+        """One turn per room the backend allows at once (``capacity``, when it has lanes); the first keeps the
+        old lock name, so a gate updated while an old worker holds it still waits for that worker."""
+        capacity = getattr(self.inner, "capacity", None)
+        lanes = max(1, int(capacity(role))) if capacity is not None else 1
+        first = self._lock_of(role)
+        return [first] + [first.with_name(f"{first.name}-{i}") for i in range(1, lanes)]
+
+    def _take(self, role: Role) -> contextlib.AbstractContextManager[None]:
+        turns, deadline = self._turns(role), time.monotonic() + self._wait
+        while True:
+            for path in turns:
+                turn = locks.held(path, wait=0)
+                try:
+                    turn.__enter__()
+                    return turn
+                except locks.Busy:
+                    continue
+            if time.monotonic() >= deadline:
+                raise SandboxBusy(f"{role.value}: still taken after {self._wait:.0f}s")
+            time.sleep(self._poll)
 
     def open(self, role: Role) -> Sandbox:
         if role not in self._roles:
             return self.inner.open(role)
-        turn = locks.held(self._lock_of(role), wait=self._wait)
-        try:
-            turn.__enter__()
-        except locks.Busy:
-            raise SandboxBusy(f"{role.value}: still taken after {self._wait:.0f}s") from None
+        turn = self._take(role)
         try:
             return _InTurn(self.inner.open(role), turn)
         except BaseException:

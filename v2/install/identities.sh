@@ -11,7 +11,7 @@
 # "create" is safe to run again. "remove" deletes the users and BASE_DIR.
 set -euo pipefail
 
-ROLES=(gate work exec review verify-dev verify-prod custodian)
+ROLES=(gate work exec exec2 review verify-dev verify-prod custodian)
 MARKER=.autopilot-install
 
 action="${1:-}"

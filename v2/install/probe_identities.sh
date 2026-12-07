@@ -11,7 +11,7 @@
 # Exit code 0 only if every attempt was stopped.
 set -uo pipefail  # no -e: every attempt here is meant to fail, and each one is reported
 
-ROLES=(gate work exec review verify-dev verify-prod custodian)
+ROLES=(gate work exec exec2 review verify-dev verify-prod custodian)
 prefix="${1:-autopilot}"
 base="${2:-/var/lib/$prefix}"
 shift $(($# > 2 ? 2 : $#))

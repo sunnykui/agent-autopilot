@@ -160,29 +160,52 @@ class LauncherIsolation:
     command: tuple[str, ...]
     name: str = "launcher"
     max_output_bytes: int = 64 * 1024 * 1024
+    # Test rooms side by side: one launcher role (its own system user, exclusive) per lane, so two
+    # candidates never share a user and cannot reach each other's runs. Each must exist in the launcher.
+    exec_lanes: tuple[str, ...] = ("exec",)
 
-    def stale_runs(self, role: Role) -> list[str]:
-        """Run ids that exist for the role; after a restart the gate destroys those it does not know."""
-        done = subprocess.run([*self.command, "list", _ROLE_NAMES[role]], capture_output=True, check=False)
+    def __post_init__(self) -> None:
+        self.exec_lanes = tuple(self.exec_lanes)
+        if not self.exec_lanes or self.exec_lanes[0] != "exec" or len(set(self.exec_lanes)) != len(self.exec_lanes):
+            raise IsolationError("exec_lanes: distinct launcher roles, the first one exec")
+        for lane in self.exec_lanes[1:]:
+            self._list(lane)  # a lane the launcher does not know fails here, at start, not under load
+
+    def _names(self, role: Role) -> tuple[str, ...]:
+        return self.exec_lanes if role is Role.EXEC else (_ROLE_NAMES[role],)
+
+    def capacity(self, role: Role) -> int:
+        """Rooms of ``role`` that may exist at once (the exclusive test role: one per lane)."""
+        return len(self._names(role))
+
+    def _list(self, role_name: str) -> list[str]:
+        done = subprocess.run([*self.command, "list", role_name], capture_output=True, check=False)
         if done.returncode != 0:
             raise IsolationError(f"could not list runs: {_tail(done.stderr)}")
         return [line for line in done.stdout.decode("ascii", "replace").split() if _RUN_ID.match(line)]
+
+    def stale_runs(self, role: Role) -> list[str]:
+        """Run ids that exist for the role (every lane); after a restart the gate destroys those it does not know."""
+        return [run_id for name in self._names(role) for run_id in self._list(name)]
 
     def adopt(self, role: Role, run_id: str) -> LauncherSandbox:
         """A handle on an existing run, to destroy it."""
         if not _RUN_ID.match(run_id):
             raise IsolationError("bad run id")
-        return LauncherSandbox(self.command, _ROLE_NAMES[role], run_id, self.max_output_bytes)
+        names = self._names(role)
+        owner = next((name for name in names if len(names) == 1 or run_id in self._list(name)), names[0])
+        return LauncherSandbox(self.command, owner, run_id, self.max_output_bytes)
 
     def open(self, role: Role) -> LauncherSandbox:
-        role_name = _ROLE_NAMES[role]
-        done = subprocess.run([*self.command, "create", role_name], capture_output=True, check=False)
-        if done.returncode == _EX_TEMPFAIL:
-            raise SandboxBusy(role_name)
-        run_id = done.stdout.decode("ascii", "replace").strip()
-        if done.returncode != 0 or not _RUN_ID.match(run_id):
-            raise IsolationError(f"could not create a run for {role_name}: {_tail(done.stderr)}")
-        return LauncherSandbox(self.command, role_name, run_id, self.max_output_bytes)
+        for role_name in self._names(role):
+            done = subprocess.run([*self.command, "create", role_name], capture_output=True, check=False)
+            if done.returncode == _EX_TEMPFAIL:
+                continue  # this lane is taken: the next one
+            run_id = done.stdout.decode("ascii", "replace").strip()
+            if done.returncode != 0 or not _RUN_ID.match(run_id):
+                raise IsolationError(f"could not create a run for {role_name}: {_tail(done.stderr)}")
+            return LauncherSandbox(self.command, role_name, run_id, self.max_output_bytes)
+        raise SandboxBusy(_ROLE_NAMES[role])
 
 
 def _tail(data: bytes) -> str:
