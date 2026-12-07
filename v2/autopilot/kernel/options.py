@@ -78,6 +78,14 @@ BUILTIN = Schema(
             stricter=Stricter.TRUE,
         ),
         Option(
+            "merge.by_owner",
+            Kind.BOOL,
+            False,
+            "Per repository: a change that passed every check waits for the owner to merge it (a draft-only repo).",
+            stricter=Stricter.TRUE,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
             "repo.max_published_open",
             Kind.INT,
             3,

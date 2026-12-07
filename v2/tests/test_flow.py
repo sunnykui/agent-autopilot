@@ -1023,6 +1023,23 @@ class FlowTest(unittest.TestCase):
         self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
         self.assertEqual(self.ledger.facts(ticket)["merge_sha"], "owner-sha")
 
+    def test_a_draft_only_repository_waits_for_the_owner_to_merge(self) -> None:
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", owner_merges=True)  # type: ignore[index]
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        self.assertIn("the owner merges", self.notifier.sent[-1].body)
+        number = int(str(self.ledger.facts(ticket)["pull"]))
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = PullRequest(number, pull.head_branch, pull.head_sha, True, "main", "owner-sha")
+        flow.run_once()
+        self.assertEqual(self.ledger.facts(ticket)["merge_sha"], "owner-sha")
+        self.assertIn(self.ledger.ticket(ticket).state, (State.MERGED, State.CLOSED))
+
     def test_a_migration_answers_a_question_signed_in_after_publishing_before_the_owner_hears(self) -> None:
         # Found in review: the migration branch told the owner "it passed every check" before the re-review.
         self.writer.script = FIX + " && mkdir -p migrations && echo 'ALTER TABLE t ADD c INT;' > migrations/0001.sql"

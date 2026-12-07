@@ -149,6 +149,7 @@ class RepoConfig:
     hold_labels: tuple[str, ...] = ()  # more labels that hold a ticket like HOLD_LABEL (v1's skip labels)
     test_hint: str = PYTHON_TESTS  # how tests are written here, for the writer
     snapshot_bytes: int = 200_000_000  # the largest snapshot handed to any room (option snapshot.max_bytes)
+    owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -801,6 +802,15 @@ class TicketFlow:
                 f"pull request #{number} adds lines that cannot be undone ({'; '.join(irreversible_lines[:5])}):"
                 " it passed every check, but such a change is merged by the owner. Read those lines and merge it"
                 " if they are meant; it is then deployed like any other."
+            ), urgent=False)  # fmt: skip
+            return Step.WAITING
+        if cfg.owner_merges:
+            self._fact(ticket, owner_merge=["merge.by_owner"], needs_approval=None)
+            why = "this repository's changes are merged by the owner"
+            self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner-merge:{ticket}")
+            self._notify(ticket, "owner-merge", (
+                f"pull request #{number} passed every check; in this repository the owner merges. Review and merge"
+                " it when it suits you (or close it to drop the change)."
             ), urgent=False)  # fmt: skip
             return Step.WAITING
         if facts.get("owner_merge") or facts.get("migration"):

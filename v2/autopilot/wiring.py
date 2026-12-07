@@ -200,6 +200,7 @@ def build(path: Path) -> Gate:
             hold_labels=_strings(values["intake.hold_labels"]),
             test_hint=_test_hint(*tests.get(name, (True, ()))),
             snapshot_bytes=number(values, "snapshot.max_bytes"),
+            owner_merges=bool(values["merge.by_owner"]),
             limits=limits_of(values),
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
