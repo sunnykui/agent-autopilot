@@ -20,6 +20,7 @@ import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 V2 = Path(__file__).resolve().parent.parent
 TABLE = Path(__file__).resolve().parent / "v1_lessons.toml"
@@ -28,7 +29,7 @@ REQUIRED = ("id", "source", "lesson", "status")
 ALLOWED = {*REQUIRED, "tests", "planned_in", "reason"}
 
 
-def _load() -> list[dict[str, object]]:
+def _load() -> list[dict[str, Any]]:
     with TABLE.open("rb") as handle:
         rows = tomllib.load(handle).get("lesson", [])
     assert isinstance(rows, list)
@@ -46,13 +47,13 @@ def _test_names(path: Path) -> set[str]:
 
 
 class LessonTable(unittest.TestCase):
-    rows: list[dict[str, object]]
+    rows: list[dict[str, Any]]
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.rows = _load()
 
-    def label(self, row: dict[str, object]) -> str:
+    def label(self, row: dict[str, Any]) -> str:
         return f"lesson {row.get('id', '<no id>')!r}"
 
     def test_the_table_is_not_empty_and_ids_are_unique(self) -> None:
@@ -94,7 +95,7 @@ class LessonTable(unittest.TestCase):
     def test_every_named_test_exists(self) -> None:
         cache: dict[Path, set[str]] = {}
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in row.get("tests", []) or []:
                 with self.subTest(f"{row['id']}: {ref}"):
                     self.assertIsInstance(ref, str)
                     path_text, sep, name = str(ref).partition("::")
@@ -106,11 +107,11 @@ class LessonTable(unittest.TestCase):
                         cache[path] = _test_names(path)
                     self.assertIn(name, cache[path], f"{path_text} has no test named {name}")
             tests = row.get("tests") or []
-            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")  # type: ignore[arg-type]
+            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")
 
     def test_this_file_does_not_cite_itself(self) -> None:
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in row.get("tests", []) or []:
                 self.assertNotIn("test_v1_lessons", str(ref), f"{row['id']} cites the table's own test")
 
     def test_report_how_many_lessons_are_still_planned(self) -> None:

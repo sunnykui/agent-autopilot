@@ -30,6 +30,7 @@ from autopilot.gate.retro import RETRO
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Notice, Notifier
 from autopilot.kernel.ledger import Event, EventKind, Ledger
+from autopilot.kernel.redact import redact
 from autopilot.kernel.states import State
 
 NOTICE = "notice"
@@ -53,6 +54,7 @@ class Digest:
     def notify(self, notice: Notice) -> None:
         if self._seen is not None and notice.dedupe_key in self._seen:
             return
+        notice = Notice(notice.dedupe_key, redact(notice.title), redact(notice.body), notice.urgent)
         # The scheduler and its ticket workers each have a digest: the check and the record are made under
         # one lock, against the ledger as it is now, so a notice goes out once whoever sends it.
         with locks.held(self.ledger.lock_path("notice")):
@@ -67,6 +69,25 @@ class Digest:
                  "urgent": notice.urgent},
             )  # fmt: skip
             self._seen.add(notice.dedupe_key)
+
+
+@dataclass
+class Fanout:
+    """Several channels as one: every channel gets the notice, and a failing one does not keep it from the rest
+    (its failure is raised after all were tried, so the notice is sent again, never lost)."""
+
+    channels: tuple[Notifier, ...]
+    name: str = "fanout"
+
+    def notify(self, notice: Notice) -> None:
+        failure: Exception | None = None
+        for channel in self.channels:
+            try:
+                channel.notify(notice)
+            except Exception as error:  # noqa: BLE001 - the other channels still get it
+                failure = failure or error
+        if failure is not None:
+            raise failure
 
 
 def _notices(ledger: Ledger) -> list[Event]:
@@ -129,7 +150,7 @@ class Reports:
         lines += ["", "== Finished since the last report"] + (self._finished(window) or ["- nothing"])
         lines += ["", "== Notices since the last report"] + (self._notices_since(window) or ["- none"])
         lines += ["", "== The last 7 days"] + self._numbers(now)
-        return "\n".join(lines) + "\n"
+        return redact("\n".join(lines) + "\n")
 
     def _checklist_due(self, now: float) -> list[str]:
         """A repository's checklist batch, when one is ready and none was signed in the last month (SPEC §7)."""
@@ -280,7 +301,7 @@ class Reports:
                 else []
             )
             self.ledger.record(EventKind.FACT, "patrol", {"proposals": [*kept, proposal][-20:]})
-        return "\n".join(lines) + "\n"
+        return redact("\n".join(lines) + "\n")
 
     def _week_segments(self, start: float, end: float) -> dict[str, dict[str, float]]:
         """Segment seconds of each ticket finished in the window: the retrospective's numbers, plus the time

@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import enum
 import fnmatch
+import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -20,7 +21,15 @@ from autopilot.gate import checklist, irreversible, quota, ramp
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
-from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, Reason, WriteExecutor, is_protected
+from autopilot.gate.executor import (
+    APPROVAL,
+    BUILT_IN_PROTECTED,
+    Candidate,
+    PatchRejected,
+    Reason,
+    WriteExecutor,
+    is_protected,
+)
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.pagefetch import PageFetcher
 from autopilot.gate.references import TicketContext, collect
@@ -56,6 +65,7 @@ from autopilot.kernel.interfaces import (
 )
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, LedgerError, SlotsFull, Verdict
 from autopilot.kernel.options import HIGH_RISK_DIRS
+from autopilot.kernel.redact import redact
 from autopilot.kernel.states import State, TransitionError
 
 CHECKS = "checks"
@@ -64,6 +74,7 @@ MAX_FAULT_RETRIES = 2  # automatic retries of a ticket paused by a gate fault, e
 HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
 HIGH_RISK_PATHS = (
     "setup.py", "setup.cfg", "pyproject.toml", "requirements*.txt", "package.json", "*lock*", "Makefile",
+    "go.mod", "go.sum", "pnpm-workspace.yaml",
     "Dockerfile", "*.toml", "*.cfg", "*.ini", "conftest.py", "tox.ini", "noxfile.py",
 )  # fmt: skip
 
@@ -130,8 +141,9 @@ Rules:
 - Make the change with the smallest correct edit. Do not touch files the ticket does not need.
 - For a bug fix, add or change a unit test ({tests}) that fails
   without your fix and passes with it. For a new feature, add tests for it. Run the tests.
-- Change CI configuration, .autopilot/ or anything else that decides how the work is checked only
-  when the ticket asks for exactly that change; such a change waits for the owner's approval.
+- Change CI configuration, .autopilot/, agent instruction files, install-time scripts, credentials or
+  anything else that decides how the work is checked only when the ticket asks for exactly that change;
+  such a change waits for the owner's approval.
 - Do not commit, push or open pull requests; just leave your edits in the working tree.
 - When done, reply with a two-line summary of what you changed.
 """
@@ -161,7 +173,7 @@ class RepoConfig:
     assignee: str
     base_branch: str = "main"
     require_label: str = ""
-    protected: tuple[str, ...] = (".github/**", ".autopilot/**")
+    protected: tuple[str, ...] = BUILT_IN_PROTECTED
     high_risk_dirs: tuple[str, ...] = HIGH_RISK_DIRS
     limits: Limits | None = None  # this repository's limits (host and its policy); None: the flow's own
     paused: str = ""  # why the repository takes no new tickets (for example, an unconfirmed policy)
@@ -174,6 +186,7 @@ class RepoConfig:
     test_hint: str = PYTHON_TESTS  # how tests are written here, for the writer
     snapshot_bytes: int = 200_000_000  # the largest snapshot handed to any room (option snapshot.max_bytes)
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
+    owner_comments: bool = False  # option notify.issue_comments: a ticket waiting for the owner says so on its issue
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -246,6 +259,9 @@ class TicketFlow:
     analysts: Sequence[AgentAdapter] = ()
     analyst: Callable[[str], Analyst] | None = None
     pages: Callable[[tuple[str, ...]], PageFetcher] = PageFetcher  # reads the web pages a ticket links to
+    # Why a heavy room should not start now (host load, steal, disk; gate/pressure.py), "" when it may.
+    pressure: Callable[[], str] = lambda: ""
+    pressure_wait_seconds: int = 300
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
     _context_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # ticket -> last refresh
     _views: dict[tuple[str, int], IssueView | None] = field(default_factory=dict, init=False, repr=False)
@@ -265,6 +281,7 @@ class TicketFlow:
         self.broker.reconcile()
         self._wake_due()
         self._let_go()
+        self._retry_comments()
         # First: what the owner approved or merged goes on in this same pass.
         for ticket in self.ledger.tickets(State.WAITING_HUMAN):
             if self._held(ticket):
@@ -514,13 +531,16 @@ class TicketFlow:
             except ForgeTemporaryError as error:
                 return self._wait_resource(ticket, f"could not fetch: {error}")
             self._fact(ticket, base=base)
-        step = self._analyse(ticket, cfg)
+        step = self._host_busy(ticket) or self._analyse(ticket, cfg)
         if step is not None:
             return step
         while True:
             halted = self._halt(ticket, cfg)  # the issue may have been closed or held while the last step ran
             if halted is not None:
                 return halted
+            step = self._host_busy(ticket)  # each turn starts a writer or the judging rooms
+            if step is not None:
+                return step
             facts = self.ledger.facts(ticket)
             limits = self._lim(cfg)
             extra = _int(facts.get("owner_resumes")) * limits.rounds_on_resume
@@ -543,6 +563,20 @@ class TicketFlow:
             step = self._judge(ticket, cfg)
             if step is not None and step is not Step.AGAIN:
                 return step
+
+    def _pressure_why(self) -> str:
+        """Why a heavy room should not start now (host load, steal, disk), "" when it may. A host that cannot
+        be measured is not busy: measuring never stops the work."""
+        try:
+            return self.pressure()
+        except Exception:  # noqa: BLE001 - see above
+            return ""
+
+    def _host_busy(self, ticket: str) -> Step | None:
+        """A heavy room (analysis, writer, tests, review) is not started on a host that is overloaded or short of
+        disk: the ticket waits a few minutes like for any resource."""
+        why = self._pressure_why()
+        return self._wait_resource(ticket, why, seconds=self.pressure_wait_seconds) if why else None
 
     def _analyse(self, ticket: str, cfg: RepoConfig) -> Step | None:
         """Analysis before work, once per text of the ticket (an edited issue is analysed again). A blocked
@@ -958,6 +992,8 @@ class TicketFlow:
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
         evidence = self.ledger.latest_evidence(ticket, head)
         if evidence.get(("run_record", None)) is not Verdict.PASS:
+            if self._pressure_why():
+                return Step.PENDING  # a test room waits for a quieter host; the ticket stays published
             try:
                 verdict, inherited = self.checkers(cfg.repo).run_record_judged(ticket, str(facts["base"]), head)
             except SandboxBusy:
@@ -980,6 +1016,8 @@ class TicketFlow:
         # More families now, or checklist questions signed in since the reviews: review again before merging
         # (or before telling the owner a migration passed every check).
         if required > int(str(facts["review_families"])) or asked:
+            if self._pressure_why():
+                return Step.PENDING  # review rooms wait for a quieter host
             step = self._review(ticket, cfg, base, head, required, self._wrote(facts), paths)
             if step is Step.AGAIN:
                 now = self.ledger.facts(ticket)
@@ -1741,6 +1779,76 @@ class TicketFlow:
         # One notice per cause per pause: after the owner resumes, the same cause is news again.
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes"))
         self.notifier.notify(Notice(f"{ticket}:{cause}:{resumes}", f"{ticket}: {cause}", text, urgent))
+        self._comment_owner(ticket, f"{cause}:{resumes}", text)
+
+    # -- telling the owner on the issue ----------------------------------------
+
+    def _comment_owner(self, ticket: str, key: str, text: str) -> None:
+        """A ticket that now waits for the owner says so once on its issue: why, and the command that moves it.
+        Once per cause per pause (like the notice); a comment that could not be posted is tried again on later
+        passes (:meth:`_retry_comments`). Never raises: the owner is also told through the notifier."""
+        try:
+            cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+            if cfg is None or not cfg.owner_comments:
+                return
+            if self.ledger.ticket(ticket).state not in (State.WAITING_HUMAN, State.EXHAUSTED):
+                return  # news that does not need the owner (a login wait, a report-only check) stays off the issue
+            if self.ledger.facts(ticket).get(f"commented.{key}"):
+                return
+            self._fact(ticket, comment_pending={"key": key, "text": text[:3000], "tries": 0})
+            self._send_comment(ticket, cfg)
+        except Exception as error:  # noqa: BLE001 - see the docstring
+            self.ledger.record(EventKind.GATE_DECISION, ticket,
+                               {"gate": "flow", "decision": "comment_failed", "note": str(error)[:300]})  # fmt: skip
+
+    def _retry_comments(self) -> None:
+        """Owner comments that failed earlier, for tickets still waiting for the owner in the same pause."""
+        for ticket in self.ledger.tickets(State.WAITING_HUMAN, State.EXHAUSTED):
+            if isinstance(self.ledger.facts(ticket).get("comment_pending"), dict):
+                self._owned(ticket, self._retry_comment)
+
+    def _retry_comment(self, ticket: str) -> Step:
+        try:
+            cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+            facts = self.ledger.facts(ticket)
+            pending = facts.get("comment_pending")
+            same_pause = isinstance(pending, dict) and str(pending.get("key", "")).endswith(
+                f":{_int(facts.get('owner_resumes'))}")  # fmt: skip
+            if cfg is None or not cfg.owner_comments or not same_pause:
+                self._fact(ticket, comment_pending=None)  # the owner resumed since: this news is old
+            else:
+                self._send_comment(ticket, cfg)
+        except Exception as error:  # noqa: BLE001 - one ticket's comment never stops the pass
+            self.ledger.record(EventKind.GATE_DECISION, ticket,
+                               {"gate": "flow", "decision": "comment_failed", "note": str(error)[:300]})  # fmt: skip
+        return Step.IDLE
+
+    def _send_comment(self, ticket: str, cfg: RepoConfig) -> None:
+        facts = self.ledger.facts(ticket)
+        pending = facts.get("comment_pending")
+        if not isinstance(pending, dict):
+            return
+        key, text, tries = str(pending["key"]), str(pending["text"]), _int(pending.get("tries"))
+        number = int(str(facts["issue"]))
+        tag = f"<!-- ap-notice:{hashlib.sha256(f'{ticket}:{key}'.encode()).hexdigest()[:16]} -->"
+        generation = self.ledger.generation()
+        try:
+            # The tag shows a comment that was sent but not recorded (a crash between the two) or whose outcome
+            # was unknown: it is never sent twice.
+            if not any(tag in body for body in self.forge.comments(cfg.repo, number)):
+                body = "autopilot is waiting for you on this ticket.\n\n" + _shown(redact(text))
+                try:
+                    self.broker.comment(cfg.repo, number, f"{body}\n\n{tag}", ticket_id=ticket, generation=generation)
+                except Refused:  # words the code host rules refuse (an issue-closing phrase): leave the reason out
+                    short = "autopilot is waiting for you on this ticket. The reason is in the daily report."
+                    self.broker.comment(cfg.repo, number, f"{short}\n\n{tag}", ticket_id=ticket, generation=generation)
+        except (ForgeTemporaryError, OutcomeUnknown, LedgerError):
+            return  # still pending: again on a later pass
+        except Refused:
+            if tries + 1 < 3:
+                self._fact(ticket, comment_pending={**pending, "tries": tries + 1})
+                return
+        self._fact(ticket, **{f"commented.{key}": True, "comment_pending": None})
 
     def _fact(self, ticket: str, **values: object) -> None:
         self.ledger.record(EventKind.FACT, ticket, values)
@@ -1760,6 +1868,11 @@ class ReviewRound:
 
 def _when(moment: float) -> str:
     return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _shown(text: str) -> str:
+    """``text`` as an issue comment shows it as written: ``<host file>`` is not taken for a tag."""
+    return text.replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _irreversible(mirror: Mirror, changes: Sequence[Change]) -> list[str]:
