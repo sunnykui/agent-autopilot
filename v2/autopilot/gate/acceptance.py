@@ -61,6 +61,7 @@ from autopilot.kernel.states import State
 
 KEY = "acceptance"
 STALE_SECONDS = 6 * 3600  # a recorded round whose state cannot be read is given up after this
+TRY_LATER = 75  # an owner command's exit code for "could not start its check yet" (its account lock was busy)
 SETTLING = (State.MERGED, State.DEPLOYED, State.VERIFIED)
 
 
@@ -181,6 +182,11 @@ class Acceptance:
                 seen = RunState("lost", None, f"state unreadable: {error}")
             if seen.state == "running":
                 return ""
+            if seen.state == "done" and seen.exit == TRY_LATER:
+                # The shared test account stayed busy for the whole wait: nothing was checked, so nothing is
+                # decided and no blind round is counted; the next round starts after the interval.
+                self._record(repo, run_id="")
+                return "the shared test account was busy; asked again after the interval"
             issues = [int(i) for i in state.get("issues") or [] if isinstance(i, int)]
             note = self._settle(repo, spec, state, issues, seen.files, seen.tail)
             self._record(repo, run_id="")  # forgotten only once settled

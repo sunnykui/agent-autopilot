@@ -20,9 +20,11 @@ assert set(cfg) == {"owner", "slice", "log_dir", "commands"}, "keys: owner, slic
 assert os.path.isabs(cfg["log_dir"])
 for name, c in cfg["commands"].items():
     assert re.fullmatch(r"[a-z][a-z0-9-]{1,40}", name), name
-    assert set(c) <= {"run", "cwd", "timeout", "env"} and isinstance(c["run"], str) and c["run"].strip(), name
+    assert set(c) <= {"run", "cwd", "timeout", "env", "account_lock", "account_wait"} and isinstance(c["run"], str) and c["run"].strip(), name
     assert os.path.isabs(c["cwd"]) and isinstance(c["timeout"], int) and 10 <= c["timeout"] <= 14400, name
     assert all(re.fullmatch(r"[A-Z][A-Z0-9_]{1,40}", k) for k in c.get("env", [])), name
+    assert re.fullmatch(r"[a-z][a-z0-9-]{1,40}", c.get("account_lock", "aa")), name
+    assert isinstance(c.get("account_wait", 1), int) and 1 <= c.get("account_wait", 1) <= 14400, name
 PY
 owner="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["owner"])' "$3")"
 log_dir="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["log_dir"])' "$3")"

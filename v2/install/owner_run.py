@@ -8,7 +8,14 @@ text, its directory, time limit and the environment it may be given live in a ro
     /etc/autopilot/owner-commands.json
     {"owner": "ubuntu", "slice": "app-autopilot.slice", "log_dir": "/var/lib/ap2-owner/runs",
      "commands": {"NAME": {"run": "shell command", "cwd": "/abs/dir", "timeout": 600,
-                           "env": ["KEY", ...]}}}
+                           "env": ["KEY", ...], "account_lock": "shared-test-account", "account_wait": 1500}}}
+
+``account_lock`` (optional) names a shared test account the command logs in with. Every command naming the same
+account takes turns on this host: it waits (up to ``account_wait`` seconds, default 1500, added to its time limit)
+for a lock file under ``log_dir/locks/`` and then runs; a wait that runs out ends with exit 75, which is "try
+later", not a failure of what was checked. Two browsers logging in with one account rotate each other's session
+and both fail for no product reason. A hand-run script can take part by holding the same lock file
+(``flock log_dir/locks/NAME``).
 
     autopilot-owner-run start NAME RUN_ID [KEY=VALUE ...]   start it in the background (a user unit)
     autopilot-owner-run status NAME RUN_ID                  {"state": running|done|lost, "exit": n, "tail": ...}
@@ -23,6 +30,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -33,6 +41,9 @@ RUN_ID = re.compile(r"[a-z0-9]{8,32}")
 VALUE = re.compile(r"[A-Za-z0-9,._:/#@+=-]{0,2000}")
 TAIL = 4000
 FILE_MAX = 1 << 20
+ACCOUNT = re.compile(r"[a-z][a-z0-9-]{1,40}")
+LOCK_WAIT = 1500  # seconds a command waits for its account's lock unless it says otherwise
+EX_TEMPFAIL = 75
 
 
 def config():
@@ -52,6 +63,32 @@ def user_systemctl(cfg, *args):
                           capture_output=True, text=True, timeout=30, check=False)
 
 
+def build_script(run, lock_path=None, wait=LOCK_WAIT):
+    """The shell text a run executes. The exit code is written on any way out (renamed in place, never half
+    written); a run killed outright at its time limit leaves none and reads as lost. With ``lock_path``, the
+    command starts only once it holds that lock (held until it and everything it started has ended); a wait
+    that runs out is exit 75."""
+    take = ""
+    if lock_path:
+        take = f"exec 9>{shlex.quote(lock_path)} && {{ flock -w {int(wait)} 9 || exit {EX_TEMPFAIL}; }}; "
+    return ('trap \'echo $? >"$AP_RUN_DIR/exit.tmp" && mv -f "$AP_RUN_DIR/exit.tmp" "$AP_RUN_DIR/exit"\' EXIT; '
+            f'cd "$AP_CWD" || exit 97; {take}({run}) >"$AP_RUN_DIR/output.log" 2>&1')
+
+
+def lock_file(cfg, command):
+    """Where the command's account lock lives (the directory is made for the owner), or None."""
+    account = command.get("account_lock")
+    if not account:
+        return None
+    if not ACCOUNT.fullmatch(str(account)):
+        sys.exit("account_lock must be a plain name")
+    locks = os.path.join(cfg["log_dir"], "locks")
+    owner = pwd.getpwnam(cfg["owner"])
+    os.makedirs(locks, mode=0o755, exist_ok=True)
+    os.chown(locks, owner.pw_uid, owner.pw_gid)
+    return os.path.join(locks, str(account))
+
+
 def start(cfg, name, run_id, pairs):
     command = cfg["commands"][name]
     env = {}
@@ -60,18 +97,17 @@ def start(cfg, name, run_id, pairs):
         if key not in command.get("env", []) or not VALUE.fullmatch(value):
             sys.exit(f"{key!r} may not be handed to {name}")
         env[key] = value
+    lock = lock_file(cfg, command)  # refused before anything is made
+    wait = int(command.get("account_wait", LOCK_WAIT)) if lock else 0
     owner = pwd.getpwnam(cfg["owner"])
     run_dir = os.path.join(cfg["log_dir"], f"{name}-{run_id}")
     os.mkdir(run_dir, 0o750)
     os.chown(run_dir, owner.pw_uid, owner.pw_gid)  # the command writes here; root reads back without following links
     env["AP_RUN_DIR"] = run_dir
     log = os.path.join(run_dir, "output.log")
-    # The shell around the command writes the exit code on any way out (renamed in place, never half written);
-    # a run killed outright at its time limit leaves none and reads as lost.
-    script = ('trap \'echo $? >"$AP_RUN_DIR/exit.tmp" && mv -f "$AP_RUN_DIR/exit.tmp" "$AP_RUN_DIR/exit"\' EXIT; '
-              f'cd "$AP_CWD" || exit 97; ({command["run"]}) >"$AP_RUN_DIR/output.log" 2>&1')
+    script = build_script(command["run"], lock, wait)
     argv = ["systemd-run", "--user", "-M", f"{cfg['owner']}@", "--unit", unit(name, run_id), "--collect",
-            "--quiet", "-p", f"Slice={cfg['slice']}", "-p", f"RuntimeMaxSec={int(command['timeout'])}",
+            "--quiet", "-p", f"Slice={cfg['slice']}", "-p", f"RuntimeMaxSec={int(command['timeout']) + wait}",
             "-p", "KillMode=control-group", "--setenv", f"AP_CWD={command['cwd']}"]
     for key, value in env.items():
         argv += ["--setenv", f"{key}={value}"]

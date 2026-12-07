@@ -1538,8 +1538,8 @@ tests = ["tests/test_references.py::test_a_published_ticket_whose_issue_is_close
 id = "pause-pr-closed-by-a-human-without-merging"
 source = "v1 35609c1 skills/agent-autopilot/scripts/ap_core/github_flow.py (PR CLOSED while the issue is still open: needs-human 'PR closed without merging', no retry, no real-time email)"
 lesson = "A pull request someone closed without merging, while its issue is still open, is recognised for what it is and goes to the owner once with that cause, instead of the gate trying to merge or republish into it."
-status = "planned"
-planned_in = "needs a code change and a test: kernel PullRequest has no open or closed state (interfaces.py), so flow.settle only sees 'changed outside the gate' when the head moves; a closed PR with the same head would pass checks and meet a merge refusal. Add the state to the forge view and a test that a closed PR is a single owner notice with the cause"
+status = "covered"
+tests = ["tests/test_flow.py::test_a_pull_request_a_human_closed_without_merging_stops_the_ticket_with_one_notice", "tests/test_forge_github.py::test_a_pull_request_closed_without_merging_says_so"]
 
 [[lesson]]
 id = "notify-new-cause-on-the-same-ticket-is-news-again"
@@ -1566,8 +1566,8 @@ tests = ["tests/test_config_policy.py::test_unknown_key_wrong_type_and_range_are
 id = "review-denied-tool-is-reported-as-denied-not-as-a-broken-login"
 source = "v1 5945b36 skills/agent-autopilot/scripts/agent_autopilot.py (agy_denied_action_reason: an empty agy turn whose stderr says auto-denied is reported as a tool or file outside the bundle) and chef_loop.py (_note_review_degraded records the real per-family reason instead of 'login unusable')"
 lesson = "A reviewer turn that produced nothing because a tool or file was denied is reported with that cause in the reviewer-fault note, never as a login problem, so the owner does not spend a week debugging a login that was fine."
-status = "planned"
-planned_in = "needs a config rule and a test: install/agents.example.toml has tool_denied patterns for claude and codex but none for agy, and no test drives a TOOL_DENIED reviewer through gate/review.py to assert a reviewer_fault note that names tool_denied (only test_interfaces_imports uses the end reason, on a fake). Add the agy pattern and one review test"
+status = "covered"
+tests = ["tests/test_agent_cli.py::test_agy_denied_tool_is_a_denial_not_a_login_problem", "tests/test_review_rounds.py::test_a_reviewer_whose_tool_was_denied_is_a_fault_that_names_the_denial_not_a_login"]
 
 [[lesson]]
 id = "review-prompt-lists-no-writer-controlled-text-unfenced"
@@ -1580,15 +1580,15 @@ tests = ["tests/test_review.py::test_the_diff_cannot_close_its_fence", "tests/te
 id = "review-same-file-flagged-again-restate-the-invariant"
 source = "v1 1aadcff skills/agent-autopilot/scripts/ap_core/chef_loop.py (build_defect_feedback: repeat_file block when reviewers flag a file again after the writer's fix there; three rounds on one URL check were one missing mechanism)"
 lesson = "When reviewers flag the same file again after a fix, the writer is told that patching case by case is not converging and to restate the invariant and rebuild that part around one mechanism."
-status = "planned"
-planned_in = "needs the writer-feedback text and a test: v2 flow sends the next REVISE findings but compares nothing with the previous round's files. Same change set as review-fix-the-class-not-the-instance"
+status = "covered"
+tests = ["tests/test_review_rounds.py::test_a_file_flagged_again_tells_the_writer_to_restate_the_invariant_and_fix_the_class", "tests/test_review_rounds.py::test_a_different_file_flagged_in_the_next_round_is_not_a_repeat"]
 
 [[lesson]]
 id = "delegated-no-github-credential-in-a-room"
 source = "v1 PR #16 f1cc14b skills/agent-autopilot/scripts/ap_core/delegated_guard.py (the delegated command ran as the owner with the ambient gh token for every repository, workflow scope, keyring and SSH keys; now no credential inside and GitHub only through a host broker)"
 lesson = "Code that runs steered by issue text (the writer, repository scripts, test runs) never has the GitHub token, the owner's other credentials or the ability to reach them, and everything it needs from GitHub the gate does for it."
-status = "planned"
-planned_in = "needs a unit test: verified in code and spec that the token is read only by plugins/forge_github.py (token_file in wiring) and shadow.py, that rooms start through install/launch.py with a fixed environment (HOME, USER, PATH, LANG plus only the names the caller passes) and that SPEC 4.1 puts the token with the gate user only; but the only tests are test_token_never_on_a_command_line (arguments) and a real-host drill in install/probe_launcher.py (gate home mode 0700) which tests/ does not run. Add a test that every room start in flow, review, analysis, testcheck, retro and acceptance passes an environment without any token-like name and that no agent or isolation plugin spec in wiring names a token_file. The existing row isolation-credentials-never-in-a-room-with-the-code is covered only by weaker tests"
+status = "covered"
+tests = ["tests/test_credentials.py::test_work_review_exec_and_analysis_rooms_never_see_the_token", "tests/test_credentials.py::test_the_gate_built_from_its_configuration_hands_the_token_file_to_the_forge_alone", "tests/test_credentials.py::test_only_the_code_host_plugin_and_the_shadow_run_name_the_token_setting", "tests/test_credentials.py::test_the_host_scripts_never_read_the_token_file"]
 
 [[lesson]]
 id = "delegated-gh-arguments-are-never-forwarded-from-a-room"
@@ -1636,8 +1636,8 @@ tests = ["tests/test_login_sync.py::test_expiry_must_be_a_finite_number"]
 id = "isolation-hostile-leftovers-cannot-stop-cleanup-or-escape-it"
 source = "v1 PR #16 67a5fb1, f2eda03 skills/agent-autopilot/scripts/ap_core/delegated_guard.py (per-run cleanup never follows symlinks, survives modes 000 and 0500, deep trees, a FIFO planted where a file is expected, and swallows its own errors so the runner never crashes)"
 lesson = "A run that leaves unreadable directories, links out of its tree, very deep nesting or special files behind cannot make cleanup fail, hang, follow a link out, or leave the next run a dirty home."
-status = "planned"
-planned_in = "needs a unit test: install/launch.py remove_tree (rmtree, then rm -rf --one-file-system, leftovers retried from a root-only trash) and an install-time drill in install/probe_launcher.py cover locked directories and links, but nothing in tests/ runs them and no drill covers very deep nesting or a FIFO. Load launch.py by path as test_login_sync does with sync_logins.py and assert a tree with a 000 directory, a link to an outside file, a very deep chain and a FIFO is removed or kept in trash with the outside target untouched"
+status = "covered"
+tests = ["tests/test_launch_cleanup.py::test_an_unreadable_directory_does_not_stop_the_cleanup", "tests/test_launch_cleanup.py::test_a_link_out_of_the_tree_is_removed_not_followed", "tests/test_launch_cleanup.py::test_a_locked_directory_holding_a_link_out_leaves_the_target_alone", "tests/test_launch_cleanup.py::test_a_very_deep_tree_is_removed", "tests/test_launch_cleanup.py::test_a_pipe_where_a_file_would_be_does_not_hang_or_survive"]
 
 [[lesson]]
 id = "isolation-a-run-cannot-pre-create-the-next-runs-directory"
@@ -1664,8 +1664,8 @@ reason = "v2 repository policy cannot set host-only options and unknown keys are
 id = "delivery-units-still-in-flight-do-not-hold-a-release"
 source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (2026-12-03: the 'any unit running, published or awaiting acceptance blocks promotion' rule kept production from ever promoting while several units ran in parallel; only a change that is in the release range and not yet accepted blocks)"
 lesson = "Work that has put nothing into the code being released (running, or an open unmerged pull request) never holds a release; only a merged change in the range that is not yet accepted does."
-status = "planned"
-planned_in = "needs a test: delivery builds batches only from merged tickets so this should hold by design, but no test in tests/test_delivery.py runs a promotion while another ticket is running or published and asserts the release still goes ahead"
+status = "covered"
+tests = ["tests/test_delivery.py::test_units_still_in_flight_do_not_hold_a_release"]
 
 [[lesson]]
 id = "delivery-verification-trouble-is-not-the-products-fault"
@@ -1678,15 +1678,15 @@ tests = ["tests/test_delivery.py::test_cannot_tell_is_retried_then_treated_as_un
 id = "delivery-verification-attempts-survive-a-crash"
 source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (prod_verify_attempts written to the pending WAL before each try, so an interrupted attempt still counts and a crash loop cannot retry forever)"
 lesson = "The count of verification attempts is recorded before each try, so a crash in the middle neither resets the count nor allows endless retries."
-status = "planned"
-planned_in = "needs a test: delivery keeps the first-unsure time in the batch (unsure_since, next_try) but test_cannot_tell_is_retried_then_treated_as_unverified runs in one process; add a test that rebuilds the delivery object between passes and asserts the give-up time is not reset"
+status = "covered"
+tests = ["tests/test_delivery.py::test_the_give_up_clock_of_an_unsure_verification_survives_a_restart"]
 
 [[lesson]]
 id = "acceptance-one-browser-per-shared-test-account"
 source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (E2E_ACCOUNT_LOCK flock, host-wide, 1500 s wait: two browsers logging in with the same Dev account rotate each other's session and both fail for no product reason; a commit was locked as failed because of it on 2026-12-03)"
 lesson = "Every run that logs in with the shared Dev test account, whether a ticket acceptance, a release verification or a manual run, takes turns, so two sessions never invalidate each other."
-status = "planned"
-planned_in = "needs code and a test: acceptance.py runs one acceptance per repository and delivery verifies per target, but nothing serialises the two against each other or against owner-run scripts on the same account (no lock in gate/acceptance.py, gate/delivery.py or install/owner_run.py). Add a host-wide lock keyed by the test account and a test that two overlapping runs are not started together"
+status = "covered"
+tests = ["tests/test_owner_run_lock.py::test_two_runs_with_the_same_account_never_overlap", "tests/test_owner_run_lock.py::test_a_wait_that_runs_out_is_try_later_not_a_failure_of_the_check", "tests/test_routines.py::test_a_busy_shared_test_account_is_a_wait_not_a_blind_round"]
 
 [[lesson]]
 id = "acceptance-timeout-or-infrastructure-error-is-not-a-failed-acceptance"

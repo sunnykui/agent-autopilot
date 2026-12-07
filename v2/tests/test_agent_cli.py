@@ -161,6 +161,27 @@ class SpecTest(unittest.TestCase):
         specs = {name: spec_from_mapping(name, raw) for name, raw in agents.items()}
         self.assertEqual({s.family for s in specs.values()}, {"anthropic", "openai", "cursor", "google"})
 
+    def test_agy_denied_tool_is_a_denial_not_a_login_problem(self) -> None:
+        # v1: a headless agy turn that read outside the bundle printed nothing and said "auto-denied" on stderr;
+        # it was reported as a broken login for a week. The example rule names it for what it is.
+        with EXAMPLE.open("rb") as handle:
+            raw = tomllib.load(handle)["agents"]["agy"]
+        spec = spec_from_mapping("agy", {**raw, "write": ["fakecli"], "read_only": ["fakecli"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "fakecli"
+            cli.write_text("#!/bin/sh\necho 'tool read_file auto-denied: /home/x/SKILL.md' >&2\n")
+            cli.chmod(0o755)
+            old = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old}"
+            self.addCleanup(os.environ.__setitem__, "PATH", old)
+            rooms = LocalIsolation(logins={"agy": (".agy/auth.json", b"{}")})
+            room = rooms.open(Role.REVIEW)
+            self.addCleanup(room.close)
+            (room.home / "repo").mkdir()
+            result = CliAgent(spec).run(room, TaskPackage("t1", "review", read_only=True), Budget(20))
+        self.assertIs(result.end_reason, EndReason.TOOL_DENIED)
+        self.assertIn("auto-denied", result.detail)
+
     def test_bad_specs_are_refused(self) -> None:
         for change in (
             {"shell": "rm -rf /"},

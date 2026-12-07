@@ -1134,6 +1134,26 @@ class FlowTest(unittest.TestCase):
         self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
         self.assertEqual(self.ledger.facts(ticket)["merge_sha"], "owner-sha")
 
+    def test_a_pull_request_a_human_closed_without_merging_stops_the_ticket_with_one_notice(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        number = int(str(self.ledger.facts(ticket)["pull"]))
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED  # it would merge now
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = PullRequest(
+            number, pull.head_branch, pull.head_sha, False, pull.base_branch, closed=True
+        )
+        writes = list(self.forge.writes)
+        self.assertEqual(flow.run_once(), [(ticket, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertEqual(self.forge.writes, writes)  # no merge, no push, no comment
+        notes = [n for n in self.notifier.sent if "closed without merging" in n.body]
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"#{number}", notes[0].body)
+        flow.run_once()
+        self.assertEqual(len([n for n in self.notifier.sent if "closed without merging" in n.body]), 1)
+
     def test_a_draft_only_repository_waits_for_the_owner_to_merge(self) -> None:
         flow = self.flow()
         flow.repos[REPO] = RepoConfig(REPO, assignee="me", owner_merges=True)  # type: ignore[index]
