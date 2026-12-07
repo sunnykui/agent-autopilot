@@ -225,8 +225,12 @@ class TestChecker:
     snapshot_bytes: int = 200_000_000
     nonce: Callable[[], str] = lambda: secrets.token_hex(16)
 
-    def _run(self, tree: str, paths: Sequence[str] = ()) -> TestRun:
-        """One run in a fresh room: Python unittest (unless turned off) and the touched declared projects."""
+    def _run(
+        self, tree: str, paths: Sequence[str] = (), verify: Sequence[Mapping[str, Any]] = (),
+        verified: list[RunOutcome] | None = None,
+    ) -> TestRun:  # fmt: skip
+        """One run in a fresh room: Python unittest (unless turned off) and the touched declared projects.
+        With ``verify``: then those projects' verify commands in the same room, the outcome put in ``verified``."""
         runners: list[list[str]] = []
         if self.rules.python:
             runners.append(["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern])
@@ -241,6 +245,9 @@ class TestChecker:
                 nonce = self.nonce()
                 outcome = room.run(argv, timeout_seconds=self.rules.timeout_seconds, stdin=f"{nonce}\n".encode())
                 runs.append(self._report(outcome, nonce))
+            if verify and verified is not None and all(run.ok for run in runs):
+                argv = ["python3", "-I", "-c", jsprojects.VERIFY, REPO_DIR, json.dumps(list(verify))]
+                verified.append(room.run(argv, timeout_seconds=self.rules.timeout_seconds))
         finally:
             room.close()
         merged: dict[str, tuple[str, str]] = {}
@@ -255,7 +262,7 @@ class TestChecker:
 
     def _declared_runs(
         self, base: str, head: str, paths: Sequence[str], changed: Sequence[str], support: Sequence[str]
-    ) -> tuple[TestRun, TestRun, TestRun]:
+    ) -> tuple[TestRun, TestRun, TestRun, RunOutcome | None]:
         """The three runs for declared projects, with the large part done once.
 
         Only the candidate runs every test related to the change. The base then runs just what the judgement
@@ -265,9 +272,15 @@ class TestChecker:
         only those run (the proof). A related test that passes on
         the candidate needs nothing from the base.
         """
-        candidate_run = self._run(self.mirror.tree_of(head), paths)
+        # The candidate's main flow (condition 4) runs in the candidate's room right after its tests: the
+        # install is done, a type error comes back with the test verdict, and the merge needs no room later.
+        verify = [] if self._verify_script(base) is not None else jsprojects.verify_spec(
+            self.rules.projects, paths, self.rules.node_root)
+        verified: list[RunOutcome] = []
+        candidate_run = self._run(self.mirror.tree_of(head), paths, verify, verified)
+        early = verified[0] if verified else None
         if not candidate_run.ok:
-            return candidate_run, candidate_run, candidate_run
+            return candidate_run, candidate_run, candidate_run, early
         # Files with a test that fails, or is skipped, on the candidate: the base says whether it was so before
         # (a passing test the change turns into a skipped one is caught as newly skipped).
         failing = {
@@ -282,14 +295,14 @@ class TestChecker:
             deleted = [q for q in paths if self.mirror.file_blob(head, q) is None]
             base_run = self._declared_in(room, sorted(set(changed) | failing | set(deleted)))
             if not changed:
-                return base_run, candidate_run, base_run
+                return base_run, candidate_run, base_run, early
             present = {p: self.mirror.file_blob(head, p) for p in support}
             files = {p: self.mirror.blob(b, max_bytes=self.snapshot_bytes) for p, b in present.items() if b}
             overlay_files(room, files, [p for p, b in present.items() if b is None])
             mixed_run = self._declared_in(room, changed)
         finally:
             room.close()
-        return base_run, candidate_run, mixed_run
+        return base_run, candidate_run, mixed_run, early
 
     def _declared_in(self, room: Sandbox, paths: Sequence[str]) -> TestRun:
         projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root)
@@ -328,8 +341,9 @@ class TestChecker:
             return Judgement(Verdict.PASS, (why,))
         try:
             support = test_support_paths(paths, self.rules.pattern)
+            early: RunOutcome | None = None
             if self.rules.projects and not self.rules.python:
-                base_run, candidate_run, mixed_run = self._declared_runs(base, head, paths, changed, support)
+                base_run, candidate_run, mixed_run, early = self._declared_runs(base, head, paths, changed, support)
             else:
                 base_run = self._run(self.mirror.tree_of(base), paths)
                 candidate_run = self._run(self.mirror.tree_of(head), paths)
@@ -339,6 +353,16 @@ class TestChecker:
         except IsolationError as error:
             raise IsolationError(f"test runs could not be done: {error}") from error
         judgement = judge(base_run, candidate_run, mixed_run, changed, kind, self.rules)
+        if early is not None:
+            ok = early.exit_code == 0 and not early.timed_out
+            tail = early.stdout.decode("utf-8", "replace")[-1500:]
+            self.ledger.record_evidence(ticket_id, RUN_RECORD, head, Verdict.PASS if ok else Verdict.FAIL,
+                                        detail={"exit": early.exit_code, "timed_out": early.timed_out,
+                                                "output_tail": tail, "with": "the candidate's tests"})  # fmt: skip
+            if not ok:
+                why = f"the project's verify command (type check) failed on the candidate: {tail[-600:]}"
+                judgement = Judgement(Verdict.FAIL, (*judgement.reasons, why) if judgement.verdict is Verdict.FAIL
+                                      else (why,), judgement.proving)  # fmt: skip
         uncollected = self._uncollected(head, changed, candidate_run)
         if uncollected:
             # A test file the change adds or edits that its project's runner never ran is not evidence of anything

@@ -132,6 +132,21 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIs(verdict, Verdict.PASS, why)
         self.assertEqual(proving, ("add.test.js::adds",))
 
+    def test_the_verify_command_runs_with_the_candidates_tests(self) -> None:
+        fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
+        self.use(project(verify="grep -q 'a + b' calc.js && echo typed >> .verified"))
+        head, paths = self.candidate(fixed)
+        judgement = self.checker.check("t1", self.base, head, paths, "fix")
+        self.assertIs(judgement.verdict, Verdict.PASS, judgement.reasons)
+        self.assertIs(self.ledger.latest_evidence("t1", head)[("run_record", None)], Verdict.PASS)  # no room at merge
+        self.use(project(verify="echo 'calc.js(1): error TS2322' && exit 2"))
+        head, paths = self.candidate({**fixed, "web/calc.js": "export const add = (a, b) => b + a\n",
+                                      "web/add.test.js": "check adds calc.js b + a\n"})  # fmt: skip
+        judgement = self.checker.check("t1", self.base, head, paths, "fix")
+        self.assertIs(judgement.verdict, Verdict.FAIL)
+        self.assertIn("TS2322", " ".join(judgement.reasons))
+        self.assertIs(self.ledger.latest_evidence("t1", head)[("run_record", None)], Verdict.FAIL)
+
     def test_a_new_test_that_fails_on_the_base_proves_the_fix(self) -> None:
         fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
         verdict, why, proving = self.check(fixed)

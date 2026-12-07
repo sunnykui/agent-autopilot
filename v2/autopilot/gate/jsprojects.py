@@ -214,7 +214,7 @@ os.write(1, ("\n" + nonce + json.dumps(results) + nonce + "\n").encode())
 
 # Condition 4 for declared projects: install and run each touched project's verify command.
 VERIFY = r"""
-import json, os, subprocess, sys
+import hashlib, json, os, subprocess, sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
 code = 0
 for project in projects:
@@ -222,7 +222,11 @@ for project in projects:
     env = dict(os.environ, CI="1")
     if project["path"]:
         env["PATH"] = project["path"] + os.pathsep + env.get("PATH", "")
-    for command in [*project["install"], project["verify"]]:
+    # Right after the test run in the same room, the install is done already (the test runner's marker).
+    marker = os.path.join(os.environ.get("HOME", root),
+                          ".gate-installed-" + hashlib.sha256(project["dir"].encode()).hexdigest()[:16])
+    install = [] if os.path.exists(marker) else project["install"]
+    for command in [*install, project["verify"]]:
         print(f"== {project['dir']}: {command}", flush=True)
         done = subprocess.run(["sh", "-c", command], cwd=where, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
