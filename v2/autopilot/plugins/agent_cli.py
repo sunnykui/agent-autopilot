@@ -83,9 +83,16 @@ class CliSpec:
     usage: Mapping[str, Pick] = field(default_factory=dict)  # input, output, total, cost
     errors: tuple[ErrorRule, ...] = ()
     login_margin_seconds: int = 300
+    # How long the shared login must still be valid to start: one typical run, not the longest one allowed. The
+    # owner's login renews only when it is nearly spent, so asking for the whole budget turned rooms away for
+    # most of every hour; a run that outlives the login ends "not logged in" and waits for the renewed one.
+    login_min_seconds: int = 1200
 
 
-_KEYS = {"family", "login", "write", "read_only", "output", "final_text", "failed", "usage", "errors", "login_margin"}
+_KEYS = {
+    "family", "login", "write", "read_only", "output", "final_text", "failed", "usage", "errors", "login_margin",
+    "login_min",
+}
 _USAGE_KEYS = {"input", "output", "total", "cost"}
 
 
@@ -140,6 +147,9 @@ def spec_from_mapping(name: str, raw: Mapping[str, object]) -> CliSpec:
     margin = raw.get("login_margin", 300)
     if isinstance(margin, bool) or not isinstance(margin, int) or margin < 0:
         raise SpecError(f"{where}.login_margin: expected seconds")
+    least = raw.get("login_min", 1200)
+    if isinstance(least, bool) or not isinstance(least, int) or least < 1:
+        raise SpecError(f"{where}.login_min: expected seconds")
     family = text("family")
     if not family:
         raise SpecError(f"{where}.family: missing")
@@ -155,6 +165,7 @@ def spec_from_mapping(name: str, raw: Mapping[str, object]) -> CliSpec:
         usage={key: pick(f"usage.{key}", value) for key, value in usage_raw.items()},
         errors=tuple(rules),
         login_margin_seconds=margin,
+        login_min_seconds=least,
     )
 
 
@@ -187,7 +198,8 @@ class CliAgent:
         spec = self.spec
         seconds = max(1, int(budget.max_seconds))
         if spec.login:
-            sandbox.login(spec.login, min_valid_seconds=seconds + spec.login_margin_seconds)
+            needed = min(seconds, spec.login_min_seconds) + spec.login_margin_seconds
+            sandbox.login(spec.login, min_valid_seconds=needed)
         argv = spec.read_only if task.read_only else spec.write
         outcome = sandbox.run(
             ["sh", "-c", _WRAPPER, "sh", task.workdir, *argv],

@@ -17,7 +17,15 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 
 from autopilot.gate.review import CATEGORIES
-from autopilot.kernel.interfaces import AgentAdapter, Budget, EndReason, IsolationBackend, Role, TaskPackage
+from autopilot.kernel.interfaces import (
+    AgentAdapter,
+    Budget,
+    EndReason,
+    IsolationBackend,
+    LoginUnavailable,
+    Role,
+    TaskPackage,
+)
 from autopilot.kernel.ledger import Event, EventKind, Ledger
 
 RETRO = "retro"
@@ -215,6 +223,8 @@ def learn(
         room.close()
     ledger.record(EventKind.COST, numbers_.ticket, {"stage": RETRO, "agent": agent.name,
                   "tokens": result.usage.total_tokens, "usd": result.usage.cost_usd})  # fmt: skip
+    if result.end_reason is EndReason.NOT_LOGGED_IN:  # tried again on a later pass, with the renewed login
+        raise LoginUnavailable(f"{agent.name}: the login ran out during the retrospective")
     lessons = []
     if result.end_reason is EndReason.COMPLETED:
         lessons = parse_lessons(result.final_text, scope_of(numbers_.paths), numbers_.ticket)

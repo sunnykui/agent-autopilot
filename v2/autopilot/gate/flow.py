@@ -309,6 +309,8 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             if RETRO in facts or _int(facts.get("retro_failures")) >= MAX_RETRO_TRIES:
                 continue
+            if float(str(facts.get("retro_login_wait") or 0)) > self.clock():
+                continue  # its login ran out; tried again once it may be renewed
             try:
                 paths: list[str] = []
                 if facts.get("head") and facts.get("base"):
@@ -327,6 +329,9 @@ class TicketFlow:
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
                             f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
                         ), urgent=False)  # fmt: skip
+            except LoginUnavailable as error:  # the login, not the retrospective: never counted as a try
+                self._fact(ticket, retro_login_wait=self.clock() + LOGIN_WAIT_SECONDS,
+                           retro_error=f"{type(error).__name__}: {error}"[:300])  # fmt: skip
             except Exception as error:  # noqa: BLE001 - learning is best effort; the ticket is already done
                 # Kept apart from the numbers, and tried again on a later pass (a login may be back by then).
                 self._fact(ticket, retro_failures=_int(facts.get("retro_failures")) + 1,
@@ -529,6 +534,7 @@ class TicketFlow:
             },
         )
         if result.end_reason is EndReason.NOT_LOGGED_IN:
+            self._fact(ticket, writer_runs=runs)  # the login ran out, not the writer: not counted as a run
             return self._wait_login(ticket, self.writer.name, "writer: not_logged_in")
         self._login_ok(ticket, self.writer.name)
         if result.end_reason is EndReason.QUOTA:

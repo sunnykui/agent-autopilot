@@ -711,6 +711,30 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.ledger.ticket("o/r#1").wake, f"at:{self.now[0] + LOGIN_WAIT_SECONDS:.0f}")
         self.assertEqual(self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 1)
 
+    def test_a_login_that_runs_out_mid_run_is_a_wait_not_a_failure(self) -> None:
+        self.writer.end_reason = EndReason.NOT_LOGGED_IN
+        flow = self.flow()
+        flow.run_once()
+        facts = self.ledger.facts("o/r#1")
+        self.assertIn(facts.get("writer_runs"), (0, None))  # the login ran out, not the writer
+        self.assertIn(facts.get("writer_failures"), (0, None))
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+
+    def test_a_reviewer_whose_login_runs_out_waits_for_the_login(self) -> None:
+        class LoggedOut(ScriptedReviewer):
+            def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+                return AgentResult(EndReason.NOT_LOGGED_IN, Usage(known=False), "", "OAuth token has expired")
+
+        flow = self.flow()
+        flow.review_agents = [LoggedOut("other-family", [PASS])]
+        for _ in range(3):
+            flow.run_once()
+            self.now[0] += 4000
+        events = [e.payload for e in self.ledger.events(kind=EventKind.GATE_DECISION)]
+        self.assertFalse([e for e in events if e.get("decision") == "reviewer_fault"])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+        self.assertEqual(self.ledger.facts("o/r#1").get("login_waits.scripted-reviewer"), 3)  # one per pass
+
     def test_a_fault_in_one_ticket_does_not_stop_the_pass(self) -> None:
         flow = self.flow()
         flow.run_once()
@@ -806,6 +830,29 @@ class FlowTest(unittest.TestCase):
         flow = self.flow()
         flow.repos[REPO] = RepoConfig(REPO, assignee="me", paused="no owner-confirmed policy yet")  # type: ignore[index]
         self.assertEqual(flow.run_once(), [])
+
+    def test_a_retrospective_whose_login_ran_out_is_tried_again(self) -> None:
+        class LoggedOut(ScriptedReviewer):
+            def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+                return AgentResult(EndReason.NOT_LOGGED_IN, Usage(known=False), "", "OAuth token has expired")
+
+        self.review_agent.answers = [FAIL, PASS]  # a ticket with rework gets a retrospective
+        flow = self.flow()
+        flow.retro_agent = LoggedOut("fam-other", [PASS], name="teacher")
+        flow.run_once()
+        self.forge.checks[(REPO, self.head_of("o/r#1"))] = CheckState.PASSED
+        flow.run_once()  # merged
+        flow.run_once()  # retrospective: the login ran out
+        facts = self.ledger.facts("o/r#1")
+        self.assertNotIn("retro", facts)  # not recorded as done with no lessons
+        self.assertIn("LoginUnavailable", str(facts.get("retro_error")))
+        for _ in range(5):  # passes while the login is out neither count as tries nor start a room
+            flow.run_once()
+        self.assertFalse(self.ledger.facts("o/r#1").get("retro_failures"))
+        self.now[0] += LOGIN_WAIT_SECONDS + 1
+        flow.retro_agent = ScriptedReviewer("fam-other", [json.dumps({"lessons": []})], name="teacher")
+        flow.run_once()
+        self.assertIn("retro", self.ledger.facts("o/r#1"))
 
     def test_after_rework_the_retrospective_leaves_a_lesson_the_next_writer_sees(self) -> None:
         self.review_agent.answers = [FAIL, PASS]

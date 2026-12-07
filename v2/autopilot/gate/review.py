@@ -18,7 +18,15 @@ from dataclasses import dataclass
 from autopilot.gate.checklist import Entry, questions
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.rooms import stage_snapshot
-from autopilot.kernel.interfaces import AgentAdapter, Budget, EndReason, IsolationBackend, Role, TaskPackage
+from autopilot.kernel.interfaces import (
+    AgentAdapter,
+    Budget,
+    EndReason,
+    IsolationBackend,
+    LoginUnavailable,
+    Role,
+    TaskPackage,
+)
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
 REVIEW = "review"
@@ -212,6 +220,9 @@ class Reviewer:
             ticket_id,
             {"stage": REVIEW, "agent": agent.name, "tokens": result.usage.total_tokens, "usd": result.usage.cost_usd},
         )
+        if result.end_reason is EndReason.NOT_LOGGED_IN:
+            # The login ran out during the review: a wait for the renewed login, not a fault of the reviewer.
+            raise LoginUnavailable(f"{agent.name}: the login ran out during the review")
         asked = {e.id: e.category for e in checklist}
         parsed = parse_answer(result.final_text, asked) if result.end_reason is EndReason.COMPLETED else None
         if parsed is None:
