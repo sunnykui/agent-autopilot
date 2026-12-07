@@ -388,6 +388,17 @@ class PullRequest:
 
 
 @dataclass(frozen=True)
+class BranchProtection:
+    """What the code host enforces on a branch, for the doctor (read only). ``None`` for a field means the host
+    did not say; a branch with no rule at all is ``required_checks == ()``, ``required_reviews == 0``."""
+
+    required_checks: tuple[str, ...] = ()
+    required_reviews: int = 0
+    merge_queue: bool = False  # merging goes through the host's queue (the gate's own merge call only enqueues)
+    protected: bool = False  # some rule (classic protection or ruleset) applies to the branch
+
+
+@dataclass(frozen=True)
 class Issue:
     """An issue as the intake sees it. ``body`` is untrusted text (SPEC §3)."""
 

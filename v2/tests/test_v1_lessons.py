@@ -51,6 +51,12 @@ def _test_names(path: Path) -> set[str]:
     }
 
 
+def _refs(row: dict[str, object]) -> list[object]:
+    """The ``tests`` entries of a row (none when the row has no such list)."""
+    tests = row.get("tests")
+    return list(tests) if isinstance(tests, list) else []
+
+
 class LessonTable(unittest.TestCase):
     rows: list[dict[str, Any]]
 

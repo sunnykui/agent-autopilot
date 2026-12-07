@@ -23,7 +23,7 @@ from typing import Any
 from autopilot.gate import checklist, diagnosis, e2e, irreversible, quota, ramp, seeds, supplychain
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
-from autopilot.gate.broker import Broker, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
+from autopilot.gate.broker import Broker, MergeHeld, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import (
     APPROVAL,
     BUILT_IN_PROTECTED,
@@ -1197,6 +1197,8 @@ class TicketFlow:
             )
         except OutcomeUnknown:
             return Step.PENDING  # reconciliation settles it; the ticket stays enqueued
+        except MergeHeld:
+            return Step.PENDING  # the brake closed since the last look: nothing was sent; wait for it to open
         except NotMergeable as error:  # out of date or conflicting: the gate brings it up to date itself
             return self._sync_base(ticket, cfg, running=False, why=f"merge refused: {error}")
         except Refused as error:

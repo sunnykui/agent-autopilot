@@ -41,6 +41,10 @@ ACTIONS = {
     "adopt": (UNCONVERGED,),
     # The month's checklist batch (SPEC §7): checks that start or stop blocking change the rules.
     "checklist": (RULES,),
+    # The quality brake (SPEC §6.5): hold merging stopped, let it go whatever the signals say, or hand it back.
+    "brake-stop": (RULES,),
+    "brake-go": (RULES,),
+    "brake-auto": (RULES,),
 }
 # A checklist batch is shown in full: at most one entry per category, each with its question and examples.
 WHAT_CHARS = {"checklist": 6000}

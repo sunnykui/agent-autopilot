@@ -294,6 +294,17 @@ class Mirror:
         out = self._git("rev-list", "--first-parent", "--reverse", span).decode().split()
         return out
 
+    def log(self, rev: str, *, since: float, limit: int = 3000) -> list[tuple[str, float, str]]:
+        """Commits reachable from ``rev`` made at or after ``since`` (unix time): (commit, time, whole message),
+        newest first. Reads the mirror only."""
+        out = self._git("log", f"-{limit}", "--format=%H%x00%ct%x00%B%x01", rev, "--")
+        found = []
+        for entry in out.decode("utf-8", "replace").split("\x01"):
+            parts = entry.strip("\n").split("\x00", 2)
+            if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) >= since:
+                found.append((parts[0].strip(), float(parts[1]), parts[2]))
+        return found
+
     def parent(self, commit: str) -> str | None:
         """The first parent, or None for a root commit."""
         try:

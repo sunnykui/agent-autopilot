@@ -59,6 +59,10 @@ def parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report", help="the daily report (and, with --weekly, the global patrol)")
     report.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     report.add_argument("--weekly", action="store_true", help="the weekly global patrol instead")
+    doctor = commands.add_parser("doctor", help="check this host and each repository before merging by itself")
+    doctor.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    brake = commands.add_parser("brake", help="the quality brake: is merging paused, and why")
+    brake.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     shadow = commands.add_parser("shadow", help="shadow run before the switch from v1 (SPEC §8)").add_subparsers(
         dest="action", required=True
     )
@@ -98,11 +102,14 @@ def parser() -> argparse.ArgumentParser:
         ("release", "lift a freeze of a deployment target"),
         ("adopt", "accept the version a target declares now (someone else deployed it)"),
         ("checklist", "the repository's checklist batch: checks that start or stop blocking (SPEC §7)"),
+        ("brake-stop", "hold merging in a repository stopped, whatever the quality signals say"),
+        ("brake-go", "let merging in a repository go, whatever the quality signals say"),
+        ("brake-auto", "hand the quality brake of a repository back to its signals"),
     ):
         sub = ask.add_parser(name, help=text)
         if name in ("merge", "resume"):
             sub.add_argument("ticket", help="ticket id, for example owner/name#12")
-        elif name == "checklist":
+        elif name in ("checklist", "brake-stop", "brake-go", "brake-auto"):
             sub.add_argument("repo", help="repository, for example owner/name")
         else:
             sub.add_argument("repo", help="repository, for example owner/name")
@@ -130,6 +137,10 @@ def main(argv: list[str] | None = None) -> int:
         return _approve(args)
     if args.command == "checklist":
         return _checklist_seed(args.config, args.repo, args.file) if args.action == "seed" else _checklist(args.config)
+    if args.command == "doctor":
+        return _doctor(args.config)
+    if args.command == "brake":
+        return _brake(args.config)
     if args.command == "shadow":
         return _shadow(args)
     if args.command == "report":
@@ -200,6 +211,12 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         print("another gate is running on this ledger; not starting a second one", file=sys.stderr)
         return 75
     workers = gate.flow.workers = _workers(config, gate)
+    if gate.doctor is not None:
+        try:  # looked at again on every start (and then once a day); a failed look keeps the old verdict
+            for note in gate.doctor.run_once(force=True):
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+        except Exception as error:  # noqa: BLE001 - the gate starts either way
+            print(f"doctor: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
     if not _any_ticket_worked(gate):
         _clean_rooms(gate.rooms, gate.ledger)  # safe only now: no scheduler or worker can own a room
     while True:
@@ -212,6 +229,14 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
                 print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
         except Exception as error:  # noqa: BLE001 - applied on a later pass; the gate goes on
             print(f"approvals: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        for guard in (gate.doctor, gate.brake):  # before the tickets: what stops merging is known first
+            if guard is None:
+                continue
+            try:
+                for note in guard.run_once():
+                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+            except Exception as error:  # noqa: BLE001 - the last verdict stays; tickets go on
+                print(f"{type(guard).__name__}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         for ticket, step in gate.flow.run_once():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
         if once:  # one pass: the workers it started finish within it
@@ -235,6 +260,28 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         if once:
             return 0
         time.sleep(interval)
+
+
+def _doctor(config: Path) -> int:
+    """Every check now, zero model tokens. Exit 1 when something blocks merging."""
+    from autopilot.wiring import build
+
+    gate = build(config)
+    assert gate.doctor is not None
+    lines, clean = gate.doctor.report()
+    print("\n".join(lines))
+    print("\nnothing blocks merging" if clean else "\nmerging waits for the owner in the repositories marked FAIL")
+    return 0 if clean else 1
+
+
+def _brake(config: Path) -> int:
+    from autopilot.wiring import build
+
+    gate = build(config)
+    assert gate.brake is not None
+    for repo in gate.flow.repos:
+        print(f"{repo}\t{gate.brake.status(repo)}")
+    return 0
 
 
 def _tickets(config: Path) -> int:

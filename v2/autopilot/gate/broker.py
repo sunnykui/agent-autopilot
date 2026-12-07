@@ -64,6 +64,11 @@ class NotMergeable(Refused):
     the branch up to date itself (flow ``_sync_base``); this is not a reason to call the owner."""
 
 
+class MergeHeld(Exception):
+    """Merging is stopped in this repository for now (the quality brake, a blocking doctor finding). Nothing was
+    sent and nothing is wrong with the change: the caller waits and tries again."""
+
+
 class OutcomeUnknown(Exception):
     """The write was sent and the result is not known. Reconcile before anything else."""
 
@@ -104,9 +109,12 @@ def _one_writer[**P, T](method: Callable[P, T]) -> Callable[P, T]:
 
 class Broker:
     def __init__(
-        self, forge: Forge, ledger: Ledger, *, max_reconcile_tries: int = 5, settle_seconds: float = 60.0
-    ) -> None:
+        self, forge: Forge, ledger: Ledger, *, max_reconcile_tries: int = 5, settle_seconds: float = 60.0,
+        merge_stop: Callable[[str], str] = lambda repo: "",
+    ) -> None:  # fmt: skip
         self._forge, self._ledger, self._max_tries = forge, ledger, max_reconcile_tries
+        # Why merging in a repository is stopped ("" = free); read again right before each merge is sent.
+        self.merge_stop = merge_stop
         self._settle = settle_seconds
         self._depth = 0  # writes nested in this broker already hold the lock
 
@@ -315,6 +323,9 @@ class Broker:
         self._require_reviews(ticket_id, head, policy)
         self._require_passed(ticket_id, head, (CHECKS, TEST_VALIDITY, RUN_RECORD))
         self._require_approved(ticket_id, head, into=base_branch)
+        stopped = self.merge_stop(repo)  # last look before sending, so a brake that closed meanwhile is honoured
+        if stopped:
+            raise MergeHeld(stopped)
         op_id = self._ledger.prepare_intent(
             "merge",
             f"{repo}#{number}",
