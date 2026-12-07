@@ -15,20 +15,22 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
-from autopilot.gate import checklist, irreversible, quota, ramp
+from autopilot.gate import checklist, e2e, irreversible, quota, ramp
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, Reason, WriteExecutor, is_protected
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.pagefetch import PageFetcher
-from autopilot.gate.references import TicketContext, collect
+from autopilot.gate.references import TicketContext, collect, load_images
 from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import BLOCKING, Finding, Prior, Reviewer, locate
 from autopilot.gate.review import Outcome as ReviewOutcome
-from autopilot.gate.rooms import apply_seed, collect_patch, stage_workspace
+from autopilot.gate.rooms import apply_seed, collect_patch, stage_ticket_files, stage_workspace
 from autopilot.gate.testcheck import TestChecker
 from autopilot.gate.text import closing_keyword
 from autopilot.gate.workers import Workers, ticket_lock
@@ -174,6 +176,7 @@ class RepoConfig:
     test_hint: str = PYTHON_TESTS  # how tests are written here, for the writer
     snapshot_bytes: int = 200_000_000  # the largest snapshot handed to any room (option snapshot.max_bytes)
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
+    e2e_rules: e2e.E2eConfig = field(default_factory=lambda: e2e.E2eConfig())  # end-to-end specs for browser cases
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -246,6 +249,7 @@ class TicketFlow:
     analysts: Sequence[AgentAdapter] = ()
     analyst: Callable[[str], Analyst] | None = None
     pages: Callable[[tuple[str, ...]], PageFetcher] = PageFetcher  # reads the web pages a ticket links to
+    ticket_files: Path | None = None  # where the images attached to tickets are saved (None: they are not fetched)
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
     _context_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # ticket -> last refresh
     _views: dict[tuple[str, int], IssueView | None] = field(default_factory=dict, init=False, repr=False)
@@ -523,7 +527,7 @@ class TicketFlow:
                 return halted
             facts = self.ledger.facts(ticket)
             limits = self._lim(cfg)
-            extra = _int(facts.get("owner_resumes")) * limits.rounds_on_resume
+            extra = (_int(facts.get("owner_resumes")) + _int(facts.get("fix_forwards"))) * limits.rounds_on_resume
             if (
                 self._rounds(ticket) >= limits.max_rounds + extra
                 or _int(facts.get("writer_runs")) >= limits.max_writer_runs + 2 * extra
@@ -562,7 +566,8 @@ class TicketFlow:
             return None  # this text could not be analysed: the work goes on without it, as before analysts
         try:
             found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body,
-                                                   self._context_text(facts))  # fmt: skip
+                                                   self._context_text(facts),
+                                                   **self._files_arg(ticket, facts))  # fmt: skip
         except LoginUnavailable as error:
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
         except SandboxBusy as error:
@@ -599,6 +604,19 @@ class TicketFlow:
         found = TicketContext.from_fact(facts.get("context"))
         return found.render() if found is not None else ""
 
+    def _image_dir(self, ticket: str) -> Path | None:
+        if self.ticket_files is None:
+            return None
+        return self.ticket_files / "".join(c if c.isalnum() or c in "-_" else "_" for c in ticket)
+
+    def _images(self, ticket: str, facts: Mapping[str, object]) -> dict[str, bytes]:
+        """The images attached to the ticket, as the gate saved them (name -> bytes)."""
+        return load_images(self._image_dir(ticket), TicketContext.from_fact(facts.get("context")))
+
+    def _files_arg(self, ticket: str, facts: Mapping[str, object]) -> dict[str, Any]:
+        found = self._images(ticket, facts)
+        return {"files": found} if found else {}
+
     def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:
         """The analysis of the ticket's current text, if it is ready."""
         if facts.get("analysis_of") != self._key(facts):
@@ -628,6 +646,9 @@ class TicketFlow:
                 " for each case checked by a test, add or extend a test that fails without the change."
             )
             hints = (analysis.for_writer(), *hints)
+            if e2e.needs_spec(analysis, cfg.e2e_rules):
+                instructions += "\n" + e2e.writer_text(cfg.e2e_rules)
+        instructions += "\n" + e2e.touched_features_text()
         talk = self._context_text(facts)
         task = TaskPackage(
             ticket,
@@ -673,6 +694,7 @@ class TicketFlow:
                 return self._wait_resource(ticket, "no work room free", seconds=300)
             try:
                 baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=cfg.snapshot_bytes))
+                stage_ticket_files(room, self._images(ticket, facts))  # next to the repository, never in a patch
                 if seed and not apply_seed(room, seed):
                     seed = b""  # does not apply here: this run starts from the plain snapshot
                 result = writer.run(room, task, Budget(self._lim(cfg).work_timeout))
@@ -764,7 +786,18 @@ class TicketFlow:
             return None
         base, head = str(facts["base"]), str(facts["head"])
         mirror = self.mirrors(cfg.repo)
-        paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
+        changes = mirror.changes(base, mirror.tree_of(head))
+        paths = [c.path for c in changes]
+        analysis = self._analysis(facts)
+        if analysis is not None and e2e.needs_spec(analysis, cfg.e2e_rules) and not e2e.matching(
+            [c.path for c in changes if c.status != "D"], cfg.e2e_rules.specs
+        ):
+            # Not a review round and no test run: a plain check of the candidate's files, so it costs nothing.
+            open_findings = self._open_findings(ticket, head)
+            self._fact(ticket, feedback=[e2e.missing_feedback(cfg.e2e_rules, analysis),
+                                         *([OPEN_FINDINGS_NOTE] if open_findings else [])],
+                       hints=open_findings)  # fmt: skip
+            return Step.AGAIN
         if self.ledger.latest_evidence(ticket, head).get(("test_validity", None)) is not Verdict.PASS:
             try:
                 judgement = self.checkers(cfg.repo).check(ticket, base, head, paths, str(facts.get("kind", "fix")))
@@ -817,22 +850,27 @@ class TicketFlow:
             analysis = self._analysis(facts)
             if analysis is not None:
                 body = f"{body}\n\n{analysis.for_review()}"
+                if e2e.needs_spec(analysis, cfg.e2e_rules):
+                    body = f"{body}\n{e2e.reviewer_text()}"
             talk = self._context_text(facts)
             if talk:
                 body = f"{body}\n\n{talk}"
+            files = self._files_arg(ticket, facts)
             delta = self._sync_delta(ticket, head, agent.capabilities().family)
             try:
                 try:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
-                                             previous=() if delta else previous, since="" if delta else since)
+                                             previous=() if delta else previous, since="" if delta else since,
+                                             **files)  # fmt: skip
                 except TooLarge:
                     delta = None  # the update is too large to show alone: a full review, counted as one
                     result = reviewer.review(agent, ticket, base, head, title, body, asked,
-                                             previous=previous, since=since)  # fmt: skip
+                                             previous=previous, since=since, **files)  # fmt: skip
                 incremental = incremental or delta is not None
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
-                                             previous=() if delta else previous, since="" if delta else since)
+                                             previous=() if delta else previous, since="" if delta else since,
+                                             **files)  # fmt: skip
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
@@ -897,6 +935,9 @@ class TicketFlow:
                 f"- Reviewed by {required} model family(ies), one other than the writer's\n"
                 "- Tests checked by the gate: base vs candidate, new tests fail on the base"
             )
+            specs = e2e.verify_lines(candidate.paths, cfg.e2e_rules)  # read by the owner's acceptance command
+            if specs:
+                summary += "\n\n" + "\n".join(specs)
             pull = self.broker.open_pull_request(
                 cfg.repo, branch, cfg.base_branch, ticket_id=ticket, issue=number,
                 title=f"autopilot: {title}"[:200], summary=summary, generation=generation,
@@ -1305,6 +1346,9 @@ class TicketFlow:
         for event in self.ledger.events(kind=EventKind.HUMAN_ACTION, ticket_id=ticket):
             if event.payload.get("action") == "resume" and (event.payload.get("fresh") or not fresh):
                 last = event.seq
+        for event in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket):
+            if event.payload.get("decision") == "fix_forward":  # failed acceptance: a new change, new rounds
+                last = max(last, event.seq)
         return last
 
     def _earlier_round(self, ticket: str, head: str) -> tuple[str, tuple[Prior, ...]]:
@@ -1528,7 +1572,8 @@ class TicketFlow:
         self._context_seen[ticket] = now
         before = TicketContext.from_fact(facts.get("context"))
         pages = self.pages(cfg.read_hosts) if cfg.read_hosts else None
-        found = collect(self.forge, cfg.repo, number, body, pages=pages, now=now, previous=before)
+        found = collect(self.forge, cfg.repo, number, body, pages=pages, now=now, previous=before,
+                        image_dir=self._image_dir(ticket))  # fmt: skip
         if found != before:
             self._fact(ticket, context=found.to_fact())
 

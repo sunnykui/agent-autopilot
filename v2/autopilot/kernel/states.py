@@ -55,7 +55,9 @@ _FLOW: dict[State, frozenset[State]] = {
     S.RUNNING: frozenset({S.PUBLISHED, S.EXHAUSTED, S.RELEASED}),
     S.PUBLISHED: frozenset({S.ENQUEUED, S.RUNNING, S.EXHAUSTED, S.RELEASED}),
     S.ENQUEUED: frozenset({S.MERGED, S.RUNNING, S.RELEASED}),
-    S.MERGED: frozenset({S.DEPLOYED, S.ROLLED_BACK}),
+    # Merged work that failed acceptance on the live environment goes back to work as a fix on top of it
+    # (fix-forward, gate/acceptance.py); nothing is taken out of the main branch.
+    S.MERGED: frozenset({S.DEPLOYED, S.ROLLED_BACK, S.RUNNING}),
     S.DEPLOYED: frozenset({S.VERIFIED, S.ROLLED_BACK}),
     S.VERIFIED: frozenset({S.CLOSED, S.ROLLED_BACK}),
     S.ROLLED_BACK: frozenset({S.REVERTING}),

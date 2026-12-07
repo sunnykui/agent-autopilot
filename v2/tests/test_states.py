@@ -96,6 +96,14 @@ class StateMachineTest(unittest.TestCase):
         current = walk(*MAIN_LINE[:6], S.ROLLED_BACK, S.REVERTING, S.RUNNING)
         self.assertEqual(current.state, S.RUNNING)
 
+    def test_a_merged_ticket_that_failed_acceptance_goes_back_to_work_but_later_states_do_not(self) -> None:
+        merged = walk(*MAIN_LINE[:5])
+        self.assertEqual(merged.state, S.MERGED)
+        self.assertEqual(transition(merged, S.RUNNING).state, S.RUNNING)
+        for later in (S.DEPLOYED, S.VERIFIED):
+            with self.assertRaises(TransitionError):
+                transition(walk(*MAIN_LINE[: MAIN_LINE.index(later) + 1]), S.RUNNING)
+
     def test_slots(self) -> None:
         self.assertTrue(occupies_slot(walk(S.CLAIMED)))
         self.assertTrue(occupies_slot(walk(S.CLAIMED, S.RUNNING)))

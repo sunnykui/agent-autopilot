@@ -17,18 +17,46 @@ such rounds in a row are news for the owner (the command itself is broken).
 The round is written to the ledger before the command starts, and forgotten only after its result is
 settled, so a crash in between neither starts a second round nor loses the result; settling again is
 harmless (a ticket already part of the way to closed is taken the rest of the way).
+
+Three additions (SPEC §4.3):
+
+* Fix-forward. A failure with a reason sends the ticket back to work from the new base, with the failure text as
+  feedback (a new pull request on the ticket's branch, through analysis reuse, tests, review, merge and
+  acceptance again). ``max_fix_forwards`` bounds this (0: the older way, the same change is tried again and
+  after ``max_failures`` rounds the owner gets it); when the bound is used up the owner gets it at once. The
+  ledger move and the facts that carry the feedback are one transaction, so a crash never leaves a ticket
+  moved without its feedback. A closed issue is never worked on again (the owner decides).
+* Fixture faults. A reason that matches ``fixture_patterns`` (credits exhausted, an account locked, ...) is
+  the test account's fault, not the change's: no failure is counted, the ticket waits for the next round and
+  the owner is told once.
+* Receipt. A pass closes only when the issue has a comment naming the merge commit (its first 12 characters);
+  without one the round decides nothing for that ticket (like a round without a summary).
+
+The same table also carries the end-to-end test requirement the writer works under (``e2e_specs``,
+``e2e_examples``, ``e2e_note``, ``e2e_strip_prefix``); the gate reads those through the repository's config.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from autopilot.kernel.interfaces import Notice, Notifier, OwnerCommands, OwnerRunError, RunState, new_run_id
-from autopilot.kernel.ledger import EventKind, Ledger
+from autopilot.kernel.interfaces import (
+    Forge,
+    ForgeRejected,
+    ForgeTemporaryError,
+    Notice,
+    Notifier,
+    OwnerCommands,
+    OwnerRunError,
+    RunState,
+    new_run_id,
+)
+from autopilot.kernel.ledger import EventKind, Ledger, SlotsFull
 from autopilot.kernel.states import State
 
 KEY = "acceptance"
@@ -41,16 +69,52 @@ class AcceptSpec:
     command: str
     interval: int = 600
     max_failures: int = 3
+    max_fix_forwards: int = 2  # failed acceptances sent back to work (0: never; the old retry-then-owner way)
+    fixture_patterns: tuple[str, ...] = ()  # reasons (regular expressions, case ignored) that blame the test fixtures
+    e2e_specs: tuple[str, ...] = ()  # globs of the end-to-end specs the writer must add for browser cases
+    e2e_examples: tuple[str, ...] = ()  # existing specs the writer follows
+    e2e_note: str = ""  # how the test accounts and fixtures are used
+    e2e_strip_prefix: str = ""  # taken off a spec's path in its Verify-E2E-Spec line (the script wants it so)
+
+
+_KEYS = {"command", "interval", "max_failures", "max_fix_forwards", "fixture_patterns", "e2e_specs", "e2e_examples",
+         "e2e_note", "e2e_strip_prefix"}  # fmt: skip
+
+
+def _strings(raw: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
+    value = raw.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(x, str) and x.strip() for x in value):
+        raise ValueError(f"{where}.{key}: a list of non-empty strings")
+    return tuple(value)
 
 
 def parse(raw: Mapping[str, Any], where: str) -> AcceptSpec:
-    if set(raw) - {"command", "interval", "max_failures"} or not isinstance(raw.get("command"), str):
-        raise ValueError(f"{where}: command (an owner command), interval, max_failures")
+    if set(raw) - _KEYS or not isinstance(raw.get("command"), str):
+        raise ValueError(f"{where}: command (an owner command), interval, max_failures, max_fix_forwards, "
+                         "fixture_patterns, e2e_specs, e2e_examples, e2e_note, e2e_strip_prefix")  # fmt: skip
     interval, failures = raw.get("interval", 600), raw.get("max_failures", 3)
     for key, value in (("interval", interval), ("max_failures", failures)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             raise ValueError(f"{where}.{key}: a positive whole number")
-    return AcceptSpec(str(raw["command"]), int(interval), int(failures))
+    forwards = raw.get("max_fix_forwards", 2)
+    if isinstance(forwards, bool) or not isinstance(forwards, int) or forwards < 0:
+        raise ValueError(f"{where}.max_fix_forwards: a whole number, 0 or more")
+    patterns = _strings(raw, "fixture_patterns", where)
+    for pattern in patterns:
+        try:
+            re.compile(pattern)
+        except re.error as error:
+            raise ValueError(f"{where}.fixture_patterns: {pattern!r} is not a regular expression ({error})") from error
+    note, strip = raw.get("e2e_note", ""), raw.get("e2e_strip_prefix", "")
+    if not isinstance(note, str) or not isinstance(strip, str):
+        raise ValueError(f"{where}: e2e_note and e2e_strip_prefix are text")
+    return AcceptSpec(str(raw["command"]), int(interval), int(failures), forwards, patterns,
+                      _strings(raw, "e2e_specs", where), _strings(raw, "e2e_examples", where), note, strip)  # fmt: skip
+
+
+def is_fixture_fault(reason: str, patterns: Sequence[str]) -> bool:
+    """Whether a failure reason blames the test account or its data, not the change."""
+    return any(re.search(p, reason, re.IGNORECASE) for p in patterns)
 
 
 @dataclass
@@ -60,6 +124,8 @@ class Acceptance:
     specs: Mapping[str, AcceptSpec]  # repository -> how its merged tickets are accepted
     notifier: Notifier
     clock: Callable[[], float] = time.time
+    forge: Forge | None = None  # reads the issue's comments (the receipt) and its state; None: neither is checked
+    slots: int = 1  # execution slots a fix-forward may take
 
     def run_once(self) -> list[str]:
         notes = []
@@ -85,10 +151,23 @@ class Acceptance:
         for state in states:
             for ticket in self.ledger.tickets(state):
                 if self.ledger.ticket_repo(ticket) == repo:
-                    issue = self.ledger.facts(ticket).get("issue")
-                    if isinstance(issue, int):
-                        out[issue] = ticket
+                    facts = self.ledger.facts(ticket)
+                    issue = facts.get("issue")
+                    if isinstance(issue, int) and not (state is State.MERGED and facts.get("fix_forward_wait")):
+                        out[issue] = ticket  # a ticket waiting for a slot to be fixed is not checked again
         return out
+
+    def _pending_fixes(self, repo: str, spec: AcceptSpec) -> list[str]:
+        """Fix-forwards that found no free slot earlier: tried again before anything else."""
+        notes = []
+        for ticket in self.ledger.tickets(State.MERGED):
+            if self.ledger.ticket_repo(ticket) != repo:
+                continue
+            facts = self.ledger.facts(ticket)
+            if facts.get("fix_forward_wait"):
+                notes.append(self._fix_forward(ticket, spec, str(facts["fix_forward_wait"]),
+                                               str(facts.get("acceptance_round") or "")))  # fmt: skip
+        return [n for n in notes if n]
 
     def _step(self, repo: str, spec: AcceptSpec) -> str:
         state, now = self._state(repo), self.clock()
@@ -106,9 +185,10 @@ class Acceptance:
             note = self._settle(repo, spec, state, issues, seen.files, seen.tail)
             self._record(repo, run_id="")  # forgotten only once settled
             return note
+        pending = self._pending_fixes(repo, spec)
         waiting = self._waiting(repo)
         if not waiting or now < float(state.get("next_at") or 0):
-            return ""
+            return ", ".join(pending)
         run_id, issues = new_run_id(), sorted(waiting)
         self._record(repo, run_id=run_id, issues=issues, started=now, next_at=now + spec.interval)
         try:
@@ -145,25 +225,125 @@ class Acceptance:
                 continue
             at = self.ledger.ticket(ticket).state
             if issue in passed:
+                if not self._receipt(repo, ticket, issue):
+                    notes.append(self._without_receipt(ticket, spec, str(state.get("run_id"))))
+                    continue
                 for target in SETTLING[SETTLING.index(at) + 1 :] + (State.CLOSED,):
                     self.ledger.move_ticket(ticket, target, reason="accepted on the live environment")
                 notes.append(f"#{issue} accepted")
             elif at is not State.MERGED:
                 continue
             elif issue in failed:
-                facts = self.ledger.facts(ticket)
-                if facts.get("acceptance_round") == state.get("run_id"):
-                    continue  # this round was counted already (settled again after a crash)
-                tries = int(str(facts.get("acceptance_failures") or 0)) + 1
-                record = {"acceptance_failures": tries, "acceptance_round": state.get("run_id"),
-                          "acceptance_error": failed[issue][:400]}
-                self.ledger.record(EventKind.FACT, ticket, record)
-                if tries >= spec.max_failures:
-                    why = f"failed acceptance on the live environment {tries} times: {failed[issue][:300]}"
-                    self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}")
-                    self.notifier.notify(Notice(f"acceptance:{ticket}:{tries}", f"{ticket}: acceptance", why, True))
-                notes.append(f"#{issue} failed ({tries}/{spec.max_failures})")
-        return ", ".join(notes) or "nothing settled (not deployed yet)"
+                notes.append(self._failed(ticket, issue, spec, failed[issue], str(state.get("run_id"))))
+        return ", ".join(n for n in notes if n) or "nothing settled (not deployed yet)"
+
+    # -- what a pass needs ----------------------------------------------------
+
+    def _receipt(self, repo: str, ticket: str, issue: int) -> bool:
+        """The issue has a comment naming the merge commit: the proof that the owner's command reported there.
+        Without a forge nothing can be checked, and the pass stands."""
+        if self.forge is None:
+            return True
+        facts = self.ledger.facts(ticket)
+        sha = str(facts.get("merge_sha") or "")
+        try:
+            if not sha and facts.get("pull"):
+                pull = self.forge.pull_request(repo, int(str(facts["pull"])))
+                sha = pull.merge_sha if pull is not None and pull.merged and pull.merge_sha else ""
+            if not sha:
+                return False
+            return any(sha[:12] in c.body for c in self.forge.issue_comments(repo, issue))
+        except (ForgeTemporaryError, ForgeRejected):
+            return False  # not confirmed: the next round looks again
+
+    def _without_receipt(self, ticket: str, spec: AcceptSpec, run_id: str) -> str:
+        """A pass without its receipt closes nothing; rounds in a row like that are news for the owner (once)."""
+        facts = self.ledger.facts(ticket)
+        if facts.get("receipt_round") == run_id:
+            return ""  # counted already (settled again after a crash)
+        missing = int(str(facts.get("receipt_missing") or 0)) + 1
+        self.ledger.record(EventKind.FACT, ticket, {"receipt_missing": missing, "receipt_round": run_id})
+        if missing == spec.max_failures:
+            text = (f"The acceptance run passed {missing} times but the issue has no comment naming the merge "
+                    "commit. The ticket stays open until the receipt is there.")  # fmt: skip
+            self.notifier.notify(Notice(f"acceptance:{ticket}:receipt", f"{ticket}: acceptance receipt", text, True))
+        return f"{ticket} passed but the issue has no receipt comment ({missing})"
+
+    # -- what a failure does --------------------------------------------------
+
+    def _failed(self, ticket: str, issue: int, spec: AcceptSpec, reason: str, run_id: str) -> str:
+        facts = self.ledger.facts(ticket)
+        if facts.get("acceptance_round") == run_id:
+            return ""  # this round was counted already (settled again after a crash)
+        if is_fixture_fault(reason, spec.fixture_patterns):
+            self.ledger.record(EventKind.FACT, ticket, {"acceptance_round": run_id, "acceptance_error": reason[:400]})
+            text = (f"The live check could not run properly because of its test account or data, not the change: "
+                    f"{reason[:400]}. Nothing is counted; it is tried again.")  # fmt: skip
+            self.notifier.notify(Notice(f"acceptance:{ticket}:fixture", f"{ticket}: acceptance fixture", text, True))
+            return f"#{issue} deferred (test fixture fault)"
+        if spec.max_fix_forwards > 0:
+            return self._fix_forward(ticket, spec, reason, run_id)
+        tries = int(str(facts.get("acceptance_failures") or 0)) + 1
+        record = {"acceptance_failures": tries, "acceptance_round": run_id, "acceptance_error": reason[:400]}
+        self.ledger.record(EventKind.FACT, ticket, record)
+        if tries >= spec.max_failures:
+            self._to_owner(ticket, f"failed acceptance on the live environment {tries} times: {reason[:300]}", tries)
+        return f"#{issue} failed ({tries}/{spec.max_failures})"
+
+    def _to_owner(self, ticket: str, why: str, count: int) -> None:
+        self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}")
+        self.notifier.notify(Notice(f"acceptance:{ticket}:{count}", f"{ticket}: acceptance", why, True))
+
+    def _fix_forward(self, ticket: str, spec: AcceptSpec, reason: str, run_id: str) -> str:
+        """Send the ticket back to work from the new base with the failure as feedback; the owner gets it
+        when the fixes allowed are used up or its issue was closed (a closed issue is never reopened)."""
+        facts = self.ledger.facts(ticket)
+        done = int(str(facts.get("fix_forwards") or 0))
+        if done >= spec.max_fix_forwards:
+            self.ledger.record(EventKind.FACT, ticket, {"acceptance_round": run_id, "fix_forward_wait": ""})
+            self._to_owner(ticket, f"failed acceptance on the live environment after {done} fix(es): {reason[:300]}",
+                           done + 1)  # fmt: skip
+            return f"{ticket} failed again after {done} fix(es): the owner decides"
+        if self._issue_closed(ticket, facts):
+            self.ledger.record(EventKind.FACT, ticket, {"acceptance_round": run_id, "fix_forward_wait": ""})
+            self._to_owner(ticket, f"failed acceptance on the live environment, and its issue is closed (not "
+                                   f"reopened, not worked on): {reason[:300]}", done + 1)  # fmt: skip
+            return f"{ticket} failed and its issue is closed: the owner decides"
+        sha = str(facts.get("merge_sha") or "")
+        feedback = (
+            f"After your change was merged{f' ({sha[:12]})' if sha else ''}, the acceptance run on the live "
+            "environment failed. The code now on the base branch is what failed: fix the cause in a new change on "
+            "top of it (the case must pass in the real browser flow, not only in a unit test), and keep every "
+            f"other feature working. What the run reported:\n{reason[:1500]}"
+        )
+        # The move and the facts that carry the feedback are one transaction: a crash never leaves the ticket
+        # working without it, or the feedback written for a ticket that did not move.
+        new_facts = {"fix_forwards": done + 1, "merge_sha": "", "head": "", "base": "", "pull": "",
+                     "feedback": [feedback], "hints": [], "writer_failures": 0, "writer_runs": 0,
+                     "reviewer_faults": 0, "base_syncs": 0, "base_red_waits": 0, "ci_base_waits": 0,
+                     "acceptance_failures": 0, "acceptance_error": reason[:400], "acceptance_round": run_id,
+                     "fix_forward_wait": "", "fixed_merge_sha": sha}  # fmt: skip
+        try:
+            self.ledger.move_ticket(
+                ticket, State.RUNNING, reason=f"failed acceptance: fix {done + 1} of {spec.max_fix_forwards}",
+                slot_limit=self.slots,
+                along=[(EventKind.FACT, new_facts),
+                       (EventKind.GATE_DECISION, {"gate": "acceptance", "decision": "fix_forward", "ticket": ticket,
+                                                  "note": reason[:300]})],
+            )  # fmt: skip
+        except SlotsFull:
+            self.ledger.record(EventKind.FACT, ticket, {"fix_forward_wait": reason[:1500], "acceptance_round": run_id})
+            return f"{ticket} failed acceptance; fixing it waits for a free slot"
+        return f"{ticket} failed acceptance: sent back to work ({done + 1}/{spec.max_fix_forwards})"
+
+    def _issue_closed(self, ticket: str, facts: Mapping[str, Any]) -> bool:
+        if self.forge is None or not isinstance(facts.get("issue"), int):
+            return False
+        try:
+            view = self.forge.issue_view(self.ledger.ticket_repo(ticket), int(facts["issue"]))
+        except (ForgeTemporaryError, ForgeRejected):
+            return False
+        return view is not None and view.state == "closed"
 
 
 def _number(raw: object) -> int | None:

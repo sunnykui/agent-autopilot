@@ -21,6 +21,7 @@ from autopilot.kernel import locks
 from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 
 REPO_DIR = "repo"
+FILES_DIR = "ticket-files"  # next to the repository directory, never inside it (so never part of a patch)
 _STAGE_SECONDS = 300
 
 # Unpack the snapshot and make it the starting commit the writer's work is compared against.
@@ -75,6 +76,24 @@ def overlay_files(sandbox: Sandbox, files: Mapping[str, bytes], removed: Sequenc
     _sh(sandbox, f"tar -x -C {REPO_DIR} --no-same-owner -f -", stdin=data.getvalue())
     if removed:
         _sh(sandbox, f"cd {REPO_DIR} && rm -f -- " + " ".join(shlex.quote(p) for p in removed))
+
+
+def stage_ticket_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
+    """Put the ticket's attachments (images the gate saved) in ``ticket-files/`` next to ``repo/``, where a model can
+    open them. Outside the repository directory: a writer's patch is collected from ``repo/`` only. File names are
+    the gate's own (a hash and an extension); anything else is refused."""
+    if not files:
+        return
+    for name in files:
+        if not re.fullmatch(r"[0-9a-f]{16}\.(png|jpg|gif|webp)", name):
+            raise IsolationError(f"not a ticket file name: {name!r}")
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as archive:
+        for name, content in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(content), 0o644
+            archive.addfile(info, io.BytesIO(content))
+    _sh(sandbox, f"mkdir -p {FILES_DIR} && tar -x -C {FILES_DIR} --no-same-owner -f -", stdin=data.getvalue())
 
 
 def stage_workspace(sandbox: Sandbox, snapshot: bytes) -> str:

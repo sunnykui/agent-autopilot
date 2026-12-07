@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from autopilot.gate import quota
 from autopilot.gate.checklist import Entry, questions
 from autopilot.gate.mirror import GitError, Mirror, TooLarge
-from autopilot.gate.rooms import stage_snapshot
+from autopilot.gate.rooms import stage_snapshot, stage_ticket_files
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     Budget,
@@ -310,7 +310,7 @@ class Reviewer:
     def review(
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
         checklist: Sequence[Entry] = (), delta: tuple[str, str] | None = None, *,
-        previous: Sequence[Prior] = (), since: str = "",
+        previous: Sequence[Prior] = (), since: str = "", files: Mapping[str, bytes] | None = None,
     ) -> ReviewResult:  # fmt: skip
         """``delta`` (two tree-ish ids): an incremental review of just what changed between them (SPEC §5.1,
         keeping up with the base); the evidence is marked so that it does not count as a review round.
@@ -341,6 +341,7 @@ class Reviewer:
         room = self.rooms.open(Role.REVIEW)
         try:
             stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
+            stage_ticket_files(room, files or {})  # the ticket's images, next to the repository
             result = agent.run(
                 room,
                 TaskPackage(ticket_id, prompt, hints=(f"The ticket as filed:\n{issue_text}",), read_only=True),

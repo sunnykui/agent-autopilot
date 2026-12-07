@@ -36,12 +36,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from autopilot.gate.acceptance import Acceptance
+from autopilot.gate.acceptance import Acceptance, AcceptSpec
 from autopilot.gate.acceptance import parse as parse_acceptance
 from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import Approvals
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
+from autopilot.gate.e2e import E2eConfig
 from autopilot.gate.executor import PatchRules, WriteExecutor
 from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
 from autopilot.gate.jsprojects import ProjectError, TestProject
@@ -215,6 +216,7 @@ def build(path: Path) -> Gate:
             paused=paused,
             hold=hold,
             delivers=name in delivery_raw or name in accept_raw,
+            e2e_rules=_e2e_of(accept_raw.get(name)),
             migration_dirs=_strings(tuple(delivery_raw.get(name, {}).get("migration_dirs", ())))
             + migrations_raw.get(name, ()),
         )
@@ -225,11 +227,7 @@ def build(path: Path) -> Gate:
                 raise ConfigError(f"repos.{name}: intake.read_hosts: {host!r} is not a host name (or *.name)")
 
     try:
-        accept_raw = {
-            name: parse_acceptance(_table(block, "acceptance", f'repos."{name}"'), f'repos."{name}".acceptance')
-            for name, block in _table(raw, "repos", "").items()
-            if "acceptance" in block
-        }
+        accept_raw = acceptance_config(raw)
         routine_specs = parse_routines(_table(raw, "routines", ""))
     except ValueError as error:
         raise ConfigError(str(error)) from error
@@ -299,7 +297,7 @@ def build(path: Path) -> Gate:
         repos=repos,
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
-        code_version=code_version(), analysts=analysts,
+        code_version=code_version(), analysts=analysts, ticket_files=Path(f"{ledger.path}.ticket-files"),
         analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
                                      "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
                                      "snapshot.max_bytes")),
@@ -378,12 +376,33 @@ def build(path: Path) -> Gate:
     return Gate(
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
-        acceptance=Acceptance(ledger, owner, accept_raw, notifier, _now) if accept_raw else None,
+        acceptance=Acceptance(ledger, owner, accept_raw, notifier, _now, forge, number(host, "slots.max"))
+        if accept_raw
+        else None,
     )  # fmt: skip
+
+
+def _e2e_of(spec: AcceptSpec | None) -> E2eConfig:
+    """The end-to-end requirement a repository's acceptance table carries (off without it)."""
+    if spec is None:
+        return E2eConfig()
+    return E2eConfig(spec.e2e_specs, spec.e2e_examples, spec.e2e_note, spec.e2e_strip_prefix)
 
 
 POLICY_PATH = ".autopilot/policy.toml"
 POLICY_MAX_BYTES = 64_000
+
+
+def acceptance_config(raw: Mapping[str, object]) -> dict[str, AcceptSpec]:
+    """Each repository's ``acceptance`` table, validated (also what ``config check`` runs)."""
+    try:
+        return {
+            name: parse_acceptance(_table(block, "acceptance", f'repos."{name}"'), f'repos."{name}".acceptance')
+            for name, block in _table(raw, "repos", "").items()
+            if "acceptance" in block
+        }
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
 
 
 def tests_config(raw: Mapping[str, object]) -> tuple[dict[str, tuple[bool, tuple[TestProject, ...]]], set[str]]:
