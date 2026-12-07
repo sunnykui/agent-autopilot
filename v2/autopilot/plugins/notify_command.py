@@ -36,15 +36,19 @@ class CommandNotifier:
             raise ValueError("notifier command: timeout_seconds between 1 and 600")
 
     def notify(self, notice: Notice) -> None:
-        message = f"{notice.title}\n\n{notice.body}\n".encode()[:MAX_MESSAGE_BYTES]
+        # Cut on a character boundary: a reader that insists on valid UTF-8 must not choke on half a character.
+        message = f"{notice.title}\n\n{notice.body}\n".encode()[:MAX_MESSAGE_BYTES].decode("utf-8", "ignore").encode()
         try:
             done = subprocess.run(
                 list(self.command), input=message, capture_output=True, timeout=self.timeout_seconds, check=False
             )
         except (OSError, subprocess.SubprocessError) as error:
-            _LOG.warning("notifier command %s failed for %s: %s", self.command[0], notice.dedupe_key, error)
+            # Not str(error): a timeout's text holds the whole command line, which may carry a token or a webhook.
+            _LOG.warning("notifier command %s failed for %s: %s", self.command[0], notice.dedupe_key,
+                         type(error).__name__)
             return
         if done.returncode != 0:
-            tail = done.stderr[-200:].decode("utf-8", "replace").strip()
-            _LOG.warning("notifier command %s exited %d for %s: %s", self.command[0], done.returncode,
-                         notice.dedupe_key, tail)  # fmt: skip
+            # What the tool printed is not logged: it may echo the token or webhook it was given (plugins may not
+            # use the kernel's redaction, so nothing of it is kept; run the command by hand to see it).
+            _LOG.warning("notifier command %s exited %d for %s (%d bytes on stderr, not logged)", self.command[0],
+                         done.returncode, notice.dedupe_key, len(done.stderr))  # fmt: skip

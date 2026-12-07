@@ -6,10 +6,10 @@ else means not now. Without a probe the run starts every interval. One run of a 
 ``max_per_day`` runs a day (UTC), a failed run is tried again after ``retry_seconds``. Everything is kept in
 the ledger (pseudo ticket ``routine:<name>``), so a restart picks up a run that is still going.
 
-A probe answers with its exit code: 0 there is work, 1 not now, anything else (or no answer) the probe itself
-failed, which counts as a failed run. A run is written to the ledger before it is started, so a crash or a
-slow helper never starts a second copy; a run whose state cannot be read is asked again on the next look
-and dropped after ``STALE_SECONDS``.
+A probe answers with its exit code: 0 there is work, 1 (or 75: account busy) not now, anything else (or no
+answer) the probe itself failed, which counts as a failed run. A run is written to the ledger before it is
+started, so a crash or a slow helper never starts a second copy; a run whose state cannot be read is asked
+again on the next look and dropped after ``STALE_SECONDS``.
 
 Unlike before, a failure is news for the owner: once when a routine starts failing, once when it recovers.
 """
@@ -24,6 +24,7 @@ from typing import Any
 from autopilot.kernel.interfaces import Notice, Notifier, OwnerCommands, OwnerRunError, RunState, new_run_id
 from autopilot.kernel.ledger import EventKind, Ledger
 
+EX_TEMPFAIL = 75  # the owner helper: the shared account's lock was not free within the wait (try at the next look)
 KEY = "routine"
 STALE_SECONDS = 6 * 3600  # a recorded run whose state cannot be read is given up after this
 
@@ -98,7 +99,7 @@ class Routines:
             if seen.state == "running":
                 return ""
             ok = seen.state == "done" and seen.exit == 0
-            if phase == "probe" and (ok or (seen.state == "done" and seen.exit == 1)):
+            if phase == "probe" and (ok or (seen.state == "done" and seen.exit in (1, EX_TEMPFAIL))):
                 if ok:
                     return self._start(routine, state, "run")
                 self._fact(routine, phase="")

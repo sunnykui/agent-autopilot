@@ -81,7 +81,10 @@ def build_script(run, lock_path=None, wait=LOCK_WAIT, timeout=None):
     body = f"({run})"
     if timeout:
         body = f"timeout -k {KILL_GRACE} {int(timeout)} bash -c {shlex.quote(run)}"
-    return ('trap \'echo $? >"$AP_RUN_DIR/exit.tmp" && mv -f "$AP_RUN_DIR/exit.tmp" "$AP_RUN_DIR/exit"\' EXIT; '
+    # A TERM (the unit's time limit or "stop") ends the run as 143: the trap would otherwise read the stale status
+    # of the last finished step, and a run cut short would read as a success.
+    return ('trap \'exit 143\' TERM HUP INT; '
+            'trap \'echo $? >"$AP_RUN_DIR/exit.tmp" && mv -f "$AP_RUN_DIR/exit.tmp" "$AP_RUN_DIR/exit"\' EXIT; '
             f'cd "$AP_CWD" || exit 97; {take}{body} >"$AP_RUN_DIR/output.log" 2>&1')
 
 

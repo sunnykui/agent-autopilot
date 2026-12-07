@@ -285,6 +285,12 @@ class RevertDetection(unittest.TestCase):
         self.commit(f'Revert "autopilot: fix d"\n\nThis reverts commit {sha}.')
         self.assertEqual(self.found(), {ticket})
 
+    def test_the_gates_own_revert_after_a_failed_release_counts(self) -> None:
+        sha = self.commit("autopilot: fix g")
+        ticket = self.merged(7, "fix g", sha)
+        self.commit(f"Revert {ticket} after a failed release\n\nTakes {sha[:12]} back out.\n\nRefs #7")
+        self.assertEqual(self.found(), {ticket})
+
     def test_a_window_longer_than_the_history_read_is_unknown_not_zero(self) -> None:
         sha = self.commit("autopilot: fix e")
         self.merged(5, "fix e", sha)

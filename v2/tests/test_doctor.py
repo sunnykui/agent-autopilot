@@ -37,7 +37,8 @@ jobs:
 """
 GUARDED = PROD_ON_PUSH.replace("  ship:\n", "  ship:\n    environment: production\n")
 DEV_ONLY = PROD_ON_PUSH.replace("prod.yaml", "dev.yaml").replace("name: deploy", "name: dev images")
-GOOD = BranchProtection(("ci",), 1, False, True)
+GOOD = BranchProtection(("ci",), 0, False, True)
+OTHERS_APPROVE = BranchProtection(("ci",), 1, False, True)
 NO_CHECKS = BranchProtection((), 0, False, False)
 
 
@@ -54,6 +55,9 @@ class Scan(unittest.TestCase):
             ("on:\n  push:\n    tags: ['v*']\n", False),
             ("on:\n  push:\n    paths: ['src/**']\n", True),
             ("on:\n  pull_request:\n  workflow_dispatch:\n", False),
+            ("on:\n  - push\n  - workflow_dispatch\n", True),
+            ("on:\n  - \"push\"  # x\n", True),
+            ("on:\n  - pull_request\n  - workflow_dispatch\n", False),
         ):
             with self.subTest(text=text):
                 self.assertEqual(pushes_to(text, "main"), expected)
@@ -62,6 +66,8 @@ class Scan(unittest.TestCase):
         self.assertEqual(environments("    environment: production\n"), ["production"])
         self.assertEqual(environments("    environment:\n      name: prod # x\n      url: u\n"), ["prod"])
         self.assertEqual(environments("    environment: ${{ matrix.env }}\n"), [])
+        self.assertEqual(environments("    environment:\n      url: u\n      name: production\n    steps:\n"),
+                         ["production"])  # the name is not always the first line of the block
 
     def test_only_production_deployments_on_the_base_are_listed(self) -> None:
         files = {
@@ -158,6 +164,16 @@ class RepoFindings(RepoChecks):
         self.spec = RepoSpec(REPO, "main", reviews_required=2)
         self.assertIn("WARN  o/r: main requires 2 approving review(s)", self.lines())
 
+    def test_a_base_that_wants_someone_elses_approval_blocks_unless_the_owner_merges_or_allows_admin(self) -> None:
+        self.rules = OTHERS_APPROVE  # the gate shares the owner's account: nobody else approves, merging gets 405
+        self.assertIn("FAIL  o/r: main requires approving reviews", self.lines())
+        self.spec = RepoSpec(REPO, "main", owner_merges=True)
+        self.assertNotIn("FAIL", self.lines())
+        self.spec = RepoSpec(REPO, "main", admin_merge=True)
+        self.assertNotIn("FAIL", self.lines())
+        self.spec = RepoSpec(REPO, "main", gate_merges=False)
+        self.assertIn("WARN  o/r: main requires approving reviews", self.lines())
+
     def test_a_merge_queue_is_reported(self) -> None:
         self.rules = BranchProtection(("ci",), 0, True, True)
         self.assertIn("merge queue is on", self.lines())
@@ -173,10 +189,10 @@ class RepoFindings(RepoChecks):
         self.assertIn("PASS  o/r: deploy.yml deploys through the protected environment 'production'", self.lines())
         self.guarded = False
         self.assertIn("FAIL  o/r: deploy.yml deploys production when main is pushed", self.lines())
-        self.guarded = ForgeRejected("no")
+        self.guarded = ForgeRejected("no")  # cannot be verified: a production deploy nobody can vouch for blocks
         text = self.lines()
-        self.assertIn("WARN", text)
-        self.assertNotIn("FAIL", text)
+        self.assertIn("FAIL  o/r: deploy.yml deploys production when main is pushed", text)
+        self.assertIn("could not be checked", text)
 
     def test_a_token_that_cannot_read_the_rules_is_a_blocking_finding_with_the_fix(self) -> None:
         self.rules = ForgeRejected("GET /branches/main/protection: 403")
@@ -193,6 +209,26 @@ class RepoFindings(RepoChecks):
         text = self.lines()
         self.assertNotIn("FAIL", text)
         self.assertEqual(text.count("WARN"), 2)
+
+
+class Unreadable(RepoChecks):
+    def test_a_look_that_blows_up_is_said_in_the_report_not_a_traceback(self) -> None:
+        def broken(repo: str, branch: str) -> Mapping[str, str]:
+            raise RuntimeError("too large")
+
+        self.doctor.workflows = broken
+        lines, clean = self.doctor.report()
+        self.assertFalse(clean)
+        self.assertIn("FAIL  could not be checked: RuntimeError: too large", "\n".join(lines))
+        self.assertIn("not checked yet", self.doctor.blocked(REPO))  # and the stored verdict stays "none"
+
+    def test_only_the_files_github_runs_are_read(self) -> None:
+        from autopilot.wiring import direct_workflows
+
+        entries = {".github/workflows/deploy.yml": "a", ".github/workflows/archive/deploy.yml": "b",
+                   ".github/workflows/notes.md": "c", ".github/workflows/ci.yaml": "d"}  # fmt: skip
+        self.assertEqual(sorted(direct_workflows(entries)),
+                         [".github/workflows/ci.yaml", ".github/workflows/deploy.yml"])
 
 
 class Verdict(RepoChecks):

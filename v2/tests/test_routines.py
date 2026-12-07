@@ -155,6 +155,14 @@ class RoutinesTest(Base):
         self.assertIn("probe failed", " ".join(runner.run_once()))
         self.assertEqual([n.title for n in self.notifier.sent], ["routine pin"])
 
+    def test_a_probe_that_found_the_account_busy_is_not_now_not_a_failure(self) -> None:
+        runner = self.runner(Routine("pin", run="pin", probe="pin-probe", interval=300))
+        self.owner.results["pin-probe"] = 75  # the shared account's lock was not free within the wait
+        runner.run_once()
+        runner.run_once()
+        self.assertEqual(self.notifier.sent, [])
+        self.assertEqual(self.owner.names(), ["pin-probe"])  # and no run started
+
     def test_parse(self) -> None:
         (r,) = parse_routines({"pin": {"run": "pin", "probe": "pin-probe", "interval": 300, "max_per_day": 24}})
         self.assertEqual(

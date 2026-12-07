@@ -67,9 +67,15 @@ def environments(text: str) -> list[str]:
         if not match:
             continue
         value = match.group(1).strip().strip("'\"")
-        if not value and number + 1 < len(lines):
-            named = re.match(r"^\s+name\s*:\s*(.*)$", lines[number + 1])
-            value = named.group(1).strip().strip("'\"") if named else ""
+        if not value:
+            indent = len(line) - len(line.lstrip())
+            for later in lines[number + 1 :]:  # the block: every deeper line, `name:` may follow `url:`
+                if later.strip() and len(later) - len(later.lstrip()) <= indent:
+                    break
+                named = re.match(r"^\s+name\s*:\s*(.*)$", later)
+                if named:
+                    value = named.group(1).strip().strip("'\"")
+                    break
         if value and not value.startswith(("{", "$")):
             found.append(value)
     return found
@@ -90,6 +96,8 @@ def pushes_to(text: str, branch: str) -> bool:
         block.append(line)
     lines = [ln.split("#", 1)[0].rstrip() for ln in block]
     for number, line in enumerate(lines):
+        if re.match(r"^\s*-\s*(?:push|\"push\"|'push')\s*$", line):
+            return True  # `on:` as a block list: a bare push, every branch
         if re.match(r"^\s+(?:push|\"push\"|'push')\s*:", line):
             indent = len(line) - len(line.lstrip())
             body = []
@@ -235,6 +243,8 @@ class RepoSpec:
     base_branch: str
     reviews_required: int = 0  # the policy asks for reviews on the host's side too (0: not required)
     gate_merges: bool = True  # option doctor.gate_merges
+    owner_merges: bool = False  # option merge.by_owner: the owner merges, so the host's approvals are theirs to give
+    admin_merge: bool = False  # [repos."x".doctor] admin_merge: the owner allows the gate's token to merge past them
 
 
 @dataclass
@@ -332,6 +342,12 @@ class Doctor:
             out.append(Finding(rules.required_reviews >= spec.reviews_required,
                                f"{spec.repo}: {base} requires {spec.reviews_required} approving review(s)",
                                f"set required approving reviews to {spec.reviews_required} on {base}"))  # fmt: skip
+        if rules.required_reviews > 0 and not (spec.owner_merges or spec.admin_merge):
+            out.append(Finding(False, f"{spec.repo}: {base} requires approving reviews, and the gate's account is the "
+                                      "owner's (it cannot approve its own change, so every merge would be refused)",
+                               f"remove the required reviews on {base}, set merge.by_owner = true (you merge), or "
+                               f'allow the gate to merge past them with admin_merge = true in [repos."{spec.repo}"'
+                               ".doctor]", blocking=spec.gate_merges))  # fmt: skip
         queue = " (the gate's merge call enqueues; it follows the queue)" if rules.merge_queue else ""
         out.append(Finding(True, f"{spec.repo}: merge queue is {'on' if rules.merge_queue else 'off'}{queue}"))
         return out
@@ -351,7 +367,7 @@ class Doctor:
                                           f" pushed, and its environment {deploy.environment!r} {how}",
                                    f"in the repository settings, give environment {deploy.environment!r} required "
                                    "reviewers (the owner)",
-                                   blocking=guarded is False and spec.gate_merges))  # fmt: skip
+                                   blocking=spec.gate_merges))  # fmt: skip  # unverified is not protected
                 continue
             out.append(Finding(False, f"{spec.repo}: {deploy.file} deploys production on every push to "
                                       f"{spec.base_branch} with no environment approval: merging would release",
@@ -380,7 +396,12 @@ class Doctor:
         lines += ["host:"] + [f"  {f.line()}" for f in host]
         clean = clean and all(f.ok or not f.blocking for f in host)
         for spec in self.repos():
-            found = self.repo_findings(spec)
+            try:
+                found = self.repo_findings(spec)
+            except Exception as error:  # noqa: BLE001 - e.g. a mirror that cannot be read: said, not a traceback
+                lines += [f"{spec.repo}:", f"  FAIL  could not be checked: {type(error).__name__}: {str(error)[:120]}"]
+                clean = False
+                continue
             lines.append(f"{spec.repo}:")
             if found is None:
                 lines.append("  WARN  the code host did not answer; not checked")

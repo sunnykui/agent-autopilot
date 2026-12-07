@@ -104,6 +104,34 @@ class AccountLockTest(unittest.TestCase):
         second, _ = self.start(HOLD, self.lock, wait=5)
         self.assertEqual(second.wait(30), 0)
 
+    def test_a_run_ended_by_a_signal_never_reads_as_success(self) -> None:
+        # systemd ends a run at its backstop or on "stop" with TERM; the exit trap must not record the stale 0
+        # of an earlier command (a timed-out probe would read as "work found").
+        for lock, limit in ((None, None), (self.lock, 600)):
+            with self.subTest(lock=lock):
+                proc, run_dir = self.start("sleep 30", lock, wait=5)
+                if limit:
+                    proc.kill()
+                    proc.wait()
+                    proc, run_dir = self.start_with_limit("sleep 30", lock, limit)
+                time.sleep(1)
+                # the whole control group gets TERM, as systemd does it
+                subprocess.run(["pkill", "-TERM", "-s", str(proc.pid)], check=False)
+                proc.wait(20)
+                exit_file = run_dir / "exit"
+                recorded = exit_file.read_text().strip() if exit_file.exists() else None
+                self.assertNotEqual(recorded, "0")
+
+    def start_with_limit(self, run: str, lock: str | None, limit: int) -> tuple[subprocess.Popen[bytes], Path]:
+        self.runs += 1
+        run_dir = self.root / f"run{self.runs}"
+        run_dir.mkdir()
+        env = {**os.environ, "AP_RUN_DIR": str(run_dir), "AP_CWD": str(self.root), "LOG": str(self.log)}
+        script = owner_run.build_script(run, lock, 5, limit)
+        process = subprocess.Popen(["bash", "-c", script], env=env, start_new_session=True)
+        self.addCleanup(process.wait)
+        return process, run_dir
+
     def test_the_account_name_is_a_plain_name(self) -> None:
         cfg = {"owner": "root", "log_dir": str(self.root)}
         for bad in ("../x", "A", "a b", "x/y"):

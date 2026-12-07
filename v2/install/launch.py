@@ -525,51 +525,76 @@ def cmd_keep(cfg, args):
         final = os.path.join(deps["dir"], key)
         if os.path.lexists(final):
             return 0
-        source = home
-        for part in (".gate-deps", key):
-            source = os.path.join(source, part)
-            st = os.lstat(source)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != user.pw_uid:
-                raise Refused(f"{part} is not a directory of the run")
-        # Measured before anything is copied, without following links: a huge tree never reaches the disk.
-        total = files = 0
-        for top, dirs, names in os.walk(source):
-            for name in dirs + names:
-                st = os.lstat(os.path.join(top, name))
-                total, files = total + max(st.st_size, st.st_blocks * 512), files + 1  # a sparse file counts whole
-                if total > deps["max_bytes"] or files > MAX_FILES:
-                    raise Refused(f"more than {deps['max_bytes']} bytes or {MAX_FILES} entries")
-        staging = os.path.join(deps["dir"], f".new.{key}.{secrets.token_hex(4)}")
-        os.mkdir(staging, 0o700)
+        source_fd = open_run_dir(home, (".gate-deps", key), user.pw_uid)
         try:
-            copy = ["/usr/bin/cp", "-R", "--no-dereference", "--preserve=mode,timestamps,links",
-                    "--no-preserve=ownership", "--one-file-system", "--", source + "/.", staging]
-            done = subprocess.run(copy, check=False, capture_output=True, text=True)
-            if done.returncode != 0:
-                raise RuntimeError(f"copy failed: {done.stderr.strip()[-300:]}")
-            total = 0
-            for top, dirs, files in os.walk(staging):
-                for name in dirs + files:
-                    path = os.path.join(top, name)
-                    st = os.lstat(path)
-                    if stat.S_ISLNK(st.st_mode):
-                        continue
-                    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
-                        raise Refused(f"not a file, directory or link: {os.path.relpath(path, staging)}")
-                    total += st.st_size
-                    if total > deps["max_bytes"]:
-                        raise Refused(f"more than {deps['max_bytes']} bytes")
-                    os.chmod(path, _readable(st.st_mode), follow_symlinks=False)
-            os.chmod(staging, 0o755)
-            os.rename(staging, final)
+            return _keep_from(deps, key, final, f"/proc/self/fd/{source_fd}")
         finally:
-            if os.path.lexists(staging):
-                remove_tree(staging)
-        try:
-            _prune(deps)
-        except OSError as error:  # kept all the same; the next keep prunes again
-            print(f"warning: prune: {error}", file=sys.stderr)
+            os.close(source_fd)
+
+
+def _keep_from(deps, key, final, source):
+    """Copy the tree ``source`` (a descriptor path, so it cannot be swapped for a link) into the cache."""
+    # Measured before anything is copied, without following links: a huge tree never reaches the disk.
+    total = files = 0
+    for top, dirs, names in os.walk(source):
+        for name in dirs + names:
+            st = os.lstat(os.path.join(top, name))
+            total, files = total + max(st.st_size, st.st_blocks * 512), files + 1  # a sparse file counts whole
+            if total > deps["max_bytes"] or files > MAX_FILES:
+                raise Refused(f"more than {deps['max_bytes']} bytes or {MAX_FILES} entries")
+    staging = os.path.join(deps["dir"], f".new.{key}.{secrets.token_hex(4)}")
+    os.mkdir(staging, 0o700)
+    try:
+        copy = ["/usr/bin/cp", "-R", "--no-dereference", "--preserve=mode,timestamps,links",
+                "--no-preserve=ownership", "--one-file-system", "--", source + "/.", staging]
+        done = subprocess.run(copy, check=False, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RuntimeError(f"copy failed: {done.stderr.strip()[-300:]}")
+        total = 0
+        for top, dirs, files in os.walk(staging):
+            for name in dirs + files:
+                path = os.path.join(top, name)
+                st = os.lstat(path)
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                    raise Refused(f"not a file, directory or link: {os.path.relpath(path, staging)}")
+                total += st.st_size
+                if total > deps["max_bytes"]:
+                    raise Refused(f"more than {deps['max_bytes']} bytes")
+                os.chmod(path, _readable(st.st_mode), follow_symlinks=False)
+        os.chmod(staging, 0o755)
+        os.utime(staging, None)  # kept now: a time the room set (copied with the tree) must not pin it against _prune
+        os.rename(staging, final)
+    finally:
+        if os.path.lexists(staging):
+            remove_tree(staging)
+    try:
+        _prune(deps)
+    except OSError as error:  # kept all the same; the next keep prunes again
+        print(f"warning: prune: {error}", file=sys.stderr)
     return 0
+
+
+def open_run_dir(home, parts, uid):
+    """Open ``home/part/part...`` one step at a time without following a link, and check each step is a
+    directory of ``uid``. The run's own processes may swap names at any moment; the returned descriptor
+    names the directory that passed the check, so what is copied is what was checked."""
+    fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError:
+                raise Refused(f"{part} is not a directory of the run") from None
+            os.close(fd)
+            fd = nxt
+            if os.fstat(fd).st_uid != uid:
+                raise Refused(f"{part} is not a directory of the run")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _readable(mode):
@@ -605,6 +630,9 @@ def cmd_destroy(cfg, args):
         # Move it out first: whatever happens to the cleanup, the role is free again.
         trash = os.path.join(cfg["runs_dir"], TRASH)
         os.rename(home, os.path.join(trash, f"{role}.{run_id}.{secrets.token_hex(4)}"))
+        # A run that was admitted just before the move cannot start a unit in a home that is gone, but one that
+        # got through is stopped now, before the role is released.
+        stop_units(unit_prefix(cfg, role, run_id) + "*.service")
     left = empty_trash(cfg)
     if left:
         # Out of reach of every run; retried on every later create and destroy.

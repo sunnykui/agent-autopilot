@@ -142,7 +142,26 @@ class IdleCheckTest(unittest.TestCase):
         swap = text.index('mv "$dest" "$dest.old"')
         stop = text.rindex("systemctl stop autopilot-gate.service", 0, swap)
         self.assertGreater(stop, text.index('tmp="$(mktemp'))
-        self.assertGreater(text.rindex('busy="$(busy_rooms)"', 0, swap), text.index('tmp="$(mktemp'))
+        self.assertGreater(text.rindex('busy="$(busy_now)"', 0, swap), text.index('tmp="$(mktemp'))
+
+    def test_a_ticket_worker_between_rooms_is_busy_too(self) -> None:
+        text = (INSTALL / "app.sh").read_text()
+        start = text.index("busy_workers() {")
+        func = text[start : text.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "cg" / "system.slice").mkdir(parents=True)
+            (root / "cg" / "system.slice" / "cgroup.procs").write_text("11\n12\n")
+            commands = {11: b"python3\0-m\0autopilot\0run\0", 12: b"python3\0-m\0autopilot\0work-ticket\0one\0"}
+            for pid, cmd in commands.items():
+                (root / "proc" / str(pid)).mkdir(parents=True)
+                (root / "proc" / str(pid) / "cmdline").write_bytes(cmd)
+            script = (f"set -euo pipefail\nexport AP_CGROUP_ROOT={root}/cg AP_PROC_ROOT={root}/proc\n"
+                      "systemctl() { echo /system.slice; }\n" + func + "\nbusy_workers\n")
+            done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(done.stdout.strip(), "worker 12", done.stdout + done.stderr)
+            failing = script.replace("echo /system.slice", "return 1")
+            self.assertNotEqual(subprocess.run(["bash", "-c", failing], capture_output=True, text=True).returncode, 0)
 
 
 if __name__ == "__main__":
