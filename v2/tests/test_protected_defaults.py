@@ -109,8 +109,18 @@ class StagingTest(unittest.TestCase):
     def test_references_and_pages_are_read_only_text_never_staged_into_rooms(self) -> None:
         for name in ("references.py", "pagefetch.py"):
             text = (self.gate / name).read_text(encoding="utf-8")
+            # The one name references may take from rooms: where saved images sit in a room (beside the repository).
+            text = text.replace("from autopilot.gate.rooms import FILES_DIR\n", "")
             for forbidden in ("gate.rooms", "Sandbox", "overlay_files", "stage_workspace", "apply_seed"):
                 self.assertNotIn(forbidden, text, f"{name} must stay out of the rooms")
+
+    def test_ticket_images_sit_beside_the_repository_never_in_it(self) -> None:
+        # A writer's patch is collected from repo/ only: images staged beside it can never become part of a change.
+        from autopilot.gate import rooms
+
+        self.assertNotEqual(rooms.FILES_DIR, rooms.REPO_DIR)
+        self.assertNotIn("/", rooms.FILES_DIR)
+        self.assertFalse(rooms.FILES_DIR.startswith(rooms.REPO_DIR + "/"))
 
     def test_a_seed_is_applied_in_the_room_and_comes_back_through_the_patch_gate(self) -> None:
         text = (self.gate / "flow.py").read_text(encoding="utf-8")
