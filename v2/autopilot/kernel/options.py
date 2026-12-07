@@ -309,6 +309,52 @@ BUILTIN = Schema(
             minimum=1,
             maximum=30,
         ),
+        Option(
+            "notify.issue_comments",
+            Kind.BOOL,
+            True,
+            "When a ticket waits for the owner (a pause, an approval, used-up rounds), the gate says why and what to"
+            " do in one comment on the ticket's issue, once per cause. Off: the owner hears only through the"
+            " notifier and the daily report. The text is gate-written and has credentials masked, but an issue is"
+            " as public as its repository: turn it off for a public one if the reasons should stay private.",
+        ),
+        # -- the host ---------------------------------------------------------
+        Option(
+            "host.max_load_per_cpu",
+            Kind.FLOAT,
+            1.5,
+            "Before a writer, test or review room starts: when the 1-minute load average per CPU is above this, the"
+            " ticket waits a few minutes instead (an ordinary resource wait).",
+            minimum=0.1,
+            maximum=100.0,
+            stricter=Stricter.LOWER,
+        ),
+        Option(
+            "host.max_cpu_steal_percent",
+            Kind.FLOAT,
+            30.0,
+            "Same, for the share of CPU time other virtual machines took from this one, sampled from /proc/stat.",
+            minimum=1.0,
+            maximum=100.0,
+            stricter=Stricter.LOWER,
+        ),
+        Option(
+            "host.min_free_disk_gb",
+            Kind.FLOAT,
+            5.0,
+            "Same, for free space (GB) on the file systems of [gate] disk_paths (default: the mirrors directory).",
+            minimum=0.0,
+            maximum=100000.0,
+            stricter=Stricter.HIGHER,
+        ),
+        Option(
+            "host.wait_seconds",
+            Kind.INT,
+            300,
+            "How long a ticket waits before the host is looked at again once it was too busy.",
+            minimum=30,
+            maximum=3600,
+        ),
         # -- verification -----------------------------------------------------
         Option(
             "verify.undetermined_minutes",

@@ -14,6 +14,22 @@ if [[ "$(id -u)" -ne 0 || "$action" != install || "$dest" != /* ]]; then
     echo "usage: sudo $0 install [APP_DIR]" >&2
     exit 2
 fi
+# A copy someone edited in place on the host would lose that edit to this install. Every install records the
+# hash of each file it puts down (.installed-manifest.json); the next one refuses when the live copy no longer
+# matches its record (or has none and differs from the source), and prints the files. FORCE_DRIFT=1 installs anyway.
+check_drift() {
+    local status=0
+    python3 -I "$here/install/app_drift.py" check "$dest" "$here" >&2 || status=$?
+    if ((status == 0)); then
+        return 0
+    elif ((status == 4)) && [[ "${FORCE_DRIFT:-}" == 1 ]]; then
+        echo "FORCE_DRIFT=1: installing over the differences above" >&2
+    else
+        echo "nothing installed: $dest differs from what was installed (FORCE_DRIFT=1 to install over it)" >&2
+        exit 4
+    fi
+}
+check_drift
 # A restart stops whatever the gate is doing in its rooms (a writer, a review, a test run), and a worker
 # started after the swap would load the new code under the old scheduler. So when the service runs this
 # copy, wait until no room exists, then swap and restart at once. FORCE=1 skips the wait; IDLE_WAIT
@@ -39,9 +55,11 @@ if [[ "${FORCE:-}" != 1 && -x "$launcher" ]] && runs_this_copy && systemctl is-a
         sleep 10
     done
 fi
+check_drift  # again, right before the swap: the wait for idle rooms may have been long
 tmp="$(mktemp -d "$(dirname "$dest")/.autopilot-new.XXXXXX")"
 cp -R --no-preserve=ownership "$here/autopilot" "$tmp/autopilot"
 find "$tmp" -name __pycache__ -prune -exec rm -rf {} +
+python3 -I "$here/install/app_drift.py" write "$tmp"
 chown -R root:root "$tmp"
 chmod -R u=rwX,go=rX "$tmp"
 rm -rf "$dest.old"

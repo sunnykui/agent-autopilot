@@ -11,6 +11,10 @@ so nothing outside the plugins imports a plugin (SPEC §4.4)::
     isolation = { plugin = "autopilot.plugins.isolation_launcher:LauncherIsolation",
                   command = ["sudo", "-n", "/usr/local/libexec/autopilot-launch"] }
     notifier = { plugin = "autopilot.plugins.notify_log:LogNotifier", path = "/var/lib/ap2/gate/notices.log" }
+    # Optional second channel: a command of the owner's (argument list, the notice on its standard input).
+    notifier_command = { plugin = "autopilot.plugins.notify_command:CommandNotifier",
+                         command = ["/usr/local/bin/tell-owner"] }
+    disk_paths = ["/var/lib/ap2/gate/mirrors", "/var/lib/autopilot/runs"]   # free disk checked before a room starts
     approvals = { signers = "/etc/autopilot/owner_signers" }   # the owner's public keys (ssh allowed_signers)
     report = { hour = 9, pin_days = 3, weekday = 0 }           # daily report after 09:00; patrol on Mondays
 
@@ -42,13 +46,14 @@ from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import Approvals
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
-from autopilot.gate.executor import PatchRules, WriteExecutor
+from autopilot.gate.executor import BUILT_IN_PROTECTED, PatchRules, WriteExecutor
 from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.jsprojects import parse as parse_tests
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.pagefetch import valid_pattern
-from autopilot.gate.report import Digest, Reports
+from autopilot.gate.pressure import HostPressure, PressureLimits
+from autopilot.gate.report import Digest, Fanout, Reports
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
 from autopilot.gate.routines import Routines
@@ -68,11 +73,11 @@ from autopilot.kernel.interfaces import (
 from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.policy import PolicyDecision, decide
+from autopilot.kernel.redact import RedactingNotifier
 from autopilot.settings import Selection, host_layers, policy_values, read_toml, validate_host, validate_policy
 
 ROOM_TURN_SECONDS = 1800  # how long a worker waits for the test room before waiting as a resource
 
-BUILT_IN_PROTECTED = (".github/**", ".autopilot/**")
 _AGENT_PLUGIN = "autopilot.plugins.agent_cli"
 _OWNER_PLUGIN = "autopilot.plugins.owner_run"
 
@@ -163,7 +168,11 @@ def build(path: Path) -> Gate:
     rooms: IsolationBackend = QueuedRooms(
         _plugin(gate, "isolation"), lambda role: ledger.lock_path(f"room-{role.value}"), {Role.EXEC}, ROOM_TURN_SECONDS
     )
-    channel: Notifier = _plugin(gate, "notifier")
+    channels = [_plugin(gate, "notifier")]
+    if "notifier_command" in gate:
+        channels.append(_plugin(gate, "notifier_command"))
+    # Whatever reaches a person or a chat tool has credentials masked first (kernel/redact.py).
+    channel: Notifier = RedactingNotifier(Fanout(tuple(channels)))
     notifier: Notifier = Digest(ledger, channel)  # urgent notices at once, the rest in the daily report
     author = _table(gate, "author", "gate")
     identity = Identity(str(author.get("name", "autopilot")), str(author.get("email", "autopilot@example.invalid")))
@@ -210,6 +219,7 @@ def build(path: Path) -> Gate:
             test_hint=_test_hint(*tests.get(name, (True, ()))),
             snapshot_bytes=number(values, "snapshot.max_bytes"),
             owner_merges=bool(values["merge.by_owner"]),
+            owner_comments=bool(values["notify.issue_comments"]),
             limits=limits_of(values),
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
@@ -288,6 +298,17 @@ def build(path: Path) -> Gate:
         ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
         base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
     )
+    disks = gate.get("disk_paths", [str(mirrors_dir)])
+    if not isinstance(disks, list) or not all(isinstance(d, str) and d for d in disks):
+        raise ConfigError("gate.disk_paths: a list of directories")
+    pressure = HostPressure(
+        PressureLimits(
+            max_load_per_cpu=float(host["host.max_load_per_cpu"]),  # type: ignore[arg-type]
+            max_steal_percent=float(host["host.max_cpu_steal_percent"]),  # type: ignore[arg-type]
+            min_free_gb=float(host["host.min_free_disk_gb"]),  # type: ignore[arg-type]
+        ),
+        disk_paths=tuple(Path(d) for d in disks),
+    )
     broker = Broker(
         forge, ledger,
         max_reconcile_tries=number(host, "reconcile.max_tries"),
@@ -300,6 +321,7 @@ def build(path: Path) -> Gate:
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
         code_version=code_version(), analysts=analysts,
+        pressure=pressure.busy, pressure_wait_seconds=number(host, "host.wait_seconds"),
         analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
                                      "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
                                      "snapshot.max_bytes")),

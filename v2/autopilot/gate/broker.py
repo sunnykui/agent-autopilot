@@ -28,6 +28,7 @@ from autopilot.gate.text import closing_keyword, marker_of, with_marker
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Forge, ForgeNotMergeable, ForgeRejected, ForgeTemporaryError, PullRequest
 from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, Verdict
+from autopilot.kernel.redact import redact
 
 BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity", "run_record"
@@ -253,7 +254,7 @@ class Broker:
         self, repo: str, branch: str, base_branch: str, *, ticket_id: str, issue: int, title: str, summary: str,
         generation: int, revert: bool = False,
     ) -> PullRequest:  # fmt: skip
-        body = f"{summary.rstrip()}\n\nRefs #{issue}"
+        title, body = redact(title), f"{redact(summary).rstrip()}\n\nRefs #{issue}"
         if closing_keyword(title) or closing_keyword(body):
             raise Refused("pull request text must not contain an issue-closing keyword")
         self._require_target(ticket_id, repo, branch, revert=revert)
@@ -281,6 +282,7 @@ class Broker:
 
     @_one_writer
     def comment(self, repo: str, number: int, body: str, *, ticket_id: str, generation: int) -> None:
+        body = redact(body)
         if closing_keyword(body):
             raise Refused("comment text must not contain an issue-closing keyword")
         self._require_repo(ticket_id, repo)

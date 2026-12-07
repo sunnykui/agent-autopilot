@@ -10,7 +10,6 @@ from __future__ import annotations
 import enum
 import fnmatch
 import posixpath
-import re
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ from autopilot.gate.mirror import (
 )
 from autopilot.gate.text import closing_keyword
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
+from autopilot.kernel.redact import SECRET_PATTERNS
 
 PATCH_GATE = "patch_gate"
 APPROVAL = "approval"  # evidence family = category: fail = the owner must approve this head, pass = approved
@@ -75,22 +75,47 @@ class Candidate:
     paths: tuple[str, ...]
 
 
-# Shapes of well-known credentials. A finding never echoes the matched text.
-_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
-    ("cloud access key id", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("forge token", re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b")),
-    ("chat token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
-    ("model api key", re.compile(r"\bsk-(ant-)?[A-Za-z0-9_-]{40,}\b")),
-    ("url with credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]{3,}@")),
-)
+# What a patch may not change without the owner's signed approval, in any repository (SPEC §3). A pattern
+# starting with ``**/`` matches at any depth, the top level included. Matching ignores case.
+BUILT_IN_PROTECTED: tuple[str, ...] = (
+    # What decides how work is checked and who must look at it.
+    ".github/**", ".autopilot/**", "**/.gitattributes", "**/CODEOWNERS", ".gitmodules",
+    # Instructions and tools of the agents themselves.
+    "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", "**/.claude/**", "**/.codex/**", "**/.agents/**",
+    "**/.agent/**", "**/_agent/**", "**/_agents/**", "**/.gemini/**", "**/.cursor/**", "**/.cursorrules",
+    "**/.mcp.json",
+    # Code that runs on a developer's or a build's machine at install time or on opening the project.
+    "**/.npmrc", "**/.yarnrc*", "**/.yarn/**", "**/.pnpmfile.cjs", "**/.husky/**", "**/.cargo/**", "**/.envrc",
+    "**/.devcontainer/**", "**/.vscode/**",
+    # Credentials and the places they are kept.
+    "**/.netrc", "**/.git-credentials", "**/.pypirc", ".ssh/**", ".aws/**", "certs/**", "certificates/**",
+    "keys/**", "secrets/**", "**/secrets/**",
+    "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.pub", "**/*.p8", "**/*.p12", "**/*.pfx", "**/*.crt",
+    "**/*.cer", "**/*.csr", "**/*.der", "**/*.jks", "**/*.keystore", "**/*.keychain-db", "**/*.ppk", "**/*.p7b",
+    "**/*.p7c", "**/*.pkcs8", "**/*.jwk", "**/*.jwks", "**/id_rsa*", "**/id_ecdsa*", "**/id_ed25519*",
+    "**/id_dsa*", "**/*private-key*", "**/*private_key*", "**/*signing-key*", "**/*signing_key*",
+    "**/*api-key*", "**/*api_key*", "**/*credentials*", "**/secrets.*", "**/*.secrets.*",
+)  # fmt: skip
+
+
+def _segments_match(pattern: str, segments: Sequence[str]) -> bool:
+    """``pattern`` (``a/b`` or ``a/b/**``, ``*`` inside a segment only) against the leading path segments."""
+    below = pattern.endswith("/**")
+    wanted = (pattern[:-3] if below else pattern).split("/")
+    if len(segments) < len(wanted) or (not below and len(segments) != len(wanted)):
+        return False
+    return all(fnmatch.fnmatchcase(have, want) for have, want in zip(segments, wanted, strict=False))
 
 
 def is_protected(path: str, patterns: Sequence[str]) -> bool:
     folded = path.casefold()
     for pattern in patterns:
         rule = pattern.casefold()
-        if rule.endswith("/**"):
+        if rule.startswith("**/"):
+            parts = folded.split("/")
+            if any(_segments_match(rule[3:], parts[start:]) for start in range(len(parts))):
+                return True
+        elif rule.endswith("/**"):
             prefix = rule[:-3]
             if folded == prefix or folded.startswith(prefix + "/"):
                 return True
@@ -281,7 +306,7 @@ class WriteExecutor:
         for change in present:
             text = blobs[change.new_blob].decode("utf-8", "replace")
             suspicious: dict[int, str] = {}  # start of the line -> what it looks like
-            for label, pattern in _SECRET_PATTERNS:
+            for label, pattern in SECRET_PATTERNS:
                 for found in pattern.finditer(text):
                     suspicious.setdefault(text.rfind("\n", 0, found.start()) + 1, label)
             if not suspicious:

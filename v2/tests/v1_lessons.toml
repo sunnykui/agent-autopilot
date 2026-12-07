@@ -158,8 +158,8 @@ tests = ["tests/test_gate.py::test_protected_paths", "tests/test_gate.py::test_d
 id = "scope-v1-builtin-protected-list"
 source = "v1 policy_manifest.json global_hard_stop_anchored (82 entries) and global_hard_stop_basenames (36); tests/test_agent_autopilot.py::test_agy_workflow_config_and_cross_family_invariants (.agents/.gemini config dirs); test_thin_harness_direct_writer_verify_cli_and_observations (verify scripts)"
 lesson = "v1 shipped a built-in list of protected paths (lock files, verify scripts, agent config dirs, prod config) that v2's built-in list must be at least as strict as."
-status = "planned"
-planned_in = "safety change set: built-in protected paths from the v1 manifest"
+status = "covered"
+tests = ["tests/test_protected_defaults.py::test_every_v1_hard_stop_is_protected_or_left_to_config_on_purpose", "tests/test_protected_defaults.py::test_the_left_to_config_list_has_no_stale_entries", "tests/test_protected_defaults.py::test_what_is_left_to_config_is_really_not_in_the_defaults", "tests/test_protected_defaults.py::test_every_v1_dependency_file_is_at_least_high_risk", "tests/test_protected_defaults.py::test_matching_rules", "tests/test_protected_defaults.py::test_references_and_pages_are_read_only_text_never_staged_into_rooms"]
 
 [[lesson]]
 id = "scope-bad-raw-paths-refused"
@@ -562,9 +562,16 @@ tests = ["tests/test_flow.py::test_when_no_writer_has_a_login_the_ticket_waits_u
 [[lesson]]
 id = "failures-diagnose-before-retry"
 source = "v1 tests/test_agent_autopilot.py::class TestDiagnoseBeforeRetry (13380-13603): signature, classification without a model, waitable classes back off minutes, tail evidence, secrets redacted from labels and prompts"
-lesson = "A failed run keeps its evidence with a stable signature and a class; only rule-known transient classes wait and retry, an unexplained repeat reaches the owner with the real last error, and secrets never leave in labels or evidence."
+lesson = "A failed run keeps its evidence with a stable signature and a class; only rule-known transient classes wait and retry, and an unexplained repeat reaches the owner with the real last error."
 status = "planned"
-planned_in = "safety change set (redaction); the diagnosis and failure-class ladder itself is not built in v2/autopilot (no diagnosis module)"
+planned_in = "the diagnosis and failure-class ladder itself is not built in v2/autopilot (no diagnosis module); the redaction half is the next row"
+
+[[lesson]]
+id = "failures-secrets-redacted-from-outward-text"
+source = "v1 tests/test_agent_autopilot.py::class TestDiagnoseBeforeRetry (secrets redacted from labels and prompts); ap_core/diagnosis.py redact_secrets"
+lesson = "Text built from a failure can leave the machine (issue and pull request comments, notices, reports); anything that looks like a credential is masked first, at every exit, by one function."
+status = "covered"
+tests = ["tests/test_redaction.py::test_every_shape_is_masked", "tests/test_redaction.py::test_ordinary_text_is_left_alone", "tests/test_redaction.py::test_the_notifier_front_masks_before_the_channel", "tests/test_redaction.py::test_the_digest_masks_what_it_keeps_and_sends", "tests/test_redaction.py::test_the_reports_mask_what_the_ledger_holds", "tests/test_redaction.py::test_comments_and_pull_requests_are_masked_by_the_broker", "tests/test_redaction.py::test_every_notice_goes_to_a_notifier_the_wiring_builds_behind_the_masking_front", "tests/test_redaction.py::test_only_the_broker_writes_text_to_the_code_host_and_it_masks_it", "tests/test_owner_comments.py::test_a_credential_in_the_reason_never_reaches_the_issue"]
 
 [[lesson]]
 id = "failures-fault-paused-ticket-retried-after-fix"
@@ -725,7 +732,7 @@ id = "intake-trusted-authors-for-credentialed-reads"
 source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetch_only_for_links_vouched_by_trusted_authors"
 lesson = "Credentialed reads follow only links written by the owner or collaborators, never a stranger's comment."
 status = "planned"
-planned_in = "safety change set: owner comments on issue (comment authors are read; trust filtering by author is not asserted by any test)"
+planned_in = "needs a test: the owner-comment change set only writes comments; whether credentialed reads follow links by trusted authors only is the intake references change set's, and no test asserts it yet"
 
 [[lesson]]
 id = "intake-transient-vs-permanent-failure"
@@ -991,8 +998,8 @@ tests = ["tests/test_ledger.py::test_slots_and_published_cap", "tests/test_concu
 id = "host-pressure-steal-load-disk"
 source = "v1 tests/test_agent_autopilot.py::test_steal_and_load_backoff_thresholds; test_dispatch_gate_holds_heavy_projects_as_ordinary_wait; test_global_limits_malformed_values_fall_back_to_safe_defaults; STATUS.md 3 (CPU steal over 15 percent or load over 4 is an ordinary wait); ~/.codex/AGENTS.md (/tmp quota)"
 lesson = "Before starting heavy work the gate samples CPU steal and load (and disk) at zero token cost and waits as an ordinary wait when the host is under pressure; unreadable metrics fail open."
-status = "planned"
-planned_in = "safety change set: host pressure load/steal/disk"
+status = "covered"
+tests = ["tests/test_host_pressure.py::test_load_per_cpu_over_the_limit_waits", "tests/test_host_pressure.py::test_cpu_stolen_by_neighbours_over_the_limit_waits", "tests/test_host_pressure.py::test_too_little_free_disk_waits", "tests/test_host_pressure.py::test_a_host_that_cannot_be_read_is_not_busy", "tests/test_host_pressure.py::test_a_busy_host_keeps_the_writer_from_starting", "tests/test_host_pressure.py::test_a_published_ticket_waits_for_a_quiet_host_before_its_test_room_and_merge", "tests/test_host_pressure.py::test_values_are_checked"]
 
 [[lesson]]
 id = "host-niced-slice-and-fanout-caps"
@@ -1284,8 +1291,8 @@ tests = ["tests/test_concurrency.py::test_only_tickets_claimed_at_the_level_coun
 id = "ops-install-only-from-merged-main-and-diff-first"
 source = "memory autopilot-cpu-guard (live code was an unmerged branch plus master; reinstall nearly rolled it back twice); STATUS.md; docs/v2/V1_LESSONS_TRIAGE.md row 42; SPEC §5.4 rule 20"
 lesson = "Installing must compare the live code with the install source and stop when they differ in more than the intended change or when a claim is still held."
-status = "planned"
-planned_in = "safety change set: app.sh drift check"
+status = "covered"
+tests = ["tests/test_app_drift.py::test_a_hot_patched_file_is_named_and_refused", "tests/test_app_drift.py::test_a_copy_without_a_record_passes_only_when_it_equals_the_source", "tests/test_app_drift.py::test_the_installer_uses_it_before_the_wait_and_before_the_swap"]
 
 [[lesson]]
 id = "ops-scheduler-runs-as-a-service-never-as-root"
