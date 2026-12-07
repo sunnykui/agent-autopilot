@@ -420,6 +420,20 @@ Codex 和全新的 Claude 再各复核一遍：恢复、巡检已修；另有三
 
 - 重启不计写手次数（96a0ad5）：票据工作进程把停止信号变成 `Interrupted`，被重启打断的写手运行把次数还回去；超时被停的仍按工作进程崩溃计数（有上限）。
 
+## 整体替换 v1：切换清单（2026-12-07，主人已全权授权，中途不找主人）
+
+v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T4 自动合并、videoclaw-kyrios T4 且只接 `agent:auto`、meme-sticker / videoclaw-ops / videoclaw-server T1 只开草稿 PR，server 基线分支是 `dev`）；videoclaw 合并后的逐单 Dev 浏览器验收（通过后贴回执并关 issue，`jp-delivery-gate.mjs verify-dev --post-receipt --close-on-pass`）；5 个例行任务（workspace-sync、jp-dev-autopin、jp-prod-autopromote 三个零 token 脚本，meme-sticker-payments 用 Codex，autopilot-dream 是 v1 自学习）。jp-prod-autopromote 读 v1 数据库判断“范围内每个已合并单都已验收”。
+
+要先在 v2 补齐，按顺序：
+1. 主人身份命令执行器：root 持有的白名单，v2 只能按名字请求，以主人身份在 `app-autopilot.slice` 里跑（v1 的例行任务和验收本来就以主人身份在主机上跑）。
+2. 例行任务执行器（SPEC 的例行任务插件）：间隔探测、探测退出码 0 才执行、超时杀整组、每个任务同时只跑一个、每日上限、运行记录、**失败通知（v1 没有）**。迁三个零 token 脚本和 payments；dream 退役（它只学习 v1 自己的数据库、改 v1 的配置）。
+3. 合并后验收：videoclaw 合并后跑 Dev 验收命令，通过才关单；未部署就等；失败重试 3 次后交主人。jp-prod-autopromote 的判断改为同时看 GitHub（范围内每个自动化 PR 关联的 issue 已因验收关闭），不再只依赖 v1 数据库。
+4. 只开 PR 不合并的仓库选项；按仓库的主流程检查命令；四个项目的配置（测试、检查、基线分支、标签）。videoclaw 主流程检查补到和 v1 一致（无根锁文件、egress 共享文件一致、lint、固定关键测试、Go、skills）。
+5. 效率：执行房间并发、依赖缓存、主流程检查和候选测试同房间。
+6. 三个试跑单的逐步复盘（质量、效率、可优化点、经验）。
+
+切换步骤（回退反向执行）：停 v1 定时器并等在途 `worker-exec`/`ap-routine-*` 结束 → v1 写入口封住（定时器停用 + 停用文件）→ 核对 Dev/Prod 期望版本与实际版本一致、无待生效发布 → v2 videoclaw 去掉 `require_label`，停住标签用 v1 的跳过标签 → v2 例行任务开启 → 观察；v1 代码和数据保留 28 天。v1 在途：videoclaw 6 个 needs-human（带 `agent:needs-human` 标签，v2 也停住）、2 个 queued 无 PR（#273、#275，v2 按同样规则接）；无待验收、无在途发送。
+
 ## 下一步
 
 1. 第 7 步：影子运行至少观察 7 天（当前 1 天）。升级阶梯已上线，等真实经验积累出第一批。大改动规则已补；之后每天看 `shadow summary`，说不清的差异逐条处理（修 v2、补切换配置，或人工核实写进设置文件）。
