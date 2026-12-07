@@ -130,6 +130,10 @@ def build(path: Path) -> Gate:
 
     writer = agent(str(team.get("writer", "")))
     reviewers = [agent(str(name)) for name in team.get("reviewers", [])]
+    backups = team.get("backup_writers", [])
+    if not isinstance(backups, list):
+        raise ConfigError("team.backup_writers: a list of agent names")
+    backup_writers = [agent(str(name)) for name in backups]
 
     ledger = Ledger(Path(str(gate["ledger"])))
     mirrors_dir = Path(str(gate["mirrors"]))
@@ -264,7 +268,8 @@ def build(path: Path) -> Gate:
     )  # fmt: skip
     flow = TicketFlow(
         ledger=ledger, forge=forge, broker=broker, rooms=rooms, mirrors=mirror, executors=executor,
-        checkers=checker, reviewers=reviewer, writer=writer, review_agents=reviewers, repos=repos,
+        checkers=checker, reviewers=reviewer, writer=writer, backup_writers=backup_writers, review_agents=reviewers,
+        repos=repos,
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
         code_version=code_version(),

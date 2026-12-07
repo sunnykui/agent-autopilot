@@ -720,6 +720,35 @@ class FlowTest(unittest.TestCase):
         self.assertIn(facts.get("writer_failures"), (0, None))
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
 
+    def test_a_backup_writer_writes_while_the_writers_login_is_out(self) -> None:
+        self.writer.end_reason = EndReason.NOT_LOGGED_IN
+        backup = FakeAgent(family="backup-family", script=FIX, name="backup")
+        flow = self.flow()
+        flow.backup_writers = [backup]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        facts = self.ledger.facts("o/r#1")
+        self.assertEqual(facts.get("head_writer_family"), "backup-family")
+        self.assertEqual(facts.get("writer_family"), "backup-family")  # reviews must come from another family
+        self.assertEqual(facts.get("writer_runs"), 1)
+
+    def test_the_backup_is_tried_when_the_login_is_missing_before_the_run(self) -> None:
+        def no_login(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            raise LoginUnavailable("claude: expires too soon")
+
+        self.writer.run = no_login  # type: ignore[method-assign]
+        flow = self.flow()
+        flow.backup_writers = [FakeAgent(family="backup-family", script=FIX, name="backup")]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+
+    def test_when_no_writer_has_a_login_the_ticket_waits_uncounted(self) -> None:
+        self.writer.end_reason = EndReason.NOT_LOGGED_IN
+        flow = self.flow()
+        flow.backup_writers = [FakeAgent(family="backup-family", script=FIX, name="backup",
+                                         end_reason=EndReason.QUOTA)]  # fmt: skip
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+        self.assertIn(self.ledger.facts("o/r#1").get("writer_runs"), (0, None))
+
     def test_a_reviewer_whose_login_runs_out_waits_for_the_login(self) -> None:
         class LoggedOut(ScriptedReviewer):
             def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:

@@ -197,6 +197,7 @@ class TicketFlow:
     notifier: Notifier
     clock: Callable[[], float]
     limits: Limits = field(default_factory=Limits)
+    backup_writers: Sequence[AgentAdapter] = ()  # tried in turn when the writer's login or quota is out
     retro_agent: AgentAdapter | None = None  # asks for lessons after rework (SPEC §7); None: numbers only
     retro_seconds: int = 300
     merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
@@ -507,38 +508,50 @@ class TicketFlow:
         # Counted before the run (a crash during it still counts); handed back when it never started.
         runs = _int(facts.get("writer_runs"))
         self._fact(ticket, writer_runs=runs + 1)
-        try:
-            room = self.rooms.open(Role.WORK)
-        except SandboxBusy:
-            self._fact(ticket, writer_runs=runs)
-            return self._wait_resource(ticket, "no work room free", seconds=300)
-        try:
-            baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=cfg.snapshot_bytes))
-            result = self.writer.run(room, task, Budget(self._lim(cfg).work_timeout))
-            patch = collect_patch(room, baseline) if result.end_reason is EndReason.COMPLETED else b""
-        except LoginUnavailable as error:
-            self._fact(ticket, writer_runs=runs)
-            return self._wait_login(ticket, self.writer.name, f"model login: {error}")
-        except IsolationError as error:
-            return self._retry_or_human(ticket, facts, f"work room failed: {error}")
-        finally:
-            room.close()
-        self.ledger.record(
-            EventKind.COST,
-            ticket,
-            {
-                "stage": "write",
-                "agent": self.writer.name,
-                "tokens": result.usage.total_tokens,
-                "usd": result.usage.cost_usd,
-            },
-        )
-        if result.end_reason is EndReason.NOT_LOGGED_IN:
-            self._fact(ticket, writer_runs=runs)  # the login ran out, not the writer: not counted as a run
-            return self._wait_login(ticket, self.writer.name, "writer: not_logged_in")
-        self._login_ok(ticket, self.writer.name)
-        if result.end_reason is EndReason.QUOTA:
-            return self._wait_resource(ticket, f"writer: {result.end_reason.value}")
+        # The writer, then each backup in turn when its login or quota is out: a missing login is no reason
+        # to wait while another family can write (reviews then come from a family other than the one that wrote).
+        missing: list[tuple[str, str]] = []  # (agent, why) whose login was out
+        out_of_quota = ""
+        for writer in (self.writer, *self.backup_writers):
+            try:
+                room = self.rooms.open(Role.WORK)
+            except SandboxBusy:
+                self._fact(ticket, writer_runs=runs)
+                return self._wait_resource(ticket, "no work room free", seconds=300)
+            try:
+                baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=cfg.snapshot_bytes))
+                result = writer.run(room, task, Budget(self._lim(cfg).work_timeout))
+                patch = collect_patch(room, baseline) if result.end_reason is EndReason.COMPLETED else b""
+            except LoginUnavailable as error:
+                missing.append((writer.name, f"model login: {error}"))
+                continue
+            except IsolationError as error:
+                return self._retry_or_human(ticket, facts, f"work room failed: {error}")
+            finally:
+                room.close()
+            self.ledger.record(
+                EventKind.COST,
+                ticket,
+                {
+                    "stage": "write",
+                    "agent": writer.name,
+                    "tokens": result.usage.total_tokens,
+                    "usd": result.usage.cost_usd,
+                },
+            )
+            if result.end_reason is EndReason.NOT_LOGGED_IN:  # the login ran out, not the writer
+                missing.append((writer.name, f"{writer.name}: not_logged_in"))
+                continue
+            self._login_ok(ticket, writer.name)
+            if result.end_reason is EndReason.QUOTA:
+                out_of_quota = out_of_quota or f"{writer.name}: {result.end_reason.value}"
+                continue
+            break
+        else:
+            self._fact(ticket, writer_runs=runs)  # nobody could write: not counted as a run
+            if missing and not out_of_quota:
+                return self._wait_login(ticket, missing[0][0], "; ".join(why for _, why in missing))
+            return self._wait_resource(ticket, out_of_quota or missing[0][1])
         if result.end_reason is not EndReason.COMPLETED:
             return self._retry_or_human(
                 ticket, facts, f"writer ended with {result.end_reason.value}: {result.detail[:300]}"
@@ -561,7 +574,8 @@ class TicketFlow:
             )
             return Step.AGAIN
         # A new candidate is progress: earlier failures of the writer no longer count against it.
-        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0)
+        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0,
+                   head_writer_family=writer.capabilities().family)  # fmt: skip
         return None
 
     def _judge(self, ticket: str, cfg: RepoConfig) -> Step | None:
@@ -582,7 +596,7 @@ class TicketFlow:
                 self._fact(ticket, feedback=list(judgement.reasons), hints=[])
                 return Step.AGAIN
         required = self._required_families(paths, cfg)
-        writer_family = self.writer.capabilities().family
+        writer_family = self._wrote(facts)
         step = self._review(ticket, cfg, base, head, required, writer_family, paths)
         if step is not None:
             return step
@@ -735,7 +749,7 @@ class TicketFlow:
         # More families now, or checklist questions signed in since the reviews: review again before merging
         # (or before telling the owner a migration passed every check).
         if required > int(str(facts["review_families"])) or asked:
-            step = self._review(ticket, cfg, base, head, required, str(facts["writer_family"]), paths)
+            step = self._review(ticket, cfg, base, head, required, self._wrote(facts), paths)
             if step is Step.AGAIN:
                 now = self.ledger.facts(ticket)
                 return self._rework(ticket, _texts(now.get("feedback")), _texts(now.get("hints")))
@@ -781,7 +795,7 @@ class TicketFlow:
             return Step.PENDING  # delivery holds merges (a failed release is being withdrawn): SPEC §6.2
         if state is State.PUBLISHED:
             self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
-        policy = ReviewPolicy(required, str(facts["writer_family"]), frozenset(e.id for e in asked))
+        policy = ReviewPolicy(required, self._wrote(facts), frozenset(e.id for e in asked))
         try:
             merge_sha = self.broker.merge(
                 cfg.repo, number, cfg.base_branch, policy, ticket_id=ticket, generation=self.ledger.generation()
@@ -836,6 +850,10 @@ class TicketFlow:
 
     def _lim(self, cfg: RepoConfig) -> Limits:
         return cfg.limits or self.limits
+
+    def _wrote(self, facts: Mapping[str, object]) -> str:
+        """The family that wrote the current head (a backup writer may have written it)."""
+        return str(facts.get("head_writer_family") or facts.get("writer_family") or self.writer.capabilities().family)
 
     def _pick_reviewers(self, required: int, writer_family: str) -> list[AgentAdapter]:
         """Other families first; the writer's own family only as a further, fresh session (SPEC §5.1)."""
