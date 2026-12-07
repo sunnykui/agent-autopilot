@@ -507,7 +507,7 @@ def _doctor(
     def workflows(repo: str, base: str) -> dict[str, str]:
         git = mirror(repo)
         tip = git.fetch(forge, repo, base)
-        found = {p: b for p, b in git.files_under(tip, ".github/workflows").items() if p.endswith((".yml", ".yaml"))}
+        found = direct_workflows(git.files_under(tip, ".github/workflows"))
         blobs = git.blobs(list(found.values()), max_total_bytes=2_000_000)
         return {Path(p).name: blobs[b].decode("utf-8", "replace") for p, b in found.items()}
 
@@ -516,7 +516,9 @@ def _doctor(
         for name, cfg in repos.items():
             block = _table(_table(raw, "repos", "").get(name, {}), "doctor", f'repos."{name}"')
             out.append(RepoSpec(name, cfg.base_branch, int(block.get("reviews", 0)),
-                                bool(per_repo[name]["doctor.gate_merges"])))  # fmt: skip
+                                bool(per_repo[name]["doctor.gate_merges"]),
+                                bool(per_repo[name]["merge.by_owner"]),
+                                block.get("admin_merge") is True))  # fmt: skip
         return out
 
     return Doctor(
@@ -529,6 +531,14 @@ def _doctor(
         environment_protected=getattr(forge, "environment_protected", None),
         workflows=workflows, clock=_now,
     )  # fmt: skip
+
+
+def direct_workflows(entries: Mapping[str, str]) -> dict[str, str]:
+    """Only the files GitHub runs: ``.yml``/``.yaml`` directly in ``.github/workflows`` (a deeper folder is not
+    read, and a same-named file there must not take the place of a real one)."""
+    prefix = ".github/workflows/"
+    return {p: b for p, b in entries.items()
+            if p.startswith(prefix) and "/" not in p[len(prefix):] and p.endswith((".yml", ".yaml"))}  # fmt: skip
 
 
 def _by_login(specs: list[Any]) -> dict[str, str]:

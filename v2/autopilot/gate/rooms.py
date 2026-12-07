@@ -21,7 +21,10 @@ from autopilot.kernel import locks
 from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 
 REPO_DIR = "repo"
-FILES_DIR = "ticket-files"  # next to the repository directory, never inside it (so never part of a patch)
+# Inside the repository directory, where a read-only agent CLI may read (plan mode, read-only sandboxes and agy
+# refuse paths outside the working directory), and kept out of every patch twice: ``.git/info/exclude`` and the
+# patch's own path filter below.
+FILES_DIR = ".ticket-files"
 _STAGE_SECONDS = 300
 
 # Unpack the snapshot and make it the starting commit the writer's work is compared against.
@@ -37,7 +40,7 @@ _BASELINE = (
 # interpreter caches stay out even when committed or not ignored (running the tests leaves them behind).
 # Leaving a file out cannot smuggle anything in: the patch gate still checks everything the patch holds.
 CACHE_PATTERNS = ("**/__pycache__/**", "**/*.py[cod]", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**")
-_EXCLUDE = " ".join(f"':(glob,exclude){p}'" for p in CACHE_PATTERNS)
+_EXCLUDE = " ".join(f"':(glob,exclude){p}'" for p in (*CACHE_PATTERNS, f"{FILES_DIR}/**"))
 _PATCH = (
     f"cd {REPO_DIR} && git add -A && git diff --cached --binary --no-color --no-ext-diff \"$1\" -- . {_EXCLUDE}"
 )
@@ -79,9 +82,10 @@ def overlay_files(sandbox: Sandbox, files: Mapping[str, bytes], removed: Sequenc
 
 
 def stage_ticket_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
-    """Put the ticket's attachments (images the gate saved) in ``ticket-files/`` next to ``repo/``, where a model can
-    open them. Outside the repository directory: a writer's patch is collected from ``repo/`` only. File names are
-    the gate's own (a hash and an extension); anything else is refused."""
+    """Put the ticket's attachments (images the gate saved) in ``repo/.ticket-files/``, where a read-only model can
+    open them (its working directory is ``repo/``). Never part of a patch: git ignores the folder in the room and
+    the patch collection leaves it out even when it was added by force. File names are the gate's own (a hash and
+    an extension); anything else is refused."""
     if not files:
         return
     for name in files:
@@ -93,7 +97,10 @@ def stage_ticket_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(content), 0o644
             archive.addfile(info, io.BytesIO(content))
-    _sh(sandbox, f"mkdir -p {FILES_DIR} && tar -x -C {FILES_DIR} --no-same-owner -f -", stdin=data.getvalue())
+    target = f"{REPO_DIR}/{FILES_DIR}"
+    ignore = f"{REPO_DIR}/.git/info"
+    _sh(sandbox, f"mkdir -p {target} && tar -x -C {target} --no-same-owner -f -"
+                 f' && {{ [ ! -d {ignore} ] || echo "/{FILES_DIR}/" >> {ignore}/exclude; }}', stdin=data.getvalue())
 
 
 def stage_workspace(sandbox: Sandbox, snapshot: bytes) -> str:

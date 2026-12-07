@@ -13,7 +13,7 @@ from autopilot.gate import e2e
 from autopilot.gate.acceptance import Acceptance, AcceptSpec
 from autopilot.gate.flow import RepoConfig, Step, TicketFlow
 from autopilot.gate.references import MAX_IMAGES, TicketContext, collect, load_images
-from autopilot.gate.rooms import stage_ticket_files
+from autopilot.gate.rooms import collect_patch, stage_ticket_files, stage_workspace
 from autopilot.kernel.interfaces import (
     AgentResult,
     Budget,
@@ -51,7 +51,7 @@ class Peeking(ScriptedReviewer):
     listings: list[str] = field(default_factory=list)
 
     def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
-        out = sandbox.run(["sh", "-c", "ls ticket-files 2>/dev/null"], timeout_seconds=10)
+        out = sandbox.run(["sh", "-c", "ls repo/.ticket-files 2>/dev/null"], timeout_seconds=10)
         self.listings.append(out.stdout.decode().strip())
         return super().run(sandbox, task, budget)
 
@@ -192,7 +192,7 @@ class ImagesTest(Harness):
         (ref,) = found.images
         self.assertEqual((self.tmp / "i" / ref.name).read_bytes(), self.PNG)
         text = found.render()
-        self.assertIn(f"../ticket-files/{ref.name}", text)
+        self.assertIn(f".ticket-files/{ref.name}", text)
         self.assertNotIn("NOT READ", text)
         self.assertEqual(TicketContext.from_fact(found.to_fact()), found)
         self.assertEqual(load_images(self.tmp / "i", found), {ref.name: self.PNG})
@@ -226,7 +226,7 @@ class ImagesTest(Harness):
                                                 frozenset({"me"}))  # fmt: skip
         name = hashlib.sha256(self.PNG).hexdigest()[:16] + ".png"
         # The writer's own room: if the file is not next to the repo, the script leaves a marker in the patch.
-        self.h.writer.script = f"{FIX}; test -s ../ticket-files/{name} || echo missing > missing-image.txt"
+        self.h.writer.script = f"{FIX}; test -s .ticket-files/{name} || echo missing > missing-image.txt"
         flow, _ = self.flow(UNIT_ONLY)
         analyst = Peeking("analyst-family", [UNIT_ONLY], name="analyst")
         reviewer = Peeking("other-family", [test_flow.PASS])
@@ -237,7 +237,7 @@ class ImagesTest(Harness):
         for who, hints in (("analyst", analyst.seen[0].hints), ("reviewer", reviewer.seen[0].hints),
                            ("writer", self.h.writer.started[0].hints)):  # fmt: skip
             with self.subTest(who):
-                self.assertIn(f"../ticket-files/{name}", "\n".join(hints))
+                self.assertIn(f".ticket-files/{name}", "\n".join(hints))
         # The writer's patch holds neither the images nor a marker: only the repository directory is collected.
         head, base = str(self.ledger.facts(TICKET)["head"]), str(self.ledger.facts(TICKET)["base"])
         paths = {c.path for c in self.h.mirror.changes(self.h.mirror.tree_of(base), self.h.mirror.tree_of(head))}
@@ -247,11 +247,27 @@ class ImagesTest(Harness):
         room = self.h.rooms.open(Role.REVIEW)
         try:
             stage_ticket_files(room, {"0123456789abcdef.png": self.PNG})
-            out = room.run(["sh", "-c", "cat ticket-files/0123456789abcdef.png | wc -c; ls"], timeout_seconds=10)
+            out = room.run(["sh", "-c", "cat repo/.ticket-files/0123456789abcdef.png | wc -c; ls"], timeout_seconds=10)
             self.assertEqual(out.exit_code, 0)
             self.assertIn(str(len(self.PNG)), out.stdout.decode())
             with self.assertRaises(IsolationError):
                 stage_ticket_files(room, {"../escape.png": b"x"})
+        finally:
+            room.close()
+
+    def test_staged_images_never_reach_a_patch_not_even_added_by_force(self) -> None:
+        room = self.h.rooms.open(Role.WORK)
+        try:
+            snapshot = self.h.mirror.snapshot(self.h.mirror.tree_of(self.h.mirror.fetch(self.forge, REPO, "main")),
+                                              max_bytes=10_000_000)  # fmt: skip
+            baseline = stage_workspace(room, snapshot)
+            stage_ticket_files(room, {"0123456789abcdef.png": self.PNG})
+            room.run(["sh", "-c", "cd repo && echo x > new.txt"], timeout_seconds=10)
+            patch = collect_patch(room, baseline).decode("utf-8", "replace")
+            self.assertIn("new.txt", patch)
+            self.assertNotIn("ticket-files", patch)
+            room.run(["sh", "-c", "cd repo && git add -f .ticket-files"], timeout_seconds=10)
+            self.assertNotIn("ticket-files", collect_patch(room, baseline).decode("utf-8", "replace"))
         finally:
             room.close()
 

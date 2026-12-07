@@ -9,8 +9,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from autopilot.gate.mirror import Identity, Mirror
-from autopilot.gate.testcheck import FAILED, MISSING, PASSED, TestChecker, TestRules, TestRun, judge
-from autopilot.kernel.interfaces import Role, Sandbox
+from autopilot.gate.testcheck import FAILED, MISSING, PASSED, TestChecker, TestRules, TestRun, judge, same_failure
+from autopilot.kernel.interfaces import Role, RunOutcome, Sandbox
 from autopilot.kernel.ledger import Ledger, Verdict
 from autopilot.plugins.isolation_local import LocalIsolation
 
@@ -237,6 +237,19 @@ class CheckerTest(unittest.TestCase):
         self.checker.rules = TestRules(timeout_seconds=60, python=False, projects=(project,))
         one, two = (self.checker._keys(self.mirror.tree_of(c))["web"] for c in (first, second))
         self.assertNotEqual(one, two)
+
+
+class SameFailureTest(unittest.TestCase):
+    def test_an_error_the_candidate_adds_on_stderr_is_not_excused_by_a_red_base(self) -> None:
+        base = RunOutcome(1, False, b"check\n", b"Error: A\n")
+        same = RunOutcome(1, False, b"check\n", b"Error: A\n")
+        worse = RunOutcome(1, False, b"check\n", b"Error: A\nError: B\n")
+        self.assertTrue(same_failure(same, base))
+        self.assertFalse(same_failure(worse, base))
+
+    def test_a_failure_that_printed_nothing_is_not_proof_of_anything(self) -> None:
+        silent = RunOutcome(1, False, b"", b"")
+        self.assertFalse(same_failure(silent, silent))
 
 
 class JudgeTest(unittest.TestCase):

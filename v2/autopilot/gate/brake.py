@@ -38,6 +38,7 @@ LOG_LIMIT = 20000  # commits read per look; a longer window is "cannot tell", ne
 EVALUATE_SECONDS = 600  # how often the signals are read again
 HOLDS = ("stop", "go", "")  # "" = the owner lets the signals decide again
 _REVERTS_COMMIT = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
+_TAKES_BACK = re.compile(r"Takes ([0-9a-f]{7,40}) back out")  # the gate's own revert after a failed release
 _REVERT_TITLE = re.compile(r'^Revert "(.+)"(?: \(#\d+\))?\s*$', re.MULTILINE)
 
 
@@ -90,7 +91,7 @@ def reverted_tickets(mirror: Mirror, ledger: Ledger, repo: str, rev: str, since:
         titles[pull_title(str(ledger.facts(ticket).get("title", "")))] = ticket
     found: set[str] = set()
     for _, _, message in mirror.log(rev, since=since, limit=LOG_LIMIT, complete=True):
-        for prefix in _REVERTS_COMMIT.findall(message):
+        for prefix in _REVERTS_COMMIT.findall(message) + _TAKES_BACK.findall(message):
             found |= {t for t, shas in merged.items() if any(sha.startswith(prefix) for sha in shas)}
         for title in _REVERT_TITLE.findall(message):
             if title.startswith('Revert "') or title.startswith("Reapply"):

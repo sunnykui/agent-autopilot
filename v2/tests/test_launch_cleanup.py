@@ -97,5 +97,49 @@ class RemoveTreeTest(unittest.TestCase):
         self.assertTrue(launch.remove_tree(str(self.root / "never-existed")))
 
 
+class KeepSourceTest(unittest.TestCase):
+    """cmd_keep copies as root from a directory the room's user controls: it must copy what it checked."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "home"
+        (self.home / ".gate-deps" / "k").mkdir(parents=True)
+        (self.home / ".gate-deps" / "k" / "f").write_text("x")
+        self.secret = self.root / "secret"
+        self.secret.mkdir()
+        (self.secret / "token").write_text("s")
+
+    def test_a_link_swapped_in_for_the_tree_is_refused_not_followed(self) -> None:
+        (self.home / ".gate-deps" / "k" / "f").unlink()
+        (self.home / ".gate-deps" / "k").rmdir()
+        (self.home / ".gate-deps" / "k").symlink_to(self.secret)
+        with self.assertRaises(launch.Refused):
+            launch.open_run_dir(str(self.home), (".gate-deps", "k"), os.getuid())
+
+    def test_the_descriptor_names_the_checked_directory_even_after_a_swap(self) -> None:
+        fd = launch.open_run_dir(str(self.home), (".gate-deps", "k"), os.getuid())
+        self.addCleanup(os.close, fd)
+        moved = self.home / ".gate-deps" / "old"
+        (self.home / ".gate-deps" / "k").rename(moved)
+        (self.home / ".gate-deps" / "k").symlink_to(self.secret)
+        self.assertEqual(os.listdir(f"/proc/self/fd/{fd}"), ["f"])
+
+    def test_a_directory_of_someone_else_is_refused(self) -> None:
+        with self.assertRaises(launch.Refused):
+            launch.open_run_dir(str(self.home), (".gate-deps", "k"), os.getuid() + 1)
+
+    def test_a_kept_tree_carries_the_time_of_keeping_not_the_room_s_time(self) -> None:
+        old = self.home / ".gate-deps" / "k"
+        os.utime(old, (1, 1))
+        cache = self.root / "cache"
+        cache.mkdir()
+        deps = {"dir": str(cache), "max_bytes": 10**6, "max_entries": 5}
+        launch._keep_from(deps, "k", str(cache / "k"), str(old))
+        self.assertGreater((cache / "k").stat().st_mtime, 10**9)
+        self.assertEqual((cache / "k" / "f").read_text(), "x")
+
+
 if __name__ == "__main__":
     unittest.main()

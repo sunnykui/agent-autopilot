@@ -134,11 +134,14 @@ def same_failure(candidate: RunOutcome, base: RunOutcome) -> bool:
     error of its own prints a line the base does not have, so it is not excused by a red base."""
 
     def lines(run: RunOutcome) -> Counter[str]:
-        text = run.stdout.decode("utf-8", "replace")
+        text = (run.stdout + b"\n" + run.stderr).decode("utf-8", "replace")  # a verify script may only use stderr
         return Counter(re.sub(r"\d+", "#", line.strip()) for line in text.splitlines() if line.strip())
 
     base_failed = base.exit_code != 0 or base.timed_out
-    return base_failed and candidate.timed_out == base.timed_out and not lines(candidate) - lines(base)
+    seen = lines(candidate)
+    # A failure that said nothing cannot be shown to be the base's: the writer is told.
+    said_something = bool(seen) or candidate.timed_out
+    return base_failed and candidate.timed_out == base.timed_out and said_something and not seen - lines(base)
 
 
 def module_of(test_id: str) -> str:
@@ -540,7 +543,7 @@ class TestChecker:
             detail = {
                 "exit": outcome.exit_code,
                 "timed_out": outcome.timed_out,
-                "output_tail": outcome.stdout.decode("utf-8", "replace")[-1500:],
+                "output_tail": (outcome.stdout + b"\n" + outcome.stderr).decode("utf-8", "replace")[-1500:],
             }
             if verdict is Verdict.FAIL:
                 inherited = self._red_on_base(base, paths, outcome, script=script, declared=declared)

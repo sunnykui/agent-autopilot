@@ -45,6 +45,22 @@ class CommandNotifierTest(unittest.TestCase):
         self.notifier('cat > "$1"').notify(Notice("k", "t", "x" * 100_000))
         self.assertEqual(len(self.out.read_bytes()), MAX_MESSAGE_BYTES)
 
+    def test_a_cut_never_splits_a_character(self) -> None:
+        self.notifier('cat > "$1"').notify(Notice("k", "t", "\u2026" * 5000))  # 3 bytes each
+        data = self.out.read_bytes()
+        data.decode("utf-8")  # strict: raises on half a character
+        self.assertLessEqual(len(data), MAX_MESSAGE_BYTES)
+
+    def test_the_log_never_holds_the_command_line_or_a_secret_the_tool_printed(self) -> None:
+        secret = "ghp_" + "a" * 36
+        timeout = CommandNotifier(("sleep", "30", "--token=hook-" + "z" * 20), timeout_seconds=1)
+        with self.assertLogs("autopilot.notify", level=logging.WARNING) as logged:
+            timeout.notify(Notice("key", "t", "b"))
+            self.notifier(f"echo {secret} >&2; exit 3").notify(Notice("key", "t", "b"))
+        text = "\n".join(logged.output)
+        self.assertNotIn("hook-zzzz", text)
+        self.assertNotIn(secret, text)
+
     def test_a_bad_command_is_refused_when_configured(self) -> None:
         for command, timeout in (((), 30), (("", "a"), 30), (("tell",), 0), (("tell",), 9999)):
             with self.assertRaises(ValueError):

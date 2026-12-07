@@ -30,9 +30,9 @@ check_drift() {
     fi
 }
 check_drift
-# A restart stops whatever the gate is doing in its rooms (a writer, a review, a test run), and a worker
-# started after the swap would load the new code under the old scheduler. So when the service runs this
-# copy, wait until no room exists, then swap and restart at once. FORCE=1 skips the wait; IDLE_WAIT
+# A restart stops whatever the gate is doing in its rooms (a writer, a review, a test run) or between them, and a
+# worker started after the swap would load the new code under the old scheduler. So when the service runs this
+# copy, wait until no room exists and no ticket worker runs, then swap and restart at once. FORCE=1 skips the wait; IDLE_WAIT
 # (seconds, default 3600) bounds it.
 launcher=/usr/local/libexec/autopilot-launch
 runs_this_copy() {
@@ -50,12 +50,33 @@ busy_rooms() {
         fi
     done
 }
+# Prints a line for every ticket worker (``autopilot work-ticket``) the service runs: a worker between two rooms
+# (fetching, applying a patch, pushing, opening a pull request) holds no room, and a restart would cut it in
+# the middle of a write to the code host. Returns 1 when the service's process list cannot be read.
+busy_workers() {
+    local group procs pid
+    group="$(systemctl show -p ControlGroup --value autopilot-gate.service)" || return 1
+    [[ -n "$group" ]] || return 0
+    procs="${AP_CGROUP_ROOT:-/sys/fs/cgroup}$group/cgroup.procs"
+    [[ -e "$procs" ]] || return 0
+    while read -r pid; do
+        if tr '\0' ' ' <"${AP_PROC_ROOT:-/proc}/$pid/cmdline" 2>/dev/null | grep -qw -- 'work-ticket'; then
+            echo "worker $pid"
+        fi
+    done <"$procs"
+    return 0
+}
+# Rooms and workers together; "could not tell" is again a failure, never "idle".
+busy_now() {
+    busy_rooms || return 1
+    busy_workers || return 1
+}
 gate_runs=0
 if [[ "${FORCE:-}" != 1 && -x "$launcher" ]] && runs_this_copy && systemctl is-active --quiet autopilot-gate.service; then
     gate_runs=1
     deadline=$((SECONDS + ${IDLE_WAIT:-3600}))
     while :; do
-        busy="$(busy_rooms)" || { echo "could not read the rooms; nothing installed (FORCE=1 to restart anyway)" >&2; exit 5; }
+        busy="$(busy_now)" || { echo "could not read the rooms; nothing installed (FORCE=1 to restart anyway)" >&2; exit 5; }
         [[ -z "$busy" ]] && break
         if ((SECONDS >= deadline)); then
             echo "rooms still busy after ${IDLE_WAIT:-3600}s; nothing installed (FORCE=1 to restart anyway):" >&2
@@ -76,7 +97,7 @@ rm -rf "$dest.old"
 # A room may have started since the idle check (and the copy above took a while): look once more, then stop the
 # service so no scheduler of the old code starts a worker while the tree is swapped. It is started again below.
 if ((gate_runs)); then
-    busy="$(busy_rooms)" || { echo "could not read the rooms; nothing installed" >&2; rm -rf "$tmp"; exit 5; }
+    busy="$(busy_now)" || { echo "could not read the rooms; nothing installed" >&2; rm -rf "$tmp"; exit 5; }
     if [[ -n "$busy" ]]; then
         echo "a room started during the install; nothing installed (run again):" >&2
         echo "$busy" >&2
