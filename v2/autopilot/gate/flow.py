@@ -18,7 +18,7 @@ from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
-from autopilot.gate.mirror import Change, Mirror, TooLarge
+from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import Outcome as ReviewOutcome
@@ -171,6 +171,7 @@ def resume_hint(ticket: str) -> str:
     return approve_hint("resume", ticket)
 
 
+ANALYSIS_TRIES = 2  # an analysis that gives no answer this many times is given up for that text
 TEXT_REFRESH_SECONDS = 300  # how often the texts of tickets being worked are compared with their issues
 
 
@@ -509,24 +510,37 @@ class TicketFlow:
         key = text_key(title, body)
         if facts.get("analysis_of") == key:
             return None
-        if not facts.get("analysis_of") and facts.get("head"):
+        began = bool(facts.get("head"))
+        if not facts.get("analysis_of") and began:
             return None  # work that began before there was an analysis goes on as it began
+        failures = _int(facts.get("analysis_failures")) if facts.get("analysis_failed_of") == key else 0
+        if failures >= ANALYSIS_TRIES:
+            return None  # this text could not be analysed: the work goes on without it, as before analysts
         try:
             found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body)
         except LoginUnavailable as error:
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
         except SandboxBusy as error:
             return self._wait_resource(ticket, f"analysis: {error}", seconds=300)
-        except IsolationError as error:
-            found = None  # the work goes on without it, as it would without analysts
+        except (IsolationError, GitError) as error:
+            found = None
             self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "room_failed",
                                                                  "note": str(error)[:300]})  # fmt: skip
-        self._fact(ticket, analysis_of=key, analysis=found.to_fact() if found else None)
-        if found is None or found.verdict != BLOCKED:
+        if found is None:  # only a real verdict counts as analysed; a passing fault is tried again
+            self._fact(ticket, analysis_failed_of=key, analysis_failures=failures + 1)
+            if failures + 1 < ANALYSIS_TRIES:  # before any work: a short wait, then once more
+                return self._wait_resource(ticket, "the analysis before work gave no answer", seconds=120)
+            return None
+        self._fact(ticket, analysis_of=key, analysis=found.to_fact())
+        if found.verdict != BLOCKED:
             return None
         why = "the analysis before work found that the ticket cannot be done as written: " + "; ".join(found.reasons)
         if found.suggestion:
             why += f". Suggested rewrite: {found.suggestion}"
+        if began:  # an edit in the middle of the work: tell the owner, never stop work already under way
+            self._notify(ticket, f"analysis {key}", why[:3000] + ". The work goes on as it is; pause it to stop it",
+                         urgent=False)
+            return None
         return self._wait_human(ticket, why[:3000] + ". Edit the issue and resume it, or resume it as it is")
 
     def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:

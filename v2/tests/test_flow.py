@@ -697,10 +697,39 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(analyst.seen, [])
 
     def test_a_broken_analysis_never_stops_the_work(self) -> None:
-        flow, analyst = self.analysed(["no json here"])
+        flow, analyst = self.analysed(["no json here", "nor here"])
+        flow.run_once()
+        self.now[0] += 600
         self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
-        self.assertEqual(len(analyst.seen), 1)
+        self.assertEqual(len(analyst.seen), 2)
         self.assertNotIn("acceptance case", self.writer.started[0].instructions)
+
+    def test_an_analysis_without_an_answer_is_tried_again_then_given_up(self) -> None:
+        # Found in review: one passing fault used to count as "analysed" for good.
+        flow, analyst = self.analysed(["no json here", "still none", "never asked"])
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+        self.assertEqual(self.writer.started, [])
+        self.now[0] += 600
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])  # the second miss: on without it
+        self.assertEqual(len(analyst.seen), 2)
+
+    def test_an_edit_in_the_middle_of_the_work_that_cannot_be_done_only_tells_the_owner(self) -> None:
+        ready = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "p", "files": [],
+                            "cases": [{"case": "the page shows it", "check": "browser"}]})
+        blocked = json.dumps({"verdict": "blocked", "reasons": ["now asks for another site"], "suggestion": "",
+                              "plan": "", "files": [], "cases": []})  # fmt: skip
+        flow, analyst = self.analysed([ready, blocked])
+        flow.run_once()
+        self.assertIn("judge them from the code only", "\n".join(self.review_agent.seen[0].hints))
+        state = self.ledger.ticket("o/r#1").state
+        old = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = Issue(old.number, old.title, "and another site", old.labels,
+                                                old.assignees)  # fmt: skip
+        flow.intake(flow.repos[REPO])
+        self.assertIsNone(flow._analyse("o/r#1", flow.repos[REPO]))
+        self.assertIs(self.ledger.ticket("o/r#1").state, state)
+        self.assertIn("now asks for another site", self.notifier.sent[-1].body)
 
     def test_a_merge_whose_answer_was_lost_is_found_and_recorded(self) -> None:
         # Found in review: an enqueued ticket was never looked at again.

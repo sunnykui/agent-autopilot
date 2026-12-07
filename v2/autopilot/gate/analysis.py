@@ -97,7 +97,11 @@ class Analysis:
 
     def for_review(self) -> str:
         """The acceptance cases, as an addition to the ticket's text the reviewers judge against."""
-        return "Acceptance cases agreed before work:\n" + "\n".join(f"- [{c.check}] {c.case}" for c in self.cases)
+        lines = ["Acceptance cases agreed before work:"] + [f"- [{c.check}] {c.case}" for c in self.cases]
+        if any(c.check == "browser" for c in self.cases):
+            lines.append("Cases marked [browser] are checked on the deployed site after the merge: judge them from "
+                         "the code only, and never fail the change because the code alone cannot show them.")
+        return "\n".join(lines)
 
     def to_fact(self) -> dict[str, object]:
         return {"verdict": self.verdict, "reasons": list(self.reasons), "suggestion": self.suggestion,
@@ -151,7 +155,8 @@ class Analyst:
 
     def analyse(self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str) -> Analysis | None:
         """The first agent that answers; ``None`` when none could (the work goes on without an analysis).
-        Raises ``LoginUnavailable`` only when every agent's login is out."""
+        Raises ``LoginUnavailable`` when no agent answered and a login was out: the strongest model may be
+        the one missing, so the ticket waits for it rather than going on without an analysis."""
         missing: list[str] = []
         for agent in agents:
             room = self.rooms.open(Role.REVIEW)
@@ -178,6 +183,6 @@ class Analyst:
                                                                  "agent": agent.name,
                                                                  "note": f"{result.end_reason.value}: "
                                                                          f"{result.detail[:300]}"})  # fmt: skip
-        if missing and len(missing) == len(agents):
+        if missing:
             raise LoginUnavailable("; ".join(missing))
         return None
