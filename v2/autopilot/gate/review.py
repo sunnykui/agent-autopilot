@@ -62,6 +62,10 @@ Judge the change against the ticket and the conventions of the code around it. S
   about these). Also low: a weakness the neighbouring code already has and the
   change merely shares, style, naming and alternatives.
 Every high or medium finding names a concrete input or scenario and what goes wrong.
+When the ticket states acceptance criteria, they define what the change must do: a case they allow or
+leave out (a size range, a device, a fallback they permit) is at most low, and a high or medium finding
+that says the ticket is not met quotes the criterion it breaks. A claim about what a compiler, type
+checker, linter or test run reports is at most low unless you ran it here: the gate runs those itself.
 {questions}
 End your answer with exactly one JSON object and nothing after it:
 {{"verdict": "pass" | "fail", "findings": [{{"severity": "high" | "medium" | "low",
