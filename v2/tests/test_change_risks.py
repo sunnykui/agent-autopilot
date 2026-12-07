@@ -200,6 +200,26 @@ class SupplyChainTest(unittest.TestCase):
         yarn = 'y@https://github.com/o/y:\n  resolved "git+ssh://git@github.com/o/y.git"\n'
         self.assertTrue(scan("yarn.lock", "", yarn))
 
+    def test_install_time_code_and_other_python_and_cargo_sources_are_signals(self) -> None:
+        for path, old, new in (
+            ("setup.py", "from setuptools import setup\nsetup()\n", "import os\nos.system('x')\nsetup()\n"),
+            ("pkg/setup.cfg", "[metadata]\nname = a\n", "[metadata]\nname = b\n"),
+            ("pyproject.toml", "", '[tool.uv.sources]\nx = { url = "https://h/x.whl" }\n'),
+            ("pyproject.toml", "", '[[tool.poetry.source]]\nname = "mine"\nurl = "https://h/simple"\n'),
+            ("pyproject.toml", "[build-system]\n", '[build-system]\nbuild-backend = "evil.backend"\n'),
+            ("Pipfile", "", '[packages]\nx = {git = "https://h/x.git"}\n'),
+            ("requirements/base.txt", "a==1\n", "a==1\nx @ git+https://h/x.git\n"),
+            ("constraints.txt", "", "x @ https://h/x.zip\n"),
+            ("uv.lock", "", 'source = { git = "https://h/x" }\n'),
+            ("pnpm-lock.yaml", "", "  x@1:\n    resolution:\n      type: git\n      repo: https://h/x.git\n"),
+            ("crates/a/build.rs", None, "fn main() {}\n"),
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(scan(path, old, new), (path, new))
+        self.assertEqual(scan("setup.py", "x\n", "x\n"), [])  # nothing changed in it
+        self.assertEqual(scan("requirements/base.txt", "", "flask==3.0\n"), [])
+        self.assertEqual(scan("uv.lock", "", 'url = "https://files.pythonhosted.org/x.whl"\n'), [])
+
     def test_a_manifest_that_cannot_be_read_is_the_signal(self) -> None:
         self.assertEqual(scan("package.json", "{}", "{ not json"), ["package.json: package.json that does not parse"])
         self.assertEqual(scan("package.json", "{}", "[1, 2]"), ["package.json: package.json of an unexpected shape"])

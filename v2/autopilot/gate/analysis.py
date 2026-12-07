@@ -167,7 +167,10 @@ def parse(text: str) -> Analysis | None:
     if not isinstance(value, dict) or value.get("verdict") not in (READY, BLOCKED):
         return None
     cases = []
-    for item in value.get("cases") or []:
+    raw_cases = value.get("cases") or []
+    if not isinstance(raw_cases, list):
+        return None  # a field of the wrong type is no answer: it goes the way of every unusable answer
+    for item in raw_cases:
         if isinstance(item, dict) and isinstance(item.get("case"), str) and item["case"].strip():
             check = item.get("check") if item.get("check") in ("test", "browser", "review") else "review"
             cases.append(Case(item["case"].strip()[:600], str(check)))

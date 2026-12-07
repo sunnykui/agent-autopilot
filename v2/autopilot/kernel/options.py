@@ -58,6 +58,15 @@ BUILTIN = Schema(
             stricter=Stricter.SUBSET,
         ),
         Option(
+            "intake.read_repos",
+            Kind.STR_LIST,
+            (),
+            "Repositories (owner/name) besides the configured ones whose issues, pull requests and files the gate may"
+            " read when a ticket links to them. Any other repository is listed as not read, however visible it is to"
+            " the gate's token. Only the host file sets it.",
+            stricter=Stricter.SUBSET,
+        ),
+        Option(
             "intake.assignee",
             Kind.STR,
             "",

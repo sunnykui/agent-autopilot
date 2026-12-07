@@ -43,10 +43,11 @@ _HEADER = re.compile(
     r"(?i)\b(authorization|proxy-authorization)(\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s'\",;]+"
 )
 _BEARER = re.compile(r"(?i)\b(bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}")
-# "password=hunter2", "api_key: abc": the name stays, the value goes.
+# "password=hunter2", "api_key: abc", {"password": "abc"} (also JSON inside a JSON string): the name stays, the
+# value goes.
 _ASSIGNED = re.compile(
     r"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
-    r"[A-Za-z0-9_.-]*)(\s*[=:]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s'\",;&]+)"
+    r"[A-Za-z0-9_.-]*)(\\?[\"']?\s*[=:]\s*)(?:\\?\"[^\"\n]*\"|'[^'\n]*'|[^\s'\",;&]+)"
 )
 
 

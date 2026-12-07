@@ -238,26 +238,72 @@ class GitHubTest(unittest.TestCase):
             ("GET", f"{base}/actions/jobs/12/logs"): Response(404, {"message": "Not Found"}, {}),
         }  # fmt: skip
         forge, stub = self.forge(stub_routes)
-        calls: list[tuple[str, Mapping[str, str]]] = []
-        original = forge.transport
+        calls: list[tuple[str, Mapping[str, str], int]] = []
 
-        def transport(method: str, url: str, headers: Mapping[str, str], data: bytes | None) -> Response:
-            if url == signed:
-                calls.append((url, headers))
-                return Response(200, "\x1b[31mFAILED test_x\x1b[0m\n" + "x" * 5000 + "\nAssertionError: boom\n", {})
-            return original(method, url, headers, data)
+        def raw(url: str, headers: Mapping[str, str], limit: int) -> tuple[int, Mapping[str, str], bytes]:
+            calls.append((url, headers, limit))
+            text = "\x1b[31mFAILED test_x\x1b[0m\n" + "x" * 5000 + "\nAssertionError: boom\n"
+            return 206, {}, text.encode()
 
-        forge.transport = transport
+        forge.raw = raw
         found = forge.failed_checks("o/r", SHA, "main")
         self.assertEqual([f.name for f in found], ["ci", "deploy", "lint"])
         by = {f.name: f.log_tail for f in found}
         self.assertTrue(by["ci"].endswith("AssertionError: boom"))
-        self.assertLessEqual(len(by["ci"]), 3000)
+        self.assertLessEqual(len(by["ci"]), 6000)
         self.assertNotIn("\x1b", by["ci"])
         self.assertIn("E501 line too long", by["lint"])  # no log: what the check run itself says
         self.assertIn("build broke", by["deploy"])
         self.assertTrue(calls)
         self.assertNotIn("Authorization", calls[0][1])  # the signed address is fetched without the token
+        self.assertIn("Range", calls[0][1])  # and only the end of the log is asked for, with a byte cap
+        self.assertLessEqual(calls[0][2], 1_000_000)
+
+    def test_a_log_is_read_with_a_byte_cap(self) -> None:
+        base = "/repos/o/r"
+        leaked = "ghp_" + "Ab1Cd2Ef3G" * 4
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(200, {"contexts": ["ci", "lint"]}, {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                {"id": 11, "name": "ci", "status": "completed", "conclusion": "failure"},
+                {"id": 12, "name": "lint", "status": "completed", "conclusion": "failure",
+                 "output": {"title": "t", "summary": f"token={leaked}", "text": None}},
+            ]}, {}),
+            ("GET", f"{base}/actions/jobs/11/logs"): Response(302, None, {"Location": "https://logs.example.invalid/s"}),
+        }  # fmt: skip
+        forge, _ = self.forge(routes)
+        seen: list[int] = []
+
+        def raw(url: str, headers: Mapping[str, str], limit: int) -> tuple[int, Mapping[str, str], bytes]:
+            seen.append(limit)
+            return 200, {}, (f"password: hunter2hunter2 {leaked}\n" * 3).encode() + b"z" * (limit + 5000)
+
+        forge.raw = raw
+        found = {f.name: f.log_tail for f in forge.failed_checks("o/r", SHA, "main")}
+        self.assertTrue(seen and max(seen) <= 1_000_000)
+        self.assertTrue(all(len(text) <= 6000 for text in found.values()))
+
+    def test_a_check_run_and_a_status_of_one_name_must_both_pass(self) -> None:
+        base = "/repos/o/r"
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(200, {"contexts": ["build"]}, {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                {"name": "build", "status": "completed", "conclusion": "success"}]}, {}),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": [{"context": "build", "state": "failure"}]}, {}),
+        }  # fmt: skip
+        self.assertIs(self.forge(routes)[0].check_state("o/r", SHA, "main"), CheckState.FAILED)
+
+    def test_checks_required_by_a_ruleset_alone_are_required(self) -> None:
+        base = "/repos/o/r"
+        routes = {
+            ("GET", f"{base}/rules/branches/main"): Response(200, [
+                {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "build"}]}}], {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                {"id": 3, "name": "build", "status": "completed", "conclusion": "failure"}]}, {}),
+        }  # fmt: skip
+        forge = self.forge(routes)[0]
+        self.assertIs(forge.check_state("o/r", SHA, "main"), CheckState.FAILED)
+        self.assertEqual([f.name for f in forge.failed_checks("o/r", SHA, "main")], ["build"])
 
     def test_token_never_on_a_command_line(self) -> None:
         # A stand-in git records its arguments and whether the token arrived another way.

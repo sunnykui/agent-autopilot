@@ -210,7 +210,8 @@ class CliAgent:
         usage = self._usage(events)
         final = spec.final_text.take(events)
         final_text = final if isinstance(final, str) else ""
-        said_failed = spec.failed is not None and spec.failed.take(events) not in (None, False, "", 0)
+        failure = spec.failed.take(events) if spec.failed is not None else None
+        said_failed = spec.failed is not None and failure not in (None, False, "", 0)
         detail = _tail(outcome.stderr) if outcome.exit_code != 0 or said_failed else ""
         if outcome.timed_out:
             return AgentResult(EndReason.TIMEOUT, usage, final_text, "timed out")
@@ -220,11 +221,17 @@ class CliAgent:
             detail = "the CLI printed no machine-readable result"
         # Classified from what the CLI said, in the order the rules are written; otherwise it crashed.
         said = f"{_tail(outcome.stderr)}\n{final_text}\n{_tail(outcome.stdout)}"
+        # A quota rule reads the CLI's own words only: its error output, the failure it reported, and (when it
+        # reported one) its final text. What a tool printed or the model quoted is in the rest of stdout.
+        reported = failure if isinstance(failure, str) else (final_text if said_failed else "")
+        own = f"{_tail(outcome.stderr)}\n{reported}"
+        if not events:
+            own += f"\n{_tail(outcome.stdout)}"  # no event stream: stdout is the CLI's plain text
         for rule in spec.errors:
-            if rule.pattern.search(said):
+            if rule.pattern.search(own if rule.reason is EndReason.QUOTA else said):
                 if rule.reason in (EndReason.QUOTA, EndReason.TOOL_DENIED):
                     # The CLI's own words: they say when the quota is back, or which tool was denied.
-                    detail = said.strip()[-_TAIL:]
+                    detail = (own if rule.reason is EndReason.QUOTA else said).strip()[-_TAIL:]
                 return AgentResult(rule.reason, usage, final_text, detail or rule.pattern.pattern)
         return AgentResult(EndReason.CRASHED, usage, final_text, detail or f"exit {outcome.exit_code}")
 
