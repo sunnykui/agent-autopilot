@@ -8,6 +8,7 @@
 set -euo pipefail
 action="${1:-}"
 dest="${2:-/usr/local/lib/autopilot}"
+dest="$(realpath -m -- "$dest")"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ "$(id -u)" -ne 0 || "$action" != install || "$dest" != /* ]]; then
     echo "usage: sudo $0 install [APP_DIR]" >&2
@@ -23,3 +24,12 @@ rm -rf "$dest.old"
 mv "$tmp" "$dest"
 rm -rf "$dest.old"
 echo "installed $dest"
+# A running gate keeps the code it started with: restart the service (service.sh) if it runs this copy,
+# and fail loudly if the new code does not stay up.
+if systemctl show -p ExecStart --value autopilot-gate.service 2>/dev/null | grep -qF " $dest run --config "; then
+    if systemctl is-active --quiet autopilot-gate.service; then
+        systemctl restart autopilot-gate.service
+        /usr/local/libexec/autopilot-gate-started
+        echo "restarted autopilot-gate"
+    fi
+fi
