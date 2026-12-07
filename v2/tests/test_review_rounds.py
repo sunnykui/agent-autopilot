@@ -360,11 +360,7 @@ class QuotaTest(Rounds):
         out, spare = self.reviewer(), ScriptedReviewer("spare-family", [PASS], name="spare")
         flow = self.t.flow()
         flow.review_agents = [out, spare]
-        flow.run_once()  # the first family finds itself out of quota: the stand-in is not asked in the same pass
-        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
-        self.now[0] += 60
-        self.ledger.move_ticket(TICKET, State.RUNNING, reason="test: woken early", slot_limit=1)
-        flow.run_once()
+        flow.run_once()  # the first family finds itself out of quota: the stand-in is asked in the same pass
         self.assertEqual(len(out.seen), 1)
         self.assertEqual(len(spare.seen), 1)
         self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)

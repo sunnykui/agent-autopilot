@@ -14,7 +14,7 @@ import fnmatch
 import hashlib
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,11 +43,12 @@ from autopilot.gate.review import BLOCKING, Finding, Prior, Reviewer, fence_for,
 from autopilot.gate.review import Outcome as ReviewOutcome
 from autopilot.gate.rooms import apply_seed, collect_patch, stage_ticket_files, stage_workspace
 from autopilot.gate.testcheck import TestChecker
-from autopilot.gate.text import closing_keyword, marker_of
+from autopilot.gate.text import closing_keyword
 from autopilot.gate.workers import Workers, ticket_lock
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import (
     AgentAdapter,
+    AgentResult,
     Budget,
     CheckState,
     EndReason,
@@ -315,7 +316,9 @@ class TicketFlow:
             if not self._held(ticket):
                 done.append((ticket, self._owned(ticket, self.settle)))
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
-            if not self._held(ticket):
+            if self._held(ticket):  # a ticket held in work gives its slot back (a held host would starve otherwise)
+                done.append((ticket, self._owned(ticket, self._park_held)))
+            else:
                 done.append((ticket, self._begin(ticket)))
         self._retrospect_one()
         for repo in self.repos.values():
@@ -349,9 +352,19 @@ class TicketFlow:
 
         def owned(ticket: str) -> Step:
             prepare()
-            return Step.IDLE if self._held(ticket) else self.work(ticket)
+            return self._park_held(ticket) if self._held(ticket) else self.work(ticket)
 
         return self._owned(ticket, owned)
+
+    def _park_held(self, ticket: str) -> Step:
+        """A ticket in work that is held (a hold label, or its repository's hold) waits without its execution slot
+        (SPEC §3: only claimed and running tickets hold one) and goes on when the hold is gone."""
+        if self.ledger.ticket(ticket).state not in (State.CLAIMED, State.RUNNING):
+            return Step.IDLE
+        self._notify(ticket, "held", "stopped by a hold label (or labels that cannot be read) on its issue, or by "
+                     "its repository's hold: nothing is written until it is removed", urgent=False)  # fmt: skip
+        return self._try_wait(ticket, lambda: self._wait_resource(ticket, "held: nothing is written until the hold "
+                                                                  "is removed"))  # fmt: skip
 
     def worker_failed(self, ticket: str, why: str) -> None:
         """A ticket whose worker keeps failing goes to the owner."""
@@ -424,7 +437,7 @@ class TicketFlow:
                         self._notify(ticket, f"checklist {entry.id}", (
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
                             f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
-                        ), urgent=False)  # fmt: skip
+                        ), urgent=False, report_only=True)  # fmt: skip
             except LoginUnavailable as error:  # the login, not the retrospective: never counted as a try
                 self._fact(ticket, retro_login_wait=self.clock() + LOGIN_WAIT_SECONDS,
                            retro_error=f"{type(error).__name__}: {error}"[:300])  # fmt: skip
@@ -496,6 +509,8 @@ class TicketFlow:
             current = self.ledger.ticket(ticket)
             wake: str = current.wake or ""
             if wake.startswith("at:") and float(wake[3:]) <= now and current.resume_to is not None:
+                if current.resume_to in (State.CLAIMED, State.RUNNING) and self._held(ticket):
+                    continue  # still held: it would only take a slot to give it back
                 try:
                     self.ledger.move_ticket(ticket, current.resume_to, reason="wait over", slot_limit=self.limits.slots)
                 except SlotsFull:
@@ -572,7 +587,11 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             limits = self._lim(cfg)
             extra = (_int(facts.get("owner_resumes")) + _int(facts.get("fix_forwards"))) * limits.rounds_on_resume
-            if (
+            # A candidate nobody has objected to yet is judged to the end (after a wait, a crash or the owner's
+            # resume) instead of asking the writer to change work that may already be right; the budget is for
+            # the work that goes back to the writer.
+            pending = bool(facts.get("head")) and not _texts(facts.get("feedback"))
+            if not pending and (
                 self._rounds(ticket) >= limits.max_rounds + extra
                 or _int(facts.get("writer_runs")) >= limits.max_writer_runs + 2 * extra
             ):
@@ -580,9 +599,6 @@ class TicketFlow:
                 self._notify(ticket, "exhausted", f"used up its review rounds or writer runs. {resume_hint(ticket)}",
                              urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
-            # A candidate nobody has objected to yet is judged to the end (after a wait, a crash or the
-            # owner's resume) instead of asking the writer to change work that may already be right.
-            pending = facts.get("head") and not _texts(facts.get("feedback"))
             step = None if pending else self._write(ticket, cfg, facts)
             if step is Step.AGAIN:
                 continue
@@ -640,8 +656,10 @@ class TicketFlow:
                 return self._wait_resource(ticket, "the analysis before work gave no answer", seconds=120)
             return None
         verdict = {"analysis_of": key, "analysis": found.to_fact()}
-        if found.verdict != BLOCKED or began:
+        if found.verdict != BLOCKED:
             self._fact(ticket, **verdict)
+        elif began:  # an edit in the middle of the work: the text is analysed, the analysis the work follows stays
+            self._fact(ticket, analysis_of=key)
         if found.verdict != BLOCKED:
             return None
         why = "the analysis before work found that the ticket cannot be done as written: " + "; ".join(found.reasons)
@@ -774,7 +792,7 @@ class TicketFlow:
                 if seed and not apply_seed(room, seed):
                     seed = b""  # does not apply here: this run starts from the plain snapshot
                 result = writer.run(room, task, Budget(self._lim(cfg).work_timeout))
-                patch = _collect(room, baseline, result.end_reason)
+                patch = _collect(room, baseline, result)
             except LoginUnavailable as error:
                 missing.append((writer.name, f"model login: {error}"))
                 continue
@@ -868,7 +886,8 @@ class TicketFlow:
             self.ledger.record(EventKind.GATE_DECISION, ticket, salvaged)
         # A new candidate is progress: earlier failures of the writer no longer count against it.
         family = writer.capabilities().family
-        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, **_env_reset(),
+        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, ci_base_waits=0,
+                   **_env_reset(),
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}))  # fmt: skip
         return None
@@ -931,12 +950,15 @@ class TicketFlow:
         blocked: list[Finding] = []  # the blocking findings behind ``findings``
         risks = self._supply_chain(cfg, base, head)  # what the reviewers are told about the dependency files
         flagged: set[str] = set()  # the files this round's blocking findings are about
-        since, previous = self._earlier_round(ticket, head)  # later rounds: what the round before found, and where
+        everyone = self._earlier_round(ticket, head)[1]  # what any family found in the round before
         out_until: list[float] = []  # when each reviewer family that is out of quota is back
         incremental = False  # a review of just what a base sync changed: no round, so nothing for ``_stuck``
-        for agent in self._with_stand_ins(ticket, head, required, family, asked):
+        for agent in self._agents_to_ask(ticket, head, required, family, asked, findings):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
                 continue
+            # Later rounds: what the round before found, and where, as that family saw it (a family that never
+            # reviewed an earlier head has no earlier round: the delta rules would lower its first findings).
+            since, previous = self._earlier_round(ticket, head, agent.capabilities().family)
             known = self._quota_back(agent.capabilities().family)
             if known:  # found out of quota (by this or another ticket): not asked again before its reset
                 out_until.append(known)
@@ -995,7 +1017,7 @@ class TicketFlow:
                 return self._wait_human(ticket, stuck)
             note = "Reviewers found problems; they are listed in the reference material."
             theirs = sorted({locate(f.path)[0] for f in blocked if writer_cannot_fix(f, cfg.protected, paths)})
-            again = sorted((flagged & {locate(p.finding.path)[0] for p in previous}) - {""})
+            again = sorted((flagged & {locate(p.finding.path)[0] for p in everyone}) - {""})
             if again:
                 note += (
                     f" SAME FILE AGAIN: {', '.join(again[:5])} was flagged again after your last fix there. "
@@ -1005,18 +1027,18 @@ class TicketFlow:
                 )
             self._fact(ticket, feedback=[note, *([owner_side_note(theirs)] if theirs else [])], hints=findings[:40])
             return Step.AGAIN
+        passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
+        policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), self._wrote_all(facts))
+        if policy.satisfied_by(passed):
+            return None  # a family out of quota was replaced by one that is not: nothing waits for its reset
         if out_until:  # what the others could do is done; the rest waits for the family whose quota is back first
             return self._wait_resource(ticket, "a reviewer family is out of quota until " + _when(min(out_until)),
                                        seconds=self._seconds_until(min(out_until)))  # fmt: skip
-        passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
-        policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), self._wrote_all(facts))
-        if not policy.satisfied_by(passed):
-            # Too few reviewer families configured for what this change now needs: no caller may go on as if
-            # it passed (the migration branch would tell the owner it passed every check).
-            got = ", ".join(sorted(passed)) or "none"
-            why = f"needs {required} review families, one not the writer's; passed: {got}"
-            return self._wait_human(ticket, why + ": configure more reviewers")
-        return None
+        # Too few reviewer families configured for what this change now needs: no caller may go on as if
+        # it passed (the migration branch would tell the owner it passed every check).
+        got = ", ".join(sorted(passed)) or "none"
+        why = f"needs {required} review families, one not the writer's; passed: {got}"
+        return self._wait_human(ticket, why + ": configure more reviewers")
 
     def _wait_unfixable(self, ticket: str, cfg: RepoConfig, blocked: Sequence[Finding], paths: Sequence[str]) -> Step:
         """Every blocking finding asks for a change the writer may not make (a protected file the change does not
@@ -1272,7 +1294,7 @@ class TicketFlow:
             return None  # not being able to read them is no reason to stop; the next pass asks again
         facts = self.ledger.facts(ticket)
         seen = set(_texts(facts.get("pr_notes_seen")))
-        fresh = [n for n in notes if n.key not in seen and marker_of(n.body) is None]
+        fresh = [n for n in notes if n.key not in seen and not _own_note(n.body)]
         owed = [ReviewNote(str(d.get("key")), str(d.get("author")), str(d.get("body")), "", str(d.get("path") or ""))
                 for d in _list_of_dicts(facts.get("pr_notes_backlog"))]  # left over from a batch that was full
         if not fresh and not owed:
@@ -1426,7 +1448,8 @@ class TicketFlow:
             mode = "incremental"
         update: dict[str, object] = {
             "head": head, "base": new_base, "feedback": [], "hints": [], "writer_failures": 0,
-            "base_syncs": syncs + 1, "sync": {"head": head, "from": old_head, "mode": mode, "touched": touched[:300]},
+            "base_syncs": syncs + 1, "ci_base_waits": 0, "base_red_waits": 0,
+            "sync": {"head": head, "from": old_head, "mode": mode, "touched": touched[:300]},
         }  # fmt: skip
         return self._adopt(ticket, update, f"{cfg.base_branch} moved: change merged into it ({mode} review)", running)
 
@@ -1459,7 +1482,7 @@ class TicketFlow:
         ]
         hint = f"Your earlier change, as a diff against the old base:\n{shown}"
         update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": 0,
-                                     "hints": [hint]}  # fmt: skip
+                                     "hints": [hint], "ci_base_waits": 0, "base_red_waits": 0}  # fmt: skip
         return self._adopt(ticket, update, f"{new_base[:12]}: the change conflicts with the moved base", running)
 
     def _carry_reviews(self, ticket: str, old_head: str, head: str) -> None:
@@ -1546,7 +1569,7 @@ class TicketFlow:
                 if isinstance(i, dict) and i.get("severity") in BLOCKING and {"path", "message"} <= set(i)
             ]
             heads.setdefault(str(payload["head_sha"]), {})[family] = found
-        return [ReviewRound(head, tuple(p for found in by_family.values() for p in found))
+        return [ReviewRound(head, tuple(p for found in by_family.values() for p in found), frozenset(by_family))
                 for head, by_family in heads.items()]  # fmt: skip
 
     def _resume_seq(self, ticket: str, *, fresh: bool = False) -> int:
@@ -1560,9 +1583,11 @@ class TicketFlow:
                 last = max(last, event.seq)
         return last
 
-    def _earlier_round(self, ticket: str, head: str) -> tuple[str, tuple[Prior, ...]]:
-        """For a later round: the head the round before reviewed, and what it found (blocking findings)."""
-        rounds = [r for r in self._review_rounds(ticket, after=self._resume_seq(ticket, fresh=True)) if r.head != head]
+    def _earlier_round(self, ticket: str, head: str, family: str = "") -> tuple[str, tuple[Prior, ...]]:
+        """For a later round: the head the round before reviewed, and what it found (blocking findings). With
+        ``family``: the latest round that family itself reviewed (none when it never saw an earlier head)."""
+        rounds = [r for r in self._review_rounds(ticket, after=self._resume_seq(ticket, fresh=True))
+                  if r.head != head and (not family or family in r.families)]  # fmt: skip
         return (rounds[-1].head, rounds[-1].findings) if rounds else ("", ())
 
     def _open_findings(self, ticket: str, head: str) -> list[str]:
@@ -1596,6 +1621,22 @@ class TicketFlow:
             "or allowed), then resume the ticket"
         )
 
+    def _agents_to_ask(
+        self, ticket: str, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
+        findings: Sequence[str],
+    ) -> Iterator[AgentAdapter]:  # fmt: skip
+        """The reviewers to ask, each family once. A family found out of quota while asking changes who is wanted:
+        the list is made again for the stand-ins before the ticket goes to sleep until that family's reset."""
+        seen: set[str] = set()
+        while not findings:  # defects are going back to the writer anyway: no more rooms for this round
+            batch = [a for a in self._with_stand_ins(ticket, head, required, family, asked)
+                     if a.capabilities().family not in seen]  # fmt: skip
+            if not batch:
+                return
+            for agent in batch:
+                seen.add(agent.capabilities().family)
+                yield agent
+
     def _with_stand_ins(
         self, ticket: str, head: str, required: int, family: str, asked: Sequence[checklist.Entry]
     ) -> list[AgentAdapter]:  # fmt: skip
@@ -1605,6 +1646,7 @@ class TicketFlow:
         wanted = self._pick_reviewers(required, family, self._wrote_all(self.ledger.facts(ticket)))
         out = {a.capabilities().family for a in self.review_agents if self._quota_back(a.capabilities().family)}
         used = {a.capabilities().family for a in wanted}
+        wrote = {family} | self._wrote_all(self.ledger.facts(ticket))
         picked: list[AgentAdapter] = []
         for agent in wanted:
             mine = agent.capabilities().family
@@ -1614,6 +1656,12 @@ class TicketFlow:
             stand_in = next((a for a in self.review_agents
                              if a not in wanted and a.capabilities().family not in used | out
                              and (a.capabilities().family == family) == (mine == family)), None)  # fmt: skip
+            if stand_in is None and mine not in wrote and any(
+                a.capabilities().family not in wrote | out | {mine} for a in wanted
+            ):  # SPEC §5.1: another family stays, the writer's own as a fresh session is the second one
+                stand_in = next((a for a in self.review_agents
+                                 if a not in wanted and a.capabilities().family == family
+                                 and family not in used | out), None)  # fmt: skip
             if stand_in is None:
                 picked.append(agent)
                 continue
@@ -1888,8 +1936,8 @@ class TicketFlow:
         for the ticket. After the merge the gate itself closes the issue, so those states are never looked at.
         A ticket a worker is busy with is skipped; the worker looks before it writes."""
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED,
-                                          State.WAITING_HUMAN, State.WAITING_RESOURCE):  # fmt: skip
-            if self.ledger.ticket(ticket).position not in _BEFORE_MERGE or self._held(ticket):
+                                          State.WAITING_HUMAN, State.WAITING_RESOURCE, State.EXHAUSTED):  # fmt: skip
+            if self.ledger.ticket(ticket).position not in _BEFORE_MERGE | {State.EXHAUSTED} or self._held(ticket):
                 continue
             self._owned(ticket, self._release_if_gone)
 
@@ -1899,7 +1947,14 @@ class TicketFlow:
         cfg = self.repos.get(self.ledger.ticket_repo(ticket))
         if cfg is None or self.ledger.ticket(ticket).position not in _BEFORE_MERGE | {State.EXHAUSTED}:
             return ""
+        if self._on_main(ticket):
+            return ""  # a fix-forward: its broken change is on the base branch, the owner decides (``_halt``)
         return self._gone(cfg, ticket, fresh=False)
+
+    def _on_main(self, ticket: str) -> bool:
+        """An earlier change of the ticket is on the base branch (it failed live acceptance and is being fixed
+        forward): the ticket is never let go as if nothing of it were out."""
+        return _int(self.ledger.facts(ticket).get("fix_forwards")) > 0
 
     def _release_if_gone(self, ticket: str) -> Step:
         why = self.issue_gone(ticket)
@@ -1925,7 +1980,10 @@ class TicketFlow:
 
     def _release(self, ticket: str, why: str) -> Step:
         try:
+            # A ticket that used up its rounds is only the owner's to take over; closing or unassigning the issue is
+            # that decision, so it frees what the ticket held (the allowance of open pull requests).
             self.ledger.move_ticket(ticket, State.RELEASED, reason=why,
+                                    by_owner=self.ledger.ticket(ticket).state is State.EXHAUSTED,
                                     along=[(EventKind.GATE_DECISION, {"gate": "flow", "decision": "released",
                                                                       "note": why})])  # fmt: skip
         except (TransitionError, LedgerError):
@@ -1938,6 +1996,9 @@ class TicketFlow:
         """Before the gate writes anything for a ticket being worked: its issue is read afresh. Closed or taken
         from the owner: the ticket is let go. A hold label: nothing is written until it is removed."""
         why = self._gone(cfg, ticket, fresh=True)
+        if why and self._on_main(ticket):  # an earlier change of it failed live and is on the base branch
+            return self._wait_human(ticket, f"{why}, but an earlier change of it is already on {cfg.base_branch} and "
+                                            "failed acceptance: it is not let go; you decide what happens to it")
         if why:
             return self._release(ticket, why)
         number = _int(self.ledger.facts(ticket).get("issue"))
@@ -1946,9 +2007,7 @@ class TicketFlow:
         except Exception:  # noqa: BLE001 - not knowing means held, as everywhere else
             held = True
         if held:
-            self._notify(ticket, "held", "stopped by a hold label (or labels that cannot be read) on its issue: "
-                         "nothing is written until it is removed", urgent=False)  # fmt: skip
-            return Step.IDLE
+            return self._park_held(ticket)
         return None
 
     # -- intake that keeps failing --------------------------------------------------------------------------
@@ -2056,11 +2115,20 @@ class TicketFlow:
         self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=False)
         return Step.WAITING
 
-    def _notify(self, ticket: str, cause: str, text: str, *, urgent: bool) -> None:
+    def _epoch(self, ticket: str) -> int:
+        """Which pause series the ticket is in: every owner resume, fix-forward and retry after a fault of the
+        gate starts a new one, so the same cause is news again (not dropped as already told)."""
+        facts = self.ledger.facts(ticket)
+        return sum(_int(facts.get(key)) for key in ("owner_resumes", "fix_forwards", "fault_retries"))
+
+    def _notify(self, ticket: str, cause: str, text: str, *, urgent: bool, report_only: bool = False) -> None:
+        """Tell the owner. ``report_only``: news that asks nothing of them (it stays off the issue, whatever
+        the ticket's own state is)."""
         # One notice per cause per pause: after the owner resumes, the same cause is news again.
-        resumes = _int(self.ledger.facts(ticket).get("owner_resumes"))
-        self.notifier.notify(Notice(f"{ticket}:{cause}:{resumes}", f"{ticket}: {cause}", text, urgent))
-        self._comment_owner(ticket, f"{cause}:{resumes}", text)
+        epoch = self._epoch(ticket)
+        self.notifier.notify(Notice(f"{ticket}:{cause}:{epoch}", f"{ticket}: {cause}", text, urgent))
+        if not report_only:
+            self._comment_owner(ticket, f"{cause}:{epoch}", text)
 
     # -- telling the owner on the issue ----------------------------------------
 
@@ -2094,7 +2162,7 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             pending = facts.get("comment_pending")
             same_pause = isinstance(pending, dict) and str(pending.get("key", "")).endswith(
-                f":{_int(facts.get('owner_resumes'))}")  # fmt: skip
+                f":{self._epoch(ticket)}")  # fmt: skip
             if cfg is None or not cfg.owner_comments or not same_pause:
                 self._fact(ticket, comment_pending=None)  # the owner resumed since: this news is old
             else:
@@ -2141,6 +2209,7 @@ class ReviewRound:
 
     head: str
     findings: tuple[Prior, ...]
+    families: frozenset[str] = frozenset()  # every family that gave this head a verdict (findings or not)
 
     def spots(self) -> set[tuple[str, str]]:
         """The (file, category) places its blocking findings are about."""
@@ -2193,17 +2262,28 @@ def owner_side_note(files: Sequence[str]) -> str:
 _PROOF_FIRST = ("fix", "feature", "refactor")  # when labels disagree, the kind that demands proof wins
 
 
+_TRAILING_MARKER = re.compile(r"(?:\A|\n)<!-- op:[0-9a-f]{32} -->\s*\Z")
+
+
+def _own_note(body: str) -> bool:
+    """A note the gate wrote: its tag is the last thing it writes, on a line of its own. A quote-reply carries the
+    tag inside a "> " line, in the middle of the owner's own words."""
+    return _TRAILING_MARKER.search(body) is not None
+
+
 def _kind(issue: Issue) -> str:
     kinds = {KIND_LABELS[label.lower()] for label in issue.labels if label.lower() in KIND_LABELS}
     return next((k for k in _PROOF_FIRST if k in kinds), "fix")
 
 
-def _collect(room: Sandbox, baseline: str, end: EndReason) -> bytes:
-    """What the writer left in its room. A run that ended early (its own timeout, no quota left) is collected
-    too, as far as the room still answers: its unfinished edits are not thrown away (SPEC §5.4 rule 9)."""
+def _collect(room: Sandbox, baseline: str, result: AgentResult) -> bytes:
+    """What the writer left in its room. A run that ended early (its own timeout, no quota left, a crash that says
+    the quota is used up) is collected too, as far as the room still answers: its unfinished edits are not
+    thrown away (SPEC §5.4 rule 9)."""
+    end = result.end_reason
     if end is EndReason.COMPLETED:
         return collect_patch(room, baseline)
-    if end in (EndReason.TIMEOUT, EndReason.QUOTA):
+    if end in (EndReason.TIMEOUT, EndReason.QUOTA) or quota.hit(result):
         try:
             return collect_patch(room, baseline)
         except IsolationError:

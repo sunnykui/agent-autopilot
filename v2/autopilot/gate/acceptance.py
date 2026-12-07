@@ -307,7 +307,8 @@ class Acceptance:
         if spec.max_fix_forwards > 0:
             return self._fix_forward(ticket, spec, reason, run_id)
         tries = int(str(facts.get("acceptance_failures") or 0)) + 1
-        record = {"acceptance_failures": tries, "acceptance_round": run_id, "acceptance_error": redact(reason)[:400]}
+        record = {"acceptance_failures": tries, "acceptance_round": run_id, "acceptance_failed": run_id,
+                  "acceptance_error": redact(reason)[:400]}
         if tries >= spec.max_failures:  # the round is counted in the same transaction as the move
             self._to_owner(ticket, f"failed acceptance on the live environment {tries} times: {redact(reason)[:300]}",
                            tries, record)  # fmt: skip
@@ -320,7 +321,8 @@ class Acceptance:
         a crash never leaves the round counted and the ticket not moved (it would be skipped as settled)."""
         along = [(EventKind.FACT, dict(facts))] if facts else []
         self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}", along=along)
-        self.notifier.notify(Notice(f"acceptance:{ticket}:{count}", f"{ticket}: acceptance", why, True))
+        resumes = int(str(self.ledger.facts(ticket).get("owner_resumes") or 0))  # after a resume: news again
+        self.notifier.notify(Notice(f"acceptance:{ticket}:{count}:{resumes}", f"{ticket}: acceptance", why, True))
 
     def _fix_forward(self, ticket: str, spec: AcceptSpec, reason: str, run_id: str) -> str:
         """Send the ticket back to work from the new base with the failure as feedback; the owner gets it
@@ -330,12 +332,12 @@ class Acceptance:
         if done >= spec.max_fix_forwards:
             self._to_owner(ticket, f"failed acceptance on the live environment after {done} fix(es): "
                                    f"{redact(reason)[:300]}", done + 1,
-                           {"acceptance_round": run_id, "fix_forward_wait": ""})  # fmt: skip
+                           {**_failed_round(run_id), "fix_forward_wait": ""})  # fmt: skip
             return f"{ticket} failed again after {done} fix(es): the owner decides"
         if self._issue_closed(ticket, facts):
             self._to_owner(ticket, f"failed acceptance on the live environment, and its issue is closed (not "
                                    f"reopened, not worked on): {redact(reason)[:300]}", done + 1,
-                           {"acceptance_round": run_id, "fix_forward_wait": ""})  # fmt: skip
+                           {**_failed_round(run_id), "fix_forward_wait": ""})  # fmt: skip
             return f"{ticket} failed and its issue is closed: the owner decides"
         sha = str(facts.get("merge_sha") or "")
         # What the run printed is text from the live site and its tests (page content, account values): masked,
@@ -357,6 +359,7 @@ class Acceptance:
                      "seed_patch": None, "seed_start": None, "seed_families": None, "verify_specs": [],
                      "writer_runs": 0, "reviewer_faults": 0, "base_syncs": 0, "base_red_waits": 0, "ci_base_waits": 0,
                      "acceptance_failures": 0, "acceptance_error": redact(reason)[:400], "acceptance_round": run_id,
+                     "acceptance_failed": run_id,
                      "fix_forward_wait": "", "fixed_merge_sha": sha}  # fmt: skip
         try:
             self.ledger.move_ticket(
@@ -368,7 +371,7 @@ class Acceptance:
             )  # fmt: skip
         except SlotsFull:
             self.ledger.record(EventKind.FACT, ticket, {"fix_forward_wait": redact(reason)[:1500],
-                                                          "acceptance_round": run_id})
+                                                          "acceptance_round": run_id, "acceptance_failed": run_id})
             return f"{ticket} failed acceptance; fixing it waits for a free slot"
         return f"{ticket} failed acceptance: sent back to work ({done + 1}/{spec.max_fix_forwards})"
 
@@ -380,6 +383,11 @@ class Acceptance:
         except (ForgeTemporaryError, ForgeRejected):
             return False
         return view is not None and view.state == "closed"
+
+
+def _failed_round(run_id: str) -> dict[str, str]:
+    """The facts of one failed round: what the brake counts (once per round) and what settling again skips."""
+    return {"acceptance_round": run_id, "acceptance_failed": run_id}
 
 
 def _number(raw: object) -> int | None:

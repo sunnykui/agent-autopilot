@@ -540,8 +540,8 @@ class ClosedOrTakenTest(Harness):
     def test_a_hold_label_put_on_during_the_review_stops_the_pull_request_and_is_told_once(self) -> None:
         self.during_review("hold")
         flow = self.h.flow()
-        self.assertEqual(flow.run_once(), [(TICKET, Step.IDLE)])
-        self.assertIs(self.ledger.ticket(TICKET).state, State.RUNNING)  # held, as any held ticket: resumes when freed
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)  # held: no slot kept, back when freed
         self.assertEqual(self.forge.pulls, {})
         self.assertEqual(len([n for n in self.h.notifier.sent if n.title.endswith(": held")]), 1)
 
