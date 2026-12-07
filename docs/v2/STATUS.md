@@ -420,6 +420,13 @@ Codex 和全新的 Claude 再各复核一遍：恢复、巡检已修；另有三
 
 - 重启不计写手次数（96a0ad5）：票据工作进程把停止信号变成 `Interrupted`，被重启打断的写手运行把次数还回去；超时被停的仍按工作进程崩溃计数（有上限）。
 
+## 已切换：v2 接管，v1 停用（2026-12-07 03:49）
+
+- **v1**：派单定时器 `agent-autopilot-dispatch.timer` 已停用（`systemctl --user disable`），没有别的 v1 定时器；停之前等完了它最后一次 Prod 自动发布（把 #305 发上 Prod，kyrios #219）。v1 代码、数据库、配置原样保留到 2027-01-04，之后再删。回退：`systemctl --user enable --now agent-autopilot-dispatch.timer`，同时把主机配置换回 `/etc/autopilot/host.toml.bak-20261207-precutover` 并重启 `autopilot-gate`（两边的定时任务不能同时开）。
+- **v2 接管**：videoclaw（不再要标签，自动合并，合并后 Dev 验收再关单）、videoclaw-kyrios（只接 `agent:auto`，主人合并）、videoclaw-server（基线 `dev`，主人合并）、meme-sticker、videoclaw-ops（无测试，主人合并）；4 个定时任务（工作区同步、Dev 自动钉版本、Prod 自动发布、支付邮件巡检）以主人身份运行，失败会通知；v1 的自学习（dream）退役。重启后 1 分钟内四个任务的探测都跑过，结果都是"现在没事做"（退出 1），间隔与 v1 相同。
+- **首批三单**：#305 已上 Prod 并关单；#321 验收条件按主人同意收窄后从最新主干重做（主人签名恢复）；#322 在做。复盘见 `RETRO-2026-12-07.md`。
+- **切换后要做**：依赖缓存；审查不收拢的规则；重启前检查执行房间（这次等了 30 分钟没等到完全空闲，还是打断了一次写代码）；`approve ask` 直接输出要签的文件（这次第一次签名因为多截了一行提示语没通过）；发布改为事件触发（主机上的自托管 runner，需要主人给注册令牌）；one2x-playground 没有接入（#272 留给主人）。
+
 ## 整体替换 v1：切换清单（2026-12-07，主人已全权授权，中途不找主人）
 
 v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T4 自动合并、videoclaw-kyrios T4 且只接 `agent:auto`、meme-sticker / videoclaw-ops / videoclaw-server T1 只开草稿 PR，server 基线分支是 `dev`）；videoclaw 合并后的逐单 Dev 浏览器验收（通过后贴回执并关 issue，`jp-delivery-gate.mjs verify-dev --post-receipt --close-on-pass`）；5 个例行任务（workspace-sync、jp-dev-autopin、jp-prod-autopromote 三个零 token 脚本，meme-sticker-payments 用 Codex，autopilot-dream 是 v1 自学习）。jp-prod-autopromote 读 v1 数据库判断“范围内每个已合并单都已验收”。
