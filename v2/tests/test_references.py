@@ -418,12 +418,12 @@ class ReferenceTrustTest(unittest.TestCase):
 
     def test_a_link_into_another_repository_is_not_read_unless_listed(self) -> None:
         forge = FakeForge()
-        forge.files[("other/private", "deploy.yml", "main")] = "secret: 1"
-        body = "see https://github.com/other/private/blob/main/deploy.yml and other/private#3"
+        forge.files[("example/private", "deploy.yml", "main")] = "secret: 1"
+        body = "see https://github.com/example/private/blob/main/deploy.yml and example/private#3"
         found = collect(forge, REPO, 1, body, pages=None, now=1.0)
         self.assertEqual(found.sources, ())
         self.assertTrue(all("read_repos" in m.why for m in found.missing), found.missing)
-        found = collect(forge, REPO, 1, body, pages=None, now=1.0, readable=("Other/Private",))
+        found = collect(forge, REPO, 1, body, pages=None, now=1.0, readable=("Example/Private",))
         self.assertEqual([s.text for s in found.sources if "deploy" in s.label], ["secret: 1"])
 
     def test_comments_of_accounts_without_write_access_are_kept_apart(self) -> None:
