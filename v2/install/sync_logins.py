@@ -12,7 +12,13 @@ Configuration: /etc/autopilot/logins.json, root-owned:
      "logins": {"NAME": {"source": "/abs/path.json", "keep": ["topLevelKey", ...],
                          "drop": [["topLevelKey", "nestedKey"], ...],
                          "blank": [["topLevelKey", "nestedKey"], ...],
-                         "expiry": {"path": ["a", "b"], "unit": "ms" | "s" | "jwt"}}}}
+                         "expiry": {"path": ["a", "b"], "unit": "ms" | "s" | "jwt" | "iso"}}}}
+
+A login kept in the owner's keyring instead of a file names ``"keyring": {"user": "...", "attributes":
+{...}}`` in place of ``source``: the one entry with those attributes is read as that user, nothing else
+in the keyring. ``"renew": {"argv": [...], "below_seconds": N}`` runs the program's own command as the
+owner when the access token has less than N seconds left (the owner's login renews itself the way it
+does when the owner uses it), then reads the login again.
 
 ``keep`` lists the top-level keys to copy; everything else in the source (for
 example tokens of unrelated services) is left behind. ``drop`` removes nested
@@ -27,13 +33,16 @@ access token's expiry is: a number in seconds or milliseconds, or a JWT whose
 
 import base64
 import copy
+import datetime
 import json
 import math
 import os
 import pwd
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 
 CONFIG_PATH = "/etc/autopilot/logins.json"
 SOURCE_MAX_BYTES = 1 << 20
@@ -44,6 +53,13 @@ def expiry_of(data, spec):
     for key in spec["path"]:
         value = value[key]
     unit = spec["unit"]
+    if unit == "iso":
+        if not isinstance(value, str):
+            raise ValueError("expiry is not a date")
+        when = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if when.tzinfo is None:  # no offset: UTC, never the host's own zone
+            when = when.replace(tzinfo=datetime.UTC)
+        return when.timestamp()
     if unit == "jwt":
         payload = value.split(".")[1]
         value = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["exp"]
@@ -130,6 +146,49 @@ def read_source(path):
         return json.load(handle)
 
 
+def _as_owner(name):
+    """Run a child as ``name`` with the owner's own session bus (where the keyring lives)."""
+    owner = pwd.getpwnam(name)
+    env = {"HOME": owner.pw_dir, "USER": owner.pw_name, "LOGNAME": owner.pw_name, "PATH": "/usr/bin:/bin",
+           "XDG_RUNTIME_DIR": f"/run/user/{owner.pw_uid}",
+           "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{owner.pw_uid}/bus"}
+
+    def drop():
+        os.setgroups([])
+        os.setgid(owner.pw_gid)
+        os.setuid(owner.pw_uid)
+
+    return owner, env, drop
+
+
+def read_keyring(spec):
+    """The one keyring entry with ``spec["attributes"]``, read as its owner; nothing else is looked at."""
+    owner, env, drop = _as_owner(spec["user"])
+    argv = ["/usr/bin/secret-tool", "lookup"]
+    for key, value in sorted(spec["attributes"].items()):
+        argv += [str(key), str(value)]
+    done = subprocess.run(argv, env=env, cwd=owner.pw_dir, preexec_fn=drop, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=30, check=False)
+    if done.returncode != 0 or not done.stdout or len(done.stdout) > SOURCE_MAX_BYTES:
+        raise ValueError("no such keyring entry")
+    return json.loads(done.stdout)
+
+
+def read_login(login):
+    return read_keyring(login["keyring"]) if "keyring" in login else read_source(login["source"])
+
+
+def renew(login, data):
+    """Let the owner's own program renew a login that is about to run out; the renewed login, or ``data``."""
+    rule = login.get("renew")
+    if not rule or expiry_of(data, login["expiry"]) - time.time() >= rule["below_seconds"]:
+        return data
+    owner, env, drop = _as_owner(rule["user"])
+    subprocess.run(rule["argv"], env=env, cwd=owner.pw_dir, preexec_fn=drop, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, check=False)
+    return read_login(login)
+
+
 def write_as(user, directory, name, text):
     """Write atomically with the custodian's identity, so nothing root-owned lands in its directory."""
     pid = os.fork()
@@ -168,7 +227,7 @@ def main():
     failed = 0
     for name, login in sorted(cfg["logins"].items()):
         try:
-            data = read_source(login["source"])
+            data = renew(login, read_login(login))
             kept = prepare(data, login)
             expires_at = expiry_of(data, login["expiry"])
             # One file, replaced atomically: the login and its expiry always belong together.

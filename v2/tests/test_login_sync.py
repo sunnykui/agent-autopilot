@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import unittest
 from pathlib import Path
+from typing import Any
 
 _path = Path(__file__).parent.parent / "install" / "sync_logins.py"
 _spec = importlib.util.spec_from_file_location("sync_logins", _path)
@@ -49,3 +50,26 @@ class SyncTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KeyringLoginTest(unittest.TestCase):
+    def test_a_keyring_login_hands_out_its_access_token_only(self) -> None:
+        entry: dict[str, Any] = {"token": {"access_token": "a", "token_type": "Bearer", "refresh_token": "r",
+                           "expiry": "2026-12-07T01:44:55.139548589-08:00", "expires_in": 3599},
+                 "auth_method": "oauth", "id_token_email": "e", "writer_id": "w"}  # fmt: skip
+        spec: dict[str, Any] = {"keep": ["token", "auth_method", "id_token_email", "writer_id"],
+                                "blank": [["token", "refresh_token"]],
+                                "expiry": {"path": ["token", "expiry"], "unit": "iso"}}  # fmt: skip
+        handed = sync.prepare(entry, spec)
+        self.assertEqual(handed["token"]["refresh_token"], "")
+        self.assertEqual(entry["token"]["refresh_token"], "r")  # the owner's login is never changed
+        self.assertAlmostEqual(sync.expiry_of(entry, spec["expiry"]), 1796636695.1395, places=3)
+        with self.assertRaises(ValueError):
+            sync.prepare(entry, {**spec, "blank": []})  # the refresh token would go out
+
+    def test_no_renewal_while_the_login_has_time_left(self) -> None:
+        spec = {"expiry": {"path": ["t"], "unit": "s"}, "renew": {"argv": ["/bin/false"], "below_seconds": 60},
+                "keyring": {"user": "nobody-such-user", "attributes": {"a": "b"}}}  # fmt: skip
+        data = {"t": 4102444800}
+        self.assertIs(sync.renew(spec, data), data)
+

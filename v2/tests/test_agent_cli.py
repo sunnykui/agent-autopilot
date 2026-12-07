@@ -154,7 +154,7 @@ class SpecTest(unittest.TestCase):
         with EXAMPLE.open("rb") as handle:
             agents = tomllib.load(handle)["agents"]
         specs = {name: spec_from_mapping(name, raw) for name, raw in agents.items()}
-        self.assertEqual({s.family for s in specs.values()}, {"anthropic", "openai", "cursor"})
+        self.assertEqual({s.family for s in specs.values()}, {"anthropic", "openai", "cursor", "google"})
 
     def test_bad_specs_are_refused(self) -> None:
         for change in (

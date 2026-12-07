@@ -45,3 +45,21 @@ errors = [
     { pattern = "(?i)usage limit|rate.?limit|quota", reason = "quota" },
     { pattern = "(?i)authentication required|not logged in|partially authenticated", reason = "not_logged_in" },
 ]
+
+[agents.agy]
+# Antigravity CLI. agy reads its login only from a keyring: ap2-agy gives the run a private one holding the
+# owner's access token (no refresh token). A Google token lasts an hour and is renewed only when spent, so
+# a run starts with at least login_min + login_margin seconds of it left.
+family = "google"
+login = "agy"
+login_min = 600
+write = ["ap2-agy", "--output-format", "json", "--model", "gemini-4-carbon-high", "--dangerously-skip-permissions"]
+read_only = ["ap2-agy", "--output-format", "json", "--model", "gemini-4-carbon-high", "--mode", "plan"]
+output = "json"
+final_text = "response"
+failed = "error"
+usage = { input = "usage.input_tokens", output = "usage.output_tokens" }
+errors = [
+    { pattern = "(?i)RESOURCE_EXHAUSTED|quota|rate.?limit", reason = "quota" },
+    { pattern = "(?i)authentication required|authentication failed|not logged in|OAuth session expired", reason = "not_logged_in" },
+]

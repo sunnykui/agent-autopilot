@@ -2,19 +2,94 @@
   "logins": {
     "claude": {
       "source": "/home/OWNER/.claude/.credentials.json",
-      "keep": ["claudeAiOauth"],
-      "drop": [["claudeAiOauth", "refreshToken"]],
-      "expiry": {"path": ["claudeAiOauth", "expiresAt"], "unit": "ms"},
+      "keep": [
+        "claudeAiOauth"
+      ],
+      "drop": [
+        [
+          "claudeAiOauth",
+          "refreshToken"
+        ]
+      ],
+      "expiry": {
+        "path": [
+          "claudeAiOauth",
+          "expiresAt"
+        ],
+        "unit": "ms"
+      },
       "dest": ".claude/.credentials.json",
-      "roles": ["work", "review"]
+      "roles": [
+        "work",
+        "review"
+      ]
     },
     "codex": {
       "source": "/home/OWNER/.codex/auth.json",
-      "keep": ["auth_mode", "OPENAI_API_KEY", "tokens", "last_refresh"],
-      "blank": [["tokens", "refresh_token"]],
-      "expiry": {"path": ["tokens", "access_token"], "unit": "jwt"},
+      "keep": [
+        "auth_mode",
+        "OPENAI_API_KEY",
+        "tokens",
+        "last_refresh"
+      ],
+      "blank": [
+        [
+          "tokens",
+          "refresh_token"
+        ]
+      ],
+      "expiry": {
+        "path": [
+          "tokens",
+          "access_token"
+        ],
+        "unit": "jwt"
+      },
       "dest": ".codex/auth.json",
-      "roles": ["work", "review"]
+      "roles": [
+        "work",
+        "review"
+      ]
+    },
+    "agy": {
+      "keyring": {
+        "user": "OWNER",
+        "attributes": {
+          "service": "gemini",
+          "username": "antigravity"
+        }
+      },
+      "keep": [
+        "token",
+        "auth_method",
+        "id_token_email",
+        "writer_id"
+      ],
+      "expiry": {
+        "path": [
+          "token",
+          "expiry"
+        ],
+        "unit": "iso"
+      },
+      "dest": ".ap2/agy-login.json",
+      "roles": [
+        "work",
+        "review"
+      ],
+      "blank": [
+        [
+          "token",
+          "refresh_token"
+        ]
+      ],
+      "renew": {
+        "argv": [
+          "/opt/ap2/bin/agy",
+          "usage"
+        ],
+        "below_seconds": 60
+      }
     }
   }
 }

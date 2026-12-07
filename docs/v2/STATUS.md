@@ -415,7 +415,7 @@ Codex 和全新的 Claude 再各复核一遍：恢复、巡检已修；另有三
 - 已知：被错误规则误判成"未登录"的持续失败会一直按等登录的节奏重试（快速重试用完后发一次通知）。
 
 - 备用写手（36df131）：Claude 登录或额度不可用时同一轮换下一个写手（`team.backup_writers`），审稿改由写这一版的家族之外的家族做。主人定的顺序：Claude → agy → Codex（Codex 写代码最弱，放最后）。
-- agy 未接上：agy 命令行只从主人的系统钥匙串（D-Bus）读登录，`~/.gemini/jetski-standalone-oauth-token` 不是它的登录；房间是另一个系统用户，碰不到钥匙串，复制文件（带不带续期令牌、`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`）都报"需要登录"。主人已认可 agy 条款的灰区风险。
+- agy 已接上（备用写手第二顺位，也在审稿人名单末位）：agy 命令行只从钥匙串读登录。同步程序以主人身份只读钥匙串里 agy 那一条（不碰同一钥匙串里的 GitHub 令牌等），去掉续期令牌后交给房间；房间里 `ap2-agy` 起私有总线和钥匙串只放这一条，agy 结束即关闭。Google 令牌只有 1 小时、且只在用尽时续期，所以同步在剩不到 60 秒时用官方 `agy usage` 续一次，agy 的开工门槛为 600+300 秒。安装：`install/agy.sh`，登录规格见 `install/logins.example.json`。真机探测 7 项通过。
 - 并行（5b902a6）：新选项 `slots.ramp = false` 时一直按 `slots.max` 跑，出错不再降到 1；运行机设为 3 个并行、关闭爬坡。
 
 ## 下一步

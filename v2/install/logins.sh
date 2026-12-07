@@ -48,11 +48,30 @@ for name, login in spec.items():
     dest = login["dest"]
     if os.path.isabs(dest) or os.path.normpath(dest) != dest or dest.startswith(".."):
         sys.exit(f"{name}: dest must be a relative path inside the run home")
-    if not os.path.isabs(login["source"]) or not login["keep"] or login["expiry"]["unit"] not in ("s", "ms", "jwt"):
-        sys.exit(f"{name}: bad source, keep or expiry")
+    keyring = login.get("keyring")
+    if keyring is not None:
+        if "source" in login or not isinstance(keyring, dict) or set(keyring) != {"user", "attributes"} \
+                or not isinstance(keyring["user"], str) or not isinstance(keyring["attributes"], dict) \
+                or not keyring["attributes"] or not all(isinstance(v, str) for v in keyring["attributes"].values()):
+            sys.exit(f"{name}: keyring is {{user, attributes}} and replaces source")
+    elif not os.path.isabs(login.get("source", "")):
+        sys.exit(f"{name}: bad source")
+    if not login["keep"] or login["expiry"]["unit"] not in ("s", "ms", "jwt", "iso"):
+        sys.exit(f"{name}: bad keep or expiry")
     if not set(login["roles"]) <= set(launcher["roles"]) - {"custodian"} - set(launcher.get("exclusive_roles", [])):
         sys.exit(f"{name}: unknown role, or a code-execution room (those hold no credentials)")
-    sync[name] = {"source": login["source"], "keep": login["keep"], "expiry": login["expiry"]}
+    sync[name] = {"keep": login["keep"], "expiry": login["expiry"]}
+    sync[name].update({"keyring": keyring} if keyring is not None else {"source": login["source"]})
+    renew = login.get("renew")
+    if renew is not None:
+        argv = renew.get("argv") if isinstance(renew, dict) else None
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) \
+                or not os.path.isabs(argv[0]) or not isinstance(renew.get("below_seconds"), int):
+            sys.exit(f"{name}: renew is {{argv: [absolute program, ...], below_seconds}}")
+        user = renew.get("user") or (keyring or {}).get("user")
+        if not isinstance(user, str) or not user:
+            sys.exit(f"{name}: renew needs the user whose login it renews")
+        sync[name]["renew"] = {"argv": argv, "below_seconds": renew["below_seconds"], "user": user}
     for action in ("drop", "blank"):
         paths = login.get(action, [])
         if not all(isinstance(p, list) and p and all(isinstance(k, str) for k in p) for p in paths):
