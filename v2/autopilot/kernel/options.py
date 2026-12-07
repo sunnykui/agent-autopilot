@@ -292,6 +292,56 @@ BUILTIN = Schema(
             tunable=True,
             settable_in=ANY_LAYER,
         ),
+        # -- quality brake and doctor (SPEC §6.5) ---------------------------------
+        Option(
+            "brake.window_days",
+            Kind.INT,
+            7,
+            "Quality brake: how many days back reverts, acceptance failures and runs without a result are counted.",
+            minimum=1,
+            maximum=30,
+        ),
+        Option(
+            "brake.max_reverts",
+            Kind.INT,
+            2,
+            "Quality brake: reverts of the gate's merges in the window that pause merging. 0 turns this signal off.",
+            minimum=0,
+            maximum=50,
+        ),
+        Option(
+            "brake.max_acceptance_failures",
+            Kind.INT,
+            2,
+            "Quality brake: failed acceptance rounds in the window that pause merging. 0 turns this signal off.",
+            minimum=0,
+            maximum=50,
+        ),
+        Option(
+            "brake.max_no_result_percent",
+            Kind.INT,
+            20,
+            "Quality brake: share (percent) of claimed tickets whose worker died without a result that pauses"
+            " merging, once brake.min_runs tickets were claimed. 0 turns this signal off.",
+            minimum=0,
+            maximum=100,
+        ),
+        Option(
+            "brake.min_runs",
+            Kind.INT,
+            5,
+            "Quality brake: fewest claimed tickets in the window before the no-result share counts.",
+            minimum=1,
+            maximum=100,
+        ),
+        Option(
+            "doctor.gate_merges",
+            Kind.BOOL,
+            True,
+            "A repository whose doctor finds a blocking problem (no required checks, unprotected production"
+            " deployment on the base branch) has its merges wait for the owner until it is fixed.",
+            stricter=Stricter.TRUE,
+        ),
         # -- talking to the owner ---------------------------------------------
         Option(
             "notify.digest_hour",

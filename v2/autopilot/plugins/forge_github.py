@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from autopilot.kernel.interfaces import (
+    BranchProtection,
     ChangedFile,
     CheckState,
     Comment,
@@ -425,6 +426,47 @@ class GitHubForge:
         if "failed" in states:
             return CheckState.FAILED
         return CheckState.PENDING if "pending" in states else CheckState.PASSED
+
+    def branch_protection(self, repo: str, branch: str) -> BranchProtection:
+        """What is enforced on ``branch``: classic protection and the active rulesets that apply to it. Raises
+        ``ForgeRejected`` when the token may not read it (the doctor then says so; it never guesses)."""
+        repo, name = _repo(repo), _quote(_branch(branch))
+        checks: set[str] = set()
+        reviews, queue, protected = 0, False, False
+        classic = self._get(f"/repos/{repo}/branches/{name}/protection")
+        if isinstance(classic, dict):
+            protected = True
+            required = classic.get("required_status_checks")
+            if isinstance(required, dict):
+                checks |= set(_names(required.get("checks"), "context"))
+                checks |= {c for c in required.get("contexts", []) if isinstance(c, str)}
+            pull = classic.get("required_pull_request_reviews")
+            if isinstance(pull, dict):
+                count = pull.get("required_approving_review_count")
+                reviews = max(reviews, count if isinstance(count, int) and count > 0 else 0)
+        rules = self._get(f"/repos/{repo}/rules/branches/{name}")
+        for rule in rules if isinstance(rules, list) else []:
+            if not isinstance(rule, dict):
+                continue
+            protected = True
+            given = rule.get("parameters")
+            parameters: dict[str, object] = given if isinstance(given, dict) else {}
+            kind = rule.get("type")
+            if kind == "required_status_checks":
+                checks |= set(_names(parameters.get("required_status_checks"), "context"))
+            elif kind == "pull_request":
+                count = parameters.get("required_approving_review_count")
+                reviews = max(reviews, count if isinstance(count, int) and count > 0 else 0)
+            elif kind == "merge_queue":
+                queue = True
+        return BranchProtection(tuple(sorted(checks)), reviews, queue, protected)
+
+    def environment_protected(self, repo: str, environment: str) -> bool:
+        """Whether a deployment environment makes someone approve each deployment (required reviewers). An
+        environment that does not exist protects nothing."""
+        body = self._get(f"/repos/{_repo(repo)}/environments/{_quote(environment)}")
+        rules = body.get("protection_rules") if isinstance(body, dict) else None
+        return any(isinstance(r, dict) and r.get("type") == "required_reviewers" for r in rules or [])
 
     def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:
         repo = _repo(repo)

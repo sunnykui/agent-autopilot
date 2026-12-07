@@ -86,8 +86,8 @@ tests = ["tests/test_flow.py::test_a_hold_label_from_someone_without_write_acces
 id = "write-merge-queue-and-branch-protection-caps"
 source = "v1 tests/test_agent_autopilot.py::test_enqueue_attribution_and_classic_protection_wildcard_t2_cap; test_multithread_tx_isolation_oneshot_grant_timeout_safety_t3_paths_and_claude_elf (item 5); STATUS.md 'GitHub merge queue'"
 lesson = "Wildcard or ruleset branch protection and merge queues change what the gate can safely do and who enqueued a PR, so the repository's real protection must be checked before auto-merge."
-status = "planned"
-planned_in = "doctor / onboarding checks (SPEC §4.3 'doctor', §5.1 merge-queue evidence): no doctor module exists in v2/autopilot yet"
+status = "covered"
+tests = ["tests/test_doctor.py::test_no_required_checks_blocks_and_says_how_to_fix_it", "tests/test_doctor.py::test_reviews_are_checked_only_when_the_policy_asks_for_them", "tests/test_doctor.py::test_a_merge_queue_is_reported", "tests/test_doctor.py::test_classic_protection_and_rulesets_are_combined", "tests/test_doctor.py::test_the_verdict_is_looked_at_again_only_after_a_day", "tests/test_doctor.py::test_a_look_that_fails_keeps_the_previous_verdict"]
 
 [[lesson]]
 id = "write-no-merge-by-writer"
@@ -775,8 +775,8 @@ tests = ["tests/test_delivery.py::test_merge_to_verified_production_closes_the_i
 id = "delivery-prod-cd-gate-unprotected-workflow"
 source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (1: push-to-main kubectl prod deploy workflow flagged, blocks T3 and auto merge); V1_LESSONS_TRIAGE.md row 20"
 lesson = "A repository whose workflow deploys production on every push to the main branch must be recognised before auto-merge is allowed, because merging would equal releasing."
-status = "planned"
-planned_in = "doctor / onboarding checks (SPEC §4.3 doctor, §11 risk 3): not started; v2 only has test_shadow replay of this for v1 comparison"
+status = "covered"
+tests = ["tests/test_doctor.py::test_a_push_to_the_base_is_found_in_every_way_a_workflow_can_say_it", "tests/test_doctor.py::test_only_production_deployments_on_the_base_are_listed", "tests/test_doctor.py::test_production_deployed_on_every_push_without_approval_blocks", "tests/test_doctor.py::test_a_protected_environment_is_fine_an_unprotected_one_blocks_an_unknown_one_warns", "tests/test_doctor.py::test_none_yet_means_not_blocked_and_the_first_pass_looks"]
 
 [[lesson]]
 id = "delivery-crash-recoverable-promotion-and-breaker"
@@ -833,22 +833,22 @@ tests = ["tests/test_delivery.py::test_production_must_name_the_version_that_ans
 id = "breaker-trips-on-bad-quality"
 source = "v1 tests/test_agent_autopilot.py::test_brake_opens_on_bad_quality_holds_until_clean_and_releases_itself; test_revert_detection_maps_revert_commits_back_to_autopilot_prs_of_any_age; test_github_ui_revert_prs_without_a_sha_are_detected_and_counted_once; V1_LESSONS_TRIAGE.md row 31"
 lesson = "Too many reverts, acceptance failures or runs without a result in a window stop automatic merging (not PR creation) until quality recovers on its own."
-status = "planned"
-planned_in = "not built: scheduler circuit breaker (SPEC §4.3 scheduler, §6 limiting); only per-target rollback freeze exists in delivery"
+status = "covered"
+tests = ["tests/test_brake.py::test_two_reverts_pause_merging_and_the_owner_hears_once", "tests/test_brake.py::test_it_opens_by_itself_when_the_window_is_clean_again", "tests/test_brake.py::test_acceptance_failures_pause_merging_and_ageing_out_opens_it", "tests/test_brake.py::test_runs_without_a_result_count_as_a_share_of_claims_with_a_minimum", "tests/test_brake.py::test_a_revert_commit_names_the_merge_it_undoes_whatever_its_age", "tests/test_brake.py::test_a_github_button_revert_without_a_commit_id_is_found_by_title_and_counted_once", "tests/test_brake.py::test_tickets_are_still_published_but_nothing_merges_while_merging_is_stopped"]
 
 [[lesson]]
 id = "breaker-unknown-input-neither-trips-nor-releases"
 source = "v1 tests/test_agent_autopilot.py::test_unknown_revert_count_never_releases_an_open_brake_and_never_trips_a_closed_one; test_maybe_evaluate_breaker_arms_first_treats_gh_failure_as_unknown_and_survives_disabled_config; V1_LESSONS_TRIAGE.md row 32"
 lesson = "When the evidence cannot be read (GitHub down, revert count unknown) the breaker neither trips nor releases."
-status = "planned"
-planned_in = "not built: scheduler circuit breaker (see breaker-trips-on-bad-quality)"
+status = "covered"
+tests = ["tests/test_brake.py::test_a_revert_count_that_cannot_be_read_never_trips_a_closed_brake", "tests/test_brake.py::test_a_revert_count_that_cannot_be_read_never_opens_a_paused_brake", "tests/test_brake.py::test_a_git_failure_in_the_revert_reader_is_unknown"]
 
 [[lesson]]
 id = "breaker-owner-hold-and-fail-closed-state"
 source = "v1 tests/test_agent_autopilot.py::test_owner_hold_during_a_slow_evaluation_is_never_overwritten; test_unreadable_breaker_state_fails_closed; test_merge_re_reads_the_brake_right_before_sending; test_zero_thresholds_do_not_make_the_brake_always_open_and_worker_crashes_count_as_no_result; test_old_crashes_do_not_trip_a_brand_new_brake"
 lesson = "An owner hold is never overwritten by a slow automatic evaluation, an unreadable state means stopped, the state is re-read just before merging, and history from before the breaker existed does not trip it."
-status = "planned"
-planned_in = "not built: scheduler circuit breaker (see breaker-trips-on-bad-quality)"
+status = "covered"
+tests = ["tests/test_brake.py::test_an_owner_hold_given_during_a_slow_evaluation_is_never_overwritten", "tests/test_brake.py::test_an_unreadable_state_means_stopped", "tests/test_brake.py::test_the_merge_re_reads_the_brake_right_before_sending", "tests/test_brake.py::test_a_limit_of_zero_turns_its_signal_off_and_never_pauses_everything", "tests/test_brake.py::test_what_happened_before_the_brake_looked_first_does_not_trip_it", "tests/test_brake.py::test_the_owner_holds_the_brake_with_a_signature_and_the_hold_is_applied_once"]
 
 [[lesson]]
 id = "breaker-target-rollbacks-freeze-promotion"
@@ -1152,8 +1152,8 @@ tests = ["tests/test_jsprojects.py::test_a_declaration_is_checked_strictly", "te
 id = "doctor-cli-and-auth-presence"
 source = "v1 tests/test_agent_autopilot.py::test_doctor_agy_optional_and_workflow_aware (missing gh or agy CLI marks doctor unready only when a workflow needs it); test_gh_auth_is_skipped_when_the_project_has_its_own_token"
 lesson = "A health check names exactly which required CLI or authentication is missing for the workflows that are enabled, and an optional family does not make the host unready."
-status = "planned"
-planned_in = "doctor (SPEC §4.3): no doctor module exists in v2/autopilot; install/probe_*.py scripts are real-machine probes with no unit tests"
+status = "covered"
+tests = ["tests/test_doctor.py::test_missing_programs_and_logins_are_named_with_the_fix", "tests/test_doctor.py::test_the_token_file_must_be_readable_and_not_empty", "tests/test_doctor.py::test_the_commands_exist"]
 
 # ---- lessons, checklist and self-evolution -------------------------------
 
@@ -1312,15 +1312,15 @@ tests = ["tests/test_interfaces_imports.py::test_this_repo_is_clean", "tests/tes
 id = "ops-test-suite-hermetic"
 source = "v1 tests/test_agent_autopilot.py::class TestSuiteIsHermetic (test_default_state_root_is_never_the_live_host_state, test_default_cache_root_is_never_the_live_host_cache); STATUS.md 11 (a tripped real brake turned merge tests red); V1_LESSONS_TRIAGE.md row 37"
 lesson = "Tests use temporary state and cache directories and must never read or write the live host state."
-status = "planned"
-planned_in = "needs a test: v2 tests build temporary ledgers, but nothing asserts the default state and cache roots are not the live /var/lib/ap2 paths"
+status = "covered"
+tests = ["tests/test_hermetic.py::test_no_default_in_the_code_points_at_a_live_folder", "tests/test_hermetic.py::test_rules_built_without_arguments_have_no_dependency_cache", "tests/test_hermetic.py::test_no_test_file_contains_a_live_path_as_text", "tests/test_hermetic.py::test_opening_or_creating_a_file_in_a_live_folder_is_refused_before_anything_happens"]
 
 [[lesson]]
 id = "ops-work-dirs-configurable-and-off-tmp"
 source = "docs/v2/V1_LESSONS_TRIAGE.md hand-written rule 5 and SPEC §5.4 rule 21; ~/.codex/AGENTS.md (/tmp is a RAM disk with a 3 GB quota, large files go under ~/.cache/agent-work)"
 lesson = "Where worktrees, temp dirs and caches live is a host setting per repository (no hidden directories in the path, nothing large on the memory disk)."
-status = "planned"
-planned_in = "needs a test: room snapshot size and paths are options (test_every_room_snapshot_takes_its_size_from_the_option) but no test pins the workspace location rule"
+status = "covered"
+tests = ["tests/test_doctor.py::test_work_dirs_on_a_memory_disk_or_under_a_hidden_folder_fail", "tests/test_doctor.py::test_memory_and_hidden_helpers", "tests/test_doctor.py::test_the_mount_table_is_read"]
 
 [[lesson]]
 id = "ops-prod-release-without-per-release-question"

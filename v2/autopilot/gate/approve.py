@@ -20,6 +20,7 @@ from autopilot.kernel.interfaces import Notice
 from autopilot.kernel.ledger import EventKind, LedgerError, SlotsFull, StaleGeneration
 from autopilot.kernel.states import TransitionError
 
+BRAKE_ACTIONS = ("brake-stop", "brake-go", "brake-auto")
 STUCK_SECONDS = 3600  # an approval still not applied this long after its request expired is reported once
 
 
@@ -56,6 +57,13 @@ def ask(gate: Any, args: argparse.Namespace) -> Request:
         return approvals.ask(
             RULES, "checklist", args.repo, "-", checklist.subject(changes),
             what=f"checklist of {args.repo}: {checklist.describe(changes)}",
+        )  # fmt: skip
+    if what in BRAKE_ACTIONS:
+        brake = _brake(gate)
+        words = {"brake-stop": "hold merging stopped", "brake-go": "let merging go whatever the quality signals say",
+                 "brake-auto": "hand the quality brake back to its signals"}  # fmt: skip
+        return approvals.ask(
+            RULES, what, args.repo, "-", brake.hold_subject(args.repo), what=f"{words[what]} in {args.repo}"
         )  # fmt: skip
     delivery = _delivery(gate)
     reason = "outside" if what == "adopt" else args.reason
@@ -124,6 +132,8 @@ def _current(gate: Any, request: Request) -> str:
         return str(gate.flow.resume_subject(request.ticket))
     if request.action == "checklist":
         return checklist.subject(checklist.batch(gate.ledger, request.repo))
+    if request.action in BRAKE_ACTIONS:
+        return str(_brake(gate).hold_subject(request.repo))
     reason = request.subject.split(" ", 1)[0]
     subject = _delivery(gate).release_subject(request.repo, request.target, reason, adopt=request.action == "adopt")
     return f"{reason} {subject}"
@@ -156,6 +166,12 @@ def _apply(gate: Any, request: Request) -> str:
             return checklist.apply_batch(ledger, request.repo, request.subject, request.id)
         except ValueError as error:
             raise ApprovalError(str(error)) from None
+    if request.action in BRAKE_ACTIONS:
+        mode = {"brake-stop": "stop", "brake-go": "go", "brake-auto": ""}[request.action]
+        _brake(gate).hold(request.repo, mode, request.id)  # the same hold twice changes nothing
+        held = {"stop": "held stopped", "go": "let go whatever the signals say",
+                "": "left to the quality signals again"}  # fmt: skip
+        return f"approved: merging in {request.repo} is {held[mode]}"
     delivery = _delivery(gate)
     if any(
         e.payload.get("action") == "delivery_release" and e.payload.get("approval") == request.id
@@ -169,6 +185,12 @@ def _apply(gate: Any, request: Request) -> str:
             approval=request.id,
         )
     )  # fmt: skip
+
+
+def _brake(gate: Any) -> Any:
+    if gate.brake is None:
+        raise ApprovalError("the quality brake is not set up on this host")
+    return gate.brake
 
 
 def _delivery(gate: Any) -> Any:

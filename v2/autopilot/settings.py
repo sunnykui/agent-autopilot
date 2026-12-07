@@ -100,7 +100,7 @@ def _sections(block: object, where: str, selection: Selection) -> list[tuple[str
 
 
 # per-repository wiring: read by wiring.py, not an option layer
-REPO_WIRING = ("delivery", "tests", "migration_dirs", "acceptance")
+REPO_WIRING = ("delivery", "tests", "migration_dirs", "acceptance", "doctor")
 
 
 def _options_of(block: object) -> object:

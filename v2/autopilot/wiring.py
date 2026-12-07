@@ -30,6 +30,9 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib
+import json
+import shutil
+import time
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -40,20 +43,22 @@ from autopilot.gate.acceptance import Acceptance
 from autopilot.gate.acceptance import parse as parse_acceptance
 from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import Approvals
+from autopilot.gate.brake import Brake, Rules, reverted_tickets
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
+from autopilot.gate.doctor import Doctor, RepoSpec, read_mounts
 from autopilot.gate.executor import PatchRules, WriteExecutor
 from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.jsprojects import parse as parse_tests
-from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.pagefetch import valid_pattern
 from autopilot.gate.report import Digest, Reports
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
 from autopilot.gate.routines import Routines
 from autopilot.gate.routines import parse as parse_routines
-from autopilot.gate.testcheck import TestChecker, TestRules
+from autopilot.gate.testcheck import LIVE_DEPS_CACHE, TestChecker, TestRules
 from autopilot.gate.verify import Environment, RoomVerifier
 from autopilot.kernel.config import ConfigError, Value
 from autopilot.kernel.interfaces import (
@@ -117,6 +122,8 @@ class Gate:
     reports: Reports | None = None  # the daily report and the weekly patrol
     routines: Routines | None = None  # the owner's recurring jobs ([routines.NAME])
     acceptance: Acceptance | None = None  # acceptance after merge ([repos."x".acceptance])
+    brake: Brake | None = None  # the quality brake: merging pauses when what was merged turns out bad (SPEC §6.5)
+    doctor: Doctor | None = None  # host and repository checks; a blocking finding holds merges (SPEC §6.5)
 
 
 def build(path: Path) -> Gate:
@@ -264,7 +271,7 @@ def build(path: Path) -> Gate:
     def checker(repo: str) -> TestChecker:
         python, projects = tests.get(repo, (True, ()))
         rules = TestRules(timeout_seconds=number(per_repo[repo], "exec.timeout_seconds"), python=python,
-                          projects=projects, required=repo not in no_tests)  # fmt: skip
+                          projects=projects, required=repo not in no_tests, deps_cache=LIVE_DEPS_CACHE)  # fmt: skip
         size = number(per_repo[repo], "snapshot.max_bytes")
         return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size)
 
@@ -325,7 +332,22 @@ def build(path: Path) -> Gate:
             slots=number(host, "slots.max"),
             held=lambda repo: repos[repo].hold if repo in repos else "unknown repository",
         )
-        flow.merge_hold = delivery.merge_hold
+
+    brake = Brake(
+        ledger,
+        rules=lambda repo: _brake_rules(per_repo[repo]),
+        reverts=lambda repo, since: _count_reverts(mirror(repo), forge, ledger, repo, repos[repo].base_branch, since),
+        notifier=notifier, repos=lambda: list(repos), clock=_now,
+    )  # fmt: skip
+    doctor = _doctor(raw, gate, agents_raw, team, forge, mirror, ledger, notifier, repos, per_repo)
+    delivery_hold = delivery.merge_hold if delivery is not None else (lambda repo: "")
+
+    def merge_stop(repo: str) -> str:
+        """Why merging in ``repo`` waits: the quality brake, or a blocking finding of the doctor."""
+        return brake.stopped(repo) or doctor.blocked(repo)
+
+    broker.merge_stop = merge_stop  # read again right before each merge is sent
+    flow.merge_hold = lambda repo: delivery_hold(repo) or merge_stop(repo)
 
     def refresh() -> None:
         """Read each repository's policy from the tip of its base branch (SPEC §4.3): tightening applies at
@@ -379,7 +401,99 @@ def build(path: Path) -> Gate:
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
         acceptance=Acceptance(ledger, owner, accept_raw, notifier, _now) if accept_raw else None,
+        brake=brake, doctor=doctor,
     )  # fmt: skip
+
+
+def _brake_rules(values: Mapping[str, Value]) -> Rules:
+    def number(key: str) -> int:
+        value = values[key]
+        assert isinstance(value, int)
+        return value
+
+    return Rules(
+        window_days=number("brake.window_days"), max_reverts=number("brake.max_reverts"),
+        max_acceptance_failures=number("brake.max_acceptance_failures"),
+        max_no_result_percent=number("brake.max_no_result_percent"), min_runs=number("brake.min_runs"),
+    )  # fmt: skip
+
+
+def _count_reverts(mirror: Mirror, forge: Forge, ledger: Ledger, repo: str, base: str, since: float) -> int | None:
+    """Merges of the gate reverted on the base branch since ``since``; ``None`` when the history cannot be read."""
+    try:
+        tip = mirror.fetch(forge, repo, base)
+        return len(reverted_tickets(mirror, ledger, repo, tip, since))
+    except (ForgeTemporaryError, GitError, OSError):
+        return None
+
+
+def _doctor(
+    raw: Mapping[str, object], gate: Mapping[str, Any], agents_raw: Mapping[str, Any], team: Mapping[str, Any],
+    forge: Forge, mirror: Callable[[str], Mirror], ledger: Ledger, notifier: Notifier,
+    repos: Mapping[str, RepoConfig], per_repo: Mapping[str, Mapping[str, Value]],
+) -> Doctor:  # fmt: skip
+    """The doctor, from ``[gate.doctor]`` (``seeds_dir``: where the logins are kept; ``paths``: more folders the
+    gate and its rooms keep files in, each a name = "path") and ``[repos."x".doctor] reviews = N``."""
+    settings = _table(gate, "doctor", "gate")
+    cli = importlib.import_module(_AGENT_PLUGIN)
+    named = {str(n) for key in ("backup_writers", "reviewers", "analysts") for n in team.get(key, [])}
+    named.add(str(team.get("writer", "")))
+    specs = [cli.spec_from_mapping(n, agents_raw[n]) for n in sorted(named) if n in agents_raw]
+    seeds = Path(str(settings["seeds_dir"])) if "seeds_dir" in settings else None
+
+    def login_problem(login: str) -> str:
+        assert seeds is not None
+        try:
+            seed = json.loads((seeds / f"{login}.json").read_text(encoding="utf-8"))
+            expires = float(seed["expires_at"])
+        except FileNotFoundError:
+            return "no login has been copied for it yet"
+        except PermissionError:
+            return "the seed cannot be read by this user (run the doctor as the gate's user)"
+        except (OSError, ValueError, KeyError, TypeError):
+            return "the copied login is unreadable"
+        return "" if expires > time.time() else "the login has expired"
+
+    forge_table = _table(gate, "forge", "gate")
+    token = forge_table.get("token_file")
+    keep: dict[str, Path] = {"ledger folder": Path(str(gate["ledger"])).parent, "mirrors": Path(str(gate["mirrors"]))}
+    if "policies" in gate:
+        keep["policies"] = Path(str(gate["policies"]))
+    notifier_path = _table(gate, "notifier", "gate").get("path")
+    if notifier_path:
+        keep["notices"] = Path(str(notifier_path)).parent
+    extra = _table(settings, "paths", "gate.doctor")
+    keep.update({str(label): Path(str(where)) for label, where in extra.items()})
+
+    def workflows(repo: str, base: str) -> dict[str, str]:
+        git = mirror(repo)
+        tip = git.fetch(forge, repo, base)
+        found = {p: b for p, b in git.files_under(tip, ".github/workflows").items() if p.endswith((".yml", ".yaml"))}
+        blobs = git.blobs(list(found.values()), max_total_bytes=2_000_000)
+        return {Path(p).name: blobs[b].decode("utf-8", "replace") for p, b in found.items()}
+
+    def specs_of() -> list[RepoSpec]:
+        out = []
+        for name, cfg in repos.items():
+            block = _table(_table(raw, "repos", "").get(name, {}), "doctor", f'repos."{name}"')
+            out.append(RepoSpec(name, cfg.base_branch, int(block.get("reviews", 0)),
+                                bool(per_repo[name]["doctor.gate_merges"])))  # fmt: skip
+        return out
+
+    return Doctor(
+        ledger, specs_of, notifier,
+        programs=tuple(s.write[0] for s in specs),
+        logins=_by_login(specs) if seeds is not None else {},
+        which=shutil.which, login_problem=login_problem,
+        token_file=Path(str(token)) if token else None, paths=keep, mounts=read_mounts,
+        protection=getattr(forge, "branch_protection", None),
+        environment_protected=getattr(forge, "environment_protected", None),
+        workflows=workflows, clock=_now,
+    )  # fmt: skip
+
+
+def _by_login(specs: list[Any]) -> dict[str, str]:
+    return {s.name: s.login for s in specs if s.login}
 
 
 POLICY_PATH = ".autopilot/policy.toml"

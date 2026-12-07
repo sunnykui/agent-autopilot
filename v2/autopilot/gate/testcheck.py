@@ -38,6 +38,7 @@ from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 log = logging.getLogger(__name__)
 
 TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
+LIVE_DEPS_CACHE = "/var/cache/ap2-deps"  # where the launcher keeps it on a host (SPEC §4.1)
 DEPS_FAILED, DEPS_RETRY_SECONDS = "deps_cache_failed", 6 * 3600
 VERIFY_PATH = ".autopilot/verify"
 
@@ -120,7 +121,9 @@ class TestRules:
     # False (tests.required = false, with no Python run and no projects): a repository without tests, such as
     # scripts or configuration; no test runs, its required CI checks and the reviews decide.
     required: bool = True
-    deps_cache: str = "/var/cache/ap2-deps"  # the launcher's dependency cache (read-only to the gate and runs)
+    # The launcher's dependency cache (read-only to the gate and runs). "" = none: the host file's wiring names the
+    # live one (LIVE_DEPS_CACHE), so a test that builds rules without saying never looks at the live host's cache.
+    deps_cache: str = ""
 
 
 def same_failure(candidate: RunOutcome, base: RunOutcome) -> bool:
@@ -341,7 +344,9 @@ class TestChecker:
 
     def _cached(self, tree: str) -> dict[str, str]:
         """Project dir -> the cache tree to copy in place of installing, for those already in the cache."""
-        out = {}
+        out: dict[str, str] = {}
+        if not self.rules.deps_cache:
+            return out
         for directory, key in self._keys(tree).items():
             path = os.path.join(self.rules.deps_cache, key)
             if os.path.isdir(path):
@@ -351,6 +356,8 @@ class TestChecker:
     def _warm(self, base_tree: str, paths: Sequence[str]) -> None:
         """Fill the dependency cache for the touched projects from the base's tree, in a room where only their
         install runs (a candidate's tree never goes into the cache). A failure only costs the speed-up."""
+        if not self.rules.deps_cache:
+            return
         keys = self._keys(base_tree)
         touched = {p.dir for p in self.rules.projects if any(p.owns(q) for q in paths)}
         now = time.time()
