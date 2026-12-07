@@ -41,6 +41,7 @@ def parser() -> argparse.ArgumentParser:
     worker = commands.add_parser("work-ticket", help="internal: the scheduler's worker for one ticket")
     worker.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     worker.add_argument("ticket")
+    worker.add_argument("--code-version", default="", help="the scheduler's code version (a fault records it)")
     exam = commands.add_parser("exam", help="run the review exam: detection and false-positive rate per reviewer")
     exam.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     exam.add_argument("--questions", type=Path, required=True, help="folder of question files")
@@ -118,7 +119,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         return _run(args.config, once=args.once, interval=args.interval)
     if args.command == "work-ticket":
-        return _work_ticket(args.config, args.ticket)
+        return _work_ticket(args.config, args.ticket, args.code_version)
     if args.command == "delivery":
         return _delivery(args)
     if args.command == "approve":
@@ -358,8 +359,10 @@ def _workers(config: Path, gate: Gate) -> Workers:
     flow = gate.flow
     return Workers(
         ledger=gate.ledger,
+        # The worker records the scheduler's code version, not its own: a fault pause is retried only once the
+        # scheduler itself runs other code (a worker started during a reinstall must not burn the retries).
         command=lambda ticket: [sys.executable, "-I", "-c", _BOOT, str(APP_DIR), "work-ticket", "--config",
-                                str(config), ticket],  # fmt: skip
+                                str(config), "--code-version", flow.code_version, ticket],  # fmt: skip
         clock=time.monotonic,
         # Only for a worker that hangs: each stage (writer, tests, reviews) has its own time limit already.
         deadline_seconds=WORKER_DEADLINE_SECONDS,
@@ -368,12 +371,13 @@ def _workers(config: Path, gate: Gate) -> Workers:
     )
 
 
-def _work_ticket(config: Path, ticket: str) -> int:
+def _work_ticket(config: Path, ticket: str, code_version: str = "") -> int:
     """One ticket's work, by a worker the scheduler started: with the policies read as the scheduler does.
     A failure here exits non-zero, which the scheduler counts against the worker."""
     from autopilot.wiring import build
 
     gate = build(config)
+    gate.flow.code_version = code_version
     print(f"{ticket} {gate.flow.work_owned(ticket, gate.refresh).value}", flush=True)
     return 0
 

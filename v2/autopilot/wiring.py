@@ -28,6 +28,7 @@ so nothing outside the plugins imports a plugin (SPEC §4.4)::
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib
 import tomllib
 from collections.abc import Callable, Mapping
@@ -266,6 +267,7 @@ def build(path: Path) -> Gate:
         checkers=checker, reviewers=reviewer, writer=writer, review_agents=reviewers, repos=repos,
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
+        code_version=code_version(),
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
     delivery = None
@@ -456,3 +458,12 @@ def _test_hint(python: bool, projects: tuple[TestProject, ...]) -> str:
         for p in projects
     ]
     return "; ".join(parts) or PYTHON_TESTS
+
+
+def code_version() -> str:
+    """A digest of the gate's own code as installed (every module of the package)."""
+    root = Path(__file__).parent
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.hexdigest()[:16]

@@ -727,6 +727,74 @@ class FlowTest(unittest.TestCase):
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertIn("o/r#2", steps)
 
+    def test_a_fault_pause_is_tried_again_once_the_gates_code_changes(self) -> None:
+        # Found on a real repository: a gate bug paused three tickets; after the fix they waited for a signature.
+        flow = self.flow()
+        flow.code_version = "v1"
+        original = flow.work
+
+        def broken(ticket: str) -> Step:
+            raise RuntimeError("a gate bug")
+
+        flow.work = broken  # type: ignore[method-assign]
+        flow.run_once()
+        ticket = "o/r#1"
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)  # same code: still the owner's
+        for attempt in (1, 2):
+            flow.code_version = f"v{attempt + 1}"
+            flow.run_once()  # tried again on the new code, and it fails again
+            self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+            self.assertEqual(self.ledger.facts(ticket)["fault_retries"], attempt)
+        flow.code_version = "v4"
+        flow.work = original  # type: ignore[method-assign]
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)  # two tries used: the owner decides
+
+    def test_a_fixed_fault_goes_on_without_the_owner(self) -> None:
+        flow = self.flow()
+        flow.code_version = "v1"
+        original = flow.work
+        flow.work = lambda ticket: (_ for _ in ()).throw(RuntimeError("a gate bug"))  # type: ignore[method-assign]
+        flow.run_once()
+        flow.work = original  # type: ignore[method-assign]
+        flow.code_version = "v2"
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.PUBLISHED)
+
+    def test_a_fault_paused_before_versions_were_recorded_counts_as_an_older_version(self) -> None:
+        flow = self.flow()
+        original = flow.work
+        flow.work = lambda ticket: (_ for _ in ()).throw(RuntimeError("a gate bug"))  # type: ignore[method-assign]
+        flow.run_once()  # code_version "": nothing recorded, never retried
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        flow.work = original  # type: ignore[method-assign]
+        flow.code_version = "v2"
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.PUBLISHED)
+
+    def test_a_worker_records_the_schedulers_code_version(self) -> None:
+        # Found in review: a worker hashing the code on disk during a reinstall would burn the retries.
+        from types import SimpleNamespace
+
+        from autopilot import __main__ as cli
+
+        gate = SimpleNamespace(flow=SimpleNamespace(code_version="abc", worker_failed=None), ledger=self.ledger,
+                               rooms=None)  # fmt: skip
+        argv = cli._workers(Path("/h.toml"), gate).command("o/r#1")  # type: ignore[arg-type]
+        self.assertEqual(argv[argv.index("--code-version") + 1], "abc")
+        self.assertEqual(cli.parser().parse_args(argv[5:]).code_version, "abc")
+
+    def test_other_pauses_still_need_the_owner_after_a_new_version(self) -> None:
+        flow = self.flow()
+        flow.code_version = "v1"
+        flow.run_once()
+        self.ledger.move_ticket("o/r#1", State.WAITING_HUMAN, reason="the writer changed nothing", wake="owner:o/r#1")
+        flow.code_version = "v2"
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+
     def test_mixed_labels_take_the_kind_that_needs_proof(self) -> None:
         from autopilot.gate.flow import _kind
 

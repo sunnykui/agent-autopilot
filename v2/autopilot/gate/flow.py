@@ -51,6 +51,7 @@ from autopilot.kernel.states import State, TransitionError
 
 CHECKS = "checks"
 PYTHON_TESTS = "Python unittest, a file named test_*.py"
+MAX_FAULT_RETRIES = 2  # automatic retries of a ticket paused by a gate fault, each after a new gate version
 HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
 HIGH_RISK_PATHS = (
     "setup.py", "setup.cfg", "pyproject.toml", "requirements*.txt", "package.json", "*lock*", "Makefile",
@@ -200,6 +201,7 @@ class TicketFlow:
     retro_seconds: int = 300
     merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
     workers: Workers | None = None  # None: tickets are worked in this process, one after another
+    code_version: str = ""  # the gate's own code; a fault pause is retried once this changes ("": never)
     _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
 
     # -- scheduler ----------------------------------------------------------
@@ -218,6 +220,8 @@ class TicketFlow:
                 continue
             if self._approved(ticket):
                 done.append((ticket, self._owned(ticket, self._carry_on)))
+            elif self._fault_fixed(ticket):
+                done.append((ticket, self._owned(ticket, self._retry_fault)))
             elif self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge"):
                 done.append((ticket, self._owned(ticket, self._owner_merged)))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
@@ -339,7 +343,45 @@ class TicketFlow:
         except Exception as error:  # noqa: BLE001 - any other fault is a bug or a surprise: the owner looks
             why = f"unexpected {type(error).__name__}: {error}"[:300]
             self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "fault", "note": why})
+            self._fact(ticket, fault_code=self.code_version)
             return self._try_wait(ticket, lambda: self._wait_human(ticket, why))
+
+    def _fault_fixed(self, ticket: str) -> bool:
+        """The ticket waits for the owner because of a fault of the gate's own, and the gate's code has
+        changed since (a new version was installed): worth one more try without the owner, at most
+        ``MAX_FAULT_RETRIES`` times. Any other pause still needs the owner."""
+        facts = self.ledger.facts(ticket)
+        if not self.code_version or facts.get("fault_code") == self.code_version:
+            return False
+        if _int(facts.get("fault_retries")) >= MAX_FAULT_RETRIES:
+            return False
+        faults = [e for e in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket)
+                  if e.payload.get("decision") == "fault"]  # fmt: skip
+        last = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[-1]
+        # This pause is the fault's: the latest move, made after the fault, with the fault's own words. A pause
+        # recorded before versions were (no fault_code) counts as made by an older version.
+        return (
+            bool(faults) and last.seq > faults[-1].seq and last.payload.get("to") == State.WAITING_HUMAN.value
+            and last.payload.get("reason") == faults[-1].payload.get("note")
+        )  # fmt: skip
+
+    def _retry_fault(self, ticket: str) -> Step:
+        if not self._fault_fixed(ticket):  # read again under the ticket's lock
+            return Step.IDLE
+        current = self.ledger.ticket(ticket)
+        if current.resume_to is None:
+            return Step.IDLE
+        tries = _int(self.ledger.facts(ticket).get("fault_retries")) + 1
+        try:
+            self.ledger.move_ticket(
+                ticket, current.resume_to, slot_limit=self.limits.slots,
+                reason=f"the gate's code changed since its fault: trying again ({tries} of {MAX_FAULT_RETRIES})",
+                along=[(EventKind.FACT, {"fault_retries": tries, "fault_code": None, "writer_failures": 0,
+                                         "reviewer_faults": 0})],
+            )  # fmt: skip
+        except (TransitionError, LedgerError):
+            return Step.IDLE  # no slot free now: the next pass tries again
+        return Step.PENDING
 
     def _try_wait(self, ticket: str, wait: Callable[[], Step]) -> Step:
         try:
