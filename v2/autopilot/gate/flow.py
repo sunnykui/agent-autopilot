@@ -11,10 +11,12 @@ from __future__ import annotations
 import base64
 import enum
 import fnmatch
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 
-from autopilot.gate import checklist, irreversible, ramp
+from autopilot.gate import checklist, irreversible, quota, ramp
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
@@ -24,8 +26,8 @@ from autopilot.gate.pagefetch import PageFetcher
 from autopilot.gate.references import TicketContext, collect
 from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
+from autopilot.gate.review import BLOCKING, Finding, Prior, Reviewer, locate
 from autopilot.gate.review import Outcome as ReviewOutcome
-from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import apply_seed, collect_patch, stage_workspace
 from autopilot.gate.testcheck import TestChecker
 from autopilot.gate.text import closing_keyword
@@ -100,6 +102,11 @@ def is_high_risk(paths: Sequence[str], dirs: Sequence[str]) -> bool:
 
 
 MAX_REVIEWER_FAULTS = 3
+STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
+OPEN_FINDINGS_NOTE = (
+    "Reviewers found problems earlier; they are listed in the reference material and still have to be fixed."
+)
+QUOTA_KEY = "quota"  # the ledger key (with the family) of the time a model family's quota is back: shared by tickets
 MAX_RETRO_TRIES = 3
 KIND_LABELS: Mapping[str, str] = {
     "bug": "fix",
@@ -648,10 +655,17 @@ class TicketFlow:
         """The rest of :meth:`_write`: the writers in turn, then the candidate."""
         missing: list[tuple[str, str]] = []  # (agent, why) whose login was out
         out_of_quota, salvage = "", ""
+        back: list[float] = []  # when each writer family that is out of quota is back
         # Unfinished edits of an earlier run (timeout, quota, a refused patch) are the starting point of this one.
         seed = _seed_of(facts, start)
         partial, partial_writer = b"", None  # the latest unfinished edits of a writer that ran out of quota
         for writer in (self.writer, *self.backup_writers):
+            family = writer.capabilities().family
+            known = self._quota_back(family)
+            if known:  # another ticket found it out of quota: no room, no run, until its reset
+                out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(known)}"
+                back.append(known)
+                continue
             try:
                 room = self.rooms.open(Role.WORK)
             except SandboxBusy:
@@ -684,8 +698,10 @@ class TicketFlow:
                 missing.append((writer.name, f"{writer.name}: not_logged_in"))
                 continue
             self._login_ok(ticket, writer.name)
-            if result.end_reason is EndReason.QUOTA:
-                out_of_quota = out_of_quota or f"{writer.name}: {result.end_reason.value}"
+            if quota.hit(result):
+                until = self._quota_out(family, quota.words(result))
+                out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(until)}"
+                back.append(until)
                 if patch.strip():  # the next writer goes on from these edits instead of starting over
                     seed, partial, partial_writer = patch, patch, writer
                 continue
@@ -699,6 +715,8 @@ class TicketFlow:
                 self._fact(ticket, writer_runs=runs)  # nobody could write: not counted as a run
                 if missing and not out_of_quota:
                     return self._wait_login(ticket, missing[0][0], "; ".join(why for _, why in missing))
+                if back:  # until the first of them is back (the reset time its CLI named, or the fixed wait)
+                    return self._wait_resource(ticket, out_of_quota, seconds=self._seconds_until(min(back)))
                 return self._wait_resource(ticket, out_of_quota or missing[0][1])
         if not salvage and result.end_reason is not EndReason.COMPLETED:
             if result.end_reason is EndReason.TIMEOUT and patch.strip():
@@ -725,7 +743,10 @@ class TicketFlow:
             keep = bool(salvage) and rejected.reason is not Reason.SECRET and len(patch) <= SEED_MAX_BYTES
             if keep:
                 said = f"Your previous run {salvage}; its edits are in your working tree. {said}"
-            self._fact(ticket, feedback=[said], hints=[], seed_start=start if keep else None,
+            # Not a review round: what the reviewers asked for is still open, and goes back with the refusal.
+            open_findings = self._open_findings(ticket, start)
+            self._fact(ticket, feedback=[said, *([OPEN_FINDINGS_NOTE] if open_findings else [])], hints=open_findings,
+                       seed_start=start if keep else None,
                        seed_patch=base64.b64encode(patch).decode("ascii") if keep else None)  # fmt: skip
             return Step.AGAIN
         if salvage:
@@ -754,7 +775,9 @@ class TicketFlow:
             if judgement.verdict is not Verdict.PASS:
                 if judgement.base_red:  # the base branch fails the same check: not the change's doing
                     return self._wait_base_red(ticket, cfg, "base_red_waits", judgement.reasons[0], running=True)
-                self._fact(ticket, feedback=list(judgement.reasons), hints=[])
+                open_findings = self._open_findings(ticket, head)  # not a review round: those findings stay open
+                self._fact(ticket, feedback=[*judgement.reasons, *([OPEN_FINDINGS_NOTE] if open_findings else [])],
+                           hints=open_findings)  # fmt: skip
                 return Step.AGAIN
         required = self._required_families(paths, cfg)
         writer_family = self._wrote(facts)
@@ -779,8 +802,15 @@ class TicketFlow:
         facts = self.ledger.facts(ticket)
         asked = checklist.required(self.ledger, cfg.repo, paths)  # owner-approved questions this change triggers
         findings: list[str] = []
-        for agent in self._pick_reviewers(required, family):
+        since, previous = self._earlier_round(ticket, head)  # later rounds: what the round before found, and where
+        out_until: list[float] = []  # when each reviewer family that is out of quota is back
+        incremental = False  # a review of just what a base sync changed: no round, so nothing for ``_stuck``
+        for agent in self._with_stand_ins(ticket, head, required, family, asked):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
+                continue
+            known = self._quota_back(agent.capabilities().family)
+            if known:  # found out of quota (by this or another ticket): not asked again before its reset
+                out_until.append(known)
                 continue
             reviewer = self.reviewers(cfg.repo)
             title, body = str(facts.get("title", "")), str(facts.get("body", ""))
@@ -793,12 +823,16 @@ class TicketFlow:
             delta = self._sync_delta(ticket, head, agent.capabilities().family)
             try:
                 try:
-                    result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta)
+                    result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
+                                             previous=() if delta else previous, since="" if delta else since)
                 except TooLarge:
                     delta = None  # the update is too large to show alone: a full review, counted as one
-                    result = reviewer.review(agent, ticket, base, head, title, body, asked)
+                    result = reviewer.review(agent, ticket, base, head, title, body, asked,
+                                             previous=previous, since=since)  # fmt: skip
+                incremental = incremental or delta is not None
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
-                    result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta)
+                    result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
+                                             previous=() if delta else previous, since="" if delta else since)
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
@@ -808,12 +842,21 @@ class TicketFlow:
             if result.outcome is ReviewOutcome.REVIEWER_FAULT:
                 return self._reviewer_fault(ticket, f"reviewer {agent.name} keeps failing: {result.note}")
             self._login_ok(ticket, agent.name)
+            if result.outcome is ReviewOutcome.OUT_OF_QUOTA:  # a wait for the reset, never a fault of the reviewer
+                out_until.append(self._quota_out(agent.capabilities().family, result.note))
+                continue
             if result.outcome is ReviewOutcome.DEFECTS:
                 findings += [f"[{f.severity}] {f.path}: {f.message}" for f in result.findings if f.severity != "low"]
         if findings:
+            stuck = "" if incremental else self._stuck(ticket)
+            if stuck:
+                return self._wait_human(ticket, stuck)
             note = "Reviewers found problems; they are listed in the reference material."
             self._fact(ticket, feedback=[note], hints=findings[:40])
             return Step.AGAIN
+        if out_until:  # what the others could do is done; the rest waits for the family whose quota is back first
+            return self._wait_resource(ticket, "a reviewer family is out of quota until " + _when(min(out_until)),
+                                       seconds=self._seconds_until(min(out_until)))  # fmt: skip
         passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
         if not ReviewPolicy(required, family, frozenset(e.id for e in asked)).satisfied_by(passed):
             # Too few reviewer families configured for what this change now needs: no caller may go on as if
@@ -911,7 +954,7 @@ class TicketFlow:
                 # (its own checks then run again) before the writer is blamed.
                 return self._sync_base(ticket, cfg, running=False, why="")
             self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL)
-            return self._rework(ticket, ["The required CI checks failed on your change. Make them pass."])
+            return self._rework(ticket, *self._ci_feedback(ticket, cfg, head))
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
         evidence = self.ledger.latest_evidence(ticket, head)
         if evidence.get(("run_record", None)) is not Verdict.PASS:
@@ -923,9 +966,7 @@ class TicketFlow:
                 if inherited:  # the base branch fails the main flow the same way: not the change's doing
                     why = "the application's main flow (.autopilot/verify) fails on the base branch the same way"
                     return self._wait_base_red(ticket, cfg, "base_red_waits", why, running=False)
-                return self._rework(
-                    ticket, ["Running the application's main flow (.autopilot/verify) failed on your change."]
-                )
+                return self._rework(ticket, *self._verify_feedback(ticket, head))
         # The policy may have tightened since publishing: the reviews now required are what counts.
         mirror = self.mirrors(cfg.repo)
         base = str(facts["base"])
@@ -1203,6 +1244,149 @@ class TicketFlow:
             return None
         mirror = self.mirrors(self.ledger.ticket_repo(ticket))
         return earlier, mirror.overlay(earlier, head, touched)
+
+    def _ci_feedback(self, ticket: str, cfg: RepoConfig, head: str) -> tuple[list[str], list[str]]:
+        """What the writer is told when the required CI checks fail: which, and the end of their logs."""
+        try:
+            failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+        except (ForgeTemporaryError, ForgeRejected):
+            failed = []  # the logs help the writer; they are no condition of anything
+        text = "The required CI checks failed on your change"
+        if failed:
+            text += f" ({', '.join(f.name for f in failed)}); the end of each failing log is in the reference material"
+        hints = [
+            f'The CI check "{f.name}" failed. The end of its log:\n{f.log_tail}' if f.log_tail
+            else f'The CI check "{f.name}" failed; the code host gave no log.'
+            for f in failed
+        ]  # fmt: skip
+        return [f"{text}. Make them pass."], [*hints, *self._open_findings(ticket, head)]
+
+    def _verify_feedback(self, ticket: str, head: str) -> tuple[list[str], list[str]]:
+        """What the writer is told when the application's main flow fails: the end of its output (in the ledger)."""
+        found: Mapping[str, object] = {}
+        for event in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+            if event.payload.get("kind") == "run_record" and event.payload.get("head_sha") == head:
+                found = event.payload
+        hints = []
+        if found.get("output_tail"):
+            how = f"exit {found.get('exit')}" + (", timed out" if found.get("timed_out") else "")
+            hints.append(f"The output of .autopilot/verify ({how}), its end:\n{found['output_tail']}")
+        elif found.get("reason"):
+            hints.append(f"Why .autopilot/verify did not pass: {found['reason']}")
+        feedback = ["Running the application's main flow (.autopilot/verify) failed on your change."]
+        return feedback, [*hints, *self._open_findings(ticket, head)]
+
+    # -- review rounds ------------------------------------------------------
+
+    def _review_rounds(self, ticket: str, *, after: int = 0) -> list[ReviewRound]:
+        """The review rounds of the ticket (each candidate head with a verdict), oldest first, from the events
+        after ``after``. A family's later verdict on a head replaces its earlier one."""
+        heads: dict[str, dict[str, list[Prior]]] = {}
+        for event in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket, after=after):
+            payload = event.payload
+            if payload.get("kind") != "review" or not isinstance(payload.get("head_sha"), str):
+                continue
+            if payload.get("incremental"):
+                continue  # keeping up with the base is no review round (SPEC §5.1)
+            family, items = str(payload.get("family") or ""), payload.get("findings")
+            found = [
+                Prior(family, Finding(str(i["severity"]), str(i["path"]), str(i["message"]),
+                                      str(i.get("category", "other"))))
+                for i in (items if isinstance(items, list) else [])
+                if isinstance(i, dict) and i.get("severity") in BLOCKING and {"path", "message"} <= set(i)
+            ]
+            heads.setdefault(str(payload["head_sha"]), {})[family] = found
+        return [ReviewRound(head, tuple(p for found in by_family.values() for p in found))
+                for head, by_family in heads.items()]  # fmt: skip
+
+    def _resume_seq(self, ticket: str, *, fresh: bool = False) -> int:
+        """The last time the owner resumed the ticket (``fresh``: and dropped the candidate); 0 if never."""
+        last = 0
+        for event in self.ledger.events(kind=EventKind.HUMAN_ACTION, ticket_id=ticket):
+            if event.payload.get("action") == "resume" and (event.payload.get("fresh") or not fresh):
+                last = event.seq
+        return last
+
+    def _earlier_round(self, ticket: str, head: str) -> tuple[str, tuple[Prior, ...]]:
+        """For a later round: the head the round before reviewed, and what it found (blocking findings)."""
+        rounds = [r for r in self._review_rounds(ticket, after=self._resume_seq(ticket, fresh=True)) if r.head != head]
+        return (rounds[-1].head, rounds[-1].findings) if rounds else ("", ())
+
+    def _open_findings(self, ticket: str, head: str) -> list[str]:
+        """The blocking findings still open when the writer is sent back for something that is not a review round
+        (a refused patch, a failed test run or CI): those of ``head`` if it was reviewed, else the round before's."""
+        rounds = self._review_rounds(ticket, after=self._resume_seq(ticket, fresh=True))
+        mine = next((r for r in rounds if r.head == head), None)
+        chosen = mine if mine is not None else (rounds[-1] if rounds else None)
+        if chosen is None:
+            return []
+        return [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message}" for p in chosen.findings][:40]
+
+    def _stuck(self, ticket: str) -> str:
+        """Why the rework does not converge, or "" (SPEC §5.3): the last ``STUCK_ROUNDS`` review rounds since the
+        owner last resumed all have blocking findings, and one file and category is among them in every round."""
+        rounds = self._review_rounds(ticket, after=self._resume_seq(ticket))[-STUCK_ROUNDS:]
+        if len(rounds) < STUCK_ROUNDS or not all(r.findings for r in rounds):
+            return ""
+        spots = {spot for spot in set.intersection(*(r.spots() for r in rounds)) if spot[0]}
+        if not spots:
+            return ""
+        lines = []
+        for number, r in enumerate(rounds, 1):
+            here = [p.finding for p in r.findings if (locate(p.finding.path)[0], p.finding.category) in spots][:2]
+            lines += [f"round {number} ({r.head[:8]}): [{f.severity}] {f.path}: {f.message[:200]}" for f in here]
+        where = ", ".join(sorted(f"{file} ({category})" for file, category in spots))
+        return (
+            f"the review does not converge: each of the last {STUCK_ROUNDS} rounds blocked on the same place, {where}, "
+            "although the writer fixed what was reported each time. " + " | ".join(lines)
+            + ". The acceptance criteria may be too open: narrow them in the issue (say which cases are out of scope "
+            "or allowed), then resume the ticket"
+        )
+
+    def _with_stand_ins(
+        self, ticket: str, head: str, required: int, family: str, asked: Sequence[checklist.Entry]
+    ) -> list[AgentAdapter]:  # fmt: skip
+        """The reviewers to ask: ``_pick_reviewers``, but a family out of quota whose review is still needed gives
+        way to another family of the same kind (the writer's or not) that is not out. None to give way to: it stays
+        in the list, and the review waits for its reset."""
+        wanted = self._pick_reviewers(required, family)
+        out = {a.capabilities().family for a in self.review_agents if self._quota_back(a.capabilities().family)}
+        used = {a.capabilities().family for a in wanted}
+        picked: list[AgentAdapter] = []
+        for agent in wanted:
+            mine = agent.capabilities().family
+            if mine not in out or self._reviewed(ticket, head, mine, asked):
+                picked.append(agent)
+                continue
+            stand_in = next((a for a in self.review_agents
+                             if a not in wanted and a.capabilities().family not in used | out
+                             and (a.capabilities().family == family) == (mine == family)), None)  # fmt: skip
+            if stand_in is None:
+                picked.append(agent)
+                continue
+            used.add(stand_in.capabilities().family)
+            picked.append(stand_in)
+        return picked
+
+    # -- quota --------------------------------------------------------------
+
+    def _quota_back(self, family: str) -> float:
+        """When a model family that is out of quota is back (recorded by whichever ticket found it out), or 0."""
+        until = self.ledger.facts(f"{QUOTA_KEY}:{family}").get(QUOTA_KEY)
+        if isinstance(until, bool) or not isinstance(until, (int, float)):
+            return 0.0
+        return float(until) if until > self.clock() else 0.0
+
+    def _quota_out(self, family: str, said: str) -> float:
+        """Record, for every ticket on this host, that ``family`` is out of quota until the reset time in ``said``
+        (the fixed resource wait when it names none); returns when it is back."""
+        now = self.clock()
+        until = max(quota.reset_time(said, now) or now + self.limits.resource_wait_seconds, self._quota_back(family))
+        self.ledger.record(EventKind.FACT, f"{QUOTA_KEY}:{family}", {QUOTA_KEY: until, "said": said[-300:]})
+        return until
+
+    def _seconds_until(self, moment: float) -> int:
+        return max(1, math.ceil(moment - self.clock()))
 
     # -- helpers ------------------------------------------------------------
 
@@ -1560,6 +1744,22 @@ class TicketFlow:
 
     def _fact(self, ticket: str, **values: object) -> None:
         self.ledger.record(EventKind.FACT, ticket, values)
+
+
+@dataclass(frozen=True)
+class ReviewRound:
+    """One candidate head with a review verdict, and the blocking findings the families gave it."""
+
+    head: str
+    findings: tuple[Prior, ...]
+
+    def spots(self) -> set[tuple[str, str]]:
+        """The (file, category) places its blocking findings are about."""
+        return {(locate(p.finding.path)[0], p.finding.category) for p in self.findings}
+
+
+def _when(moment: float) -> str:
+    return datetime.fromtimestamp(moment, UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def _irreversible(mirror: Mirror, changes: Sequence[Change]) -> list[str]:

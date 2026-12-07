@@ -32,6 +32,7 @@ from autopilot.kernel.interfaces import (
     CheckState,
     Comment,
     Download,
+    FailedCheck,
     ForgeNotMergeable,
     ForgeRejected,
     ForgeTemporaryError,
@@ -50,6 +51,9 @@ _PAGES = 20
 _UPLOAD_HOSTS = ("github.com", "private-user-images.githubusercontent.com", "user-images.githubusercontent.com")
 _SIGNED_HOST_SUFFIXES = (".githubusercontent.com", ".amazonaws.com")
 _UPLOAD_PATH = re.compile(r"^/(user-attachments/|[\w.-]+/[\w.-]+/assets/)")
+_FAILED_CHECKS = 5  # failing checks reported to the writer
+_LOG_TAIL = 3000
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 @dataclass(frozen=True)
@@ -79,7 +83,7 @@ def urllib_transport(method: str, url: str, headers: Mapping[str, str], data: by
     try:
         with _OPENER.open(request, timeout=_TIMEOUT) as reply:  # noqa: S310 - fixed https base
             raw = reply.read()
-            return Response(reply.status, json.loads(raw) if raw else None, dict(reply.headers))
+            return Response(reply.status, _body(raw), dict(reply.headers))
     except urllib.error.HTTPError as error:
         raw = error.read()
         try:
@@ -103,6 +107,14 @@ def urllib_raw(url: str, headers: Mapping[str, str], limit: int) -> tuple[int, M
             error.close()
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise ForgeTemporaryError(f"GET {url.split('?')[0]}: {type(error).__name__}") from error
+def _body(raw: bytes) -> object:
+    """A reply's JSON, or its text when it is not JSON (a job log)."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw.decode("utf-8", "replace")
 
 
 @dataclass
@@ -414,6 +426,47 @@ class GitHubForge:
             return CheckState.FAILED
         return CheckState.PENDING if "pending" in states else CheckState.PASSED
 
+    def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:
+        repo = _repo(repo)
+        if not _SHA.match(sha):
+            raise ValueError("bad commit id")
+        branch = _quote(_branch(base_branch))
+        protection = self._get(f"/repos/{repo}/branches/{branch}/protection/required_status_checks")
+        required: set[str] = set()
+        if isinstance(protection, dict):
+            required |= set(_names(protection.get("checks"), "context"))
+            required |= {c for c in protection.get("contexts", []) if isinstance(c, str)}
+        failed: dict[str, FailedCheck] = {}
+        for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"):
+            name = str(run.get("name", ""))
+            done = run.get("status") == "completed" and run.get("conclusion") not in ("success", "neutral")
+            if name not in required or not done:
+                continue
+            failed[name] = FailedCheck(name, self._job_log(repo, run.get("id")) or _run_output(run))
+        for status in self._get_pages(f"/repos/{repo}/commits/{sha}/status", "statuses"):
+            name = str(status.get("context", ""))
+            if name in required and name not in failed and status.get("state") in ("failure", "error"):
+                said = f"{status.get('description') or ''} {status.get('target_url') or ''}"
+                failed[name] = FailedCheck(name, said.strip())
+        return tuple(failed[name] for name in sorted(failed))[:_FAILED_CHECKS]
+
+    def _job_log(self, repo: str, job: object) -> str:
+        """The end of a job's log, or empty (no log, expired, not reachable). GitHub answers with a redirect to
+        a signed address; that address is fetched without the token."""
+        if not isinstance(job, int) or isinstance(job, bool):
+            return ""
+        try:
+            reply = self._call("GET", f"/repos/{repo}/actions/jobs/{job}/logs")
+            where = next((v for k, v in reply.headers.items() if k.lower() == "location"), "")
+            if reply.status not in (301, 302, 307, 308) or not where.startswith("https://"):
+                return ""
+            fetched = self.transport("GET", where, {"User-Agent": "autopilot"}, None)
+        except (ForgeTemporaryError, ForgeRejected):
+            return ""
+        if fetched.status != 200 or not isinstance(fetched.body, str):
+            return ""
+        return _ANSI.sub("", fetched.body).strip()[-_LOG_TAIL:]
+
     # -- writes -----------------------------------------------------------
 
     def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:
@@ -489,6 +542,15 @@ def _rate_limited(reply: Response) -> bool:
     remaining = {k.lower(): v for k, v in reply.headers.items()}.get("x-ratelimit-remaining")
     message = reply.body.get("message", "") if isinstance(reply.body, dict) else ""
     return remaining == "0" or "rate limit" in str(message).lower()
+
+
+def _run_output(run: dict[str, object]) -> str:
+    """What a check run says about itself (title, summary, text), when its log cannot be had."""
+    output = run.get("output")
+    if not isinstance(output, dict):
+        return ""
+    parts = [str(output[k]) for k in ("title", "summary", "text") if isinstance(output.get(k), str) and output[k]]
+    return "\n".join(parts).strip()[-_LOG_TAIL:]
 
 
 def _names(items: object, key: str) -> list[str]:

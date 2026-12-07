@@ -167,8 +167,8 @@ class ContextReachesTheModelsTest(Harness):
         self.assertIn("could not be read this time", after.render())
 
     def test_images_are_listed_not_read_and_text_attachments_are_read(self) -> None:
-        shot = "https://github.com/user-attachments/assets/11111111-2222-3333-4444-555555555555"
-        note = "https://github.com/user-attachments/files/9/notes.txt"
+        shot = "https://github.com/" "user-attachments/assets/11111111-2222-3333-4444-555555555555"
+        note = "https://github.com/" "user-attachments/files/9/notes.txt"
         self.forge.uploads[shot] = Download("image/png", b"\x89PNG")
         self.forge.uploads[note] = Download("text/plain", b"the real requirement")
         found = collect(self.forge, REPO, 1, f"![shot]({shot}) and [notes]({note})", pages=None, now=1.0)

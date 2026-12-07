@@ -19,6 +19,7 @@ from autopilot.kernel.interfaces import (
     DeliveryUnavailable,
     Download,
     EndReason,
+    FailedCheck,
     Finding,
     ForgeNotMergeable,
     ForgeRejected,
@@ -234,6 +235,7 @@ class FakeForge:
     labelled_by: dict[int, str] = field(default_factory=dict)  # issue number -> who added its labels
     readers: set[str] = field(default_factory=set)  # accounts without write access
     checks: dict[tuple[str, str], CheckState] = field(default_factory=dict)
+    failures: dict[tuple[str, str], list[FailedCheck]] = field(default_factory=dict)  # (repo, sha) -> failed checks
     sources: dict[str, Path] = field(default_factory=dict)  # repo -> a local git dir standing in for the remote
     closed_issues: set[tuple[str, int]] = field(default_factory=set)
     talk: dict[tuple[str, int], list[Comment]] = field(default_factory=dict)  # comments people wrote
@@ -289,6 +291,9 @@ class FakeForge:
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         return self.checks.get((repo, sha), CheckState.PENDING)
+
+    def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:
+        return tuple(self.failures.get((repo, sha), ()))
 
     def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:
         if self.branches.get((repo, branch)) != expected_head:

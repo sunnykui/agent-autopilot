@@ -1,0 +1,409 @@
+"""Later review rounds, rework that does not converge, what the writer is told, and model quota (SPEC §5.3)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+
+from autopilot.gate import quota
+from autopilot.gate.flow import STUCK_ROUNDS, Step
+from autopilot.gate.review import Delta, Finding, Prior, limit_to_delta, locate, parse_delta
+from autopilot.kernel.interfaces import (
+    AgentCapabilities,
+    AgentResult,
+    Budget,
+    CheckState,
+    EndReason,
+    FailedCheck,
+    Sandbox,
+    TaskPackage,
+    Usage,
+)
+from autopilot.kernel.ledger import EventKind, Verdict
+from autopilot.kernel.states import State
+from tests import test_flow
+from tests.test_flow import FAIL, FIX, PASS, REPO, ScriptedReviewer, git
+
+TICKET = "o/r#1"
+
+
+def verdict(severity: str, path: str, message: str, category: str = "correctness") -> str:
+    found = {"severity": severity, "path": path, "message": message, "category": category}
+    return json.dumps({"verdict": "fail" if severity != "low" else "pass", "findings": [found]})
+
+
+@dataclass
+class QuotaReviewer:
+    """Out of quota (with the CLI's words) for the first ``out`` runs, then passes."""
+
+    family: str
+    words: str
+    out: int = 1
+    name: str = "quota-reviewer"
+    seen: list[TaskPackage] = field(default_factory=list)
+
+    def capabilities(self) -> AgentCapabilities:
+        return AgentCapabilities(family=self.family, read_only_mode=True)
+
+    def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+        self.seen.append(task)
+        if len(self.seen) <= self.out:
+            return AgentResult(EndReason.QUOTA, Usage(known=False), "", self.words)
+        return AgentResult(EndReason.COMPLETED, Usage(known=False), f"Fine.\n{PASS}")
+
+
+class Rounds(unittest.TestCase):
+    """The flow's tests, with a flow of this class's own."""
+
+    def setUp(self) -> None:
+        self.t = test_flow.FlowTest("test_issue_to_merge")
+        self.t.setUp()
+        self.addCleanup(self.t.doCleanups)
+        self.ledger, self.forge, self.now = self.t.ledger, self.t.forge, self.t.now
+
+    def writer_scripts(self, *scripts: str) -> None:
+        """The writer's n-th run runs the n-th script (the last repeats)."""
+        writer, original = self.t.writer, self.t.writer.run
+
+        def run(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            writer.script = scripts[min(len(writer.started), len(scripts) - 1)]
+            return original(sandbox, task, budget)
+
+        writer.run = run  # type: ignore[method-assign]
+
+    def decisions(self) -> list[dict[str, object]]:
+        return [e.payload for e in self.ledger.events(kind=EventKind.GATE_DECISION)]
+
+
+class LaterRoundTest(Rounds):
+    TIDY = FIX + " && echo '# tidy' >> calc.py"
+
+    def test_the_second_round_gets_the_earlier_findings_and_the_change_since(self) -> None:
+        self.t.review_agent.answers = [FAIL, PASS]
+        self.writer_scripts(FIX, self.TIDY)
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        first, second = (task.instructions for task in self.t.review_agent.seen)
+        self.assertNotIn("later round", first)
+        self.assertIn("This is a later round", second)
+        self.assertIn("other-family, high, calc.py: wrong", second)  # the earlier finding, with its family
+        self.assertIn("+# tidy", second.split("This is a later round")[1])  # the delta: only what changed since
+        self.assertIn("+# tidy", second.split("This is a later round")[0])  # and the whole change as before
+
+    def test_findings_of_the_other_family_reach_the_next_round_too(self) -> None:
+        flow = self.t.flow(review_families=2)
+        other = ScriptedReviewer("third-family", [verdict("high", "calc.py", "the third family says this"), PASS],
+                                 name="second")  # fmt: skip
+        flow.review_agents = [self.t.review_agent, other]
+        self.t.review_agent.answers = [FAIL, PASS]
+        self.writer_scripts(FIX, self.TIDY)
+        flow.run_once()
+        later = self.t.review_agent.seen[1].instructions
+        self.assertIn("third-family, high, calc.py: the third family says this", later)
+        self.assertIn("other-family, high, calc.py: wrong", other.seen[1].instructions)
+
+    def test_a_new_medium_finding_outside_the_change_is_lowered_and_passes(self) -> None:
+        self.t.review_agent.answers = [FAIL, verdict("medium", "calc.py:200", "something else entirely")]
+        self.writer_scripts(FIX, self.TIDY)
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        reviews = [e.payload for e in self.ledger.events(kind=EventKind.EVIDENCE) if e.payload["kind"] == "review"]
+        self.assertEqual(reviews[-1]["verdict"], "pass")
+        self.assertEqual(reviews[-1]["lowered"], 1)
+        findings = reviews[-1]["findings"]
+        assert isinstance(findings, list)
+        self.assertEqual(findings[0]["severity"], "low")
+
+    def test_a_new_medium_finding_in_the_change_still_blocks(self) -> None:
+        self.t.review_agent.answers = [FAIL, verdict("medium", "calc.py:3", "the new line is wrong"), PASS]
+        self.writer_scripts(FIX, self.TIDY)
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.review_agent.seen), 3)  # the second round blocked, a third passed
+
+    def test_the_first_round_lowers_nothing(self) -> None:
+        self.t.review_agent.answers = [verdict("medium", "calc.py:200", "far from anything"), PASS]
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.review_agent.seen), 2)  # no delta in round one: the medium finding counted
+
+    def test_limit_to_delta(self) -> None:
+        delta = Delta({"a.py": frozenset({10}), "gone.py": frozenset()})
+        earlier = [Prior("f", Finding("medium", "old.py:1", "m", "tests"))]
+        found = [
+            Finding("medium", "a.py:12", "near the change", "correctness"),  # inside, with the margin
+            Finding("medium", "a.py:40", "far away", "correctness"),  # outside
+            Finding("high", "a.py:40", "far away but high", "correctness"),
+            Finding("medium", "b.py", "another file", "correctness"),
+            Finding("medium", "gone.py:7", "the file was deleted", "correctness"),
+            Finding("medium", "old.py:300", "the earlier one again", "tests"),  # same file and category as before
+            Finding("medium", "a.py:40", "a checklist answer", "security"),
+            Finding("low", "a.py:40", "low stays low", "correctness"),
+        ]
+        out, lowered = limit_to_delta(found, delta, earlier, keep=frozenset({"security"}))
+        kept = ["medium", "low", "high", "low", "medium", "medium", "medium", "low"]
+        self.assertEqual([f.severity for f in out], kept)
+        self.assertEqual(lowered, 2)
+
+    def test_parse_delta_and_locate(self) -> None:
+        diff = (
+            "diff --git a/x.py b/x.py\nindex 1..2 100644\n--- a/x.py\n+++ b/x.py\n@@ -1,3 +1,4 @@\n a\n-b\n+B\n+C\n c\n"
+            "diff --git a/old.py b/old.py\ndeleted file mode 100644\nindex 1..0\n--- a/old.py\n+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n-x\n-y\n"
+            "diff --git a/new.py b/new.py\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/new.py\n"
+            "@@ -0,0 +1,2 @@\n+n\n+m\n"
+        )
+        delta = parse_delta(diff)
+        self.assertEqual(delta.lines["x.py"], frozenset({2, 3}))  # B and C added; b removed at line 2
+        self.assertEqual(delta.lines["old.py"], frozenset())  # deleted: whole
+        self.assertEqual(delta.lines["new.py"], frozenset({1, 2}))
+        self.assertEqual(locate("./a/b.py:12-15"), ("a/b.py", 12))
+        self.assertEqual(locate("a/b.py"), ("a/b.py", None))
+
+
+class StuckTest(Rounds):
+    CHURN = FIX + " && echo \"# $(date +%s%N)\" >> calc.py"  # a different candidate every round
+
+    def test_three_rounds_on_the_same_place_wait_for_the_owner(self) -> None:
+        self.t.review_agent.answers = [verdict("high", "calc.py", "still wrong")]  # every round
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS)  # the third verdict stopped it: no fourth writer run
+        why = self.notifier_text()
+        self.assertIn("does not converge", why)
+        self.assertIn("calc.py (correctness)", why)
+        self.assertIn("round 3", why)
+        self.assertIn("narrow them in the issue", why)
+        self.assertIn("autopilot approve", why)  # the way back
+
+    def notifier_text(self) -> str:
+        return self.t.notifier.sent[-1].body
+
+    def test_two_rounds_on_the_same_place_do_not(self) -> None:
+        self.t.review_agent.answers = [verdict("high", "calc.py", "wrong"), verdict("high", "calc.py", "wrong"), PASS]
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+
+    def test_rounds_on_different_places_do_not(self) -> None:
+        self.t.review_agent.answers = [
+            verdict("high", "calc.py", "a"), verdict("high", "test_calc.py", "b"),
+            verdict("high", "calc.py", "c", "tests"), PASS,
+        ]  # fmt: skip
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+
+    def test_after_the_owner_resumes_three_more_rounds_are_needed(self) -> None:
+        self.t.review_agent.answers = [verdict("high", "calc.py", "still wrong")]
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        flow.resume(TICKET)
+        flow.run_once()
+        # The candidate was judged again as it stood (round one since the resume), then two more writer runs.
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS + STUCK_ROUNDS - 1)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+
+
+class SyncTest(Rounds):
+    def test_a_review_of_a_base_sync_is_no_round_and_never_stops_the_rework(self) -> None:
+        flow = self.t.flow()
+        self.ledger.create_ticket(TICKET, REPO)
+        found = [{"severity": "high", "path": "calc.py", "message": "m", "category": "correctness"}]
+        for head, extra in (("h1", {}), ("h2", {}), ("h3", {"incremental": True}), ("h4", {"incremental": True})):
+            self.ledger.record_evidence(TICKET, "review", head, Verdict.FAIL, family="f",
+                                        detail={"findings": found, **extra})  # fmt: skip
+        self.assertEqual([r.head for r in flow._review_rounds(TICKET)], ["h1", "h2"])
+        self.assertEqual(flow._stuck(TICKET), "")  # two rounds, however many syncs came between
+        self.ledger.record_evidence(TICKET, "review", "h5", Verdict.FAIL, family="f", detail={"findings": found})
+        self.assertIn("does not converge", flow._stuck(TICKET))
+        self.assertEqual(flow._earlier_round(TICKET, "h6")[0], "h5")
+
+
+class WriterToldTest(Rounds):
+    def test_the_end_of_the_ci_logs_reaches_the_writer(self) -> None:
+        self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py")
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+        self.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.forge.failures[(REPO, head)] = [FailedCheck("ci / test", "FAILED tests/test_x.py::test_y - boom\n")]
+        self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))  # and the writer goes on in the same pass
+        task = self.t.writer.started[1]
+        self.assertIn("ci / test", task.instructions)
+        self.assertIn("FAILED tests/test_x.py::test_y - boom", " ".join(task.hints))
+
+    def test_a_failed_main_flow_run_reaches_the_writer_with_its_output(self) -> None:
+        self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py")
+        verify = "grep -q 'a - b' calc.py || { echo 'traceback: nothing works'; exit 3; }\n"  # passes on the base only
+        (self.t.origin / ".autopilot" / "verify").write_text(verify)
+        git(self.t.origin, "commit", "-aq", "-m", "a verify that fails")
+        flow = self.t.flow()
+        flow.run_once()
+        self.forge.checks[(REPO, self.t.head_of(TICKET))] = CheckState.PASSED
+        self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))
+        self.assertIn("nothing works", " ".join(self.t.writer.started[1].hints))
+
+    def test_a_refused_patch_keeps_the_open_findings(self) -> None:
+        tab = "touch \"$(printf 'a\\tb')\""  # a file name with a control character: the gate refuses the patch
+        self.writer_scripts(FIX, FIX + " && " + tab, FIX + " && echo '# tidy' >> calc.py")
+        self.t.review_agent.answers = [FAIL, PASS]
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        refused = self.t.writer.started[2]
+        self.assertIn("refused", refused.instructions)
+        self.assertIn("calc.py: wrong", " ".join(refused.hints))  # the review's finding is still there
+        self.assertIn("still have to be fixed", refused.instructions)
+
+    def test_a_failed_test_run_keeps_the_open_findings(self) -> None:
+        broken = FIX + " && printf 'def test_broken(:\\n' >> test_calc.py"
+        mended = FIX + " && sed -i '/test_broken/d' test_calc.py && echo '# tidy' >> calc.py"
+        self.writer_scripts(FIX, broken, mended)
+        self.t.review_agent.answers = [FAIL, PASS]
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        second = self.t.writer.started[2]
+        self.assertIn("calc.py: wrong", " ".join(second.hints))
+
+
+class QuotaTest(Rounds):
+    START = datetime(2026, 12, 7, 18, 0, tzinfo=UTC).timestamp()  # 10:00 in Los Angeles
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now[0] = self.START
+
+    def reviewer(self, **kw: object) -> QuotaReviewer:
+        said = "You've hit your limit · resets 3pm (America/Los_Angeles)"
+        return QuotaReviewer("other-family", said, **kw)  # type: ignore[arg-type]
+
+    def test_a_reviewer_out_of_quota_waits_for_the_reset_and_is_no_fault(self) -> None:
+        reviewer = self.reviewer()
+        flow = self.t.flow()
+        flow.review_agents = [reviewer]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{self.START + 5 * 3600 + quota.CUSHION_SECONDS:.0f}")
+        self.assertFalse([d for d in self.decisions() if d.get("decision") == "reviewer_fault"])
+        self.assertIn(self.ledger.facts(TICKET).get("reviewer_faults"), (0, None))
+        self.assertEqual(len(reviewer.seen), 1)  # not retried: it would only run into the same wall
+        self.now[0] += 5 * 3600 + 120  # the quota is back
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(reviewer.seen), 2)
+
+    def test_the_fixed_wait_when_the_cli_names_no_time(self) -> None:
+        reviewer = QuotaReviewer("other-family", "Usage limit reached")
+        flow = self.t.flow()
+        flow.review_agents = [reviewer]
+        flow.run_once()
+        self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{self.START + flow.limits.resource_wait_seconds:.0f}")
+
+    def test_a_second_ticket_does_not_run_into_the_same_exhausted_family(self) -> None:
+        reviewer = self.reviewer()
+        flow = self.t.flow(slots=2, ramp=False)
+        flow.review_agents = [reviewer]
+        flow.run_once()
+        self.t.issue(2, "second")
+        flow.run_once()
+        self.assertEqual(len(reviewer.seen), 1)  # the second ticket never asked
+        second = self.ledger.ticket("o/r#2")
+        self.assertIs(second.state, State.WAITING_RESOURCE)
+        self.assertEqual(second.wake, self.ledger.ticket(TICKET).wake)
+        self.assertEqual(self.ledger.facts("o/r#2").get("reviewer_faults", 0), 0)
+
+    def test_a_stand_in_family_reviews_while_the_first_is_out(self) -> None:
+        out, spare = self.reviewer(), ScriptedReviewer("spare-family", [PASS], name="spare")
+        flow = self.t.flow()
+        flow.review_agents = [out, spare]
+        flow.run_once()  # the first family finds itself out of quota: the stand-in is not asked in the same pass
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.now[0] += 60
+        self.ledger.move_ticket(TICKET, State.RUNNING, reason="test: woken early", slot_limit=1)
+        flow.run_once()
+        self.assertEqual(len(out.seen), 1)
+        self.assertEqual(len(spare.seen), 1)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+
+    def test_a_crash_that_says_quota_is_quota(self) -> None:
+        class Crashing(QuotaReviewer):
+            def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+                self.seen.append(task)
+                return AgentResult(EndReason.CRASHED, Usage(known=False), "", self.words)
+
+        crashing = Crashing("other-family", "429 Too Many Requests: usage limit, try again in 2h 13m")
+        flow = self.t.flow()
+        flow.review_agents = [crashing]
+        flow.run_once()
+        self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{self.START + 2 * 3600 + 13 * 60 + 60:.0f}")
+        self.assertFalse([d for d in self.decisions() if d.get("decision") == "reviewer_fault"])
+
+    def test_a_writer_out_of_quota_waits_for_the_reset_the_cli_named(self) -> None:
+        self.t.writer.end_reason = EndReason.QUOTA
+        self.t.writer.script = "true"  # it got nowhere before the quota ran out (edits would be kept: salvage)
+        self.t.writer.final_text = "Claude usage limit reached. Your limit will reset: try again in 2h 13m"
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{self.START + 2 * 3600 + 13 * 60 + 60:.0f}")
+        self.assertIn(self.ledger.facts(TICKET).get("writer_runs"), (0, None))
+        # Another ticket does not start a room to find out.
+        self.t.issue(2, "second")
+        rooms_before = len(self.t.writer.started)
+        flow.limits = flow.limits.__class__(slots=2, ramp=False)
+        flow.run_once()
+        self.assertEqual(len(self.t.writer.started), rooms_before)
+
+
+class QuotaTextTest(unittest.TestCase):
+    NOW = datetime(2026, 12, 7, 18, 0, tzinfo=UTC).timestamp()  # 10:00 in Los Angeles, 13:00 in New York
+
+    def test_formats(self) -> None:
+        la = ZoneInfo("America/Los_Angeles")
+        today_3pm = datetime(2026, 12, 7, 15, 0, tzinfo=la).timestamp()
+        cases = [
+            ("You've hit your limit · resets 3pm (America/Los_Angeles)", today_3pm),
+            ("usage limit reached, resets 3:30 PM (America/Los_Angeles)", today_3pm + 1800),
+            ("limit hit. resets 9am (America/Los_Angeles)", datetime(2026, 12, 8, 9, 0, tzinfo=la).timestamp()),
+            ("rate limit: resets Dec 9, 3pm (America/Los_Angeles)",
+             datetime(2026, 12, 9, 15, 0, tzinfo=la).timestamp()),
+            ("try again in 2h 13m", self.NOW + 2 * 3600 + 13 * 60),
+            ("Rate limited. Retry after 45 minutes.", self.NOW + 45 * 60),
+            ("quota exhausted, try again in 1 day 2 hours and 5 seconds", self.NOW + 86400 + 7200 + 5),
+            ("quota exceeded until 2026-12-07T21:30:00Z", datetime(2026, 12, 7, 21, 30, tzinfo=UTC).timestamp()),
+            ("quota exceeded until 2026-12-07T13:30:00-08:00", datetime(2026, 12, 7, 21, 30, tzinfo=UTC).timestamp()),
+            ("Claude AI usage limit reached|1796700000", 1796700000.0),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(quota.reset_time(text, self.NOW), expected + quota.CUSHION_SECONDS)
+
+    def test_no_guess(self) -> None:
+        for text in (
+            "", "usage limit reached", "resets 5", "resets 3pm (Not/AZone)", "try again in a while",
+            "try again in 3 fortnights", "resets 25pm (UTC)", "usage limit, try again in 30 days",
+            "quota exceeded until 2026-12-01T00:00:00Z",  # in the past
+        ):  # fmt: skip
+            with self.subTest(text=text):
+                self.assertIsNone(quota.reset_time(text, self.NOW))
+
+    def test_a_clock_time_without_a_zone_is_the_hosts(self) -> None:
+        utc = ZoneInfo("UTC")
+        found = quota.reset_time("resets 9pm", self.NOW, local=utc)
+        self.assertEqual(found, datetime(2026, 12, 7, 21, 0, tzinfo=UTC).timestamp() + quota.CUSHION_SECONDS)
+
+    def test_quota_words(self) -> None:
+        for text in ("Claude AI usage limit reached", "429 Too Many Requests", "You exceeded your current quota",
+                     "You've hit your weekly limit"):  # fmt: skip
+            self.assertTrue(quota.is_quota_text(text), text)
+        for text in ("Traceback: KeyError", "not logged in", "connection reset by peer"):
+            self.assertFalse(quota.is_quota_text(text), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

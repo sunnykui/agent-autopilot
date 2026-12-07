@@ -207,6 +207,47 @@ class GitHubTest(unittest.TestCase):
         }  # fmt: skip
         self.assertIs(self.forge(skipped)[0].check_state("o/r", SHA, "main"), CheckState.FAILED)
 
+    def test_failed_checks_carry_the_end_of_their_logs(self) -> None:
+        base = "/repos/o/r"
+        signed = "https://logs.example.invalid/signed?x=1"
+        stub_routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"):
+                Response(200, {"contexts": ["ci", "lint", "docs", "deploy"]}, {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                {"id": 11, "name": "ci", "status": "completed", "conclusion": "failure"},
+                {"id": 12, "name": "lint", "status": "completed", "conclusion": "failure",
+                 "output": {"title": "2 problems", "summary": "E501 line too long", "text": None}},
+                {"id": 13, "name": "docs", "status": "completed", "conclusion": "success"},
+                {"id": 14, "name": "not-required", "status": "completed", "conclusion": "failure"},
+            ]}, {}),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": [
+                {"context": "deploy", "state": "failure", "description": "build broke", "target_url": "https://x.invalid/1"},
+            ]}, {}),
+            ("GET", f"{base}/actions/jobs/11/logs"): Response(302, None, {"Location": signed}),
+            ("GET", f"{base}/actions/jobs/12/logs"): Response(404, {"message": "Not Found"}, {}),
+        }  # fmt: skip
+        forge, stub = self.forge(stub_routes)
+        calls: list[tuple[str, Mapping[str, str]]] = []
+        original = forge.transport
+
+        def transport(method: str, url: str, headers: Mapping[str, str], data: bytes | None) -> Response:
+            if url == signed:
+                calls.append((url, headers))
+                return Response(200, "\x1b[31mFAILED test_x\x1b[0m\n" + "x" * 5000 + "\nAssertionError: boom\n", {})
+            return original(method, url, headers, data)
+
+        forge.transport = transport
+        found = forge.failed_checks("o/r", SHA, "main")
+        self.assertEqual([f.name for f in found], ["ci", "deploy", "lint"])
+        by = {f.name: f.log_tail for f in found}
+        self.assertTrue(by["ci"].endswith("AssertionError: boom"))
+        self.assertLessEqual(len(by["ci"]), 3000)
+        self.assertNotIn("\x1b", by["ci"])
+        self.assertIn("E501 line too long", by["lint"])  # no log: what the check run itself says
+        self.assertIn("build broke", by["deploy"])
+        self.assertTrue(calls)
+        self.assertNotIn("Authorization", calls[0][1])  # the signed address is fetched without the token
+
     def test_token_never_on_a_command_line(self) -> None:
         # A stand-in git records its arguments and whether the token arrived another way.
         record = self.root / "record"
