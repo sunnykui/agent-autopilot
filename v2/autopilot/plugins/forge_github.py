@@ -39,6 +39,7 @@ from autopilot.kernel.interfaces import (
     Issue,
     IssueView,
     PullRequest,
+    ReviewNote,
 )
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -390,11 +391,35 @@ class GitHubForge:
                 actor = str((event.get("actor") or {}).get("login") or "")
         if not actor:
             raise ForgeTemporaryError(f"cannot tell who added {label} to #{number}")
+        return self._may_write(repo, actor)  # unknown: held
+
+    def _may_write(self, repo: str, actor: str) -> bool:
+        """Whether ``actor`` has write access to ``repo``; raises when GitHub does not say."""
         who = urllib.parse.quote(actor, safe="")
         access = self._get(f"/repos/{repo}/collaborators/{who}/permission")
         if not isinstance(access, dict) or not isinstance(access.get("permission"), str):
-            raise ForgeTemporaryError(f"cannot tell whether {actor} may write to {repo}")  # unknown: held
+            raise ForgeTemporaryError(f"cannot tell whether {actor} may write to {repo}")
         return access["permission"] in ("admin", "write")
+
+    def review_notes(self, repo: str, number: int) -> Sequence[ReviewNote]:
+        repo = _repo(repo)
+        reviews = self._get_all(f"/repos/{repo}/pulls/{int(number)}/reviews")
+        inline = self._get_all(f"/repos/{repo}/pulls/{int(number)}/comments")
+        found: list[ReviewNote] = []
+        for kind, items in (("review", reviews), ("line", inline)):
+            for item in items:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                    continue
+                body = str(item.get("body") or "")
+                if not body.strip() or str(item.get("state") or "") == "PENDING":
+                    continue  # an approval with no text, or a draft nobody has submitted
+                found.append(ReviewNote(f"{kind}:{item['id']}", str((item.get("user") or {}).get("login") or ""), body,
+                                        str(item.get("commit_id") or ""), str(item.get("path") or "")))
+        allowed: dict[str, bool] = {}
+        for note in found:
+            if note.author and note.author not in allowed:
+                allowed[note.author] = self._may_write(repo, note.author)
+        return tuple(n for n in found if allowed.get(n.author))
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         repo = _repo(repo)

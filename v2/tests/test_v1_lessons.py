@@ -20,6 +20,7 @@ import tomllib
 import unittest
 from collections import Counter
 from pathlib import Path
+from typing import cast
 
 V2 = Path(__file__).resolve().parent.parent
 TABLE = Path(__file__).resolve().parent / "v1_lessons.toml"
@@ -94,7 +95,7 @@ class LessonTable(unittest.TestCase):
     def test_every_named_test_exists(self) -> None:
         cache: dict[Path, set[str]] = {}
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in cast(list[str], row.get("tests") or []):
                 with self.subTest(f"{row['id']}: {ref}"):
                     self.assertIsInstance(ref, str)
                     path_text, sep, name = str(ref).partition("::")
@@ -105,12 +106,12 @@ class LessonTable(unittest.TestCase):
                     if path not in cache:
                         cache[path] = _test_names(path)
                     self.assertIn(name, cache[path], f"{path_text} has no test named {name}")
-            tests = row.get("tests") or []
-            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")  # type: ignore[arg-type]
+            tests = cast(list[str], row.get("tests") or [])
+            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")
 
     def test_this_file_does_not_cite_itself(self) -> None:
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in cast(list[str], row.get("tests") or []):
                 self.assertNotIn("test_v1_lessons", str(ref), f"{row['id']} cites the table's own test")
 
     def test_report_how_many_lessons_are_still_planned(self) -> None:

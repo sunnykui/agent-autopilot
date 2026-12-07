@@ -1,0 +1,150 @@
+"""Telling a failure of the room from a failure of the writer (v1 lesson: diagnose before retrying).
+
+A run that fails leaves text: an exception from the room, the end of a tool's output. This module reads that
+text without any model and says two things about it:
+
+* its class: a room that could not be set up, a full disk, the network, a rate limit, a login, a git hiccup,
+  a tool that crashed, or unknown. Every class but ``UNKNOWN`` is the *environment's* trouble: it passes by
+  itself, so the ticket waits for it (growing waits, its own budget) and the writer is never blamed;
+* its signature: the last meaningful line with the parts that change between runs (numbers, hashes, paths,
+  temporary names) taken out, so the same error recognises itself the next time.
+
+It also reads the two lines a writer may end its final message with (``NEEDS_HUMAN_DECISION: ...`` and
+``ENVIRONMENT: ...``). Nothing here acts on anything; the flow decides what to do with the answer.
+"""
+
+from __future__ import annotations
+
+import enum
+import hashlib
+import re
+from dataclasses import dataclass
+
+EVIDENCE_CHARS = 600  # how much of a failure's end goes to the owner as evidence
+SIGNAL_LINES = 3  # a writer's signal must be among the last this many non-empty lines of its message
+SIGNAL_CHARS = 500  # the longest question or note taken from a signal line
+# How long a ticket waits for the environment, by how many times it has waited for the same class already;
+# after the last entry every wait is the last one. Seconds.
+ENVIRONMENT_WAITS = (300, 600, 1200, 2400, 3600)
+ENVIRONMENT_MAX_WAITS = 12  # waits per class (about nine hours in all) before the owner is asked
+
+
+class FailureClass(enum.Enum):
+    ROOM = "room"  # the sandbox could not be set up or died
+    DISK = "disk"
+    NETWORK = "network"
+    RATE_LIMIT = "rate_limit"
+    LOGIN = "login"
+    GIT_TRANSIENT = "git_transient"
+    TOOL_CRASH = "tool_crash"
+    UNKNOWN = "unknown"
+
+    @property
+    def environment(self) -> bool:
+        """The environment's trouble, not the writer's: it is waited out."""
+        return self is not FailureClass.UNKNOWN
+
+
+# First match wins, tried on the last lines of the failure only (never on a long log that merely mentions a word).
+_RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
+    (FailureClass.DISK, re.compile(
+        r"no space left on device|\bENOSPC\b|disk quota exceeded|disk (?:is )?full|write error: .*space", re.I)),
+    (FailureClass.RATE_LIMIT, re.compile(
+        r"rate.?limit|too many requests|(?:http|status|error|code)\W{0,3}(?:429|529)\b|secondary rate|usage limit|"
+        r"overloaded_error", re.I)),
+    (FailureClass.LOGIN, re.compile(
+        r"not logged in|login (?:required|expired|is out)|authentication (?:failed|required)|bad credentials|"
+        r"token (?:has )?expired|(?:http|status|error|code)\W{0,3}401\b|invalid api key|"
+        r"please run .{0,20}login", re.I)),
+    (FailureClass.GIT_TRANSIENT, re.compile(
+        r"index\.lock|unable to access '|the remote end hung up|early eof|rpc failed|"
+        r"could not read from remote|fatal: unable to (?:connect|look up)|"
+        r"packfile .{0,40}(?:corrupt|truncated)", re.I)),
+    (FailureClass.NETWORK, re.compile(
+        r"temporary failure in name resolution|name or service not known|could not resolve host|getaddrinfo|"
+        r"\bECONN(?:RESET|REFUSED|ABORTED)\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bEAI_AGAIN\b|connection (?:reset|refused|"
+        r"timed out|aborted)|network is unreachable|no route to host|tls handshake timeout|"
+        r"\b50[234]\W{1,3}(?:bad gateway|service unavailable|gateway time-?out)|socket hang up|read timed out", re.I)),
+    (FailureClass.ROOM, re.compile(
+        r"room command failed|sandbox|bwrap|bubblewrap|landlock|cannot (?:create|enter) (?:the )?(?:room|namespace)|"
+        r"unshare: |namespace|failed to (?:start|create) (?:the )?(?:room|container)|"
+        r"no (?:work|execution|review) room|room (?:did not|could not|is gone)|\bcgroup\b", re.I)),
+    (FailureClass.TOOL_CRASH, re.compile(
+        r"segmentation fault|core dumped|\bSIGSEGV\b|\bSIGKILL\b|killed by signal|out of memory|\bOOM\b|"
+        r"cannot allocate memory|\bpanic: runtime error|bus error|illegal instruction", re.I)),
+)
+
+_FRAME = re.compile(r'^\s*(?:File ".*", line \d+|Traceback \(most recent call last\)|\^+\s*$|~+\^*~*\s*$)')
+_SIGNAL = re.compile(r"^(NEEDS_HUMAN_DECISION|ENVIRONMENT):[ \t]*(\S.*)$")
+
+
+def tail_lines(text: str, limit: int = 6) -> list[str]:
+    """The last ``limit`` lines a person would call the error: not blank, not a traceback frame."""
+    picked: list[str] = []
+    for line in reversed(str(text or "").splitlines()):
+        stripped = line.strip()
+        if not stripped or _FRAME.match(line):
+            continue
+        picked.append(stripped)
+        if len(picked) >= limit:
+            break
+    return picked[::-1]
+
+
+def classify(text: str) -> FailureClass:
+    """The class of a failure from the end of its text (no model, no network)."""
+    tail = "\n".join(tail_lines(text))
+    for kind, pattern in _RULES:
+        if pattern.search(tail):
+            return kind
+    return FailureClass.UNKNOWN
+
+
+def signature_of(text: str) -> str:
+    """A short stable id of a failure: its last meaningful line without the parts that change between runs."""
+    lines = tail_lines(text, 1)
+    line = lines[0].lower() if lines else ""
+    line = re.sub(r"\b[0-9a-f]{7,64}\b", "<hex>", line)  # commit ids, digests
+    line = re.sub(r"(?:[a-z]:)?(?:/[\w.@+~-]+){2,}", "<path>", line)  # absolute paths (temporary directories)
+    line = re.sub(r"\b(?:tmp|temp)[\w.-]*\b", "<tmp>", line)  # temporary names left over
+    line = re.sub(r"\d+", "<n>", line)
+    line = re.sub(r"\s+", " ", line).strip()
+    return hashlib.sha1(line.encode("utf-8")).hexdigest()[:12]  # noqa: S324 - an id, not a secret
+
+
+def evidence(text: str) -> str:
+    """The end of a failure as the owner reads it: bounded, one line per line, no control characters."""
+    kept = "\n".join(tail_lines(text, 8))
+    kept = "".join(ch if ch == "\n" or ch >= " " and ch != "\x7f" else " " for ch in kept)
+    return kept[-EVIDENCE_CHARS:]
+
+
+def wait_seconds(waits_so_far: int) -> int:
+    """How long the next environment wait is, after ``waits_so_far`` earlier ones of the same class."""
+    return ENVIRONMENT_WAITS[min(max(waits_so_far, 0), len(ENVIRONMENT_WAITS) - 1)]
+
+
+@dataclass(frozen=True)
+class Signal:
+    """A line the writer ended its final message with."""
+
+    kind: str  # "NEEDS_HUMAN_DECISION" or "ENVIRONMENT"
+    text: str
+
+
+def writer_signal(final_text: str) -> Signal | None:
+    """The writer's signal: only a line of its own, among the last few lines of its message, exactly spelled;
+    the last such line counts; the text is cut to ``SIGNAL_CHARS``. A word in the middle of a sentence is none."""
+    lines = [line.strip() for line in str(final_text or "").splitlines() if line.strip()]
+    for line in reversed(lines[-SIGNAL_LINES:]):
+        found = _SIGNAL.match(line)
+        if found:
+            return Signal(found.group(1), found.group(2).strip()[:SIGNAL_CHARS])
+    return None
+
+
+def environment_class(note: str) -> FailureClass:
+    """What the writer meant by ``ENVIRONMENT: note``: its class when the text names one, else the room."""
+    found = classify(note)
+    return found if found.environment else FailureClass.ROOM
+

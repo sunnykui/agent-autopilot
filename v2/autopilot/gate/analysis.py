@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from autopilot.gate.executor import is_protected
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.review import extract_final_json
 from autopilot.gate.rooms import stage_snapshot
@@ -73,6 +75,10 @@ something the writer can find out in the code. With "blocked", say what is wrong
 ticket could be rewritten so it can be done (for example: which part to move to which repository, which
 criterion to narrow and how).
 
+A ticket that is too large for one reviewable change (several unrelated areas, or far more files than one
+person could review at once) is blocked too: start the reason with "too large: split into" and name the
+parts, each one a ticket that can be done and checked on its own, and put the same list in the suggestion.
+{protected}
 End your answer with exactly one JSON object and nothing after it:
 {{"verdict": "ready" | "blocked", "reasons": ["..."], "suggestion": "...", "plan": "...",
   "files": ["..."], "cases": [{{"case": "...", "check": "test" | "browser" | "review"}}]}}
@@ -129,6 +135,26 @@ def text_key(title: str, body: str, discussion: str = "") -> str:
     return hashlib.sha256(f"{title}\n\0{body}{tail}".encode()).hexdigest()[:16]
 
 
+_PATH_WORD = re.compile(r"[\w@+.~-]+(?:/[\w@+.~-]+)+|[\w-]+\.(?:ya?ml|json|toml|cfg|ini|lock|sh)\b")
+
+
+def protected_named(text: str, protected: Sequence[str]) -> list[str]:
+    """The files the ticket's text names that are protected (SPEC §3): changing them waits for the owner's approval."""
+    found = (word.rstrip(".,").removeprefix("./") for word in _PATH_WORD.findall(text))
+    return sorted({p for p in found if p and is_protected(p, protected)})[:10]
+
+
+def protected_note(named: Sequence[str]) -> str:
+    """What the prompt says when the ticket names protected files ("" when it names none)."""
+    if not named:
+        return ""
+    return (
+        "\nThe ticket names files that are protected rules of this repository: " + ", ".join(named) + ". A change to "
+        "them is made and tested, then waits for the owner's signed approval before it leaves the host. Say so in "
+        "the plan, and name those files in \"files\"."
+    )
+
+
 def _strings(raw: object, limit: int) -> tuple[str, ...]:
     return tuple(str(x)[:limit] for x in raw if isinstance(x, str) and x.strip()) if isinstance(raw, list) else ()
 
@@ -163,7 +189,8 @@ class Analyst:
     snapshot_bytes: int = 200_000_000
 
     def analyse(
-        self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str, context: str = ""
+        self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str, context: str = "",
+        protected: Sequence[str] = (),
     ) -> Analysis | None:  # fmt: skip
         """The first agent that answers; ``None`` when none could (the work goes on without an analysis).
         Raises ``LoginUnavailable`` when no agent answered and a login was out: the strongest model may be
@@ -174,7 +201,8 @@ class Analyst:
             try:
                 stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(base), max_bytes=self.snapshot_bytes))
                 hints = (f"The ticket as filed:\n{body}", *((context,) if context else ()))
-                task = TaskPackage(ticket, PROMPT.format(title=title.replace("\n", " ")[:300]),
+                note = protected_note(protected_named(f"{title}\n{body}\n{context}", protected))
+                task = TaskPackage(ticket, PROMPT.format(title=title.replace("\n", " ")[:300], protected=note),
                                    hints=hints, read_only=True)  # fmt: skip
                 result = agent.run(room, task, Budget(self.timeout_seconds))
             except LoginUnavailable as error:

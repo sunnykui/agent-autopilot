@@ -32,6 +32,10 @@ MAX_BYTES = 200_000
 MAX_HOPS = 3
 _TEXT_TYPES = ("text/html", "application/xhtml+xml", "text/plain", "text/markdown", "application/json", "text/csv")
 _SKIPPED = frozenset({"script", "style", "noscript", "template", "svg"})
+MIN_TEXT = 200  # a web page with less visible text than this is a login wall or a page a script fills in
+SHELL_TEXT = 600  # an empty mount point (a single-page app's root) with less text than this is such a page
+_SHELL = re.compile(r"<div[^>]*\bid\s*=\s*[\"']?(?:root|__next|app|__nuxt)[\"']?[^>]*>\s*</div>", re.I)
+UNREADABLE = "no readable text (a script-rendered page)"
 
 
 class PageRefused(Exception):
@@ -216,7 +220,10 @@ def _text_of(reply: Reply, limit: int) -> str:
         text = reply.body[:limit].decode("utf-8", "replace")
     cut = " [cut: the page is longer than it was read]" if len(reply.body) > limit else ""
     if kind in ("text/html", "application/xhtml+xml"):
-        text = html_text(text)
+        visible = html_text(text).strip()
+        if len(visible) < MIN_TEXT or (_SHELL.search(text) and len(visible) < SHELL_TEXT):
+            raise PageRefused(UNREADABLE)  # a login wall or a single-page app's shell: not the content
+        text = visible
     return text.strip() + cut
 
 

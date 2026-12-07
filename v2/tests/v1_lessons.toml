@@ -265,8 +265,8 @@ planned_in = "needs a test: v2 path rules exist but no test covers a rename whos
 id = "risk-supply-chain-manifest-signals"
 source = "v1 tests/test_agent_autopilot.py::test_supply_chain_manifest_signals; test_malformed_package_json_never_raises"
 lesson = "Dependency manifest edits that add install scripts, non-registry sources or overrides are a risk signal, and a malformed manifest must not crash the scan."
-status = "planned"
-planned_in = "checklist rule 'dependency manifest' (V1_LESSONS_TRIAGE check rule 5/7 family); v2 only treats build and dependency files as high risk by path, with no content signals and no test"
+status = "covered"
+tests = ["tests/test_change_risks.py::test_an_install_script_a_source_that_is_not_the_registry_and_overrides_are_signals", "tests/test_change_risks.py::test_the_other_ecosystems", "tests/test_change_risks.py::test_a_manifest_that_cannot_be_read_is_the_signal", "tests/test_change_risks.py::test_a_signal_makes_the_change_high_risk_and_the_reviewers_are_told_why", "tests/test_change_risks.py::test_ordinary_edits_and_unchanged_signals_are_quiet"]
 
 [[lesson]]
 id = "risk-scan-fails-closed-and-not-persisted"
@@ -374,8 +374,8 @@ planned_in = "needs a test: the instruction text exists in gate/review.py and ga
 id = "review-defect-in-file-writer-cannot-change"
 source = "v1 PR #19 (stop reviewing defects the writer cannot fix); V1_LESSONS_TRIAGE.md 'scope gate and review fight each other'; SPEC §5.3 row 5"
 lesson = "A defect located in a file the writer may not edit stops the ticket at once and goes to the owner instead of burning rounds."
-status = "planned"
-planned_in = "not built: no code path stops a ticket when all remaining defects are in protected files (SPEC §5.3)"
+status = "covered"
+tests = ["tests/test_change_risks.py::test_only_a_plain_path_the_writer_may_not_touch_counts", "tests/test_change_risks.py::test_a_protected_file_the_change_does_not_touch_stops_the_review_at_once", "tests/test_change_risks.py::test_a_file_outside_the_repository_does_too", "tests/test_change_risks.py::test_a_change_that_already_goes_to_the_owners_approval_keeps_the_existing_flow", "tests/test_change_risks.py::test_when_only_some_findings_are_unfixable_the_writer_is_sent_back_and_told_which"]
 
 [[lesson]]
 id = "review-severity-bounded-by-acceptance-criteria"
@@ -563,8 +563,8 @@ tests = ["tests/test_flow.py::test_when_no_writer_has_a_login_the_ticket_waits_u
 id = "failures-diagnose-before-retry"
 source = "v1 tests/test_agent_autopilot.py::class TestDiagnoseBeforeRetry (13380-13603): signature, classification without a model, waitable classes back off minutes, tail evidence, secrets redacted from labels and prompts"
 lesson = "A failed run keeps its evidence with a stable signature and a class; only rule-known transient classes wait and retry, an unexplained repeat reaches the owner with the real last error, and secrets never leave in labels or evidence."
-status = "planned"
-planned_in = "safety change set (redaction); the diagnosis and failure-class ladder itself is not built in v2/autopilot (no diagnosis module)"
+status = "covered"
+tests = ["tests/test_diagnosis.py::test_each_class_is_told_from_the_end_of_the_text", "tests/test_diagnosis.py::test_only_the_end_counts_and_a_bare_number_is_no_status", "tests/test_diagnosis.py::test_the_signature_ignores_what_changes_between_runs", "tests/test_diagnosis.py::test_a_room_that_fails_is_waited_for_and_never_charged_to_the_writer", "tests/test_diagnosis.py::test_after_the_budget_the_owner_hears_with_the_evidence_and_a_resume_starts_over", "tests/test_diagnosis.py::test_an_unknown_failure_is_tried_once_more_then_the_owner_hears_the_end_of_it", "tests/test_diagnosis.py::test_the_writers_environment_note_is_the_environments_trouble", "tests/test_diagnosis.py::test_a_question_for_the_owner_waits_once_and_is_no_failure"]
 
 [[lesson]]
 id = "failures-fault-paused-ticket-retried-after-fix"
@@ -738,8 +738,8 @@ tests = ["tests/test_references.py::test_intake_that_keeps_failing_is_told_once_
 id = "intake-short-page-and-spa-shell-rejected"
 source = "v1 tests/test_agent_autopilot.py::test_m2_m6_strict_link_shorthand_and_spa_shell_rejection (readable text under 200 chars is a login wall or SPA shell; silent truncation refused)"
 lesson = "A page that reduces to almost no readable text is reported as unread instead of passed on as if it were the content, and truncation is always marked."
-status = "planned"
-planned_in = "not built: gate/pagefetch.py reduces HTML and marks over-length cuts (tests exist) but has no minimum-readable-text check for login walls or single-page-app shells"
+status = "covered"
+tests = ["tests/test_change_risks.py::test_a_page_with_almost_no_text_is_not_read", "tests/test_change_risks.py::test_a_shell_with_only_a_header_is_not_read_but_a_real_page_is", "tests/test_change_risks.py::test_short_plain_text_is_read_and_the_reason_is_listed_as_not_read"]
 
 [[lesson]]
 id = "intake-issue-edit-and-resume-comments"
@@ -1026,8 +1026,8 @@ tests = ["tests/test_concurrency.py::test_a_hung_worker_is_stopped_and_counted",
 id = "host-preflight-bounded-repair-and-wait"
 source = "v1 tests/test_agent_autopilot.py::class TestPreflight (test_a_known_repair_is_recorded_first_then_runs_and_the_check_is_rechecked; test_the_tick_deadline_defers_instead_of_starving_the_dispatch; test_bad_owner_config_or_state_can_never_stop_the_dispatch_tick; test_passing_checks_are_cached_and_empty_config_is_free); V1_LESSONS_TRIAGE.md row 35"
 lesson = "Environment checks before work run on a tick deadline, a bad check config can never stop the dispatch loop, and a failed check is an ordinary wait with a bounded repair, not a human problem."
-status = "planned"
-planned_in = "needs a test: a fault in one ticket does not stop the pass (covered) but repository environment checks with bounded repairs (preflight with fix commands) are not built in v2"
+status = "covered"
+tests = ["tests/test_diagnosis.py::test_a_room_that_fails_is_waited_for_and_never_charged_to_the_writer", "tests/test_diagnosis.py::test_each_class_has_its_own_budget_and_progress_resets_them", "tests/test_diagnosis.py::test_an_error_text_of_a_writer_run_that_names_the_environment_is_waited_for_too"]
 
 [[lesson]]
 id = "routines-probe-before-spending-tokens"
@@ -1268,8 +1268,8 @@ tests = ["tests/test_flow.py::test_failed_ci_sends_the_ticket_back"]
 id = "pr-followup-human-review-comments"
 source = "v1 STATUS.md 8 (zero-token PR follow-up listening to real CI, conflicts and trusted reviews from OWNER/MEMBER/COLLABORATOR excluding the bot, with a watermark against loops)"
 lesson = "Review comments a trusted human leaves on the pull request come back to the writer once, without looping on the gate's own comments."
-status = "planned"
-planned_in = "not built: v2 reads issue comments (test_references) but not review comments on the pull request"
+status = "covered"
+tests = ["tests/test_change_risks.py::test_comments_of_people_with_write_access_reach_the_writer_once", "tests/test_change_risks.py::test_a_later_comment_on_the_new_head_is_handed_over_too", "tests/test_change_risks.py::test_text_in_a_comment_cannot_close_its_fence"]
 
 [[lesson]]
 id = "pr-followup-honest-maturation"
