@@ -462,6 +462,9 @@ reviews = 1
 [repos."o/r".tests]
 python = false
 projects = [{{ dir = "web", tool = "vitest", command = "v", install = ["ci"], cache_inputs = ["lock.json"] }}]
+[repos."o/r".acceptance]
+command = "accept"
+e2e_specs = ["web/e2e/**/*.spec.ts"]
 """)
             gate = wiring.build(host)
             self.addCleanup(gate.ledger.close)
@@ -471,6 +474,7 @@ projects = [{{ dir = "web", tool = "vitest", command = "v", install = ["ci"], ca
                              ("o/r", "main", 1, True))  # fmt: skip
             self.assertEqual(gate.doctor.programs, ("claude",))
             self.assertEqual(gate.flow.checkers("o/r").rules.deps_cache, f"{root}/deps")  # the one the launcher uses
+            self.assertEqual(gate.flow.checkers("o/r").rules.live_specs, ("web/e2e/**/*.spec.ts",))  # run at acceptance
             self.assertEqual(gate.doctor.deps_cache, root / "deps")
             self.assertIn("WARN  the dependency cache folder", "\n".join(f.line() for f in gate.doctor.host_findings()))
             self.assertEqual(set(gate.doctor.paths), {"ledger folder", "mirrors", "notices", "rooms"})

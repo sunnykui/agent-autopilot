@@ -286,8 +286,10 @@ def build(path: Path) -> Gate:
 
     def checker(repo: str) -> TestChecker:
         python, projects = tests.get(repo, (True, ()))
+        live = accept_raw.get(repo)
         rules = TestRules(timeout_seconds=number(per_repo[repo], "exec.timeout_seconds"), python=python,
-                          projects=projects, required=repo not in no_tests, deps_cache=deps_cache)  # fmt: skip
+                          projects=projects, required=repo not in no_tests, deps_cache=deps_cache,
+                          live_specs=live.e2e_specs if live else ())  # fmt: skip
         size = number(per_repo[repo], "snapshot.max_bytes")
         return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size)
 

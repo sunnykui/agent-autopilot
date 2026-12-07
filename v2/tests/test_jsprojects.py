@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from autopilot.gate import jsprojects
@@ -221,6 +222,19 @@ class DeclaredProjectTest(unittest.TestCase):
         verdict, why, _ = self.check(fixed)
         self.assertIs(verdict, Verdict.FAIL)
         self.assertIn("changed test files that were not run: web/other.test.js", why)
+
+    def test_an_end_to_end_spec_that_runs_only_against_the_live_site_is_not_a_test_that_was_not_run(self) -> None:
+        # videoclaw#327 (2026-12-07): the writer added the Playwright spec the e2e rule asks for; the unit runner
+        # never runs it (it runs at acceptance, against Dev), and the check sent the candidate back until the
+        # writer gave up. A file under the acceptance's e2e_specs is not owed to the unit run.
+        fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n",
+                 "web/e2e/flow.spec.js": "excluded\nlive only\n"}  # fmt: skip
+        verdict, why, _ = self.check(fixed)
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertIn("changed test files that were not run: web/e2e/flow.spec.js", why)
+        self.checker.rules = replace(self.checker.rules, live_specs=("web/e2e/**/*.spec.js",))
+        verdict, why, _ = self.check(fixed)
+        self.assertIs(verdict, Verdict.PASS, why)
 
     def test_a_report_left_behind_by_the_candidate_is_not_taken(self) -> None:
         # An install step (candidate-controlled in real life) writes a fake passing report and the runner breaks.

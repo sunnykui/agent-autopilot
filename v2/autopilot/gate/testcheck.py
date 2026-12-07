@@ -29,7 +29,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from autopilot.gate import jsprojects
+from autopilot.gate import e2e, jsprojects
 from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.rooms import REPO_DIR, overlay_files, stage_snapshot
@@ -126,6 +126,9 @@ class TestRules:
     # The launcher's dependency cache (read-only to the gate and runs). "" = none: the host file's wiring names the
     # live one (LIVE_DEPS_CACHE), so a test that builds rules without saying never looks at the live host's cache.
     deps_cache: str = ""
+    # Globs of the end-to-end specs that run only against the live site, at acceptance (the repository's
+    # acceptance e2e_specs): the unit run never runs them, so they are not "changed test files that were not run".
+    live_specs: tuple[str, ...] = ()
 
 
 def same_failure(candidate: RunOutcome, base: RunOutcome) -> bool:
@@ -508,10 +511,11 @@ class TestChecker:
     def _uncollected(self, head: str, changed: Sequence[str], run: TestRun) -> list[str]:
         """Changed JavaScript test files of a declared project, present on the candidate, with no result."""
         ran = {module_of(test) for test in run.results}
+        live = set(e2e.matching(changed, self.rules.live_specs))
         return [
             p for p in changed
             if jsprojects.is_test_file(p) and any(project.owns(p) for project in self.rules.projects)
-            and p not in ran and self.mirror.file_blob(head, p) is not None
+            and p not in ran and p not in live and self.mirror.file_blob(head, p) is not None
         ]  # fmt: skip
 
     def run_record(self, ticket_id: str, base: str, head: str) -> Verdict:
