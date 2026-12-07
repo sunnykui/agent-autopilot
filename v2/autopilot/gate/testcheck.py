@@ -21,10 +21,13 @@ import posixpath
 import secrets
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
+from autopilot.gate import jsprojects
+from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.rooms import REPO_DIR, stage_snapshot
-from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, SandboxBusy
+from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, SandboxBusy
 from autopilot.kernel.ledger import Ledger, Verdict
 
 TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
@@ -102,12 +105,18 @@ class TestRules:
     # "fix" and "feature": at least one new or changed test must fail on the base and pass on the candidate.
     # "refactor": no such test is needed, but nothing the base passed may be lost.
     needs_proof: frozenset[str] = frozenset({"fix", "feature"})
+    python: bool = True  # the Python unittest run (a repository of declared projects only may turn it off)
+    projects: tuple[TestProject, ...] = ()  # JavaScript / TypeScript test projects (gate/jsprojects.py)
+    node_root: str = "/opt/ap2/node"  # toolchains: <node_root>/<major>/bin
 
 
 def module_of(test_id: str) -> str:
-    """``pkg.test_mod.Class.test_x`` -> ``pkg.test_mod``; ``module:pkg.test_mod`` -> ``pkg.test_mod``."""
+    """``pkg.test_mod.Class.test_x`` -> ``pkg.test_mod``; ``module:pkg.test_mod`` -> ``pkg.test_mod``;
+    ``apps/web/a.test.ts::suite name`` -> ``apps/web/a.test.ts`` (a JavaScript test's module is its file)."""
     if test_id.startswith("module:"):
         return test_id.removeprefix("module:")
+    if "::" in test_id:
+        return test_id.split("::", 1)[0]
     return ".".join(test_id.split(".")[:-2])
 
 
@@ -117,10 +126,13 @@ def module_file(module: str) -> str:
 
 def test_paths(paths: Sequence[str], pattern: str) -> list[str]:
     """Changed paths that are test files under the discovery pattern."""
-    return [p for p in paths if p.endswith(".py") and fnmatch.fnmatchcase(posixpath.basename(p), pattern)]
+    return [
+        p for p in paths
+        if (p.endswith(".py") and fnmatch.fnmatchcase(posixpath.basename(p), pattern)) or jsprojects.is_test_file(p)
+    ]  # fmt: skip
 
 
-TEST_DIRS = frozenset({"test", "tests", "testing"})
+TEST_DIRS = frozenset({"test", "tests", "testing", "__tests__", "__mocks__"})
 
 
 def test_support_paths(paths: Sequence[str], pattern: str) -> list[str]:
@@ -184,6 +196,8 @@ def judge(
 
 
 def _module_for_path(path: str) -> str | None:
+    if jsprojects.is_test_file(path):
+        return path
     if not path.endswith(".py"):
         return None
     return path[: -len(".py")].replace("/", ".")
@@ -198,18 +212,35 @@ class TestChecker:
     snapshot_bytes: int = 200_000_000
     nonce: Callable[[], str] = lambda: secrets.token_hex(16)
 
-    def _run(self, tree: str) -> TestRun:
+    def _run(self, tree: str, paths: Sequence[str] = ()) -> TestRun:
+        """One run in a fresh room: Python unittest (unless turned off) and the touched declared projects."""
+        runners: list[list[str]] = []
+        if self.rules.python:
+            runners.append(["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern])
+        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root)
+        if projects:
+            runners.append(["python3", "-I", "-c", jsprojects.RUNNER, REPO_DIR, json.dumps(projects)])
+        runs: list[TestRun] = []
         room = self.rooms.open(Role.EXEC)
         try:
             stage_snapshot(room, self.mirror.snapshot(tree, max_bytes=self.snapshot_bytes))
-            nonce = self.nonce()
-            outcome = room.run(
-                ["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern],
-                timeout_seconds=self.rules.timeout_seconds,
-                stdin=f"{nonce}\n".encode(),
-            )
+            for argv in runners:
+                nonce = self.nonce()
+                outcome = room.run(argv, timeout_seconds=self.rules.timeout_seconds, stdin=f"{nonce}\n".encode())
+                runs.append(self._report(outcome, nonce))
         finally:
             room.close()
+        merged: dict[str, tuple[str, str]] = {}
+        for run in runs:
+            if not run.ok:
+                return run
+            for key, value in run.results.items():
+                if key == "discovery" and key in merged:
+                    value = (ERROR, f"{merged[key][1]} | {value[1]}"[:600])
+                merged[key] = value
+        return TestRun(merged)
+
+    def _report(self, outcome: RunOutcome, nonce: str) -> TestRun:
         if outcome.timed_out:
             return TestRun({}, ok=False, note="timed out")
         text = outcome.stdout.decode("utf-8", "replace")
@@ -231,15 +262,22 @@ class TestChecker:
         """Run the three test runs and record ``test_validity`` evidence on ``head``."""
         changed = test_paths(paths, self.rules.pattern)
         try:
-            base_run = self._run(self.mirror.tree_of(base))
-            candidate_run = self._run(self.mirror.tree_of(head))
+            base_run = self._run(self.mirror.tree_of(base), paths)
+            candidate_run = self._run(self.mirror.tree_of(head), paths)
             support = test_support_paths(paths, self.rules.pattern)
-            mixed_run = self._run(self.mirror.overlay(base, head, support)) if changed else base_run
+            mixed_run = self._run(self.mirror.overlay(base, head, support), paths) if changed else base_run
         except SandboxBusy:
             raise  # a busy room means "wait", not "broken"
         except IsolationError as error:
             raise IsolationError(f"test runs could not be done: {error}") from error
         judgement = judge(base_run, candidate_run, mixed_run, changed, kind, self.rules)
+        uncollected = self._uncollected(head, changed, candidate_run)
+        if uncollected:
+            # A test file the change adds or edits that its project's runner never ran is not evidence of anything
+            # (excluded by configuration, or not related to anything): the candidate does not pass.
+            why = f"changed test files that were not run: {', '.join(uncollected[:5])}"
+            kept = judgement.reasons if judgement.verdict is Verdict.FAIL else ()
+            judgement = Judgement(Verdict.FAIL, (*kept, why), judgement.proving)
         self.ledger.record_evidence(
             ticket_id,
             TEST_VALIDITY,
@@ -249,21 +287,40 @@ class TestChecker:
         )
         return judgement
 
+    def _uncollected(self, head: str, changed: Sequence[str], run: TestRun) -> list[str]:
+        """Changed JavaScript test files of a declared project, present on the candidate, with no result."""
+        ran = {module_of(test) for test in run.results}
+        return [
+            p for p in changed
+            if jsprojects.is_test_file(p) and any(project.owns(p) for project in self.rules.projects)
+            and p not in ran and self.mirror.file_blob(head, p) is not None
+        ]  # fmt: skip
+
     def run_record(self, ticket_id: str, base: str, head: str) -> Verdict:
         """Condition 4: run ``.autopilot/verify`` — taken from the base — against the candidate."""
         script = self._verify_script(base)
-        if script is None:
+        declared: list[dict[str, Any]] = []
+        if script is None and self.rules.projects:
+            paths = [c.path for c in self.mirror.changes(base, self.mirror.tree_of(head))]
+            declared = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root)
+        if script is None and self.rules.projects and not declared:
+            # The host declares how this repository is checked, and the change touches no project with a
+            # verify command: there is no main flow of its own to run (CI is still required).
+            verdict = Verdict.PASS
+            detail: dict[str, object] = {"reason": "no declared project with a verify command is touched"}
+        elif script is None and not declared:
             verdict = Verdict.FAIL
-            detail: dict[str, object] = {"reason": f"the base has no {VERIFY_PATH}"}
+            detail = {"reason": f"the base has no {VERIFY_PATH}"}
         else:
+            argv = (
+                ["sh", "-c", f"cd {REPO_DIR} && exec sh -s"]
+                if script is not None
+                else ["python3", "-I", "-c", jsprojects.VERIFY, REPO_DIR, json.dumps(declared)]
+            )
             room = self.rooms.open(Role.EXEC)
             try:
                 stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
-                outcome = room.run(
-                    ["sh", "-c", f"cd {REPO_DIR} && exec sh -s"],
-                    timeout_seconds=self.rules.timeout_seconds,
-                    stdin=script,
-                )
+                outcome = room.run(argv, timeout_seconds=self.rules.timeout_seconds, stdin=script or b"")
             finally:
                 room.close()
             verdict = Verdict.PASS if outcome.exit_code == 0 and not outcome.timed_out else Verdict.FAIL

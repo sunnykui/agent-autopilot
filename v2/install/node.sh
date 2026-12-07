@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Install the Node.js toolchains declared test projects run with (gate/jsprojects.py), read-only, under
+# /opt/ap2/node/<major>/. Versions and checksums are pinned here; a download that does not match is refused.
+#
+#   sudo ./node.sh install
+set -euo pipefail
+root=/opt/ap2/node
+declare -A pinned=(
+    [22]="v22.22.1 9a6bc82f9b491279147219f6a18add1e18424dce90d41d2a5fcd69d4924ba3aa"
+    [26]="v26.12.1 6170b2d474e1c626f43cff3adc118df9fe3b573258a4fc3d850c8dbc6b079bbd"
+)
+if [[ "$(id -u)" -ne 0 || "${1:-}" != install ]]; then
+    echo "usage: sudo $0 install" >&2
+    exit 2
+fi
+install -d -o root -g root -m 755 "$root"
+for major in "${!pinned[@]}"; do
+    read -r version sum <<<"${pinned[$major]}"
+    if [[ "$("$root/$major/bin/node" --version 2>/dev/null || true)" == "$version" ]]; then
+        echo "node $version already in $root/$major"
+        continue
+    fi
+    work="$(mktemp -d "$root/.new-$major.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL -o "$work/node.tar.xz" "https://nodejs.org/dist/$version/node-$version-linux-x64.tar.xz"
+    echo "$sum  $work/node.tar.xz" | sha256sum -c --quiet -
+    tar -xJf "$work/node.tar.xz" -C "$work" --strip-components=1 --no-same-owner
+    rm -f "$work/node.tar.xz"
+    chown -R root:root "$work"
+    chmod -R u=rwX,go=rX "$work"
+    rm -rf "$root/$major.old"
+    [[ -e "$root/$major" ]] && mv "$root/$major" "$root/$major.old"
+    mv "$work" "$root/$major"
+    rm -rf "$root/$major.old"
+    trap - EXIT
+    echo "installed node $("$root/$major/bin/node" --version) in $root/$major"
+done

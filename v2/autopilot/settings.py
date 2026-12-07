@@ -99,7 +99,7 @@ def _sections(block: object, where: str, selection: Selection) -> list[tuple[str
     return out
 
 
-REPO_WIRING = ("delivery",)  # per-repository plugin wiring: read by wiring.py, not an option layer
+REPO_WIRING = ("delivery", "tests", "migration_dirs")  # per-repository wiring: read by wiring.py, not an option layer
 
 
 def _options_of(block: object) -> object:

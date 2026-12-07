@@ -50,6 +50,7 @@ from autopilot.kernel.options import HIGH_RISK_DIRS
 from autopilot.kernel.states import State, TransitionError
 
 CHECKS = "checks"
+PYTHON_TESTS = "Python unittest, a file named test_*.py"
 HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
 HIGH_RISK_PATHS = (
     "setup.py", "setup.cfg", "pyproject.toml", "requirements*.txt", "package.json", "*lock*", "Makefile",
@@ -103,7 +104,7 @@ Ticket: {title}
 
 Rules:
 - Make the change with the smallest correct edit. Do not touch files the ticket does not need.
-- For a bug fix, add or change a unit test (Python unittest, a file named test_*.py) that fails
+- For a bug fix, add or change a unit test ({tests}) that fails
   without your fix and passes with it. For a new feature, add tests for it. Run the tests.
 - Change CI configuration, .autopilot/ or anything else that decides how the work is checked only
   when the ticket asks for exactly that change; such a change waits for the owner's approval.
@@ -144,6 +145,7 @@ class RepoConfig:
     delivers: bool = False  # merged work goes on to deployment and verification; tickets close there
     migration_dirs: tuple[str, ...] = ()  # a change touching these is merged and released by the owner (SPEC §6.4)
     hold_labels: tuple[str, ...] = ()  # more labels that hold a ticket like HOLD_LABEL (v1's skip labels)
+    test_hint: str = PYTHON_TESTS  # how tests are written here, for the writer
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -449,7 +451,9 @@ class TicketFlow:
             hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
         task = TaskPackage(
             ticket,
-            WRITER_PROMPT.format(title=_one_line(str(facts.get("title", ""))), instructions=instructions),
+            WRITER_PROMPT.format(
+                title=_one_line(str(facts.get("title", ""))), instructions=instructions, tests=cfg.test_hint
+            ),
             hints=(f"The ticket as filed:\n{facts.get('body', '')}", *hints),
         )
         # Counted before the run (a crash during it still counts); handed back when it never started.

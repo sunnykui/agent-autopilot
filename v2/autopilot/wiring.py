@@ -39,7 +39,9 @@ from autopilot.gate.approvals import Approvals
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
 from autopilot.gate.executor import PatchRules, WriteExecutor
-from autopilot.gate.flow import Limits, RepoConfig, TicketFlow
+from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
+from autopilot.gate.jsprojects import ProjectError, TestProject
+from autopilot.gate.jsprojects import parse as parse_tests
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.report import Digest, Reports
 from autopilot.gate.review import Reviewer
@@ -183,12 +185,14 @@ def build(path: Path) -> Gate:
             protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
             high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
             hold_labels=_strings(values["intake.hold_labels"]),
+            test_hint=_test_hint(*tests.get(name, (True, ()))),
             limits=limits_of(values),
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
             hold=hold,
             delivers=name in delivery_raw,
-            migration_dirs=_strings(tuple(delivery_raw.get(name, {}).get("migration_dirs", ()))),
+            migration_dirs=_strings(tuple(delivery_raw.get(name, {}).get("migration_dirs", ())))
+            + migrations_raw.get(name, ()),
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
@@ -198,6 +202,20 @@ def build(path: Path) -> Gate:
         for name, block in _table(raw, "repos", "").items()
         if "delivery" in block
     }
+    # A repository delivered by its own pipeline still names its migration directories (the owner merges those).
+    migrations_raw: dict[str, tuple[str, ...]] = {}
+    for name, block in _table(raw, "repos", "").items():
+        dirs = block.get("migration_dirs", [])
+        if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip("/") for d in dirs):
+            raise ConfigError(f'repos."{name}".migration_dirs: a list of directories')
+        migrations_raw[name] = tuple(dirs)
+    tests: dict[str, tuple[bool, tuple[TestProject, ...]]] = {}
+    for name, block in _table(raw, "repos", "").items():
+        if "tests" in block:
+            try:
+                tests[name] = parse_tests(_table(block, "tests", f'repos."{name}"'), f'repos."{name}".tests')
+            except ProjectError as error:
+                raise ConfigError(str(error)) from error
 
     # Until its policy has been read once, a repository is held: nothing moves on guessed values.
     for name, layers in base_layers.items():
@@ -214,7 +232,9 @@ def build(path: Path) -> Gate:
         return WriteExecutor(mirror(repo), ledger, rules, identity, clock=_now)
 
     def checker(repo: str) -> TestChecker:
-        rules = TestRules(timeout_seconds=number(per_repo[repo], "exec.timeout_seconds"))
+        python, projects = tests.get(repo, (True, ()))
+        rules = TestRules(timeout_seconds=number(per_repo[repo], "exec.timeout_seconds"), python=python,
+                          projects=projects)  # fmt: skip
         size = number(per_repo[repo], "snapshot.max_bytes")
         return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size)
 
@@ -420,3 +440,15 @@ def _has_priority_overrides(host_raw: Mapping[str, object], repo: str) -> bool:
         if isinstance(overrides, dict) and overrides.get("priority"):
             return True
     return False
+
+
+def _test_hint(python: bool, projects: tuple[TestProject, ...]) -> str:
+    """How tests are written in a repository, for the writer's instructions."""
+    parts = [PYTHON_TESTS] if python else []
+    root = TestRules().node_root
+    parts += [
+        f"under {p.dir}/: {p.hint or p.tool}"
+        + (f" (Node {p.node}: {root}/{p.node}/bin goes first on PATH)" if p.node else "")
+        for p in projects
+    ]
+    return "; ".join(parts) or PYTHON_TESTS

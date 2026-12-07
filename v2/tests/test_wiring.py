@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from autopilot import wiring
+from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.mirror import Mirror
 from autopilot.kernel.config import ConfigError
 from autopilot.kernel.options import BUILTIN
@@ -124,6 +125,17 @@ class DeliveryWiringTest(unittest.TestCase):
         cfg = wiring._delivery_config("o/r", "main", self.SPEC, lambda repo: None)  # type: ignore[arg-type, return-value]
         self.assertEqual([t.name for t in cfg.targets], ["dev", "prod"])
         self.assertEqual(cfg.migration_dirs, ("migrations",))
+
+    def test_a_tests_table_is_wiring_and_tells_the_writer_how_tests_are_written(self) -> None:
+        from autopilot.kernel.options import BUILTIN
+        from autopilot.settings import validate_host
+
+        web = {"dir": "apps/web", "tool": "vitest", "command": "node_modules/.bin/vitest", "hint": "vitest, *.test.tsx"}
+        validate_host(BUILTIN, {"repos": {"o/r": {"options": {"intake.assignee": "me"},
+                                                  "tests": {"python": False, "projects": [web]}}}}, "h")  # fmt: skip
+        self.assertEqual(wiring._test_hint(False, (TestProject("apps/web", "vitest", "v", hint="vitest, *.test.tsx"),)),
+                         "under apps/web/: vitest, *.test.tsx")  # fmt: skip
+        self.assertIn("Python unittest", wiring._test_hint(True, ()))
 
     def test_production_without_a_version_header_is_refused(self) -> None:
         spec = {**self.SPEC, "targets": [self.SPEC["targets"][0], {"name": "prod", "kind": "prod", "url": "http://p"}]}  # type: ignore[index]
