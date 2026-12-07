@@ -6,7 +6,9 @@ A change to a dependency manifest or lock file is a supply-chain risk when it:
   script in ``Cargo.toml``; a lock entry that runs code on install),
 * takes a dependency from a git, http, file or link source instead of the registry,
 * adds an override (``overrides``, ``resolutions``, a ``replace`` or ``[patch]`` entry) that swaps what a
-  name means.
+  name means,
+* touches a file that runs code when the project is built or installed (``setup.py``, ``setup.cfg``, a Cargo
+  ``build.rs``, a new Python build backend).
 
 Each sign is returned as one line (``path: what``). The flow asks two review families for such a change and
 tells the reviewers why. The scan fails closed: a dependency file whose change cannot be read, a manifest
@@ -33,12 +35,22 @@ _SOURCE = re.compile(r"(?:git\+|git://|github:|gitlab:|bitbucket:|https?://|file
 _SHORTHAND = re.compile(r"^[\w.-]+/[\w.-]+(?:#.*)?$")  # npm reads user/repo as a GitHub repository
 _LOCK_SOURCE = re.compile(
     rf"git\+|git://|github:|ssh://|(?<!\w)file:|(?<!\w)link:|codeload\.github\.com"
-    rf"|(?:resolved|tarball)\W{{1,4}}https?://(?!{_REGISTRIES})",
+    rf"|(?:resolved|tarball)\W{{1,4}}https?://(?!{_REGISTRIES})"
+    rf"|^\s*type:\s*git\b|^\s*repo:\s*\S",  # pnpm-lock: a git resolution
     re.I,
 )
 _LOCK_SCRIPT = re.compile(r'"hasInstallScript":\s*true|\brequiresBuild:\s*true', re.I)
 _PIP_SOURCE = re.compile(r"git\+|://|@\s*file:", re.I)
-_TOML_SOURCE = re.compile(r"git\+|@\s*(?:https?|file|git)|\bgit\s*=|\bpath\s*=|\bregistry\s*=", re.I)
+_TOML_SOURCE = re.compile(
+    r"git\+|@\s*(?:https?|file|git)|\bgit\s*=|\bpath\s*=|\bregistry\s*=|(?<![\w-])url\s*="
+    r"|^\s*\[\[tool\.[\w.-]+\.(?:source|index)s?\]\]|(?:extra-)?index-url|find-links|^\s*build-backend\s*=",
+    re.I,
+)
+_PY_LOCK_SOURCE = re.compile(
+    r'\bgit\s*=|\btype\s*=\s*"(?:git|url|file|directory)"|"(?:git|file|path|url)"\s*:'
+    r'|\burl\s*=\s*"https?://(?!files\.pythonhosted\.org|pypi\.org)',
+    re.I,
+)
 _GO_REPLACE = re.compile(r"^\s*(?:replace\b|.*=>)")
 _CARGO_SIGNS = (
     (re.compile(r"\bgit\s*=|\bpath\s*=|\bregistry\s*="), "a dependency from a git, path or other registry source"),
@@ -54,10 +66,19 @@ def manifest_kind(path: str) -> str | None:
         return "npm"
     if name in _NPM_LOCKS:
         return "npm-lock"
-    if name == "pyproject.toml":
+    if name in ("pyproject.toml", "Pipfile"):
         return "pyproject"
-    if fnmatch.fnmatchcase(name, "requirements*.txt"):
+    if name in ("setup.py", "setup.cfg"):
+        return "pysetup"
+    if name in ("Pipfile.lock", "poetry.lock", "uv.lock", "pdm.lock"):
+        return "pylock"
+    if fnmatch.fnmatchcase(name, ("requirements*.txt")) or fnmatch.fnmatchcase(name, "requirements*.in"):
         return "requirements"
+    if fnmatch.fnmatchcase(name, "constraints*.txt"):
+        return "requirements"
+    folders = (d.lower() for d in path.split("/")[:-1])
+    if name.endswith((".txt", ".in")) and any(d.startswith(("requirements", "constraints")) for d in folders):
+        return "requirements"  # requirements/base.txt
     if name == "go.mod":
         return "go"
     if name == "Cargo.toml":
@@ -65,11 +86,19 @@ def manifest_kind(path: str) -> str | None:
     return None
 
 
+def _build_script(path: str) -> bool:
+    """A Cargo build script: ``build.rs`` next to a manifest is run by cargo without the manifest naming it."""
+    return path.rsplit("/", 1)[-1] == "build.rs"
+
+
 def scan(mirror: Mirror, changes: Sequence[Change]) -> list[str]:
     """The signs of a risky dependency change among ``changes`` (at most ``MAX_SIGNALS``)."""
     found: list[str] = []
     for change in changes:
         kind = manifest_kind(change.path)
+        if kind is None and _build_script(change.path) and change.status != "D":
+            found.append(f"{change.path}: a Cargo build script (cargo runs it on every build)")
+            continue
         if kind is None or change.status == "D":
             continue
         if change.new_mode in (SYMLINK, SUBMODULE):
@@ -174,10 +203,17 @@ def _cargo(path: str, old: str, new: str) -> list[str]:
             for hit in [next((x for x in added if pattern.search(x)), None)] if hit is not None]  # fmt: skip
 
 
+def _setup_script(path: str, old: str, new: str) -> list[str]:
+    """``setup.py`` and ``setup.cfg`` run code (or choose what does) when the project is installed: any change."""
+    return [f"{path}: an install-time setup file changed"] if old != new else []
+
+
 _SCANNERS: dict[str, Callable[[str, str, str], list[str]]] = {
     "npm": _npm,
     "npm-lock": _npm_lock,
     "pyproject": _lines(_TOML_SOURCE, "a dependency from a git, http, file or path source"),
+    "pysetup": _setup_script,
+    "pylock": _lines(_PY_LOCK_SOURCE, "a locked package from a git, url, file or path source"),
     "requirements": _lines(_PIP_SOURCE, "a requirement from a git, http or file source", skip_comments=True),
     "go": _lines(_GO_REPLACE, "a replace directive"),
     "cargo": _cargo,

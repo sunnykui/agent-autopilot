@@ -242,10 +242,13 @@ def learn(
     lessons = []
     if result.end_reason is EndReason.COMPLETED:
         lessons = parse_lessons(result.final_text, scope_of(numbers_.paths), numbers_.ticket)
-    for lesson in lessons:
-        ledger.record(EventKind.FACT, None, {LESSON: {**asdict(lesson), "repo": numbers_.repo}})
-    # Recorded last: a failure before this point leaves the ticket to be tried again.
-    ledger.record(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})
+    # The lessons and the mark that the ticket has been looked back on are one transaction: a restart between
+    # them would ask the model again and keep every lesson twice. A failure before this point leaves the ticket
+    # to be tried again.
+    ledger.record_all(
+        [(EventKind.FACT, None, {LESSON: {**asdict(lesson), "repo": numbers_.repo}}) for lesson in lessons]
+        + [(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})]
+    )
     return lessons
 
 

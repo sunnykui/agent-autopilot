@@ -224,6 +224,7 @@ def build(path: Path) -> Gate:
             high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
             hold_labels=_strings(values["intake.hold_labels"]),
             read_hosts=_strings(values["intake.read_hosts"]),
+            read_repos=_strings(values["intake.read_repos"]),
             test_hint=_test_hint(*tests.get(name, (True, ()))),
             snapshot_bytes=number(values, "snapshot.max_bytes"),
             owner_merges=bool(values["merge.by_owner"]),

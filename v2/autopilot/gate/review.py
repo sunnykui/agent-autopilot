@@ -152,6 +152,10 @@ def parse_delta(diff: str) -> Delta:
     for row in diff.splitlines():
         if row.startswith("diff "):
             at = 0  # a header follows: its "--- " and "+++ " rows are not hunk rows
+            named = _diff_target(row)
+            if named is not None:  # a binary or mode-only change has no "+++ " row: it is changed whole
+                path = named
+                lines.setdefault(path, set())
         elif not at and row.startswith(("--- a/", "+++ b/")):
             path = row[6:].split("\t")[0].strip('"')
             lines.setdefault(path, set())  # a deleted file stays in as changed whole (no "+++ b/" follows)
@@ -165,6 +169,12 @@ def parse_delta(diff: str) -> Delta:
         elif path is not None and at and row.startswith(" "):
             at += 1
     return Delta({p: frozenset(n) for p, n in lines.items()})
+
+
+def _diff_target(row: str) -> str | None:
+    """The new path of a ``diff --git a/OLD b/NEW`` header row."""
+    _, sep, new = row.rpartition(' "b/') if row.endswith('"') else row.rpartition(" b/")
+    return new.rstrip('"').split("\t")[0] if sep and new else None
 
 
 def locate(path: str) -> tuple[str, int | None]:
@@ -186,7 +196,10 @@ def limit_to_delta(
     lowered = 0
     for f in findings:
         file, line = locate(f.path)
-        if f.severity != "medium" or f.category in keep or (file, f.category) in earlier or delta.covers(file, line):
+        if (
+            f.severity != "medium" or f.category in keep or (file, f.category) in earlier or delta.covers(file, line)
+            or not file or f.category in CROSS_CUTTING
+        ):  # fmt: skip
             out.append(f)
             continue
         out.append(Finding("low", f.path, f"[not in code changed since the last round] {f.message}"[:2000], f.category))
@@ -194,6 +207,7 @@ def limit_to_delta(
     return tuple(out), lowered
 
 
+CROSS_CUTTING = frozenset({"tests", "scope"})  # about the change as a whole, not a place in it
 SEVERITIES = frozenset({"high", "medium", "low"})
 # What a finding is about. The retrospective learns from these, never from the reviewer's own words.
 CATEGORIES = ("correctness", "tests", "scope", "edge_cases", "complexity", "security", "other")

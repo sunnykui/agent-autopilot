@@ -28,7 +28,7 @@ EXAMPLE = Path(__file__).resolve().parent.parent / "install" / "agents.example.t
 FAKE_CLI = r"""#!/usr/bin/env python3
 import json, os, sys, time
 prompt = sys.stdin.read()
-mode = next((w for w in ("quota", "nologin", "garbage", "sleep", "failflag") if w in prompt), "ok")
+mode = next((w for w in ("quota", "nologin", "garbage", "sleep", "failflag", "toolout") if w in prompt), "ok")
 open("touched-by-" + ("ro" if "--ro" in sys.argv else "rw"), "w").write(prompt)
 if mode == "sleep":
     time.sleep(30)
@@ -39,6 +39,10 @@ if mode == "quota":
 if mode == "nologin":
     print("Not logged in. Please run /login", file=sys.stderr); sys.exit(1)
 here = os.path.basename(os.getcwd())
+if mode == "toolout":  # a tool printed quota words; the run itself broke for another reason
+    print(json.dumps({"type": "tool", "output": "usage limit reached (read from a file)"}))
+    print(json.dumps({"type": "say", "text": "final"}))
+    sys.exit(1)
 lines = [{"type": "start"}, {"type": "say", "text": "first"}, {"type": "say", "text": "final " + here},
          {"type": "end", "usage": {"in": 7, "out": 3}, "cost": 0.25, "failed": mode == "failflag"}]
 print("\n".join(json.dumps(x) for x in lines))
@@ -111,6 +115,10 @@ class ConformanceTest(unittest.TestCase):
             with self.subTest(words=words):
                 result, _ = self.run_task(words)
                 self.assertIs(result.end_reason, reason)
+
+    def test_quota_words_a_tool_printed_are_not_the_clis_quota(self) -> None:
+        result, _ = self.run_task("toolout")
+        self.assertIs(result.end_reason, EndReason.CRASHED)
 
     def test_a_quota_end_carries_the_clis_own_words(self) -> None:
         result, _ = self.run_task("quota")

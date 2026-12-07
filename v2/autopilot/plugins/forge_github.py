@@ -54,7 +54,8 @@ _UPLOAD_HOSTS = ("github.com", "private-user-images.githubusercontent.com", "use
 _SIGNED_HOST_SUFFIXES = (".githubusercontent.com", ".amazonaws.com")
 _UPLOAD_PATH = re.compile(r"^/(user-attachments/|[\w.-]+/[\w.-]+/assets/)")
 _FAILED_CHECKS = 5  # failing checks reported to the writer
-_LOG_TAIL = 3000
+_LOG_TAIL = 6000  # the end of a log handed on; the gate masks credentials in it, then keeps its last 3000 characters
+_LOG_BYTES = 300_000  # the most of a CI log that is ever read: the end of it
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -371,6 +372,9 @@ class GitHubForge:
             )
         return tuple(out)
 
+    def may_write(self, repo: str, actor: str) -> bool:
+        return self._may_write(_repo(repo), actor)
+
     def held(self, repo: str, number: int, label: str) -> bool:
         repo = _repo(repo)
         issue = self._get(f"/repos/{repo}/issues/{int(number)}")
@@ -430,31 +434,50 @@ class GitHubForge:
         repo = _repo(repo)
         if not _SHA.match(sha):
             raise ValueError("bad commit id")
-        branch = _quote(_branch(base_branch))
-        protection = self._get(f"/repos/{repo}/branches/{branch}/protection/required_status_checks")
-        required: set[str] = set()
-        if isinstance(protection, dict):
-            required |= set(_names(protection.get("checks"), "context"))
-            required |= {c for c in protection.get("contexts", []) if isinstance(c, str)}
+        required = self._required_checks(repo, base_branch)
         if not required:
             return CheckState.NONE_REQUIRED
-        seen: dict[str, str] = {}
+        # A check run and a commit status of one name are two things GitHub counts: a required name needs both
+        # to pass when both exist, so they are told apart here.
+        runs: dict[str, str] = {}
         for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"):
             name = str(run.get("name", ""))
             if run.get("status") != "completed":
-                seen.setdefault(name, "pending")
+                runs.setdefault(name, "pending")
             else:
                 # A skipped required job did not test this head, so it is not green.
                 ok = run.get("conclusion") in ("success", "neutral")
-                seen[name] = "passed" if ok and seen.get(name) != "failed" else "failed"
+                runs[name] = "passed" if ok and runs.get(name) != "failed" else "failed"
+        statuses: dict[str, str] = {}
         for status in self._get_pages(f"/repos/{repo}/commits/{sha}/status", "statuses"):
             state = status.get("state")
             verdict = {"success": "passed", "pending": "pending"}.get(str(state), "failed")
-            seen.setdefault(str(status.get("context", "")), verdict)
-        states = [seen.get(name, "pending") for name in sorted(required)]
+            statuses.setdefault(str(status.get("context", "")), verdict)
+        states = []
+        for name in sorted(required):
+            told = [d[name] for d in (runs, statuses) if name in d]
+            states.append("failed" if "failed" in told else "pending" if "pending" in told or not told else "passed")
         if "failed" in states:
             return CheckState.FAILED
         return CheckState.PENDING if "pending" in states else CheckState.PASSED
+
+    def _required_checks(self, repo: str, base_branch: str) -> set[str]:
+        """The checks ``base_branch`` requires: classic branch protection and the active rulesets that apply to
+        it (both count on GitHub). Raises when either cannot be read, so a check is never taken as not required
+        for want of reading the rule."""
+        branch = _quote(_branch(base_branch))
+        required: set[str] = set()
+        protection = self._get(f"/repos/{repo}/branches/{branch}/protection/required_status_checks")
+        if isinstance(protection, dict):
+            required |= set(_names(protection.get("checks"), "context"))
+            required |= {c for c in protection.get("contexts", []) if isinstance(c, str)}
+        rules = self._get(f"/repos/{repo}/rules/branches/{branch}")
+        for rule in rules if isinstance(rules, list) else []:
+            if isinstance(rule, dict) and rule.get("type") == "required_status_checks":
+                given = rule.get("parameters")
+                if isinstance(given, dict):
+                    required |= set(_names(given.get("required_status_checks"), "context"))
+        return required
 
     def branch_protection(self, repo: str, branch: str) -> BranchProtection:
         """What is enforced on ``branch``: classic protection and the active rulesets that apply to it. Raises
@@ -501,12 +524,7 @@ class GitHubForge:
         repo = _repo(repo)
         if not _SHA.match(sha):
             raise ValueError("bad commit id")
-        branch = _quote(_branch(base_branch))
-        protection = self._get(f"/repos/{repo}/branches/{branch}/protection/required_status_checks")
-        required: set[str] = set()
-        if isinstance(protection, dict):
-            required |= set(_names(protection.get("checks"), "context"))
-            required |= {c for c in protection.get("contexts", []) if isinstance(c, str)}
+        required = self._required_checks(repo, base_branch)
         failed: dict[str, FailedCheck] = {}
         for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"):
             name = str(run.get("name", ""))
@@ -518,7 +536,7 @@ class GitHubForge:
             name = str(status.get("context", ""))
             if name in required and name not in failed and status.get("state") in ("failure", "error"):
                 said = f"{status.get('description') or ''} {status.get('target_url') or ''}"
-                failed[name] = FailedCheck(name, said.strip())
+                failed[name] = FailedCheck(name, said.strip()[-_LOG_TAIL:])
         return tuple(failed[name] for name in sorted(failed))[:_FAILED_CHECKS]
 
     def _job_log(self, repo: str, job: object) -> str:
@@ -531,12 +549,13 @@ class GitHubForge:
             where = next((v for k, v in reply.headers.items() if k.lower() == "location"), "")
             if reply.status not in (301, 302, 307, 308) or not where.startswith("https://"):
                 return ""
-            fetched = self.transport("GET", where, {"User-Agent": "autopilot"}, None)
+            # Only the end of the log is wanted: ask for it, and never read more than the cap (a log can be huge).
+            status, _, data = self.raw(where, {"User-Agent": "autopilot", "Range": f"bytes=-{_LOG_BYTES}"}, _LOG_BYTES)
         except (ForgeTemporaryError, ForgeRejected):
             return ""
-        if fetched.status != 200 or not isinstance(fetched.body, str):
+        if status not in (200, 206):
             return ""
-        return _ANSI.sub("", fetched.body).strip()[-_LOG_TAIL:]
+        return _ANSI.sub("", data[:_LOG_BYTES].decode("utf-8", "replace")).strip()[-_LOG_TAIL:]
 
     # -- writes -----------------------------------------------------------
 

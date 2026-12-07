@@ -30,6 +30,8 @@ class AnalysisTest(unittest.TestCase):
             answer(verdict="blocked", reasons=[]),  # a block says why
             answer(cases=[]),  # ready says what will prove it
             answer() + "\nmore text after the object",
+            answer(cases=5),  # a wrong type is no answer (not a crash)
+            answer(cases={"case": "x"}),
         ):
             with self.subTest(bad=bad[-60:]):
                 self.assertIsNone(parse(bad))

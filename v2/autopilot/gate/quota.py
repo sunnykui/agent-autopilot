@@ -45,13 +45,15 @@ def is_quota_text(text: str) -> bool:
 
 
 def words(result: AgentResult) -> str:
-    """What the CLI said when it ended: the text a reset time is read from."""
-    return f"{result.detail}\n{result.final_text}"[-2000:]
+    """What the CLI said when it ended: the text a reset time is read from. Only its own words (``detail``: its
+    error output, or the lines that matched its rule); never the model's final text, which can quote anything."""
+    return result.detail[-2000:]
 
 
 def hit(result: AgentResult) -> bool:
     """The run ended because the model quota is used up: the CLI's configuration says so, or (for a CLI without a
-    rule for it) its last words do. A login that ran out, a timeout or a finished run never are."""
+    rule for it) its own error words do. What the model wrote or a tool printed never counts. A login that ran
+    out, a timeout or a finished run never are."""
     if result.end_reason is EndReason.QUOTA:
         return True
     ended = result.end_reason not in (EndReason.COMPLETED, EndReason.NOT_LOGGED_IN, EndReason.TIMEOUT)
@@ -64,38 +66,53 @@ def reset_time(text: str, now: float, *, local: tzinfo | None = None) -> float |
     ``local``: the zone of a clock time that names none (default: the host's). Only a time after ``now`` and
     within ``MAX_WAIT_SECONDS`` counts; the cushion is added.
     """
-    for found in (_iso(text), _epoch(text), _relative(text, now), _clock(text, now, local)):
-        if found is not None and now < found <= now + MAX_WAIT_SECONDS:
-            return found + CUSHION_SECONDS
-    return None
+    anchor = QUOTA_WORDS.search(text)
+    anchor_at = anchor.start() if anchor else 0
+    best: tuple[int, float] | None = None
+    for parse in (_iso, _epoch):
+        found = parse(text)
+        if found is not None and now < found[1] <= now + MAX_WAIT_SECONDS:
+            best = _nearer(best, found, anchor_at)
+    for found in (_relative(text, now), _clock(text, now, local)):
+        if found is not None and now < found[1] <= now + MAX_WAIT_SECONDS:
+            best = _nearer(best, found, anchor_at)
+    return best[1] + CUSHION_SECONDS if best is not None else None
+
+
+def _nearer(best: tuple[int, float] | None, found: tuple[int, float], anchor: int) -> tuple[int, float]:
+    """Of two readings, the one written nearer to the words that say the quota is out: a stray date further up
+    or down the text is not the reset."""
+    if best is None or abs(found[0] - anchor) < abs(best[0] - anchor):
+        return found
+    return best
 
 
 def _host_zone() -> tzinfo:
     return datetime.now().astimezone().tzinfo or UTC
 
 
-def _iso(text: str) -> float | None:
+def _iso(text: str) -> tuple[int, float] | None:
     m = _ISO.search(text)
     if m is None:
         return None
     year, month, day, hour, minute, second, zone = m.groups()
     try:
         moment = datetime(int(year), int(month), int(day), int(hour), int(minute), int(second or 0), tzinfo=UTC)
-    except ValueError:
+        if zone and zone != "Z":
+            sign = 1 if zone[0] == "+" else -1
+            digits = zone[1:].replace(":", "")
+            moment -= sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+        return m.start(), moment.timestamp()
+    except (ValueError, OverflowError, OSError):  # a date at the edge of the calendar is not a reset time
         return None
-    if zone and zone != "Z":
-        sign = 1 if zone[0] == "+" else -1
-        digits = zone[1:].replace(":", "")
-        moment -= sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
-    return moment.timestamp()
 
 
-def _epoch(text: str) -> float | None:
+def _epoch(text: str) -> tuple[int, float] | None:
     m = _EPOCH.search(text)
-    return float(m.group(1)) if m else None
+    return (m.start(), float(m.group(1))) if m else None
 
 
-def _relative(text: str, now: float) -> float | None:
+def _relative(text: str, now: float) -> tuple[int, float] | None:
     m = _RELATIVE.search(text)
     if m is None:
         return None
@@ -105,10 +122,10 @@ def _relative(text: str, now: float) -> float | None:
         if factor is None or unit.lower() in ("ms", "mo", "month", "months"):
             return None
         total += float(amount) * factor
-    return now + total if total > 0 else None
+    return (m.start(), now + total) if total > 0 else None
 
 
-def _clock(text: str, now: float, local: tzinfo | None) -> float | None:
+def _clock(text: str, now: float, local: tzinfo | None) -> tuple[int, float] | None:
     m = _CLOCK.search(text)
     if m is None:
         return None
@@ -138,6 +155,6 @@ def _clock(text: str, now: float, local: tzinfo | None) -> float | None:
             moment = here.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if moment <= here:
                 moment += timedelta(days=1)
-    except ValueError:
+        return m.start(), moment.timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
-    return moment.timestamp()

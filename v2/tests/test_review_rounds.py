@@ -264,6 +264,20 @@ class WriterToldTest(Rounds):
         self.assertIn("ci / test", task.instructions)
         self.assertIn("FAILED tests/test_x.py::test_y - boom", " ".join(task.hints))
 
+    def test_a_credential_in_a_ci_log_does_not_reach_the_writer(self) -> None:
+        self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py")
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+        leaked = "ghp_" + "Zy9Xw8Vu7T" * 4
+        self.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.forge.failures[(REPO, head)] = [FailedCheck("ci", f"boom\npassword: Hunter2-real-pass {leaked}\n")]
+        self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))
+        material = " ".join(self.t.writer.started[1].hints)
+        self.assertIn("boom", material)
+        self.assertNotIn(leaked, material)
+        self.assertNotIn("Hunter2-real", material)
+
     def test_a_failed_main_flow_run_reaches_the_writer_with_its_output(self) -> None:
         self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py")
         verify = "grep -q 'a - b' calc.py || { echo 'traceback: nothing works'; exit 3; }\n"  # passes on the base only
@@ -371,7 +385,7 @@ class QuotaTest(Rounds):
     def test_a_writer_out_of_quota_waits_for_the_reset_the_cli_named(self) -> None:
         self.t.writer.end_reason = EndReason.QUOTA
         self.t.writer.script = "true"  # it got nowhere before the quota ran out (edits would be kept: salvage)
-        self.t.writer.final_text = "Claude usage limit reached. Your limit will reset: try again in 2h 13m"
+        self.t.writer.detail = "Claude usage limit reached. Your limit will reset: try again in 2h 13m"
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
         self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{self.START + 2 * 3600 + 13 * 60 + 60:.0f}")
@@ -405,6 +419,33 @@ class DeniedToolTest(Rounds):
         self.assertFalse(self.ledger.facts(TICKET).get("login_waits.fake"))
 
 
+class DeltaTest(unittest.TestCase):
+    def test_a_binary_or_mode_only_change_is_changed_whole(self) -> None:
+        diff = (
+            "diff --git a/img/logo.png b/img/logo.png\nindex 1..2 100644\n"
+            "Binary files a/img/logo.png and b/img/logo.png differ\n"
+            "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
+            "diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n@@ -1,2 +1,2 @@\n-x\n+y\n z\n"
+        )
+        delta = parse_delta(diff)
+        self.assertTrue(delta.covers("img/logo.png", 40))
+        self.assertTrue(delta.covers("run.sh", None))
+        self.assertTrue(delta.covers("src/a.py", 1))
+        self.assertFalse(delta.covers("src/a.py", 90))
+
+    def test_findings_without_a_file_or_about_tests_and_scope_are_not_lowered(self) -> None:
+        delta = Delta({"a.py": frozenset({1})})
+        findings = [
+            Finding("medium", "", "dropped coverage", "tests"),
+            Finding("medium", "b.py", "scope creep", "scope"),
+            Finding("medium", "", "something global", "correctness"),
+            Finding("medium", "b.py:50", "old code", "correctness"),
+        ]
+        out, lowered = limit_to_delta(findings, delta, [])
+        self.assertEqual([f.severity for f in out], ["medium", "medium", "medium", "low"])
+        self.assertEqual(lowered, 1)
+
+
 class QuotaTextTest(unittest.TestCase):
     NOW = datetime(2026, 12, 7, 18, 0, tzinfo=UTC).timestamp()  # 10:00 in Los Angeles, 13:00 in New York
 
@@ -436,6 +477,21 @@ class QuotaTextTest(unittest.TestCase):
         ):  # fmt: skip
             with self.subTest(text=text):
                 self.assertIsNone(quota.reset_time(text, self.NOW))
+
+    def test_a_date_at_the_edge_of_the_calendar_is_no_reset_and_does_not_raise(self) -> None:
+        for text in ("quota exceeded until 9999-12-31T23:59:59-23:59", "quota, until 0001-01-01T00:00:00+23:59"):
+            with self.subTest(text=text):
+                self.assertIsNone(quota.reset_time(text, self.NOW))
+
+    def test_the_reset_nearest_the_quota_words_wins_over_a_stray_date(self) -> None:
+        text = "log of 2026-12-12T10:00:00Z ... Rate limited. Try again in 2h. build 2026-12-13T00:00:00Z"
+        self.assertEqual(quota.reset_time(text, self.NOW), self.NOW + 7200 + quota.CUSHION_SECONDS)
+
+    def test_only_the_clis_own_words_say_the_quota_is_out(self) -> None:
+        said = AgentResult(EndReason.CRASHED, Usage(known=False), "the file said: rate limit exceeded", "exit 1")
+        self.assertFalse(quota.hit(said))
+        own = AgentResult(EndReason.CRASHED, Usage(known=False), "", "Error: rate limit exceeded")
+        self.assertTrue(quota.hit(own))
 
     def test_a_clock_time_without_a_zone_is_the_hosts(self) -> None:
         utc = ZoneInfo("UTC")

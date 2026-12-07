@@ -197,6 +197,7 @@ class RepoConfig:
     migration_dirs: tuple[str, ...] = ()  # a change touching these is merged and released by the owner (SPEC §6.4)
     hold_labels: tuple[str, ...] = ()  # more labels that hold a ticket like HOLD_LABEL (v1's skip labels)
     read_hosts: tuple[str, ...] = ()  # web hosts whose public pages a ticket links to may be read (intake.read_hosts)
+    read_repos: tuple[str, ...] = ()  # more repositories a ticket may link into (intake.read_repos)
     test_hint: str = PYTHON_TESTS  # how tests are written here, for the writer
     snapshot_bytes: int = 200_000_000  # the largest snapshot handed to any room (option snapshot.max_bytes)
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
@@ -638,7 +639,9 @@ class TicketFlow:
             if failures + 1 < ANALYSIS_TRIES:  # before any work: a short wait, then once more
                 return self._wait_resource(ticket, "the analysis before work gave no answer", seconds=120)
             return None
-        self._fact(ticket, analysis_of=key, analysis=found.to_fact())
+        verdict = {"analysis_of": key, "analysis": found.to_fact()}
+        if found.verdict != BLOCKED or began:
+            self._fact(ticket, **verdict)
         if found.verdict != BLOCKED:
             return None
         why = "the analysis before work found that the ticket cannot be done as written: " + "; ".join(found.reasons)
@@ -648,7 +651,10 @@ class TicketFlow:
             self._notify(ticket, f"analysis {key}", why[:3000] + ". The work goes on as it is; pause it to stop it",
                          urgent=False)
             return None
-        return self._wait_human(ticket, why[:3000] + ". Edit the issue and resume it, or resume it as it is")
+        # The block and the pause are one transaction: a crash between them would leave the ticket analysed and not
+        # paused, and the writer would go on without the owner's say.
+        return self._wait_human(ticket, why[:3000] + ". Edit the issue and resume it, or resume it as it is",
+                                along=[(EventKind.FACT, verdict)])
 
     def _key(self, facts: Mapping[str, object]) -> str:
         """What the ticket's analysis is tied to: its title, its body and the comments on it."""
@@ -1496,8 +1502,10 @@ class TicketFlow:
         text = "The required CI checks failed on your change"
         if failed:
             text += f" ({', '.join(f.name for f in failed)}); the end of each failing log is in the reference material"
+        # A log can hold a credential the code host did not mask (a token made during the run): it is masked before
+        # it is cut, and it reaches neither the writer nor the facts as it came.
         hints = [
-            f'The CI check "{f.name}" failed. The end of its log:\n{f.log_tail}' if f.log_tail
+            f'The CI check "{f.name}" failed. The end of its log:\n{redact(f.log_tail)[-3000:]}' if f.log_tail
             else f'The CI check "{f.name}" failed; the code host gave no log.'
             for f in failed
         ]  # fmt: skip
@@ -1814,7 +1822,7 @@ class TicketFlow:
         before = TicketContext.from_fact(facts.get("context"))
         pages = self.pages(cfg.read_hosts) if cfg.read_hosts else None
         found = collect(self.forge, cfg.repo, number, body, pages=pages, now=now, previous=before,
-                        image_dir=self._image_dir(ticket))  # fmt: skip
+                        image_dir=self._image_dir(ticket), readable=(*self.repos, *cfg.read_repos))  # fmt: skip
         if found != before:
             self._fact(ticket, context=found.to_fact())
 
@@ -2041,10 +2049,10 @@ class TicketFlow:
         self._fact(ticket, needs_approval=None)
         return Step.APPROVED
 
-    def _wait_human(self, ticket: str, why: str) -> Step:
+    def _wait_human(self, ticket: str, why: str, along: Sequence[tuple[EventKind, Mapping[str, object]]] = ()) -> Step:
         if self.ledger.facts(ticket).get("needs_approval") is not None:
             self._fact(ticket, needs_approval=None)  # this pause is not the approval wait: no approval resumes it
-        self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}")
+        self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}", along=along)
         self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=False)
         return Step.WAITING
 

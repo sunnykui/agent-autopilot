@@ -33,11 +33,14 @@ SECRETS = {
     "basic": "authorization: Basic dXNlcjpwYXNzd29yZA==",
     "password": "connect with password=hunter2hunter2 now",
     "quoted": "api_key: \"s3cr3t value here\"",
+    "json": '{"ok": false, "password": "Qx9-real-service-pass", "n": 1}',
+    "json spaced": '{"db_password" : "Zz8-real-service-pass"}',
+    "json in a string": 'out: "{\\"api_key\\": \\"Yy7-real-service-key\\"}"',
     "url": "git clone https://user:pa55w0rd@example.invalid/o/r.git",
     "key block": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----",
 }
-LEAK = ("ghp_a1B2", "A1b2C3d4E5", "x1y2z3", "abcdefghijkl", "ABCDEFGHIJKLMNOP", "abcdefghijklmnop12345",
-        "dXNlcjpwYXNzd29yZA", "hunter2", "s3cr3t", "pa55w0rd", "b3BlbnNzaC1rZXk")  # fmt: skip
+LEAK = ("Qx9-real", "Zz8-real", "Yy7-real", "ghp_a1B2", "A1b2C3d4E5", "x1y2z3", "abcdefghijkl", "ABCDEFGHIJKLMNOP",
+        "abcdefghijklmnop12345", "dXNlcjpwYXNzd29yZA", "hunter2", "s3cr3t", "pa55w0rd", "b3BlbnNzaC1rZXk")  # fmt: skip
 
 
 class RedactTest(unittest.TestCase):

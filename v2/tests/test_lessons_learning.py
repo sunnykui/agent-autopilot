@@ -103,6 +103,19 @@ class LessonLifeTest(LedgerCase):
                                        seconds=20), [])  # fmt: skip
         self.assertEqual(lessons_for(self.ledger, REPO), [])
 
+    def test_the_lessons_and_the_done_mark_are_written_together(self) -> None:
+        said = json.dumps({"lessons": [{"category": "tests", "text": "Assert the value."}]})
+        agent = FakeAgent(final_text=said)
+
+        def crash(events: object) -> None:
+            raise RuntimeError("process died")
+
+        self.ledger.record_all = crash  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            learn(self.numbers("o/r#1", rework={"review": 1}), agent, LocalIsolation(), self.ledger, seconds=20)
+        # Had the lessons been written before the mark, a restart would ask again and keep each lesson twice.
+        self.assertEqual(lessons_for(self.ledger, REPO), [])
+
     def test_a_ticket_whose_only_trouble_was_the_tools_calls_no_model_at_all(self) -> None:
         # Reviewer faults and waits for a resource are not rework: nothing was sent back for its content.
         agent = FakeAgent(final_text='{"lessons": [{"category": "tests", "text": "Assert."}]}')

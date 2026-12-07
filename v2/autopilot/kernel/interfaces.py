@@ -565,6 +565,11 @@ class Forge(Protocol):
         tell."""
         ...
 
+    def may_write(self, repo: str, actor: str) -> bool:
+        """Whether account ``actor`` has write access to ``repo`` (SPEC §3: only they may steer a ticket).
+        Raises when it cannot tell."""
+        ...
+
     def issue_view(self, repo: str, number: int) -> IssueView | None:
         """The issue or pull request ``number`` in any state; ``None`` when it does not exist or the token cannot
         see it. Raises when it cannot tell."""

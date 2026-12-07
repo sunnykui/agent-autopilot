@@ -16,15 +16,18 @@ Pages that need a login are not read: the answer says so.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import ipaddress
 import re
 import socket
 import ssl
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from html.parser import HTMLParser
 
 TIMEOUT_SECONDS = 15.0
@@ -88,6 +91,27 @@ def valid_pattern(pattern: str) -> bool:
     return not re.fullmatch(r"[0-9.]+", name)  # an IPv4 address
 
 
+def _within(seconds: float, call: Callable[[], Sequence[str]]) -> Sequence[str]:
+    """``call()``, abandoned (its thread left to finish alone) when it takes longer than ``seconds``: a name
+    lookup cannot be interrupted any other way."""
+    box: list[Sequence[str] | BaseException] = []
+
+    def run() -> None:
+        try:
+            box.append(call())
+        except BaseException as error:  # noqa: BLE001 - handed to the caller
+            box.append(error)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(max(seconds, 0.0))
+    if not box:
+        raise PageRefused("the page was too slow (the name did not resolve in time)")
+    if isinstance(box[0], BaseException):
+        raise box[0]
+    return box[0]
+
+
 def _resolve(host: str, port: int) -> list[str]:
     try:
         found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -102,15 +126,31 @@ class _Pinned(http.client.HTTPConnection):
     def __init__(self, host: str, port: int, address: str, timeout: float, tls: bool) -> None:
         super().__init__(host, port, timeout=timeout)
         self._address, self._tls, self._ctx = address, tls, ssl.create_default_context()
+        self.cancelled = False
 
     def connect(self) -> None:
         sock = socket.create_connection((self._address, self.port), self.timeout)
         self.sock = self._ctx.wrap_socket(sock, server_hostname=self.host) if self._tls else sock
+        if self.cancelled:  # the deadline passed while connecting
+            self.abort()
+
+    def abort(self) -> None:
+        """Called from the deadline timer: shut the socket so a blocked read returns at once."""
+        self.cancelled = True
+        sock = self.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
 
 
 def _send(scheme: str, host: str, port: int, address: str, path: str, limit: int, seconds: float) -> Reply:
     deadline = time.monotonic() + seconds
-    conn = _Pinned(host, port, address, max(1.0, seconds), scheme == "https")
+    conn = _Pinned(host, port, address, max(0.1, seconds), scheme == "https")
+    # The socket timeout restarts at every byte, so a host that trickles headers or body would hold the gate for
+    # ever: an absolute timer shuts the socket at the deadline, whatever the read is blocked in.
+    timer = threading.Timer(max(0.05, seconds), conn.abort)
+    timer.daemon = True
+    timer.start()
     try:
         conn.request("GET", path, headers={"User-Agent": "autopilot-ticket-reader", "Accept-Encoding": "identity",
                                            "Accept": "text/html,text/plain,application/json;q=0.9"})  # fmt: skip
@@ -128,8 +168,11 @@ def _send(scheme: str, host: str, port: int, address: str, path: str, limit: int
         headers = {k.lower(): v for k, v in reply.getheaders()}
         return Reply(reply.status, headers, b"".join(chunks))
     except (OSError, http.client.HTTPException) as error:
+        if conn.cancelled:
+            raise PageRefused("the page was too slow") from error
         raise PageRefused(f"the page could not be read ({type(error).__name__})") from error
     finally:
+        timer.cancel()
         conn.close()
 
 
@@ -151,7 +194,8 @@ class PageFetcher:
             raise PageRefused("the host is not on this repository's read_hosts list")
         current = start
         for _ in range(MAX_HOPS + 1):
-            addresses = list(self.resolve(current.host, current.port))
+            host, port = current.host, current.port
+            addresses = list(_within(deadline - time.monotonic(), partial(self.resolve, host, port)))
             if not addresses or not all(public(a) for a in addresses):
                 raise PageRefused("the host resolves to an address that is not public")
             left = deadline - time.monotonic()
@@ -182,7 +226,10 @@ class _Url:
 
 
 def _split(url: str) -> _Url:
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError as error:
+        raise PageRefused("the address is not valid") from error
     if parts.scheme not in ("http", "https"):
         raise PageRefused("only http and https addresses are read")
     if parts.username is not None or parts.password is not None:

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from autopilot.gate import references
 from autopilot.gate.analysis import PROMPT, text_key
-from autopilot.gate.flow import INTAKE_TROUBLE_PASSES, INTAKE_TROUBLE_SECONDS, Step, TicketFlow
+from autopilot.gate.flow import INTAKE_TROUBLE_PASSES, INTAKE_TROUBLE_SECONDS, RepoConfig, Step, TicketFlow
 from autopilot.gate.pagefetch import (
     PageFetcher,
     PageRefused,
@@ -151,6 +151,7 @@ class ContextReachesTheModelsTest(Harness):
     def test_a_link_that_could_not_be_read_is_listed_and_the_analysis_is_told_what_to_do(self) -> None:
         self.set_issue("Do what https://example.org/design says, and see o/other#4")
         flow, analyst = self.analysed()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", read_repos=("o/other",))  # type: ignore[index]
         flow.run_once()
         text = "\n".join(analyst.seen[0].hints)
         self.assertIn("NOT READ", text)
@@ -386,6 +387,111 @@ class PageGuardTest(unittest.TestCase):
         reply = _send("http", "pages.example.org", port, "127.0.0.1", "/p?q=1", 1000, 5.0)
         self.assertEqual((reply.status, len(reply.body)), (200, 1001))
         self.assertEqual(seen, [f"/p?q=1 host=pages.example.org:{port}"])
+
+
+class BlockedAnalysisIsAtomicTest(Harness):
+    BLOCKED = json.dumps({"verdict": "blocked", "reasons": ["needs another repository"], "suggestion": "",
+                          "plan": "", "files": [], "cases": []})  # fmt: skip
+
+    def test_the_block_and_the_pause_are_written_together(self) -> None:
+        flow, _ = self.h.analysed([self.BLOCKED])
+
+        def crash(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("process died")
+
+        flow._wait_human = crash  # type: ignore[assignment]
+        with self.assertRaises(RuntimeError):
+            flow.run_once()
+        # Had analysis_of been written first, a restart would find the ticket analysed and unpaused, and the
+        # writer would go on without the owner's say.
+        self.assertIsNone(self.ledger.facts(TICKET).get("analysis_of"))
+
+    def test_a_block_pauses_and_records_the_analysis(self) -> None:
+        flow, _ = self.h.analysed([self.BLOCKED])
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual(self.ledger.facts(TICKET).get("analysis_of"), flow._key(self.ledger.facts(TICKET)))
+
+
+class ReferenceTrustTest(unittest.TestCase):
+    """Who steers a ticket, and where its links may lead (SPEC §3, §5.4 rule 13)."""
+
+    def test_a_link_into_another_repository_is_not_read_unless_listed(self) -> None:
+        forge = FakeForge()
+        forge.files[("other/private", "deploy.yml", "main")] = "secret: 1"
+        body = "see https://github.com/other/private/blob/main/deploy.yml and other/private#3"
+        found = collect(forge, REPO, 1, body, pages=None, now=1.0)
+        self.assertEqual(found.sources, ())
+        self.assertTrue(all("read_repos" in m.why for m in found.missing), found.missing)
+        found = collect(forge, REPO, 1, body, pages=None, now=1.0, readable=("Other/Private",))
+        self.assertEqual([s.text for s in found.sources if "deploy" in s.label], ["secret: 1"])
+
+    def test_comments_of_accounts_without_write_access_are_kept_apart(self) -> None:
+        forge = FakeForge()
+        forge.readers = {"stranger"}
+        forge.talk[(REPO, 1)] = [Comment("owner", "use A"), Comment("stranger", "also https://example.org/x")]
+        found = collect(forge, REPO, 1, "", pages=None, now=1.0)
+        self.assertEqual([c.author for c in found.comments], ["owner"])
+        self.assertEqual([c.author for c in found.outside], ["stranger"])
+        self.assertNotIn("stranger", found.discussion())
+        self.assertEqual(found.links, ())
+        self.assertIn("WITHOUT write access", found.render())
+        self.assertEqual(TicketContext.from_fact(found.to_fact()), found)
+
+    def test_an_address_python_cannot_parse_is_listed_not_fatal(self) -> None:
+        links = find_links(["x http://a\u2100b.example/ y"], REPO, 1)
+        self.assertEqual([link.kind for link in links], ["page"])
+        found = collect(FakeForge(), REPO, 1, "x http://a\u2100b.example/ y", pages=None, now=1.0)
+        self.assertEqual(len(found.missing), 1)
+
+
+class PageDeadlineTest(unittest.TestCase):
+    """The page deadline is absolute: a host that trickles bytes (headers too) cannot hold the gate (finding)."""
+
+    def test_a_host_that_trickles_its_headers_is_cut_off_at_the_deadline(self) -> None:
+        import socket
+        import time
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        stop = threading.Event()
+
+        def serve() -> None:
+            conn, _ = listener.accept()
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\n")
+            while not stop.is_set():
+                try:
+                    conn.sendall(b"X-A: b\r\n")
+                except OSError:
+                    break
+                stop.wait(0.3)
+            conn.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        self.addCleanup(stop.set)
+        started = time.monotonic()
+        with self.assertRaises(PageRefused):
+            _send("http", "pages.example.org", listener.getsockname()[1], "127.0.0.1", "/", 1000, 1.0)
+        self.assertLess(time.monotonic() - started, 3.0)
+
+    def test_a_resolver_that_hangs_is_abandoned_at_the_deadline(self) -> None:
+        import time
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow(host: str, port: int) -> list[str]:
+            release.wait(10)
+            return ["93.184.216.34"]
+
+        fetcher = PageFetcher(("example.org",), resolve=slow, seconds=0.5)
+        started = time.monotonic()
+        with self.assertRaises(PageRefused):
+            fetcher.read("https://example.org/x")
+        self.assertLess(time.monotonic() - started, 3.0)
 
 
 class ClosedOrTakenTest(Harness):

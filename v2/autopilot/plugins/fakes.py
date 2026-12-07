@@ -54,6 +54,7 @@ class FakeAgent:
     login: str = ""
     script: str = "true"
     final_text: str = "done"
+    detail: str = ""
     end_reason: EndReason = EndReason.COMPLETED
     started: list[TaskPackage] = field(default_factory=list)
 
@@ -69,7 +70,7 @@ class FakeAgent:
         )
         usage = Usage(known=True, input_tokens=1, output_tokens=1, cost_usd=0.0, source="fake")
         reason = self.end_reason if outcome.exit_code == 0 else EndReason.CRASHED
-        return AgentResult(reason, usage, self.final_text)
+        return AgentResult(reason, usage, self.final_text, self.detail)
 
 
 @dataclass
@@ -351,6 +352,11 @@ class FakeForge:
         if self.read_error is not None:
             raise self.read_error
         return tuple(n for n in self.reviews.get((repo, number), ()) if n.author not in self.readers)
+
+    def may_write(self, repo: str, actor: str) -> bool:
+        if self.read_error is not None:
+            raise self.read_error
+        return actor not in self.readers
 
     def issue_view(self, repo: str, number: int) -> IssueView | None:
         if self.read_error is not None:
