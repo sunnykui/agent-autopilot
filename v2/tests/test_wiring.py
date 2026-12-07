@@ -136,6 +136,7 @@ class DeliveryWiringTest(unittest.TestCase):
         self.assertEqual(wiring._test_hint(False, (TestProject("apps/web", "vitest", "v", hint="vitest, *.test.tsx"),)),
                          "under apps/web/: vitest, *.test.tsx")  # fmt: skip
         self.assertIn("Python unittest", wiring._test_hint(True, ()))
+        self.assertIn("no tests", wiring._test_hint(False, ()))
 
     def test_production_without_a_version_header_is_refused(self) -> None:
         spec = {**self.SPEC, "targets": [self.SPEC["targets"][0], {"name": "prod", "kind": "prod", "url": "http://p"}]}  # type: ignore[index]

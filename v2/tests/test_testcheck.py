@@ -73,6 +73,16 @@ class CheckerTest(unittest.TestCase):
         self.assertEqual(judgement.proving, ("test_calc.T.test_two",))
         self.assertIs(self.ledger.latest_evidence("t1", head)[("test_validity", None)], Verdict.PASS)
 
+    def test_a_repository_without_tests_runs_none(self) -> None:
+        self.checker.rules = TestRules(timeout_seconds=60, python=False, required=False)
+        head, paths = self.candidate({"calc.py": "def add(a, b):\n    return a + b\n"})
+        judgement = self.checker.check("t1", self.base, head, paths, "fix")
+        self.assertIs(judgement.verdict, Verdict.PASS)
+        self.assertIn("no tests", judgement.reasons[0])
+        self.checker.rules = TestRules(timeout_seconds=60, python=True, required=False)  # with a run: not skipped
+        weak = TESTS + "    def test_weak(self):\n        self.assertTrue(callable(add))\n"
+        self.assertIs(self.verdict({"test_calc.py": weak})[0], Verdict.FAIL)
+
     def test_a_test_that_also_passes_on_the_base_proves_nothing(self) -> None:
         weak = TESTS + "    def test_weak(self):\n        self.assertTrue(callable(add))\n"
         verdict, why = self.verdict({"calc.py": "def add(a, b):\n    return a + b\n", "test_calc.py": weak})

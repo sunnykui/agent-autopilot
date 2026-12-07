@@ -108,6 +108,9 @@ class TestRules:
     python: bool = True  # the Python unittest run (a repository of declared projects only may turn it off)
     projects: tuple[TestProject, ...] = ()  # JavaScript / TypeScript test projects (gate/jsprojects.py)
     node_root: str = "/opt/ap2/node"  # toolchains: <node_root>/<major>/bin
+    # False (tests.required = false, with no Python run and no projects): a repository without tests, such as
+    # scripts or configuration; no test runs, its required CI checks and the reviews decide.
+    required: bool = True
 
 
 def module_of(test_id: str) -> str:
@@ -318,6 +321,11 @@ class TestChecker:
     def check(self, ticket_id: str, base: str, head: str, paths: Sequence[str], kind: str) -> Judgement:
         """Run the three test runs and record ``test_validity`` evidence on ``head``."""
         changed = test_paths(paths, self.rules.pattern)
+        if not self.rules.required and not self.rules.python and not self.rules.projects:
+            why = "this repository has no tests (tests.required = false): its CI checks and the reviews decide"
+            self.ledger.record_evidence(ticket_id, TEST_VALIDITY, head, Verdict.PASS,
+                                        detail={"reasons": [why], "proving": [], "ticket_kind": kind})  # fmt: skip
+            return Judgement(Verdict.PASS, (why,))
         try:
             support = test_support_paths(paths, self.rules.pattern)
             if self.rules.projects and not self.rules.python:

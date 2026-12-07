@@ -234,12 +234,19 @@ def build(path: Path) -> Gate:
             raise ConfigError(f'repos."{name}".migration_dirs: a list of directories')
         migrations_raw[name] = tuple(dirs)
     tests: dict[str, tuple[bool, tuple[TestProject, ...]]] = {}
+    no_tests: set[str] = set()  # repositories without tests (tests.required = false)
     for name, block in _table(raw, "repos", "").items():
         if "tests" in block:
+            table = dict(_table(block, "tests", f'repos."{name}"'))
+            required = table.pop("required", True)
             try:
-                tests[name] = parse_tests(_table(block, "tests", f'repos."{name}"'), f'repos."{name}".tests')
+                tests[name] = parse_tests(table, f'repos."{name}".tests')
             except ProjectError as error:
                 raise ConfigError(str(error)) from error
+            if not isinstance(required, bool) or (not required and (tests[name][0] or tests[name][1])):
+                raise ConfigError(f'repos."{name}".tests.required: false only with python = false and no projects')
+            if not required:
+                no_tests.add(name)
 
     # Until its policy has been read once, a repository is held: nothing moves on guessed values.
     for name, layers in base_layers.items():
@@ -258,7 +265,7 @@ def build(path: Path) -> Gate:
     def checker(repo: str) -> TestChecker:
         python, projects = tests.get(repo, (True, ()))
         rules = TestRules(timeout_seconds=number(per_repo[repo], "exec.timeout_seconds"), python=python,
-                          projects=projects)  # fmt: skip
+                          projects=projects, required=repo not in no_tests)  # fmt: skip
         size = number(per_repo[repo], "snapshot.max_bytes")
         return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size)
 
@@ -480,6 +487,12 @@ def _has_priority_overrides(host_raw: Mapping[str, object], repo: str) -> bool:
     return False
 
 
+NO_TESTS = (
+    "this repository has no tests and none are run: do not add a test framework or test files; make the change"
+    " and keep the repository's own CI checks (lint, type checks, script syntax) passing"
+)
+
+
 def _test_hint(python: bool, projects: tuple[TestProject, ...]) -> str:
     """How tests are written in a repository, for the writer's instructions."""
     parts = [PYTHON_TESTS] if python else []
@@ -489,7 +502,7 @@ def _test_hint(python: bool, projects: tuple[TestProject, ...]) -> str:
         + (f" (Node {p.node}: {root}/{p.node}/bin goes first on PATH)" if p.node else "")
         for p in projects
     ]
-    return "; ".join(parts) or PYTHON_TESTS
+    return "; ".join(parts) or NO_TESTS
 
 
 def code_version() -> str:
