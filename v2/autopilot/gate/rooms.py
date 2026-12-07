@@ -8,7 +8,10 @@ under the room's own identity (SPEC §4.1).
 from __future__ import annotations
 
 import contextlib
+import io
 import re
+import shlex
+import tarfile
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,6 +52,28 @@ def _sh(sandbox: Sandbox, script: str, *, stdin: bytes = b"") -> bytes:
 def stage_snapshot(sandbox: Sandbox, snapshot: bytes) -> None:
     """Unpack a snapshot into ``repo/`` inside the room (for judging rooms: no git state)."""
     _sh(sandbox, _UNPACK, stdin=snapshot)
+
+
+def overlay_files(sandbox: Sandbox, files: Mapping[str, bytes], removed: Sequence[str] = ()) -> None:
+    """Write ``files`` over ``repo/`` in the room (new contents) and remove ``removed``: a small change on top
+    of a staged snapshot, so a second run in the same room does not stage and install everything again."""
+    # Every path must stay inside repo/ once links in the staged tree are followed: a base tree with a linked
+    # directory must not let the candidate's files be written, or removed, somewhere else.
+    names = " ".join(shlex.quote(p) for p in [*files, *removed])
+    if names:
+        _sh(sandbox, (
+            f'top="$(realpath {REPO_DIR})"; for p in {names}; do r="$(realpath -m "{REPO_DIR}/$p")";'
+            ' case "$r" in "$top"/*) ;; *) echo "outside the repository: $p" >&2; exit 9;; esac; done'
+        ))  # fmt: skip
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as archive:
+        for path, content in sorted(files.items()):
+            info = tarfile.TarInfo(path)
+            info.size, info.mode = len(content), 0o644
+            archive.addfile(info, io.BytesIO(content))
+    _sh(sandbox, f"tar -x -C {REPO_DIR} --no-same-owner -f -", stdin=data.getvalue())
+    if removed:
+        _sh(sandbox, f"cd {REPO_DIR} && rm -f -- " + " ".join(shlex.quote(p) for p in removed))
 
 
 def stage_workspace(sandbox: Sandbox, snapshot: bytes) -> str:

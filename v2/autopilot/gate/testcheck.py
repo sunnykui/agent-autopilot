@@ -26,8 +26,8 @@ from typing import Any
 from autopilot.gate import jsprojects
 from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.mirror import Mirror
-from autopilot.gate.rooms import REPO_DIR, stage_snapshot
-from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, SandboxBusy
+from autopilot.gate.rooms import REPO_DIR, overlay_files, stage_snapshot
+from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 from autopilot.kernel.ledger import Ledger, Verdict
 
 TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
@@ -250,6 +250,53 @@ class TestChecker:
                 merged[key] = value
         return TestRun(merged)
 
+    def _declared_runs(
+        self, base: str, head: str, paths: Sequence[str], changed: Sequence[str], support: Sequence[str]
+    ) -> tuple[TestRun, TestRun, TestRun]:
+        """The three runs for declared projects, with the large part done once.
+
+        Only the candidate runs every test related to the change. The base then runs just what the judgement
+        reads from it: the test files the change touches (did they pass before?), the files of tests that
+        fail or are skipped on the candidate (were they so already?) and the tests related to files the change
+        deletes. The candidate's test files then go over the base in the same room, which installed once, and
+        only those run (the proof). A related test that passes on
+        the candidate needs nothing from the base.
+        """
+        candidate_run = self._run(self.mirror.tree_of(head), paths)
+        if not candidate_run.ok:
+            return candidate_run, candidate_run, candidate_run
+        # Files with a test that fails, or is skipped, on the candidate: the base says whether it was so before
+        # (a passing test the change turns into a skipped one is caught as newly skipped).
+        failing = {
+            module_of(t) for t, (outcome, _) in candidate_run.results.items()
+            if t != "discovery" and outcome != PASSED
+        }  # fmt: skip
+        room = self.rooms.open(Role.EXEC)
+        try:
+            stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(base), max_bytes=self.snapshot_bytes))
+            # A file the change deletes relates to nothing on the candidate: the tests that used it are found
+            # on the base, where they still pass, and then count as lost when the candidate does not pass them.
+            deleted = [q for q in paths if self.mirror.file_blob(head, q) is None]
+            base_run = self._declared_in(room, sorted(set(changed) | failing | set(deleted)))
+            if not changed:
+                return base_run, candidate_run, base_run
+            present = {p: self.mirror.file_blob(head, p) for p in support}
+            files = {p: self.mirror.blob(b, max_bytes=self.snapshot_bytes) for p, b in present.items() if b}
+            overlay_files(room, files, [p for p, b in present.items() if b is None])
+            mixed_run = self._declared_in(room, changed)
+        finally:
+            room.close()
+        return base_run, candidate_run, mixed_run
+
+    def _declared_in(self, room: Sandbox, paths: Sequence[str]) -> TestRun:
+        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root)
+        if not projects:
+            return TestRun({})
+        nonce = self.nonce()
+        argv = ["python3", "-I", "-c", jsprojects.RUNNER, REPO_DIR, json.dumps(projects)]
+        outcome = room.run(argv, timeout_seconds=self.rules.timeout_seconds, stdin=f"{nonce}\n".encode())
+        return self._report(outcome, nonce)
+
     def _report(self, outcome: RunOutcome, nonce: str) -> TestRun:
         if outcome.timed_out:
             return TestRun({}, ok=False, note="timed out")
@@ -272,10 +319,13 @@ class TestChecker:
         """Run the three test runs and record ``test_validity`` evidence on ``head``."""
         changed = test_paths(paths, self.rules.pattern)
         try:
-            base_run = self._run(self.mirror.tree_of(base), paths)
-            candidate_run = self._run(self.mirror.tree_of(head), paths)
             support = test_support_paths(paths, self.rules.pattern)
-            mixed_run = self._run(self.mirror.overlay(base, head, support), paths) if changed else base_run
+            if self.rules.projects and not self.rules.python:
+                base_run, candidate_run, mixed_run = self._declared_runs(base, head, paths, changed, support)
+            else:
+                base_run = self._run(self.mirror.tree_of(base), paths)
+                candidate_run = self._run(self.mirror.tree_of(head), paths)
+                mixed_run = self._run(self.mirror.overlay(base, head, support), paths) if changed else base_run
         except SandboxBusy:
             raise  # a busy room means "wait", not "broken"
         except IsolationError as error:

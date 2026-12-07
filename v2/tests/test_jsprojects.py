@@ -16,6 +16,7 @@ from autopilot.gate import jsprojects
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.testcheck import TestChecker, TestRules, module_of, test_paths
+from autopilot.kernel.interfaces import Role
 from autopilot.kernel.ledger import Ledger, Verdict
 from autopilot.plugins.isolation_local import LocalIsolation
 
@@ -97,8 +98,11 @@ class DeclaredProjectTest(unittest.TestCase):
         rules = TestRules(timeout_seconds=60, python=False, projects=projects)
         self.checker = TestChecker(self.mirror, self.ledger, LocalIsolation(), rules)
 
-    def candidate(self, files: Mapping[str, str]) -> tuple[str, list[str]]:
+    def candidate(self, files: Mapping[str, str | None]) -> tuple[str, list[str]]:
         for name, text in files.items():
+            if text is None:
+                (self.work / name).unlink()
+                continue
             (self.work / name).parent.mkdir(parents=True, exist_ok=True)
             (self.work / name).write_text(text)
         git(self.work, "add", "-A")
@@ -155,6 +159,38 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIs(verdict, Verdict.FAIL)
         self.assertIn("wrote no report (exit 7)", why)
 
+    def test_the_related_tests_run_once_and_dependencies_install_twice(self) -> None:
+        log = self.work.parent / "runs.log"
+        self.use(project(install=(f"echo install >> {log}",), command=f'printf "%s\\n" "$*" >> {log}; python3 tool.py'))
+        fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
+        verdict, why, proving = self.check(fixed)
+        self.assertIs(verdict, Verdict.PASS, why)
+        lines = log.read_text().splitlines()
+        self.assertEqual(lines.count("install"), 2)  # the candidate's room, then the base's (shared with the proof)
+        runs = [line for line in lines if line != "install"]
+        # The base has nothing to run (the test file is new, nothing fails on the candidate): two runs.
+        self.assertEqual(len(runs), 2)
+        self.assertIn("calc.js", runs[0].split())  # the candidate: everything related to the change
+        for later in runs[1:]:  # the proof: only the changed test file
+            self.assertNotIn("calc.js", later.split())
+            self.assertIn("add.test.js", later.split())
+
+    def test_deleting_a_file_its_tests_use_is_caught(self) -> None:
+        # On the candidate nothing relates to a deleted file; the base finds its tests and they are lost.
+        head, paths = self.candidate({"web/calc.js": None, "web/README.txt": "gone\n"})
+        judgement = self.checker.check("t1", self.base, head, paths, "refactor")
+        self.assertIs(judgement.verdict, Verdict.FAIL)
+        self.assertIn("web/calc.test.js::zero", " ".join(judgement.reasons))
+
+    def test_a_test_failing_on_the_base_too_does_not_block(self) -> None:
+        (self.work / "web" / "calc.test.js").write_text(OLD_TEST + "check broken calc.js never\n")
+        git(self.work, "commit", "-qam", "a failing test on main")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b // =>\n"}, kind="refactor")
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertIn("1 already failing on the base", why)
+
     def test_a_failed_install_means_the_tests_could_not_be_collected(self) -> None:
         self.use(project(install=("exit 3",)))
         verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n"}, kind="refactor")
@@ -174,6 +210,25 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIs(self.checker.run_record("t1", self.base, bad), Verdict.FAIL)
         untouched, _ = self.candidate({"README.md": "the app\n"})
         self.assertIs(self.checker.run_record("t1", self.base, untouched), Verdict.PASS)
+
+
+class OverlayTest(unittest.TestCase):
+    def test_the_overlay_never_writes_through_a_link_out_of_the_repository(self) -> None:
+        from autopilot.gate.rooms import REPO_DIR, overlay_files
+        from autopilot.kernel.interfaces import IsolationError
+
+        room = LocalIsolation().open(Role.EXEC)
+        self.addCleanup(room.close)
+        room.run(["sh", "-c", f"mkdir -p {REPO_DIR}/web outside && ln -s ../../outside {REPO_DIR}/web/tests"],
+                 timeout_seconds=10, stdin=b"")  # fmt: skip
+        with self.assertRaises(IsolationError):
+            overlay_files(room, {"web/tests/a.test.js": b"x"})
+        with self.assertRaises(IsolationError):
+            overlay_files(room, {}, ["web/tests/b.js"])
+        overlay_files(room, {"web/a.test.js": b"x\n"})
+        script = f"cat {REPO_DIR}/web/a.test.js; ls outside | wc -l"
+        done = room.run(["sh", "-c", script], timeout_seconds=10, stdin=b"")
+        self.assertEqual(done.stdout.split(), [b"x", b"0"])
 
 
 class ProjectRulesTest(unittest.TestCase):

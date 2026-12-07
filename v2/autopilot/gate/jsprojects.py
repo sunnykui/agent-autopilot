@@ -128,7 +128,7 @@ def verify_spec(projects: Sequence[TestProject], paths: Sequence[str], node_root
 # Runs inside the execution room with ``python3 -I``: argv = repo dir, JSON spec; stdin = a nonce that frames
 # the report. Everything the tools print is captured, so it cannot be taken for the report.
 RUNNER = r"""
-import json, os, re, subprocess, sys
+import hashlib, json, os, re, subprocess, sys
 nonce = sys.stdin.readline().strip()
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
 results, notes = {}, []
@@ -154,12 +154,18 @@ for number, project in enumerate(projects):
     env = dict(os.environ, CI="1")
     if project["path"]:
         env["PATH"] = project["path"] + os.pathsep + env.get("PATH", "")
+    # Installed once per room: a later run in the same room (the candidate's tests over the base, after the
+    # base's own run) reuses it. The marker is outside the repository, where no staged file can put one.
+    marker = os.path.join(os.environ.get("HOME", root),
+                          ".gate-installed-" + hashlib.sha256(project["dir"].encode()).hexdigest()[:16])
     failed = None
-    for command in project["install"]:
+    for command in [] if os.path.exists(marker) else project["install"]:
         done = run(["sh", "-c", command], where, env)
         if done.returncode != 0:
             failed = f"{project['dir']}: {command!r} failed (exit {done.returncode}): {tail(done.stdout)}"
             break
+    if not failed:
+        open(marker, "w").close()
     if failed:
         notes.append(failed)
         continue
