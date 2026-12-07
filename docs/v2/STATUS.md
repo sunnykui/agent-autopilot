@@ -432,6 +432,14 @@ v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T
 5. 效率：执行房间并发、依赖缓存、主流程检查和候选测试同房间。
 6. 三个试跑单的逐步复盘（质量、效率、可优化点、经验）。
 
+进度（2026-12-07 02:30）：
+- 第 1 步已做并上了主机：`install/owner_run.py`（root 助手，装为 `/usr/local/libexec/autopilot-owner-run`）+ `install/owner.sh`；白名单 `/etc/autopilot/owner-commands.json`（9 条：Dev 验收、三个脚本的探测与执行、payments 探测与执行）。助手读回结果文件不跟随链接、不读管道（真机试过指向 `/etc/shadow` 的链接被拒）；退出码由外层 shell 的 EXIT 陷阱原子写入。真机跑过一次 workspace-sync 探测：以主人身份运行，退出 1（无新提交）。
+- 第 2、3 步代码已合入（2f2452e）：`gate/routines.py`、`gate/acceptance.py`，状态全在账本里，先记账再启动、结算完才清账，重启不重复启动；连续失败、探测本身失败、验收连续拿不到结果都会通知主人一次。payments 的执行改成主人目录下的 `~/.local/share/ap2-owner/payments-run.py`（同一份合同提示词，成功判据仍是 Codex 退出 0 且 `last_full_run` 前移）。
+- jp-prod-autopromote 已加 v2 判断（备份 `.bak-20261207`）：范围内 v2 分支（`agent/one2x-ai-videoclaw-<issue>-<10位>`）的 PR，其 issue 必须已关闭（v2 只在 Dev 验收通过后关），查不到一律不放行；v1 数据库那条判断不变。真机：#323（issue #305 未关）被拦，v1 的 PR 放行。注意：v1 数据库 28 天后若删掉，脚本会因缺库拒绝发布，到时要去掉那条判断。
+- 第 4 步：`merge.by_owner` 选项已合入（40d85b4），检查全过后等主人合并，合并后照常往下走。**缺口**：v2 的测试检查要求有测试（"no tests were collected" 判失败），meme-sticker（合同就是不写测试）、videoclaw-ops（bash 脚本）、videoclaw-server 现在接进来只会空转返工。三个仓库都没有分配给主人的未关 issue，所以**分两段切换**：先切 videoclaw、kyrios、例行任务和 Dev 验收；v1 只留这三个仓库的派单，等 v2 支持"无测试仓库用检查命令代替"后再整体停掉 v1。
+- kyrios 先用 `merge.by_owner = true`（GitOps 仓库，v2 在这里还没有记录）；切换片段在 `~/.cache/agent-work/ap2/cutover-host-snippet.toml`，已用新代码对主机配置加载验证。
+- videoclaw 的 Dev 验收已写进主机配置，装新代码（会重启闸门）时生效；装之前合并的 v2 单停在 MERGED 等验收，不会提前关。
+
 切换步骤（回退反向执行）：停 v1 定时器并等在途 `worker-exec`/`ap-routine-*` 结束 → v1 写入口封住（定时器停用 + 停用文件）→ 核对 Dev/Prod 期望版本与实际版本一致、无待生效发布 → v2 videoclaw 去掉 `require_label`，停住标签用 v1 的跳过标签 → v2 例行任务开启 → 观察；v1 代码和数据保留 28 天。v1 在途：videoclaw 6 个 needs-human（带 `agent:needs-human` 标签，v2 也停住）、2 个 queued 无 PR（#273、#275，v2 按同样规则接）；无待验收、无在途发送。
 
 ## 下一步
