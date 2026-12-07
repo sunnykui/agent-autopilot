@@ -13,11 +13,11 @@ import fnmatch
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
-from autopilot.gate import checklist, ramp
+from autopilot.gate import checklist, irreversible, ramp
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
-from autopilot.gate.mirror import Mirror
+from autopilot.gate.mirror import Change, Mirror, TooLarge
 from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import Outcome as ReviewOutcome
@@ -143,6 +143,16 @@ class RepoConfig:
     limits_high_risk: Limits | None = None  # limits resolved for high-risk tickets (risk overrides)
     delivers: bool = False  # merged work goes on to deployment and verification; tickets close there
     migration_dirs: tuple[str, ...] = ()  # a change touching these is merged and released by the owner (SPEC §6.4)
+    hold_labels: tuple[str, ...] = ()  # more labels that hold a ticket like HOLD_LABEL (v1's skip labels)
+
+    def holds(self) -> tuple[str, ...]:
+        """Every label that holds a ticket of this repository."""
+        return (HOLD_LABEL, *(label for label in self.hold_labels if label.casefold() != HOLD_LABEL))
+
+    def hold_on(self, labels: frozenset[str] | set[str]) -> list[str]:
+        """The hold labels among an issue's ``labels`` (label names ignore case, as on the code host)."""
+        present = {label.casefold() for label in labels}
+        return [label for label in self.holds() if label.casefold() in present]
 
 
 class ResumeError(Exception):
@@ -205,7 +215,7 @@ class TicketFlow:
                 continue
             if self._approved(ticket):
                 done.append((ticket, self._owned(ticket, self._carry_on)))
-            elif self.ledger.facts(ticket).get("migration"):
+            elif self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge"):
                 done.append((ticket, self._owned(ticket, self._owner_merged)))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
@@ -272,17 +282,17 @@ class TicketFlow:
         return cfg is None or bool(cfg.hold) or self._label_held(cfg, ticket)
 
     def _label_held(self, cfg: RepoConfig, ticket: str) -> bool:
-        return self._issue_held(cfg.repo, _int(self.ledger.facts(ticket).get("issue")))
+        return self._issue_held(cfg, _int(self.ledger.facts(ticket).get("issue")), cfg.holds())
 
-    def _issue_held(self, repo: str, number: int) -> bool:
-        """The hold label is on this issue, put there by someone with write access (SPEC §3: labels only
+    def _issue_held(self, cfg: RepoConfig, number: int, labels: Sequence[str]) -> bool:
+        """A hold label is on this issue, put there by someone with write access (SPEC §3: labels only
         tighten, and only theirs count). Read once per pass; when it cannot be told, the ticket waits."""
-        if (repo, number) not in self._holds:
+        if (cfg.repo, number) not in self._holds:
             try:
-                self._holds[(repo, number)] = self.forge.held(repo, number, HOLD_LABEL)
+                self._holds[(cfg.repo, number)] = any(self.forge.held(cfg.repo, number, label) for label in labels)
             except Exception:  # noqa: BLE001 - not knowing means held, for this ticket only
-                self._holds[(repo, number)] = True
-        return self._holds[(repo, number)]
+                self._holds[(cfg.repo, number)] = True
+        return self._holds[(cfg.repo, number)]
 
     def _retrospect_one(self) -> None:
         """At most one retrospective per pass, for a finished ticket that has none yet. It never fails the pass."""
@@ -360,7 +370,8 @@ class TicketFlow:
         for issue in issues:
             if cfg.require_label and cfg.require_label not in issue.labels:
                 continue
-            if HOLD_LABEL in issue.labels and self._issue_held(cfg.repo, issue.number):
+            holds = cfg.hold_on(issue.labels)
+            if holds and self._issue_held(cfg, issue.number, holds):
                 continue
             ticket = f"{cfg.repo}#{issue.number}"
             try:
@@ -661,7 +672,8 @@ class TicketFlow:
         # The policy may have tightened since publishing: the reviews now required are what counts.
         mirror = self.mirrors(cfg.repo)
         base = str(facts["base"])
-        paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
+        changes = mirror.changes(base, mirror.tree_of(head))
+        paths = [c.path for c in changes]
         migrations = [p for p in paths if any(p.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)]
         if self._mark_rules(ticket, cfg, head, paths):
             return self._wait_approval(ticket, RULES, head, "the change touches the rules and was not approved")
@@ -693,6 +705,25 @@ class TicketFlow:
                 "migration in each environment; automatic deployment waits until each environment records it."
             ), urgent=False)  # fmt: skip
             return Step.WAITING
+        irreversible_lines = _irreversible(mirror, changes)
+        if irreversible_lines:
+            # SPEC §2, class one: a line that deletes data, cloud resources, history or a release is merged by
+            # the owner, like a migration (but deployment does not wait for a migration record).
+            if (APPROVAL, IRREVERSIBLE) not in self.ledger.latest_evidence(ticket, head):
+                self.ledger.record_evidence(
+                    ticket, APPROVAL, head, Verdict.FAIL, family=IRREVERSIBLE, detail={"lines": irreversible_lines}
+                )
+            self._fact(ticket, owner_merge=irreversible_lines, needs_approval=None)
+            self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason="an irreversible line: the owner merges it",
+                                    wake=f"owner-merge:{ticket}")  # fmt: skip
+            self._notify(ticket, "irreversible", (
+                f"pull request #{number} adds lines that cannot be undone ({'; '.join(irreversible_lines[:5])}):"
+                " it passed every check, but such a change is merged by the owner. Read those lines and merge it"
+                " if they are meant; it is then deployed like any other."
+            ), urgent=False)  # fmt: skip
+            return Step.WAITING
+        if facts.get("owner_merge") or facts.get("migration"):
+            self._fact(ticket, owner_merge=None, migration=None)  # a rework took the line out: no longer the owner's
         if self.merge_hold(cfg.repo):
             return Step.PENDING  # delivery holds merges (a failed release is being withdrawn): SPEC §6.2
         if state is State.PUBLISHED:
@@ -717,6 +748,8 @@ class TicketFlow:
         pull = self.forge.pull_request(cfg.repo, int(str(facts["pull"])))
         if pull is None or not pull.merged or not pull.merge_sha:
             return Step.IDLE
+        if pull.base_branch and pull.base_branch != cfg.base_branch:
+            return Step.IDLE  # merged somewhere else: not a delivery of this ticket (the owner sees it waiting)
         current = self.ledger.ticket(ticket)
         if current.resume_to is State.PUBLISHED:
             self.ledger.move_ticket(ticket, State.PUBLISHED, reason="merged by the owner", by_owner=True)
@@ -936,6 +969,14 @@ class TicketFlow:
 
     def _fact(self, ticket: str, **values: object) -> None:
         self.ledger.record(EventKind.FACT, ticket, values)
+
+
+def _irreversible(mirror: Mirror, changes: Sequence[Change]) -> list[str]:
+    """Irreversible lines the change adds; a change too large to read through counts as one."""
+    try:
+        return irreversible.unreadable(changes) + irreversible.scan(irreversible.added_lines(mirror, changes))
+    except TooLarge:
+        return ["the change is too large to scan for irreversible lines"]
 
 
 _PROOF_FIRST = ("fix", "feature", "refactor")  # when labels disagree, the kind that demands proof wins

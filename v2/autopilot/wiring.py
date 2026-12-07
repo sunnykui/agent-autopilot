@@ -182,6 +182,7 @@ def build(path: Path) -> Gate:
             require_label=str(values["intake.label"]) if values["intake.require_label"] else "",
             protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
             high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
+            hold_labels=_strings(values["intake.hold_labels"]),
             limits=limits_of(values),
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,

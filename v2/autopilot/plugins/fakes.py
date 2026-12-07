@@ -272,7 +272,10 @@ class FakeForge:
         if self.label_error is not None:
             raise self.label_error
         issue = next((i for i in self.open_issues.get(repo, []) if i.number == number), None)
-        return issue is not None and label in issue.labels and self.labelled_by.get(number, "") not in self.readers
+        present = {name.casefold() for name in issue.labels} if issue is not None else set()
+        return (
+            issue is not None and label.casefold() in present and self.labelled_by.get(number, "") not in self.readers
+        )
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         return self.checks.get((repo, sha), CheckState.PENDING)

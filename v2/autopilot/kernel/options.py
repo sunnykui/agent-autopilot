@@ -40,6 +40,15 @@ BUILTIN = Schema(
             settable_in=ANY_LAYER,
         ),
         Option(
+            "intake.hold_labels",
+            Kind.STR_LIST,
+            (),
+            "More labels that hold a ticket like autopilot-hold (nothing is claimed, written, pushed or merged"
+            " for it while one is on its issue), counted only when someone with write access added it.",
+            stricter=Stricter.SUPERSET,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
             "intake.assignee",
             Kind.STR,
             "",

@@ -32,6 +32,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from autopilot.gate import irreversible
 from autopilot.gate.executor import is_protected
 from autopilot.gate.flow import HOLD_LABEL, LARGE_CHANGE_FILES, RepoConfig, is_high_risk
 from autopilot.kernel.interfaces import ChangedFile, ForgeRejected, ForgeTemporaryError, Issue
@@ -410,8 +411,8 @@ def to_repo_config(project: V1Project, settings: Mapping[str, Any] | None = None
     """The v2 configuration a v1 project becomes at the switch (the shadow runs on exactly this).
 
     ``settings`` (from ``--settings``) adds what v1 does not say, per repository: ``migration_dirs``
-    (path prefixes the owner merges and releases) and more ``high_risk_dirs``. Its other keys,
-    ``skip_labels_become_hold`` and ``accepted``, steer the comparison only."""
+    (path prefixes the owner merges and releases) and more ``high_risk_dirs``. Its other key, ``accepted``,
+    steers the comparison only. v1's skip labels become v2's ``intake.hold_labels``."""
     if len(project.require_labels) > 1:
         raise ShadowError(f"{project.name}: v2 takes one required label, v1 asks for {project.require_labels}")
     own = [p.rstrip("/*").rsplit("/", 1)[-1] for p in project.high_risk_paths if p.rstrip("/*")]
@@ -423,7 +424,10 @@ def to_repo_config(project: V1Project, settings: Mapping[str, Any] | None = None
         require_label=project.require_labels[0] if project.require_labels else "",
         high_risk_dirs=tuple(dict.fromkeys([*HIGH_RISK_DIRS, *own, *(str(d) for d in more.get("high_risk_dirs", ()))])),
     )
-    return replace(cfg, migration_dirs=tuple(str(d) for d in more.get("migration_dirs", ())))
+    # v1's skip labels become v2 hold labels (intake.hold_labels): the same issues wait, nothing is relabelled.
+    return replace(
+        cfg, migration_dirs=tuple(str(d) for d in more.get("migration_dirs", ())), hold_labels=project.skip_labels
+    )
 
 
 # -- the two comparisons -------------------------------------------------------------
@@ -435,10 +439,7 @@ def compare_intake(
     units: Iterable[V1Unit],
     forge: Reader,
     errors: list[str],
-    skip_to_hold: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """``skip_to_hold``: v1 skip labels the switch relabels as the hold label (settings
-    ``skip_labels_become_hold``); a skipped issue counts as explained only for those."""
     known = {u.issue: u for u in units if u.repo == project.repo}
     out = []
     for issue in sorted(forge.issues(cfg.repo, assignee=cfg.assignee), key=lambda i: i.number):
@@ -457,19 +458,20 @@ def compare_intake(
         v2_why = ""
         if cfg.require_label and cfg.require_label not in issue.labels:
             v2_why = f"missing label {cfg.require_label}"
-        elif HOLD_LABEL in issue.labels:
+        elif holds := cfg.hold_on(issue.labels):
             try:
-                if forge.held(cfg.repo, issue.number, HOLD_LABEL):
-                    v2_why = f"held by {HOLD_LABEL}"
+                by = [label for label in holds if forge.held(cfg.repo, issue.number, label)]
+                if by:
+                    v2_why = f"held by {', '.join(by)}"
             except (ForgeTemporaryError, ForgeRejected) as error:
-                v2_why = f"held: {HOLD_LABEL} present and who added it is unknown"
+                v2_why = f"held: {', '.join(holds)} present and who added it is unknown"
                 errors.append(f"{cfg.repo}#{issue.number} (hold label): {error}")
         explained = ""
         if bool(v1_why) != bool(v2_why):
-            if v2_why.startswith("held by"):
+            if v2_why.startswith("held by") and not skip:
                 explained = f"{HOLD_LABEL} is v2's own label; v1 does not read it"
-            elif skip and not v2_why and {s.lower() for s in skip} <= {s.lower() for s in skip_to_hold}:
-                explained = f"v1's skip label ({', '.join(skip)}) becomes {HOLD_LABEL} at the switch (settings)"
+            elif skip and not v2_why:
+                explained = "v2 counts a hold label only when someone with write access added it (SPEC §3)"
             elif unit is not None and not skip and not missing:
                 explained = "the switch carries v1's work over (SPEC §8 step 3), so v2 does not start it again"
         out.append(
@@ -514,15 +516,19 @@ def _v1_lines(files: Sequence[ChangedFile]) -> int:
     return sum(1 for f in files for line in (f.patch or "").splitlines() if line[:1] in "+-" and line[:1])
 
 
-def v2_disposition(paths: Sequence[str], cfg: RepoConfig) -> tuple[str, int, list[str]]:
-    """(who merges, review families, why)."""
+def v2_disposition(
+    paths: Sequence[str], cfg: RepoConfig, added: Mapping[str, Sequence[str]] | None = None
+) -> tuple[str, int, list[str]]:
+    """(who merges, review families, why). ``added``: the lines each file gains (the irreversible scan)."""
     migrations = [p for p in paths if any(p.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)]
+    lines = irreversible.scan(added or {})
     protected = [p for p in paths if is_protected(p, cfg.protected)]
     risky = [p for p in paths if is_high_risk([p], cfg.high_risk_dirs)]
     large = len(set(paths)) > LARGE_CHANGE_FILES
     families = 2 if risky or protected or large else 1
-    why = [f"migration: {p}" for p in migrations] + [f"rule change: {p}" for p in protected]
-    if migrations:
+    why = [f"migration: {p}" for p in migrations] + [f"irreversible: {w}" for w in lines]
+    why += [f"rule change: {p}" for p in protected]
+    if migrations or lines:
         return OWNER_MERGES, families, why
     if protected:
         return OWNER_FIRST, families, why
@@ -559,7 +565,7 @@ def compare_gate(
                 cache[key] = [{"path": f.path, "previous": f.previous, "patch": f.patch} for f in files]
         paths = _paths(files)
         v1_who, v1_why, source = v1_disposition(unit, files, project)
-        v2_who, families, v2_why = v2_disposition(paths, cfg)
+        v2_who, families, v2_why = v2_disposition(paths, cfg, {f.path: _added(f.patch or "") for f in files})
         v2_paths = [w.removeprefix("high risk: ") for w in v2_why if w.startswith("high risk: ")]
         # v1's size limit is the same thing as v2's large change only when v1 stopped on the number of
         # files (not lines, which v2 does not count) and that number, renames counted once, is over v2's.
@@ -621,9 +627,7 @@ def _judge(
         # Explained only when every reason v1 had is a path v2 also treats as high risk; a reason found in
         # the content (a DROP TABLE line, a force push) is not something v2's directory rule looked at.
         risk = [w for w in v1_why if w.split(":", 1)[0] not in REVIEW_NOTES]
-        covered = all(
-            w.split(": ", 1)[0] in PATH_CLASSES and w.split(": ", 1)[-1] in v2_paths for w in risk
-        )
+        covered = all(w.split(": ", 1)[0] in PATH_CLASSES and w.split(": ", 1)[-1] in v2_paths for w in risk)
         if families == 2 and covered:
             return False, "high risk: v1 leaves it for the owner; v2 merges after two review families (SPEC §5.1)"
         return False, ""  # v1 guarded it, v2 would not in the same way: a lowered guard
@@ -643,7 +647,7 @@ def _flatten(classes: Mapping[str, Any]) -> list[str]:
 
 # -- one pass and the summary --------------------------------------------------------
 
-SETTINGS_KEYS = {"migration_dirs", "high_risk_dirs", "skip_labels_become_hold", "accepted"}
+SETTINGS_KEYS = {"migration_dirs", "high_risk_dirs", "accepted"}
 
 
 def read_settings(path: Path | None) -> dict[str, Any]:
@@ -655,7 +659,7 @@ def read_settings(path: Path | None) -> dict[str, Any]:
         raise ShadowError(f"settings {path}: {error}") from error
     repos = data.get("repos", {})
     if set(data) - {"repos"} or not isinstance(repos, dict):
-        raise ShadowError(f"settings {path}: only [repos.\"owner/name\"] tables are read")
+        raise ShadowError(f'settings {path}: only [repos."owner/name"] tables are read')
     for repo, values in repos.items():
         unknown = set(values) - SETTINGS_KEYS
         if unknown:
@@ -721,7 +725,7 @@ def run_once(
             "v1_merges_itself": project.auto_merge,
         }
         try:
-            decisions += compare_intake(project, cfg, v1.units, forge, errors, more.get("skip_labels_become_hold", ()))
+            decisions += compare_intake(project, cfg, v1.units, forge, errors)
         except (ForgeTemporaryError, ForgeRejected) as error:
             errors.append(f"{project.repo} (intake): {error}")
         decisions += compare_gate(project, cfg, v1.units, forge, cache, errors, more.get("accepted", {}))

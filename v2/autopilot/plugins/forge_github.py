@@ -272,7 +272,8 @@ class GitHubForge:
         issue = self._get(f"/repos/{repo}/issues/{int(number)}")
         if not isinstance(issue, dict):
             raise ForgeTemporaryError(f"no issue #{number}")
-        if label not in _names(issue.get("labels"), "name"):
+        # Label names ignore case on GitHub (one repository cannot have both "Hold" and "hold").
+        if label.casefold() not in {name.casefold() for name in _names(issue.get("labels"), "name")}:
             return False
         events = self._get_all(f"/repos/{repo}/issues/{int(number)}/events")
         if len(events) >= _PAGES * 100:
@@ -282,7 +283,7 @@ class GitHubForge:
             if (
                 isinstance(event, dict)
                 and event.get("event") == "labeled"
-                and (event.get("label") or {}).get("name") == label
+                and str((event.get("label") or {}).get("name") or "").casefold() == label.casefold()
             ):
                 actor = str((event.get("actor") or {}).get("login") or "")
         if not actor:

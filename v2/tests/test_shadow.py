@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from autopilot.gate.flow import HOLD_LABEL
+from autopilot.gate.flow import HOLD_LABEL, RepoConfig
 from autopilot.kernel.interfaces import ChangedFile, ForgeRejected, Issue
 from autopilot.kernel.options import HIGH_RISK_DIRS
 from autopilot.shadow import (
@@ -28,6 +28,7 @@ from autopilot.shadow import (
     summary,
     to_repo_config,
     v1_scan,
+    v2_disposition,
 )
 
 AT = 1_796_637_600.0  # 2026-12-07 10:00 UTC
@@ -178,13 +179,20 @@ class ShadowTest(unittest.TestCase):
         record = run_once(self.v1, self.out, reader, clock=lambda: AT)
         by = {d["ticket"]: d for d in record["decisions"]}
         self.assertTrue(by["o/app#1"]["agree"])
-        self.assertEqual(by["o/app#2"]["explained"], "")  # the switch has not said it relabels agent:blocked
+        self.assertTrue(by["o/app#2"]["agree"])  # v1's skip label is a v2 hold label
         self.assertIn("v2's own label", by["o/app#3"]["explained"])
         self.assertIn("carries v1's work over", by["o/app#7"]["explained"])
         self.assertEqual(record["errors"], ["o/app#5 (hold label): events: 404"])  # held, and the pass says why
-        relabel = {"o/app": {"skip_labels_become_hold": ["agent:blocked"]}}
-        again = run_once(self.v1, self.out, reader, clock=lambda: AT + 60, settings=relabel)
-        self.assertIn("becomes " + HOLD_LABEL, {d["ticket"]: d for d in again["decisions"]}["o/app#2"]["explained"])
+        reader.holders[2] = False  # a skip label from someone without write access: v2 does not count it
+        again = run_once(self.v1, self.out, reader, clock=lambda: AT + 60)
+        self.assertIn("write access", {d["ticket"]: d for d in again["decisions"]}["o/app#2"]["explained"])
+
+    def test_v2_leaves_an_irreversible_line_to_the_owner_but_not_a_style_class(self) -> None:
+        cfg = RepoConfig("o/app", assignee="me")
+        who, _, why = v2_disposition(["db/reset.sql"], cfg, {"db/reset.sql": ["TRUNCATE users;"]})
+        self.assertEqual((who, why), (OWNER_MERGES, ["irreversible: db/reset.sql: TRUNCATE"]))
+        who, _, _ = v2_disposition(["web/a.tsx"], cfg, {"web/a.tsx": ['<p className="truncate">']})
+        self.assertEqual(who, AUTO)
 
     def test_who_merges_is_compared_not_just_the_risk(self) -> None:
         both = self.gate((changed("src/a.ts"),))
@@ -202,8 +210,11 @@ class ShadowTest(unittest.TestCase):
         self.assertIn("SPEC §5.1", guarded["explained"])
 
     def test_a_content_reason_is_not_explained_by_v2s_directory_rule(self) -> None:
+        # v1 reads a lower-case "truncate" as SQL, v2 does not: a high-risk directory does not explain it.
+        style = self.gate((changed("api/auth/row.tsx", '@@\n+<p className="truncate text-sm">\n'),))
+        self.assertEqual((style["v2"]["families"], style["agree"], style["explained"]), (2, False, ""))
         drop = self.gate((changed("api/auth/job.ts", "@@\n+await sql`DROP TABLE users`\n"),))
-        self.assertEqual((drop["v2"]["families"], drop["agree"], drop["explained"]), (2, False, ""))
+        self.assertEqual((drop["v2"]["who"], drop["agree"]), (OWNER_MERGES, True))  # v2's own scan
 
     def test_v1s_size_limit_on_merging_by_itself(self) -> None:
         big = self.gate(tuple(changed(f"src/f{n}.ts") for n in range(26)))

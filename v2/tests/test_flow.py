@@ -69,7 +69,9 @@ FAIL = json.dumps({"verdict": "fail", "findings": [{"severity": "high", "path": 
 def git(cwd: Path, *args: str) -> str:
     env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
     who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-    return subprocess.run(["git", *who, *args], cwd=cwd, env=env, capture_output=True, check=True).stdout.decode().strip()
+    return (
+        subprocess.run(["git", *who, *args], cwd=cwd, env=env, capture_output=True, check=True).stdout.decode().strip()
+    )
 
 
 @dataclass
@@ -113,7 +115,9 @@ class FlowTest(unittest.TestCase):
         self.mirror = Mirror.init(root / "mirror.git")
         self.rooms = LocalIsolation()
         rules = PatchRules(protected=(".github/**", ".autopilot/**"))
-        self.executor = WriteExecutor(self.mirror, self.ledger, rules, Identity("gate", "g@example.invalid"), clock=lambda: self.now[0])
+        self.executor = WriteExecutor(
+            self.mirror, self.ledger, rules, Identity("gate", "g@example.invalid"), clock=lambda: self.now[0]
+        )
         self.checker = TestChecker(self.mirror, self.ledger, self.rooms, TestRules(timeout_seconds=60))
         self.reviewer = Reviewer(self.mirror, self.ledger, self.rooms, timeout_seconds=60)
         self.notifier = FakeNotifier()
@@ -207,7 +211,9 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.forge.writes, [])
         candidate = Candidate(ticket, str(self.ledger.facts(ticket)["base"]), head, (".autopilot/verify",))
         with self.assertRaisesRegex(Refused, "signed approval"):  # nothing leaves the host before it
-            flow.broker.push(REPO, branch_of(ticket), candidate, ReviewPolicy(2, "writer-family", frozenset()), generation=1)
+            flow.broker.push(
+                REPO, branch_of(ticket), candidate, ReviewPolicy(2, "writer-family", frozenset()), generation=1
+            )
         self.assertEqual(flow.run_once(), [])  # waiting: the scheduler does not touch it
         gate = self.gate(flow)
         request = ask(gate, argparse.Namespace(what="merge", ticket=ticket))
@@ -416,8 +422,28 @@ class FlowTest(unittest.TestCase):
         self.forge.readers = {"visitor"}
         flow = self.flow()
         self.assertEqual([t for t, _ in flow.run_once()], ["o/r#2"])  # #3 stays held
-        self.assertTrue(flow._issue_held(REPO, 3))
-        self.assertFalse(flow._issue_held(REPO, 2))
+        cfg = flow.repos[REPO]
+        self.assertTrue(flow._issue_held(cfg, 3, cfg.holds()))
+        self.assertFalse(flow._issue_held(cfg, 2, cfg.holds()))
+
+    def test_the_repositorys_own_hold_labels_hold_like_autopilot_hold(self) -> None:
+        # v1's skip labels become hold labels at the switch; names ignore case, as on the code host.
+        self.forge.open_issues[REPO] = []
+        self.issue(2, "add() subtracts", labels=frozenset({"Needs-Decision"}))
+        self.issue(3, "add() subtracts too", labels=frozenset({"needs-decision"}))
+        self.issue(4, "add() subtracts again")
+        self.forge.labelled_by.update({2: "owner", 3: "visitor"})
+        self.forge.readers = {"visitor"}
+        flow = self.flow()
+        flow.repos[REPO] = RepoConfig(REPO, assignee="me", hold_labels=("needs-decision",))  # type: ignore[index]
+        self.assertEqual([t for t, _ in flow.run_once()], ["o/r#3"])  # #2 held by the owner's label
+        ticket = "o/r#3"
+        issue = self.forge.open_issues[REPO][1]
+        self.forge.open_issues[REPO][1] = Issue(issue.number, issue.title, issue.body, frozenset({"needs-decision"}),
+                                                issue.assignees)  # fmt: skip
+        self.forge.labelled_by[3] = "owner"  # now the owner holds the ticket at work
+        flow._holds.clear()
+        self.assertTrue(flow._held(ticket))
 
     def test_labels_that_cannot_be_read_hold_the_repository_without_stopping_the_gate(self) -> None:
         flow = self.flow()
@@ -660,7 +686,9 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
         self.rooms.open = opener  # type: ignore[method-assign]
         self.assertEqual(self.ledger.facts("o/r#1").get("writer_runs", 0), 0)
-        self.assertEqual(self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 4)  # the taken room was no login wait
+        self.assertEqual(
+            self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 4
+        )  # the taken room was no login wait
         # After an hour of quick tries: the general pace, and the owner hears once.
         for _ in range(LOGIN_QUICK_TRIES - 4):
             self.now[0] += LOGIN_WAIT_SECONDS
@@ -757,6 +785,45 @@ class FlowTest(unittest.TestCase):
         self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
         self.assertTrue(second.seen)
 
+    def test_an_irreversible_line_waits_for_the_owner_to_merge_it(self) -> None:
+        # SPEC §2, class one: deleting data is merged by the owner, even outside the migration directories.
+        self.writer.script = FIX + " && mkdir -p ops && echo 'TRUNCATE sessions;' > ops/reset.sql"
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(ticket, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertEqual(self.ledger.facts(ticket)["owner_merge"], ["ops/reset.sql: TRUNCATE"])
+        self.assertIsNone(self.ledger.facts(ticket).get("migration"))  # delivery waits for no migration record
+        self.assertIn("ops/reset.sql: TRUNCATE", self.notifier.sent[-1].body)
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        number = int(str(self.ledger.facts(ticket)["pull"]))
+        with self.assertRaisesRegex(Refused, "irreversible"):
+            flow.broker.merge(
+                REPO, number, "main", ReviewPolicy(1, "writer-family", frozenset()), ticket_id=ticket, generation=1
+            )
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = PullRequest(
+            number, pull.head_branch, pull.head_sha, True, "main", "owner-sha"
+        )
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+
+    def test_a_line_the_file_already_had_is_not_the_changes_doing(self) -> None:
+        (self.origin / "ops").mkdir()
+        (self.origin / "ops" / "reset.sh").write_text("terraform destroy -target=module.preview\n")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-q", "-m", "an old script")
+        self.writer.script = FIX + " && echo 'echo done' >> ops/reset.sh && echo '<p class=\"truncate\">' > page.tsx"
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.PASSED
+        flow.run_once()
+        self.assertIsNone(self.ledger.facts(ticket).get("owner_merge"))
+        self.assertTrue(any(w.startswith("merge") for w in self.forge.writes))
+
     def test_a_migration_cannot_be_approved_for_the_gate_to_merge(self) -> None:
         # SPEC §6.4, first version: the owner merges a migration by hand; no signature lets the gate do it.
         self.writer.script = FIX + " && mkdir -p migrations && echo 'DROP TABLE t;' > migrations/0001.sql"
@@ -770,7 +837,9 @@ class FlowTest(unittest.TestCase):
         self.assertIn("merged and applied by the owner", self.notifier.sent[-1].body)
         number = int(str(self.ledger.facts(ticket)["pull"]))
         with self.assertRaisesRegex(Refused, "irreversible"):
-            flow.broker.merge(REPO, number, "main", ReviewPolicy(2, "writer-family", frozenset()), ticket_id=ticket, generation=1)
+            flow.broker.merge(
+                REPO, number, "main", ReviewPolicy(2, "writer-family", frozenset()), ticket_id=ticket, generation=1
+            )
         with self.assertRaises(ApprovalError):
             ask(self.gate(flow), argparse.Namespace(what="merge", ticket=ticket))
 
@@ -789,7 +858,9 @@ class FlowTest(unittest.TestCase):
         self.assertIn("migrations/0001.sql", self.notifier.sent[-1].body)
         number = int(str(self.ledger.facts(ticket)["pull"]))
         pull = self.forge.pulls[(REPO, number)]
-        self.forge.pulls[(REPO, number)] = PullRequest(number, pull.head_branch, pull.head_sha, True, "main", "owner-sha")
+        self.forge.pulls[(REPO, number)] = PullRequest(
+            number, pull.head_branch, pull.head_sha, True, "main", "owner-sha"
+        )
         flow.run_once()
         self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
         self.assertEqual(self.ledger.facts(ticket)["merge_sha"], "owner-sha")
@@ -889,7 +960,9 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(flow.work("o/r#1"), Step.PUBLISHED)
         self.assertEqual(flow.work("o/r#2"), Step.WAITING)
         self.assertIs(self.ledger.ticket("o/r#2").state, State.WAITING_RESOURCE)
-        self.assertIn("allowance", str(self.ledger.events(kind=EventKind.TICKET, ticket_id="o/r#2")[-1].payload["reason"]))
+        self.assertIn(
+            "allowance", str(self.ledger.events(kind=EventKind.TICKET, ticket_id="o/r#2")[-1].payload["reason"])
+        )
 
     def test_a_push_that_did_not_finish_still_counts_against_the_allowance(self) -> None:
         # Found in review: between the push and the move to published the ticket did not count.
@@ -902,7 +975,9 @@ class FlowTest(unittest.TestCase):
         self.forge.fail_next(after_effect=True)  # the push landed, but nobody heard back
         self.assertEqual(flow.work("o/r#1"), Step.WAITING)
         self.assertEqual(flow.work("o/r#2"), Step.WAITING)
-        self.assertIn("allowance", str(self.ledger.events(kind=EventKind.TICKET, ticket_id="o/r#2")[-1].payload["reason"]))
+        self.assertIn(
+            "allowance", str(self.ledger.events(kind=EventKind.TICKET, ticket_id="o/r#2")[-1].payload["reason"])
+        )
 
     def test_a_worker_prepares_only_with_the_ticket_in_hand(self) -> None:
         # Found in review: a worker read the policies (fetching, maybe notifying) before taking the ticket.
