@@ -49,7 +49,9 @@ Judge the change against the ticket and the conventions of the code around it. S
 - low: everything else, including inputs and conditions outside what the ticket and the surrounding
   code handle, unless the ticket is about them: extreme or special float values, values near type
   limits; files, permissions or database objects changed by someone else while the program runs;
-  unusual file names or encodings. Also low: a weakness the neighbouring code already has and the
+  unusual file names or encodings; text in other writing systems, emoji and grapheme-cluster
+  splitting, Unicode normalization and case-folding corner cases (a ticket about plain words is not
+  about these). Also low: a weakness the neighbouring code already has and the
   change merely shares, style, naming and alternatives.
 Every high or medium finding names a concrete input or scenario and what goes wrong.
 {questions}
