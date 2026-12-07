@@ -394,10 +394,14 @@ class GitHubForge:
             raise ForgeTemporaryError(f"cannot tell who added {label} to #{number}")
         return self._may_write(repo, actor)  # unknown: held
 
-    def _may_write(self, repo: str, actor: str) -> bool:
-        """Whether ``actor`` has write access to ``repo``; raises when GitHub does not say."""
+    def _may_write(self, repo: str, actor: str, *, unknown_is_no: bool = False) -> bool:
+        """Whether ``actor`` has write access to ``repo``; raises when GitHub does not say. ``unknown_is_no``: an
+        account GitHub knows nothing about (a deleted user, some bot logins: the lookup answers 404 or 422) is
+        simply not a writer; errors of the host itself still raise."""
         who = urllib.parse.quote(actor, safe="")
         access = self._get(f"/repos/{repo}/collaborators/{who}/permission")
+        if access is None and unknown_is_no:
+            return False
         if not isinstance(access, dict) or not isinstance(access.get("permission"), str):
             raise ForgeTemporaryError(f"cannot tell whether {actor} may write to {repo}")
         return access["permission"] in ("admin", "write")
@@ -412,14 +416,14 @@ class GitHubForge:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), int):
                     continue
                 body = str(item.get("body") or "")
-                if not body.strip() or str(item.get("state") or "") == "PENDING":
-                    continue  # an approval with no text, or a draft nobody has submitted
+                if not body.strip() or str(item.get("state") or "") in ("PENDING", "APPROVED", "DISMISSED"):
+                    continue  # no text, a draft nobody has submitted, an approval (words of approval ask for no change)
                 found.append(ReviewNote(f"{kind}:{item['id']}", str((item.get("user") or {}).get("login") or ""), body,
                                         str(item.get("commit_id") or ""), str(item.get("path") or "")))
         allowed: dict[str, bool] = {}
         for note in found:
             if note.author and note.author not in allowed:
-                allowed[note.author] = self._may_write(repo, note.author)
+                allowed[note.author] = self._may_write(repo, note.author, unknown_is_no=True)
         return tuple(n for n in found if allowed.get(n.author))
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
@@ -560,6 +564,9 @@ class GitHubForge:
         if pull is None:
             raise ForgeTemporaryError("the code host answered without a pull request")
         return pull
+
+    def update_pull_request(self, repo: str, number: int, body: str) -> None:
+        self._write("PATCH", f"/repos/{_repo(repo)}/pulls/{int(number)}", {"body": body})
 
     def comment(self, repo: str, number: int, body: str) -> None:
         self._write("POST", f"/repos/{_repo(repo)}/issues/{int(number)}/comments", {"body": body})

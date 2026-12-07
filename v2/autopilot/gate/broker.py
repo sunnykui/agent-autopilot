@@ -84,10 +84,13 @@ class ReviewPolicy:
     required_families: int
     writer_family: str
     questions: frozenset[str]  # owner-approved checklist questions every counted review answered (may be empty)
+    # Other families whose edits are part of the head (a backup writer took over, a rework by another family):
+    # the independent review must come from a family that wrote none of it.
+    also_wrote: frozenset[str] = frozenset()
 
     def satisfied_by(self, passed: frozenset[str]) -> bool:
-        """The one rule for enough reviews: ``required_families`` families passed, one not the writer's."""
-        return len(passed) >= self.required_families and bool(passed - {self.writer_family})
+        """The one rule for enough reviews: ``required_families`` families passed, one that wrote none of the head."""
+        return len(passed) >= self.required_families and bool(passed - {self.writer_family} - self.also_wrote)
 
 
 def _one_writer[**P, T](method: Callable[P, T]) -> Callable[P, T]:
@@ -260,7 +263,7 @@ class Broker:
     @_one_writer
     def open_pull_request(
         self, repo: str, branch: str, base_branch: str, *, ticket_id: str, issue: int, title: str, summary: str,
-        generation: int, revert: bool = False,
+        generation: int, revert: bool = False, refresh_body: bool = False,
     ) -> PullRequest:  # fmt: skip
         title, body = redact(title), f"{redact(summary).rstrip()}\n\nRefs #{issue}"
         if closing_keyword(title) or closing_keyword(body):
@@ -270,6 +273,11 @@ class Broker:
         if existing is not None:
             if existing.base_branch != base_branch:
                 raise Refused(f"{branch} already has a pull request into {existing.base_branch!r}")
+            if refresh_body:  # the open request keeps the text of an earlier candidate: an idempotent overwrite
+                try:
+                    self._forge.update_pull_request(repo, existing.number, body)
+                except ForgeRejected as rejected:
+                    raise Refused(f"the code host refused: {rejected}") from rejected
             return existing
         op_id = self._ledger.prepare_intent(
             "open_pr",

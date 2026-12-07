@@ -167,7 +167,7 @@ class FixForwardThroughTheFlowTest(Harness):
         self.assertIs(self.ledger.ticket(TICKET).state, State.RUNNING)
         self.h.writer.script = FIX + "; echo '# fix' >> calc.py"
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
-        self.assertIn("the help button was not found", self.h.writer.started[-1].instructions)
+        self.assertIn("the help button was not found", "\n".join(self.h.writer.started[-1].hints))
         self.assertEqual(len(analyst.seen), 1)  # the analysis is reused, not asked again
         second = self.ledger.facts(TICKET)
         self.assertNotEqual(second["pull"], first["pull"])  # a new pull request
@@ -177,6 +177,7 @@ class FixForwardThroughTheFlowTest(Harness):
         self.assertIs(self.ledger.ticket(TICKET).state, State.MERGED)
         sha = str(self.ledger.facts(TICKET)["merge_sha"])
         self.forge.talk[(REPO, 1)] = [Comment("owner", f"accepted: {sha[:12]}")]
+        self.forge.closed_issues.add((REPO, 1))  # the owner's command posts the receipt and closes the issue
         round_(passedIssues=[1])
         self.assertIs(self.ledger.ticket(TICKET).state, State.CLOSED)
 

@@ -32,6 +32,7 @@ from autopilot.gate.executor import (
     Reason,
     WriteExecutor,
     is_protected,
+    looks_secret,
 )
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.pagefetch import PageFetcher
@@ -61,6 +62,7 @@ from autopilot.kernel.interfaces import (
     LoginUnavailable,
     Notice,
     Notifier,
+    ReviewNote,
     Role,
     Sandbox,
     SandboxBusy,
@@ -119,6 +121,7 @@ MAX_REVIEWER_FAULTS = 3
 MAX_PR_NOTES = 20  # human review comments given to the writer in one go
 PR_NOTE_CHARS = 2000
 PR_NOTES_KEPT = 500  # how many comment ids are remembered as handed over
+PR_NOTES_BACKLOG = 200  # how many comments that did not fit in a batch are kept for the next one
 STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
 OPEN_FINDINGS_NOTE = (
     "Reviewers found problems earlier; they are listed in the reference material and still have to be fixed."
@@ -673,7 +676,10 @@ class TicketFlow:
 
     def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:
         """The analysis of the ticket's current text, if it is ready."""
-        if facts.get("analysis_of") != self._key(facts):
+        # The analysis of the text the ticket had when the work began stands for the whole of this work: a comment or
+        # an edit that arrives meanwhile does not take it away (the next work pass analyses the new text), unless
+        # that new text could not be analysed.
+        if facts.get("analysis_of") != self._key(facts) and facts.get("analysis_failed_of") == self._key(facts):
             return None
         found = Analysis.from_fact(facts.get("analysis"))
         return found if found is not None and found.verdict != BLOCKED else None
@@ -733,6 +739,12 @@ class TicketFlow:
         back: list[float] = []  # when each writer family that is out of quota is back
         # Unfinished edits of an earlier run (timeout, quota, a refused patch) are the starting point of this one.
         seed = _seed_of(facts, start)
+        if seed and looks_secret(seed):  # one kept before the gate looked for credentials in unfinished edits
+            seed = b""
+        # Every family whose edits are in what this run builds on (an earlier candidate, a kept unfinished patch,
+        # the patch handed to the next writer): the reviews must include one family that wrote none of it.
+        contributors = set(_texts(facts.get("writer_families"))) | (set(_texts(facts.get("seed_families")))
+                                                                    if seed else set())  # fmt: skip
         partial, partial_writer = b"", None  # the latest unfinished edits of a writer that ran out of quota
         for writer in (self.writer, *self.backup_writers):
             family = writer.capabilities().family
@@ -782,8 +794,9 @@ class TicketFlow:
                 until = self._quota_out(family, quota.words(result))
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(until)}"
                 back.append(until)
-                if patch.strip():  # the next writer goes on from these edits instead of starting over
-                    seed, partial, partial_writer = patch, patch, writer
+                if patch.strip() and not looks_secret(patch):  # never handed to another model: not even a refusal
+                    seed, partial, partial_writer = patch, patch, writer  # the next writer goes on from these edits
+                    contributors.add(family)
                 continue
             break
         else:
@@ -830,13 +843,17 @@ class TicketFlow:
         except PatchRejected as rejected:
             said = f"The gate refused the change ({rejected.reason.value}): {rejected}"
             # Unfinished edits that the gate refused stay the starting point of the next run (never one with a secret).
-            keep = bool(salvage) and rejected.reason is not Reason.SECRET and len(patch) <= SEED_MAX_BYTES
+            # The gate stops at the first reason it finds (a link can be refused before the scan for secrets), so
+            # the reason alone says nothing about a credential: the patch is looked at here as well.
+            keep = (bool(salvage) and rejected.reason is not Reason.SECRET and len(patch) <= SEED_MAX_BYTES
+                    and not looks_secret(patch))  # fmt: skip
+            made_by = {*contributors, writer.capabilities().family}
             if keep:
                 said = f"Your previous run {salvage}; its edits are in your working tree. {said}"
             # Not a review round: what the reviewers asked for is still open, and goes back with the refusal.
             open_findings = self._open_findings(ticket, start)
             self._fact(ticket, feedback=[said, *([OPEN_FINDINGS_NOTE] if open_findings else [])], hints=open_findings,
-                       seed_start=start if keep else None,
+                       seed_start=start if keep else None, seed_families=sorted(made_by) if keep else None,
                        seed_patch=base64.b64encode(patch).decode("ascii") if keep else None)  # fmt: skip
             return Step.AGAIN
         if salvage:
@@ -844,8 +861,10 @@ class TicketFlow:
             salvaged = {"gate": "writer", "decision": "salvaged", "note": note}
             self.ledger.record(EventKind.GATE_DECISION, ticket, salvaged)
         # A new candidate is progress: earlier failures of the writer no longer count against it.
+        family = writer.capabilities().family
         self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, **_env_reset(),
-                   head_writer_family=writer.capabilities().family, seed_patch=None, seed_start=None)  # fmt: skip
+                   head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
+                   writer_families=sorted({*contributors, family}))  # fmt: skip
         return None
 
     def _judge(self, ticket: str, cfg: RepoConfig) -> Step | None:
@@ -984,7 +1003,8 @@ class TicketFlow:
             return self._wait_resource(ticket, "a reviewer family is out of quota until " + _when(min(out_until)),
                                        seconds=self._seconds_until(min(out_until)))  # fmt: skip
         passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
-        if not ReviewPolicy(required, family, frozenset(e.id for e in asked)).satisfied_by(passed):
+        policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), self._wrote_all(facts))
+        if not policy.satisfied_by(passed):
             # Too few reviewer families configured for what this change now needs: no caller may go on as if
             # it passed (the migration branch would tell the owner it passed every check).
             got = ", ".join(sorted(passed)) or "none"
@@ -1023,7 +1043,7 @@ class TicketFlow:
         if closing_keyword(title):
             title = f"change for issue {number}"
         asked = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, candidate.paths))
-        policy = ReviewPolicy(required, writer_family, asked)
+        policy = ReviewPolicy(required, writer_family, asked, self._wrote_all(facts))
         # Publications go one at a time, so the repository's allowance of pushed, unfinished tickets holds
         # with several workers too (intake checks it as well, but two claimed tickets may publish at once).
         with locks.held(self.ledger.lock_path("publish")):
@@ -1047,20 +1067,33 @@ class TicketFlow:
                 f"- Reviewed by {required} model family(ies), one other than the writer's\n"
                 "- Tests checked by the gate: base vs candidate, new tests fail on the base"
             )
-            specs = e2e.verify_lines(candidate.paths, cfg.e2e_rules)  # read by the owner's acceptance command
+            specs = self._verify_specs(cfg, candidate)  # read by the owner's acceptance command
             if specs:
                 summary += "\n\n" + "\n".join(specs)
+            # A pull request that is already open (a rework pushed to it) has the body of the first candidate: it is
+            # written again when the specs listed in it are not those of this head.
+            stale = _texts(self.ledger.facts(ticket).get("verify_specs")) != specs
             pull = self.broker.open_pull_request(
                 cfg.repo, branch, cfg.base_branch, ticket_id=ticket, issue=number,
-                title=f"autopilot: {title}"[:200], summary=summary, generation=generation,
+                title=f"autopilot: {title}"[:200], summary=summary, generation=generation, refresh_body=stale,
             )  # fmt: skip
         except OutcomeUnknown:
             return self._wait_resource(ticket, "a write to the code host has an unknown outcome", seconds=300)
         except (Refused, ForgeTemporaryError, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
-        self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family)
+        self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family,
+                   verify_specs=specs)  # fmt: skip
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason=f"pull request #{pull.number}")
         return Step.PUBLISHED
+
+    def _verify_specs(self, cfg: RepoConfig, candidate: Candidate) -> list[str]:
+        """The ``Verify-E2E-Spec:`` lines of the candidate: the specs it has, not the ones it deletes."""
+        if not cfg.e2e_rules.on:
+            return []
+        mirror = self.mirrors(cfg.repo)
+        alive = [c.path for c in mirror.changes(candidate.base_sha, mirror.tree_of(candidate.head_sha))
+                 if c.status != "D"]  # fmt: skip
+        return e2e.verify_lines(alive, cfg.e2e_rules)
 
     # -- after publishing ---------------------------------------------------
 
@@ -1092,7 +1125,7 @@ class TicketFlow:
             return Step.PENDING
         except ForgeRejected as error:
             return self._wait_human(ticket, f"the code host refused a read: {error}")
-        if state is State.PUBLISHED:
+        if state in (State.PUBLISHED, State.ENQUEUED):  # an enqueued ticket may wait for a brake: people may speak
             step = self._people_asked(ticket, cfg, number, head)
             if step is not None:
                 return step
@@ -1201,9 +1234,12 @@ class TicketFlow:
             self._fact(ticket, owner_merge=None, migration=None)  # a rework took the line out: no longer the owner's
         if self.merge_hold(cfg.repo):
             return Step.PENDING  # delivery holds merges (a failed release is being withdrawn): SPEC §6.2
+        halted = self._halt(ticket, cfg)  # the checks and reviews above take long: the issue is read afresh
+        if halted is not None:
+            return halted
         if state is State.PUBLISHED:
             self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
-        policy = ReviewPolicy(required, self._wrote(facts), frozenset(e.id for e in asked))
+        policy = ReviewPolicy(required, self._wrote(facts), frozenset(e.id for e in asked), self._wrote_all(facts))
         try:
             merge_sha = self.broker.merge(
                 cfg.repo, number, cfg.base_branch, policy, ticket_id=ticket, generation=self.ledger.generation()
@@ -1228,12 +1264,19 @@ class TicketFlow:
             notes = self.forge.review_notes(cfg.repo, number)
         except (ForgeTemporaryError, ForgeRejected):
             return None  # not being able to read them is no reason to stop; the next pass asks again
-        seen = set(_texts(self.ledger.facts(ticket).get("pr_notes_seen")))
+        facts = self.ledger.facts(ticket)
+        seen = set(_texts(facts.get("pr_notes_seen")))
         fresh = [n for n in notes if n.key not in seen and marker_of(n.body) is None]
-        if not fresh:
+        owed = [ReviewNote(str(d.get("key")), str(d.get("author")), str(d.get("body")), "", str(d.get("path") or ""))
+                for d in _list_of_dicts(facts.get("pr_notes_backlog"))]  # left over from a batch that was full
+        if not fresh and not owed:
             return None
-        current = [n for n in fresh if not n.head_sha or n.head_sha == head][:MAX_PR_NOTES]
+        # What did not fit in one batch is kept (and owed to the writer first next time), never marked as handed over.
+        batch = [*owed, *(n for n in fresh if not n.head_sha or n.head_sha == head)]
+        current, overflow = batch[:MAX_PR_NOTES], batch[MAX_PR_NOTES:]
         remembered = [*seen, *(n.key for n in fresh)][-PR_NOTES_KEPT:]
+        backlog = [{"key": n.key, "author": n.author, "body": n.body[:PR_NOTE_CHARS], "path": n.path}
+                   for n in overflow][:PR_NOTES_BACKLOG]  # fmt: skip
         if not current:
             self._fact(ticket, pr_notes_seen=remembered)
             return None
@@ -1246,7 +1289,7 @@ class TicketFlow:
         step = self._rework(ticket, ["People reviewing the pull request asked for changes; answer each comment that "
                                      "is right for this ticket, in the code and its tests."], hints)  # fmt: skip
         if step is Step.REWORK:  # a rework that could not start (no free slot) leaves them for the next pass
-            self._fact(ticket, pr_notes_seen=remembered)
+            self._fact(ticket, pr_notes_seen=remembered, pr_notes_backlog=backlog)
         return step
 
     def _owner_merged(self, ticket: str) -> Step:
@@ -1551,7 +1594,7 @@ class TicketFlow:
         """The reviewers to ask: ``_pick_reviewers``, but a family out of quota whose review is still needed gives
         way to another family of the same kind (the writer's or not) that is not out. None to give way to: it stays
         in the list, and the review waits for its reset."""
-        wanted = self._pick_reviewers(required, family)
+        wanted = self._pick_reviewers(required, family, self._wrote_all(self.ledger.facts(ticket)))
         out = {a.capabilities().family for a in self.review_agents if self._quota_back(a.capabilities().family)}
         used = {a.capabilities().family for a in wanted}
         picked: list[AgentAdapter] = []
@@ -1604,10 +1647,18 @@ class TicketFlow:
         """The family that wrote the current head (a backup writer may have written it)."""
         return str(facts.get("head_writer_family") or facts.get("writer_family") or self.writer.capabilities().family)
 
-    def _pick_reviewers(self, required: int, writer_family: str) -> list[AgentAdapter]:
-        """Other families first; the writer's own family only as a further, fresh session (SPEC §5.1)."""
-        others = [a for a in self.review_agents if a.capabilities().family != writer_family]
-        same = [a for a in self.review_agents if a.capabilities().family == writer_family]
+    def _wrote_all(self, facts: Mapping[str, object]) -> frozenset[str]:
+        """Every family whose edits are part of the head (a backup writer, a rework by another family, a handed-on
+        unfinished patch): an independent review comes from none of them."""
+        return frozenset(_texts(facts.get("writer_families"))) | {self._wrote(facts)}
+
+    def _pick_reviewers(
+        self, required: int, writer_family: str, also: frozenset[str] = frozenset()
+    ) -> list[AgentAdapter]:
+        """Other families first; a family that wrote part of the head only as a further, fresh session (SPEC §5.1)."""
+        wrote = {writer_family} | also
+        others = [a for a in self.review_agents if a.capabilities().family not in wrote]
+        same = [a for a in self.review_agents if a.capabilities().family in wrote]
         picked, families = [], set()
         for agent in others:
             if agent.capabilities().family not in families:
@@ -1844,7 +1895,25 @@ class TicketFlow:
 
     def _release_if_gone(self, ticket: str) -> Step:
         why = self.issue_gone(ticket)
-        return self._release(ticket, why) if why else Step.IDLE
+        if not why or self._merge_may_have_landed(ticket):
+            return Step.IDLE  # a merge that may have landed is recorded by ``settle`` / ``_owner_merged`` first
+        return self._release(ticket, why)
+
+    def _merge_may_have_landed(self, ticket: str) -> bool:
+        """The change may be on the main branch already without the ledger knowing: a merge request whose outcome
+        is unsettled, or a pull request the host shows as merged (the gate crashed before recording it, or the
+        owner merged it). Such a ticket is never released: it is followed to ``MERGED``. A pull request that
+        cannot be read counts as possibly merged (not knowing is no reason to let go)."""
+        facts = self.ledger.facts(ticket)
+        if not facts.get("pull"):
+            return False
+        if any(i.ticket_id == ticket and i.kind == "merge" for i in self.ledger.unresolved_intents()):
+            return True
+        try:
+            pull = self.forge.pull_request(self.ledger.ticket_repo(ticket), _int(facts["pull"]))
+        except (ForgeTemporaryError, ForgeRejected):
+            return True
+        return pull is not None and pull.merged
 
     def _release(self, ticket: str, why: str) -> Step:
         try:
@@ -2143,6 +2212,10 @@ def _seed_of(facts: Mapping[str, object], start: str) -> bytes:
         return base64.b64decode(raw, validate=True)
     except ValueError:
         return b""
+
+
+def _list_of_dicts(value: object) -> list[Mapping[str, object]]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
 def _int(value: object) -> int:

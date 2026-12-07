@@ -181,6 +181,16 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.verifier.runs[0], ("dev", sha, ("fa", "fb", "health")))
         self.assertEqual(self.verifier.runs[1][0], "prod")
 
+    def test_a_ticket_whose_failed_acceptance_waits_for_a_slot_is_not_carried_on_to_closed(self) -> None:
+        ticket, sha = self.merged_ticket({"a.py": "A = 2\n"})
+        self.ledger.record(EventKind.FACT, ticket, {"fix_forward_wait": "the live check failed"})
+        self.deliver_fully()
+        self.assertEqual(self.state(ticket), State.MERGED)  # the pending fix is not lost to a close
+        self.assertNotIn((REPO, 1), self.forge.closed_issues)
+        self.ledger.record(EventKind.FACT, ticket, {"fix_forward_wait": ""})
+        self.deliver_fully()
+        self.assertEqual(self.state(ticket), State.CLOSED)
+
     def test_production_checks_only_what_changed_plus_the_baseline(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})
         self.deliver_fully()

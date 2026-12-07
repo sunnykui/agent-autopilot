@@ -335,6 +335,9 @@ class FakeForge:
         self._write(f"open {repo} {head_branch}", effect)
         return self.pulls[(repo, number)]
 
+    def update_pull_request(self, repo: str, number: int, body: str) -> None:
+        self._write(f"edit {repo} #{number}", lambda: self.bodies.__setitem__((repo, number), body))
+
     def comments(self, repo: str, number: int) -> Sequence[str]:
         return tuple(self.notes.get((repo, number), ()))
 

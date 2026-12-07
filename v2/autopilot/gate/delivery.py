@@ -1067,9 +1067,10 @@ class Delivery:
         for ticket in self.ledger.tickets(State.MERGED, State.DEPLOYED, State.VERIFIED):
             if self.ledger.ticket_repo(ticket) != cfg.repo:
                 continue
-            sha = str(self.ledger.facts(ticket).get("merge_sha", ""))
-            if not sha:
-                continue
+            facts = self.ledger.facts(ticket)
+            sha = str(facts.get("merge_sha", ""))
+            if not sha or facts.get("fix_forward_wait"):
+                continue  # a failed live acceptance waits for a slot to be fixed: it is not carried on meanwhile
             state = self.ledger.ticket(ticket).state
 
             def contains(version: Version | None, sha: str = sha) -> bool:

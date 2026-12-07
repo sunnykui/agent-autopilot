@@ -237,6 +237,12 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
                     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
             except Exception as error:  # noqa: BLE001 - the last verdict stays; tickets go on
                 print(f"{type(guard).__name__}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        if gate.acceptance is not None:  # before intake: a slot a worker freed goes to a failing live change first
+            try:
+                for note in gate.acceptance.fix_waiting():
+                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+            except Exception as error:  # noqa: BLE001 - tried again on the next pass; tickets go on
+                print(f"acceptance: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         for ticket, step in gate.flow.run_once():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
         if once:  # one pass: the workers it started finish within it

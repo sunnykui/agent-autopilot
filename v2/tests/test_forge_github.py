@@ -371,6 +371,45 @@ class TicketContextReadsTest(GitHubTest):
         with self.assertRaises(ForgeTemporaryError):
             forge.download(self.UPLOAD, max_bytes=10)
 
+    def review_routes(self, **access: Response) -> dict[tuple[str, str], Response]:
+        reviews = [
+            {"id": 1, "state": "CHANGES_REQUESTED", "body": "fix the empty case", "user": {"login": "ghost"}},
+            {"id": 2, "state": "APPROVED", "body": "LGTM, tests read well", "user": {"login": "alice"}},
+            {"id": 3, "state": "DISMISSED", "body": "old remark", "user": {"login": "alice"}},
+            {"id": 4, "state": "COMMENTED", "body": "please rename it", "user": {"login": "alice"}},
+            {"id": 5, "state": "CHANGES_REQUESTED", "body": "off by one", "user": {"login": "bob"}},
+        ]
+        inline = [{"id": 9, "body": "here too", "user": {"login": "alice"}, "path": "a.py", "commit_id": SHA}]
+        routes: dict[tuple[str, str], Response] = {
+            ("GET", "/repos/o/r/pulls/5/reviews"): Response(200, reviews, {}),
+            ("GET", "/repos/o/r/pulls/5/comments"): Response(200, inline, {}),
+            ("GET", "/repos/o/r/collaborators/alice/permission"): Response(200, {"permission": "write"}, {}),
+            ("GET", "/repos/o/r/collaborators/bob/permission"): Response(200, {"permission": "admin"}, {}),
+        }
+        routes.update({("GET", f"/repos/o/r/collaborators/{who}/permission"): reply for who, reply in access.items()})
+        return routes
+
+    def test_an_approval_is_not_a_request_for_changes(self) -> None:
+        forge = self.forge(self.review_routes(ghost=Response(404, {"message": "Not Found"}, {})))[0]
+        keys = {n.key for n in forge.review_notes("o/r", 5)}
+        self.assertEqual(keys, {"review:4", "review:5", "line:9"})  # not the approval, not the dismissed review
+
+    def test_an_author_github_knows_nothing_about_does_not_stop_the_others(self) -> None:
+        for unknown in (Response(404, {"message": "Not Found"}, {}), Response(422, {}, {})):
+            with self.subTest(status=unknown.status):
+                forge = self.forge(self.review_routes(ghost=unknown))[0]
+                self.assertIn("review:5", {n.key for n in forge.review_notes("o/r", 5)})
+
+    def test_a_failing_host_still_stops_the_read(self) -> None:
+        forge = self.forge(self.review_routes(alice=Response(503, {}, {})))[0]
+        with self.assertRaises(ForgeTemporaryError):
+            forge.review_notes("o/r", 5)
+
+    def test_the_body_of_an_open_pull_request_can_be_replaced(self) -> None:
+        forge, stub = self.forge({("PATCH", "/repos/o/r/pulls/5"): Response(200, {"number": 5}, {})})
+        forge.update_pull_request("o/r", 5, "new text")
+        self.assertEqual([c[0] for c in stub.calls], ["PATCH"])
+
 
 if __name__ == "__main__":
     unittest.main()

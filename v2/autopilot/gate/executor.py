@@ -134,6 +134,13 @@ def _suspicious(text: str) -> dict[int, tuple[str, str]]:
     return found
 
 
+def looks_secret(patch: bytes) -> bool:
+    """Whether any line of a patch (added or not) looks like a credential. Stricter than the patch gate's own scan
+    (which lets through what the file had before): used where a patch must not go on at all, such as an
+    unfinished one that is kept or handed to another model."""
+    return bool(_suspicious(patch.decode("utf-8", "replace")))
+
+
 def is_protected(path: str, patterns: Sequence[str]) -> bool:
     folded = path.casefold()
     for pattern in patterns:
