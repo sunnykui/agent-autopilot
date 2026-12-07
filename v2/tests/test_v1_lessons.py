@@ -9,13 +9,12 @@ keeps it honest:
 * a row marked ``covered`` must name at least one test, a ``dropped`` or ``owner_decision`` row a reason, a
   ``planned`` row the change set that will build it (or "needs a test").
 
-Planned rows are allowed while v2 is being finished; set ``AP2_STRICT_LESSONS=1`` to fail while any are left.
+No row may stay planned: every v1 lesson is proven by a v2 test or carries the reason v2 does not take it (2026-12-07).
 """
 
 from __future__ import annotations
 
 import ast
-import os
 import tomllib
 import unittest
 from collections import Counter
@@ -133,7 +132,6 @@ class LessonTable(unittest.TestCase):
             + (f"; still planned: {', '.join(planned)}" if planned else ""),
         )
 
-    @unittest.skipUnless(os.environ.get("AP2_STRICT_LESSONS") == "1", "set AP2_STRICT_LESSONS=1 to need none planned")
     def test_nothing_left_planned(self) -> None:
         planned = [str(row["id"]) for row in self.rows if row["status"] == "planned"]
         self.assertEqual(planned, [], "every v1 lesson needs a v2 test or an explicit reason before cutover")

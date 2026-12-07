@@ -372,15 +372,15 @@ tests = [
 id = "review-delta-and-previous-findings"
 source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (4: previous_round_defects reach round 2); test_verified_followup_candidate_does_not_inherit_stale_defects_from_an_older_candidate; V1_LESSONS_TRIAGE.md row 12"
 lesson = "From round two on the reviewer sees what it said last time and the incremental diff, only reports high/medium problems, and does not move the goalposts."
-status = "planned"
-planned_in = "review-rounds change set (delta plus previous findings)"
+status = "covered"
+tests = ["tests/test_review_rounds.py::test_the_second_round_gets_the_earlier_findings_and_the_change_since", "tests/test_review_rounds.py::test_findings_of_the_other_family_reach_the_next_round_too", "tests/test_review_rounds.py::test_a_new_medium_finding_outside_the_change_is_lowered_and_passes", "tests/test_review_rounds.py::test_a_new_medium_finding_in_the_change_still_blocks"]
 
 [[lesson]]
 id = "review-non-convergence-stop"
 source = "docs/v2/RETRO-2026-12-07.md step 5 (videoclaw #321 reviewer pushed every round to a smaller viewport); V1_LESSONS_TRIAGE.md 'review scope drifts every round'"
 lesson = "A round that only pushes the previous finding to a more extreme case, with no new class of problem, stops the loop and goes to the owner instead of another rework."
-status = "planned"
-planned_in = "review-rounds change set (non-convergence stop)"
+status = "covered"
+tests = ["tests/test_review_rounds.py::test_three_rounds_on_the_same_place_wait_for_the_owner", "tests/test_review_rounds.py::test_two_rounds_on_the_same_place_do_not", "tests/test_review_rounds.py::test_rounds_on_different_places_do_not", "tests/test_review_rounds.py::test_after_the_owner_resumes_three_more_rounds_are_needed"]
 
 [[lesson]]
 id = "review-fix-the-class-not-the-instance"
@@ -507,8 +507,8 @@ tests = ["tests/test_flow.py::test_weak_tests_never_publish_and_the_ticket_is_ex
 id = "writer-verify-failure-tail"
 source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (2a: verify excerpt keeps the chronological tail error, never '0 errors'); test_the_quoted_line_is_the_error_not_the_first_frame...; V1_LESSONS_TRIAGE.md row 10"
 lesson = "When checks fail, the writer gets the real error from the tail of the output, not the head or an alphabetical pick."
-status = "planned"
-planned_in = "review-rounds change set (CI log tail to writer); local test-check failure text (testcheck.py tail[-600:]) has no test either"
+status = "covered"
+tests = ["tests/test_review_rounds.py::test_the_end_of_the_ci_logs_reaches_the_writer", "tests/test_review_rounds.py::test_a_failed_main_flow_run_reaches_the_writer_with_its_output"]
 
 [[lesson]]
 id = "writer-hostile-test-output-is-data"
@@ -749,15 +749,15 @@ tests = ["tests/test_references.py::test_addresses_that_are_not_public_are_refus
 id = "intake-login-gated-page-read-with-host-credentials"
 source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetcher_only_for_configured_host_and_fails_closed_when_misconfigured; test_login_script_never_echoes_credentials_in_errors; memory dev-echoai-admin-login; STATUS.md 10; V1_LESSONS_TRIAGE.md row 27 and SPEC §5.4 rule 13"
 lesson = "A Dev page that needs a login is read by the gate with a host-side login (password never on a command line or in an error), restricted to allow-listed paths and links vouched for by trusted authors."
-status = "planned"
-planned_in = "not built: gate/pagefetch.py refuses login pages (test_size_login_and_type_limits) but v2 has no authenticated browser reader; related safety item: owner comments on issue (trusted authors)"
+status = "dropped"
+reason = "v2 never reads pages with credentials: the gate holds no browser login, and adding one would put a credential behind text written by anyone who can comment. A needed page that could not be read is listed as NOT READ and the pre-work analysis then blocks and asks the owner; the live behaviour itself is checked on the deployed Dev site by the e2e acceptance with the test accounts (SPEC section 4.3)."
 
 [[lesson]]
 id = "intake-trusted-authors-for-credentialed-reads"
 source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetch_only_for_links_vouched_by_trusted_authors"
 lesson = "Credentialed reads follow only links written by the owner or collaborators, never a stranger's comment."
-status = "planned"
-planned_in = "needs a test: the owner-comment change set only writes comments; whether credentialed reads follow links by trusted authors only is the intake references change set's, and no test asserts it yet"
+status = "dropped"
+reason = "Moot in v2: there are no credentialed reads to restrict (see intake-login-gated-page-read-with-host-credentials). Everything read is fenced as untrusted data, and public pages are fetched only from hosts the owner listed in read_hosts."
 
 [[lesson]]
 id = "intake-transient-vs-permanent-failure"
@@ -1020,8 +1020,8 @@ tests = ["tests/test_flow.py::test_a_backup_writer_writes_while_the_writers_logi
 id = "quota-host-wide-and-switch-back"
 source = "v1 tests/test_agent_autopilot.py::test_host_wide_family_quota_switches_writer_to_agy_and_skips_exhausted_extra_referee; test_out_of_quota_switches_the_next_claim_to_the_fallback_writer_until_the_reset; test_bidirectional_referee_convergence_exhaustion_dream_and_quota (quota wake time parsing); STATUS.md 12"
 lesson = "A quota hit by one project or reviewer marks the family unavailable for the whole host until the reset time, the writer returns to its primary after the reset, and an exhausted extra reviewer is skipped."
-status = "planned"
-planned_in = "review-rounds change set (quota waits host-wide)"
+status = "covered"
+tests = ["tests/test_review_rounds.py::test_a_reviewer_out_of_quota_waits_for_the_reset_and_is_no_fault", "tests/test_review_rounds.py::test_a_second_ticket_does_not_run_into_the_same_exhausted_family", "tests/test_review_rounds.py::test_a_stand_in_family_reviews_while_the_first_is_out", "tests/test_review_rounds.py::test_a_writer_out_of_quota_waits_for_the_reset_the_cli_named"]
 
 [[lesson]]
 id = "quota-reviewer-quota-refunds-the-round"
@@ -1034,8 +1034,8 @@ tests = ["tests/test_flow.py::test_a_reviewer_whose_login_runs_out_waits_for_the
 id = "family-failed-at-run-time-left-out-until-ttl"
 source = "v1 tests/test_agent_autopilot.py::test_a_family_that_failed_at_run_time_is_left_out_of_the_next_plan_until_the_ttl_passes; test_agy_is_found_outside_the_service_path_and_a_family_without_a_cli_is_not_usable"
 lesson = "A reviewer family that fails at run time, or has no CLI installed, is left out of the next plan until a TTL passes, and only extra families are marked broken, never the base reviewer."
-status = "planned"
-planned_in = "review-rounds change set (quota waits host-wide / family availability); CLI-presence check belongs to doctor (not started)"
+status = "dropped"
+reason = "v2 covers the costly cases another way: a family out of quota is recorded host-wide until its reset (quota-host-wide-and-switch-back), a missing CLI or login is found by the daily doctor, and any other run-time failure of a reviewer is retried once and then classified by gate/diagnosis.py as an environment wait. A host-wide broken-family list would add a second source of truth for little gain."
 
 [[lesson]]
 id = "agent-cli-real-end-reasons"
@@ -1086,8 +1086,8 @@ tests = ["tests/test_host_pressure.py::test_load_per_cpu_over_the_limit_waits", 
 id = "host-niced-slice-and-fanout-caps"
 source = "v1 tests/test_agent_autopilot.py::test_transient_units_are_niced_and_rings_cap_fanout; test_slice_template_stays_below_burst_baseline"
 lesson = "Work runs niced in a CPU/memory-limited slice below the host's burst baseline, with toolchain thread fan-out capped, so heavy runs cannot starve the host."
-status = "planned"
-planned_in = "safety change set: host pressure (resource limits for rooms); install/ has no slice or Nice settings and no test"
+status = "covered"
+tests = ["tests/test_launch_resources.py::test_every_room_is_niced_and_weighted_below_the_host"]
 
 [[lesson]]
 id = "host-only-one-scheduler"
@@ -1175,8 +1175,8 @@ tests = ["tests/test_jsprojects.py::test_dependencies_come_from_the_cache_filled
 id = "toolchain-non-javascript-ecosystems"
 source = "v1 tests/test_agent_autopilot.py::test_round7_cargo_offline_cache_and_identity_quarantine; test_round8 (nested Rust workspace needs --manifest-path); test_round9 (workspace member in write scope); test_round10 (tracked .cargo/vendor path dependency); test_universal_require_labels_toolchains_and_verify_env (Go private modules, go.sum offline, uv)"
 lesson = "Rust, Go and uv projects need an offline dependency cache built from the base tree, a nested workspace needs its manifest path, and private Go modules must fail closed."
-status = "planned"
-planned_in = "not built: v2 test checks support Python unittest and JavaScript projects only (test_jsprojects, test_testcheck); add when a repository needs it"
+status = "dropped"
+reason = "No repository the gate works on needs Rust, Go or uv today; per the owner (2026-12-07) only what is valuable now is absorbed. The test check is per-project configuration, so such a project is added when a repository needs it."
 
 [[lesson]]
 id = "verify-only-changed-projects-and-related-tests"

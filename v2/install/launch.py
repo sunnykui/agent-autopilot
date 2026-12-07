@@ -380,6 +380,10 @@ def start_unit(cfg, role, run_id, user, home, timeout, env, argv, stdin=None):
         "-p", f"TasksMax={cfg['max_tasks']}",
         "-p", f"MemoryMax={cfg['max_memory_mb']}M",
         "-p", "MemorySwapMax=0",
+        # Below everything else on the host: a heavy test run slows itself, never the gate or the machine.
+        "-p", "Nice=10",
+        "-p", "CPUWeight=50",
+        "-p", "IOWeight=50",
         # Files: read-only system, private scratch space, only this run's home visible.
         "-p", "ProtectSystem=strict",
         "-p", "ProtectHome=tmpfs",
