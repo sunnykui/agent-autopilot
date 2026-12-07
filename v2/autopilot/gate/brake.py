@@ -257,6 +257,7 @@ class Brake:
     def _ledger_counts(self, repo: str, since: float) -> tuple[int, int, int]:
         mine = {t for t in self.ledger.tickets() if self.ledger.ticket_repo(t) == repo}
         runs = no_result = acceptance = 0
+        failed_rounds: set[tuple[str, str]] = set()  # one failed round is one failure, however many facts carry it
         for event in self.ledger.events():
             if event.ts < since or event.ticket_id not in mine:
                 continue
@@ -264,8 +265,12 @@ class Brake:
                 runs += 1
             elif event.kind is EventKind.FACT:
                 no_result += 1 if event.payload.get(WORKER_CRASH) else 0
-                acceptance += 1 if "acceptance_failures" in event.payload else 0
-        return runs, no_result, acceptance
+                round_id = event.payload.get("acceptance_failed")
+                if isinstance(round_id, str) and round_id:
+                    failed_rounds.add((event.ticket_id, round_id))
+                elif event.payload.get("acceptance_failures"):  # counted before rounds were named
+                    acceptance += 1
+        return runs, no_result, acceptance + len(failed_rounds)
 
     @staticmethod
     def trips(rules: Rules, e: Evidence) -> list[str]:
