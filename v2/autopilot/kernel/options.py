@@ -230,6 +230,23 @@ BUILTIN = Schema(
             minimum=0,
             maximum=3600,
         ),
+        Option(
+            "ci.pending_notice_seconds",
+            Kind.INT,
+            7200,
+            "Remote checks still pending after this long: the owner is told once (the ticket keeps waiting).",
+            minimum=600,
+            maximum=172800,
+        ),
+        Option(
+            "ci.base_red_wait_seconds",
+            Kind.INT,
+            3600,
+            "A check that fails on the base branch as well as on a ticket's change: how long the ticket waits"
+            " each time (up to three times) instead of going back to the writer.",
+            minimum=60,
+            maximum=86400,
+        ),
         # -- rooms ------------------------------------------------------------
         Option(
             "work.timeout_seconds",

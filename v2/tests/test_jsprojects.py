@@ -171,6 +171,26 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIn("TS2322", " ".join(judgement.reasons))
         self.assertIs(self.ledger.latest_evidence("t1", head)[("run_record", None)], Verdict.FAIL)
 
+    def test_a_type_check_that_fails_on_the_base_the_same_way_is_not_the_changes_fault(self) -> None:
+        fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
+        self.use(project(verify="echo 'calc.js(1): error TS2322'; exit 2"))  # red on the base as well
+        head, paths = self.candidate(fixed)
+        judgement = self.checker.check("t1", self.base, head, paths, "fix")
+        self.assertIs(judgement.verdict, Verdict.FAIL)
+        self.assertTrue(judgement.base_red, judgement.reasons)
+        self.assertIn("base branch", judgement.reasons[0])
+        self.assertIs(self.ledger.latest_evidence("t1", head)[("run_record", None)], Verdict.FAIL)
+        self.assertIs(self.checker.run_record_judged("t1", self.base, head)[1], True)
+        # An error the change adds on top of the base's own is the change's: the writer is told.
+        more = "grep -q 'a + b' calc.js && echo 'calc.js(2): error TS7006'"
+        self.use(project(verify=f"echo 'calc.js(1): error TS2322'; {more}; exit 2"))
+        head, paths = self.candidate(fixed)
+        judgement = self.checker.check("t1", self.base, head, paths, "fix")
+        self.assertIs(judgement.verdict, Verdict.FAIL)
+        self.assertFalse(judgement.base_red)
+        self.assertIn("TS7006", " ".join(judgement.reasons))
+        self.assertIs(self.checker.run_record_judged("t1", self.base, head)[1], False)
+
     def test_a_new_test_that_fails_on_the_base_proves_the_fix(self) -> None:
         fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
         verdict, why, proving = self.check(fixed)

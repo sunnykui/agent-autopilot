@@ -868,7 +868,7 @@ class FlowTest(unittest.TestCase):
     def test_when_no_writer_has_a_login_the_ticket_waits_uncounted(self) -> None:
         self.writer.end_reason = EndReason.NOT_LOGGED_IN
         flow = self.flow()
-        flow.backup_writers = [FakeAgent(family="backup-family", script=FIX, name="backup",
+        flow.backup_writers = [FakeAgent(family="backup-family", script="true", name="backup",
                                          end_reason=EndReason.QUOTA)]  # fmt: skip
         self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)

@@ -1,0 +1,324 @@
+"""Keeping up with the base, salvage of an unfinished writer run, a red base and a stuck remote CI (SPEC §5.1, §5.4)."""
+
+from __future__ import annotations
+
+import unittest
+from dataclasses import dataclass
+
+from autopilot.gate.flow import MAX_BASE_RED_WAITS, Step, TicketFlow
+from autopilot.kernel.interfaces import AgentResult, Budget, CheckState, EndReason, Sandbox, TaskPackage
+from autopilot.kernel.ledger import EventKind, Verdict
+from autopilot.kernel.states import State
+from autopilot.plugins.fakes import FakeAgent
+from tests import test_flow
+from tests.test_flow import CALC, REPO, git
+
+# Two functions far enough apart that two tickets changing one each merge without a conflict.
+TWO_FUNCTIONS = CALC + "\n" * 8 + "def mul(a, b):\n    return a + b\n"
+FIX_ADD = (
+    "sed -i 's/return a - b/return a + b/' calc.py && "
+    "printf '    def test_two(self):\\n        self.assertEqual(add(2, 2), 4)\\n' >> test_calc.py"
+)
+FIX_MUL = (
+    "sed -i 's/return a + b$/return a * b/' calc.py && sed -i '1,5s/return a * b/return a + b/' calc.py && "
+    "printf 'import unittest\\nfrom calc import mul\\n\\nclass M(unittest.TestCase):\\n"
+    "    def test_mul(self):\\n        self.assertEqual(mul(3, 4), 12)\\n' > test_mul.py"
+)
+
+
+@dataclass
+class TimedOutWriter(FakeAgent):
+    """Ends its first ``early`` runs with ``reason`` (its edits made), then behaves like a normal writer."""
+
+    early: int = 1
+    reason: EndReason = EndReason.TIMEOUT
+    later_script: str = "true"
+
+    def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+        first = len(self.started) < self.early
+        self.end_reason = self.reason if first else EndReason.COMPLETED
+        done = self.script
+        if not first:
+            self.script = self.later_script
+        try:
+            return super().run(sandbox, task, budget)
+        finally:
+            self.script = done
+
+
+class SyncTest(unittest.TestCase):
+    """The harness of test_flow, used by composition so that its own tests are not run twice."""
+
+    def setUp(self) -> None:
+        self.h = test_flow.FlowTest("test_issue_to_merge")
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        (self.h.origin / "calc.py").write_text(TWO_FUNCTIONS)
+        git(self.h.origin, "commit", "-qam", "two functions")
+
+    def advance_origin(self, name: str, text: str) -> str:
+        """Someone else's change reaches the base branch."""
+        (self.h.origin / name).write_text(text)
+        git(self.h.origin, "add", "-A")
+        git(self.h.origin, "commit", "-qm", f"change {name}")
+        return git(self.h.origin, "rev-parse", "HEAD")
+
+    def publish_two(self) -> tuple[TicketFlow, str, str]:
+        """Tickets 1 (add) and 2 (mul) both published on the same base, both touching calc.py."""
+        h = self.h
+        flow = h.flow()
+        h.writer.script = FIX_ADD
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        h.issue(2, "mul adds")
+        h.writer.script = FIX_MUL
+        self.assertIn(("o/r#2", Step.PUBLISHED), flow.run_once())
+        return flow, h.head_of("o/r#1"), h.head_of("o/r#2")
+
+    def merge_first(self, flow: TicketFlow, head1: str, head2: str) -> None:
+        h = self.h
+        h.forge.checks[(REPO, head1)] = CheckState.PASSED
+        self.assertIn(("o/r#1", Step.MERGED), flow.run_once())
+        # What the code host did with ticket 1 (the fake host does not move the base by itself).
+        (h.origin / "calc.py").write_text(TWO_FUNCTIONS.replace("return a - b", "return a + b"))
+        (h.origin / "test_calc.py").write_text(
+            (h.origin / "test_calc.py").read_text()
+            + "    def test_two(self):\n        self.assertEqual(add(2, 2), 4)\n"
+        )
+        git(h.origin, "commit", "-qam", "ticket 1 merged")
+        pull = h.forge.find_pull_request(REPO, str(h.ledger.facts("o/r#2")["branch"]))
+        assert pull is not None
+        h.forge.behind.add((REPO, pull.number))  # the code host now calls ticket 2's pull request out of date
+
+    def test_the_second_of_two_tickets_on_one_file_is_brought_up_to_date_by_the_gate(self) -> None:
+        h = self.h
+        flow, head1, head2 = self.publish_two()
+        self.merge_first(flow, head1, head2)
+        runs = len(h.writer.started)
+        reviews = len(h.review_agent.seen)
+        h.forge.checks[(REPO, head2)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [("o/r#2", Step.REWORK), ("o/r#2", Step.PUBLISHED)])
+        facts = h.ledger.facts("o/r#2")
+        new_base = git(h.origin, "rev-parse", "HEAD")
+        self.assertEqual((facts["base"], h.mirror.resolve(f"{facts['head']}^")), (new_base, new_base))
+        self.assertNotEqual(facts["head"], head2)
+        self.assertEqual(len(h.writer.started), runs, "no agent is needed for a clean update")
+        self.assertEqual(facts["base_syncs"], 1)
+        # The update changed calc.py, a file of the change: the reviewer sees only what the update changed there.
+        self.assertEqual(len(h.review_agent.seen), reviews + 1)
+        self.assertIn("follow-up review", h.review_agent.seen[-1].instructions)
+        self.assertEqual(flow._rounds("o/r#2"), 1, "keeping up with the base is no review round")
+        evidence = h.ledger.latest_evidence("o/r#2", str(facts["head"]))
+        self.assertEqual(evidence.get(("test_validity", None)), Verdict.PASS)
+        h.forge.checks[(REPO, str(facts["head"]))] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [("o/r#2", Step.MERGED)])
+        self.assertEqual([n for n in h.notifier.sent if "waiting_human" in n.dedupe_key], [])
+
+    def test_an_update_that_touches_no_file_of_the_change_keeps_its_reviews(self) -> None:
+        h = self.h
+        flow = h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        reviews = len(h.review_agent.seen)
+        self.advance_origin("README.md", "other work\n")
+        pull = h.forge.find_pull_request(REPO, str(h.ledger.facts("o/r#1")["branch"]))
+        assert pull is not None
+        h.forge.behind.add((REPO, pull.number))
+        h.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.REWORK), ("o/r#1", Step.PUBLISHED)])
+        new = h.head_of("o/r#1")
+        self.assertNotEqual(new, head)
+        self.assertEqual(len(h.review_agent.seen), reviews, "nobody is asked again")
+        self.assertEqual(h.ledger.review_families_passed("o/r#1", new), {"other-family"})
+        self.assertEqual(flow._rounds("o/r#1"), 1)
+        self.assertEqual(h.ledger.latest_evidence("o/r#1", new).get(("test_validity", None)), Verdict.PASS)
+        h.forge.checks[(REPO, new)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.MERGED)])
+
+    def test_a_conflicting_update_is_a_writer_round_on_the_new_base(self) -> None:
+        h = self.h
+        flow = h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        self.advance_origin("calc.py", TWO_FUNCTIONS.replace("return a - b", "return (a - b)"))
+        pull = h.forge.find_pull_request(REPO, str(h.ledger.facts("o/r#1")["branch"]))
+        assert pull is not None
+        h.forge.behind.add((REPO, pull.number))
+        h.forge.checks[(REPO, head)] = CheckState.PASSED
+        h.writer.script = "sed -i 's/return (a - b)/return a + b/' calc.py && " + FIX_ADD.split("&& ", 1)[1]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.REWORK), ("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(h.writer.started), 2)
+        second = h.writer.started[1]
+        self.assertIn("calc.py", second.instructions)
+        self.assertIn("conflicts with it in calc.py", second.instructions)
+        self.assertTrue(any("Your earlier change" in hint for hint in second.hints))
+        self.assertEqual(h.ledger.facts("o/r#1")["writer_runs"], 2)
+        self.assertEqual(h.ledger.facts("o/r#1")["base"], git(h.origin, "rev-parse", "HEAD"))
+        self.assertNotIn("waiting_human", " ".join(n.dedupe_key for n in h.notifier.sent))
+
+    def test_a_refusal_with_the_base_unmoved_still_goes_to_the_owner(self) -> None:
+        h = self.h
+        flow, head1, _ = self.publish_two()
+        pull = h.forge.find_pull_request(REPO, str(h.ledger.facts("o/r#1")["branch"]))
+        assert pull is not None
+        h.forge.behind.add((REPO, pull.number))
+        h.forge.checks[(REPO, head1)] = CheckState.PASSED
+        flow.run_once()
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertIn("merge refused", h.notifier.sent[-1].body)
+
+    def test_a_ticket_is_not_kept_up_forever(self) -> None:
+        h = self.h
+        flow = h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        pull = h.forge.find_pull_request(REPO, str(h.ledger.facts("o/r#1")["branch"]))
+        assert pull is not None
+        for n in range(4):
+            self.advance_origin("README.md", f"other work {n}\n")
+            h.forge.behind.add((REPO, pull.number))
+            h.forge.checks[(REPO, h.head_of("o/r#1"))] = CheckState.PASSED
+            flow.run_once()
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertEqual(h.ledger.facts("o/r#1")["base_syncs"], 3)
+
+    # -- an unfinished writer run -------------------------------------------
+
+    def test_a_writer_that_runs_out_of_time_after_a_good_change_is_judged_on_what_it_did(self) -> None:
+        h = self.h
+        h.writer = TimedOutWriter(family="writer-family", script=FIX_ADD, early=1)
+        flow = h.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(h.writer.started), 1)
+        self.assertEqual(h.ledger.facts("o/r#1")["writer_runs"], 1)  # the timeout still counts as a run
+        notes = [e.payload for e in h.ledger.events(kind=EventKind.GATE_DECISION, ticket_id="o/r#1")]
+        self.assertTrue(any(n.get("decision") == "salvaged" for n in notes))
+
+    def test_unfinished_edits_the_gate_refuses_start_the_next_run(self) -> None:
+        h = self.h
+        # The first run leaves a link out of the repository (refused by the patch gate) and runs out of time.
+        h.writer = TimedOutWriter(
+            family="writer-family", script="ln -s /etc/hosts evil && echo '# half' >> calc.py", early=1,
+            later_script=f"test -L evil && test \"$(tail -n1 calc.py)\" = '# half' && rm evil && {FIX_ADD}",
+        )  # fmt: skip
+        flow = h.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(h.writer.started), 2)
+        self.assertIn("its edits are in your working tree", h.writer.started[1].instructions)
+        self.assertIsNone(h.ledger.facts("o/r#1").get("seed_patch"))  # used up once a candidate exists
+
+    def test_a_timeout_with_no_edits_is_not_a_candidate(self) -> None:
+        h = self.h
+        h.writer = TimedOutWriter(family="writer-family", script="true", early=1, later_script=FIX_ADD)
+        flow = h.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(h.writer.started), 2)  # the plain retry of an earlier gate, as before
+
+    def test_a_writer_that_ran_out_of_quota_hands_its_edits_to_the_next(self) -> None:
+        h = self.h
+        backup = FakeAgent(name="backup", family="other-writer", script="test -f calc.py && " + FIX_ADD)
+        h.writer = TimedOutWriter(family="writer-family", script="echo '# started' >> calc.py", early=1,
+                                  reason=EndReason.QUOTA)  # fmt: skip
+        flow = h.flow()
+        flow.backup_writers = [backup]
+        flow.run_once()
+        self.assertEqual(len(backup.started), 1)
+        patch = h.ledger.facts("o/r#1")
+        self.assertIsNotNone(patch.get("head"))
+        mirror_text = h.mirror.diff(str(patch["base"]), str(patch["head"]), max_bytes=100_000)
+        self.assertIn("# started", mirror_text)  # the backup went on from the first writer's edits
+
+    # -- remote CI ------------------------------------------------------------
+
+    def test_checks_pending_for_hours_tell_the_owner_once(self) -> None:
+        h = self.h
+        flow = h.flow()
+        flow.run_once()
+        flow.run_once()  # first look at the pending checks
+        self.assertEqual([n for n in h.notifier.sent if "pending" in n.dedupe_key], [])
+        h.now[0] += 7300
+        for _ in range(3):
+            flow.run_once()
+        told = [n for n in h.notifier.sent if "ci pending" in n.dedupe_key]
+        self.assertEqual(len(told), 1)
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.PUBLISHED)  # no state change
+
+    def test_checks_failing_on_the_base_too_make_the_ticket_wait_not_rework(self) -> None:
+        h = self.h
+        flow = h.flow()
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        base = h.mirror.resolve(str(h.ledger.facts("o/r#1")["base"]))
+        h.forge.branches[(REPO, "main")] = base
+        h.forge.checks[(REPO, head)] = CheckState.FAILED
+        h.forge.checks[(REPO, base)] = CheckState.FAILED
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+        self.assertEqual(len(h.writer.started), 1)
+        self.assertEqual(len([n for n in h.notifier.sent if "base red" in n.dedupe_key]), 1)
+        for _ in range(MAX_BASE_RED_WAITS):  # woken again and again while the base stays red
+            h.now[0] += 3601
+            flow.run_once()
+        self.assertEqual(len(h.writer.started), 1)
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertEqual(len([n for n in h.notifier.sent if "base red" in n.dedupe_key]), 1)
+
+    def test_checks_failing_only_on_the_change_still_go_back_to_the_writer(self) -> None:
+        h = self.h
+        flow = h.flow()
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        h.forge.branches[(REPO, "main")] = h.mirror.resolve(str(h.ledger.facts("o/r#1")["base"]))
+        h.forge.checks[(REPO, head)] = CheckState.FAILED
+        h.forge.checks[(REPO, h.forge.branches[(REPO, "main")])] = CheckState.PASSED
+        self.assertEqual(flow.run_once()[0], ("o/r#1", Step.REWORK))
+
+    def test_a_base_that_recovered_is_merged_into_the_change_before_the_writer_is_blamed(self) -> None:
+        h = self.h
+        flow = h.flow()
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        old_base = h.mirror.resolve(str(h.ledger.facts("o/r#1")["base"]))
+        h.forge.branches[(REPO, "main")] = old_base
+        h.forge.checks[(REPO, head)] = CheckState.FAILED
+        h.forge.checks[(REPO, old_base)] = CheckState.FAILED
+        flow.run_once()
+        fixed = self.advance_origin("README.md", "the base is fixed\n")
+        h.forge.branches[(REPO, "main")] = fixed
+        h.forge.checks[(REPO, fixed)] = CheckState.PASSED
+        h.now[0] += 3601
+        flow.run_once()
+        self.assertEqual(len(h.writer.started), 1, "the writer was not blamed")
+        self.assertEqual(h.ledger.facts("o/r#1")["base"], fixed)
+
+    def test_a_main_flow_that_fails_on_the_base_too_waits_and_follows_the_base_when_it_is_fixed(self) -> None:
+        h = self.h
+        (h.origin / ".autopilot" / "verify").write_text("echo 'database unreachable'; exit 1\n")
+        git(h.origin, "commit", "-qam", "verify broken on main")
+        flow = h.flow()
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        h.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+        self.assertEqual(len(h.writer.started), 1)  # not sent back
+        self.assertEqual(len([n for n in h.notifier.sent if "base red" in n.dedupe_key]), 1)
+        self.assertEqual(h.ledger.facts("o/r#1")["base_red_waits"], 1)
+        (h.origin / ".autopilot" / "verify").write_text("exit 0\n")  # the base is repaired
+        git(h.origin, "commit", "-qam", "verify repaired")
+        h.now[0] += 3601
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.REWORK), ("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(h.writer.started), 1)
+        h.forge.checks[(REPO, h.head_of("o/r#1"))] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.MERGED)])
+
+    def test_a_first_review_is_one_round(self) -> None:
+        h = self.h
+        flow = h.flow()
+        flow.run_once()
+        self.assertEqual(flow._rounds("o/r#1"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

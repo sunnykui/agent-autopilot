@@ -94,7 +94,9 @@ class Mirror:
 
     # -- plumbing ---------------------------------------------------------
 
-    def _git(self, *args: str, stdin: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
+    def _git(
+        self, *args: str, stdin: bytes | None = None, env: dict[str, str] | None = None, ok: Sequence[int] = (0,)
+    ) -> bytes:
         base_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "GIT_DIR": str(self.git_dir),
@@ -117,7 +119,7 @@ class Mirror:
             )
         except subprocess.TimeoutExpired as error:
             raise GitError(f"git {args[0]} took longer than {GIT_TIMEOUT_SECONDS}s") from error
-        if done.returncode != 0:
+        if done.returncode not in ok:
             raise GitError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()[-400:]}")
         return done.stdout
 
@@ -140,6 +142,22 @@ class Mirror:
             except GitError as error:
                 raise PatchDoesNotApply(str(error)) from error
             return self._git("write-tree", env=env).decode().strip()
+
+    def merge_trees(self, merge_base: str, ours: str, theirs: str) -> tuple[str, list[str]]:
+        """Three-way merge of two commits in the mirror, nothing written but objects: ``(tree, conflicts)``.
+
+        ``conflicts`` names the files git could not combine (then ``tree`` holds conflict markers and is
+        never to be used as work)."""
+        out = self._git("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
+                        f"--merge-base={merge_base}", ours, theirs, ok=(0, 1))  # fmt: skip
+        fields = out.split(b"\0")
+        tree = fields[0].decode().strip()
+        conflicts = sorted({f.decode("utf-8", "surrogateescape") for f in fields[1:] if f})
+        return tree, conflicts
+
+    def patch_between(self, old: str, new: str) -> bytes:
+        """What takes tree-ish ``old`` to ``new``, as one binary-safe patch text (for the patch gate)."""
+        return self._git("diff-tree", "-p", "--binary", "--no-renames", "--full-index", old, new)
 
     def diff(self, base: str, head: str, *, max_bytes: int) -> str:
         """The change as text, for reviewers (binary files are named, not shown)."""

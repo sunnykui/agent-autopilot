@@ -116,7 +116,8 @@ def _evidence(
         seconds["tests"] += event.ts - previous
         rework["tests"] += failed
     elif kind == "review":
-        heads.add(payload.get("head_sha"))
+        if not payload.get("incremental"):  # keeping up with the base is no review round (SPEC §5.1)
+            heads.add(payload.get("head_sha"))
         rework["review"] += failed
         findings = payload.get("findings")
         for finding in findings if isinstance(findings, list) else []:

@@ -20,8 +20,10 @@ import json
 import logging
 import os
 import posixpath
+import re
 import secrets
 import time
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -102,6 +104,7 @@ class Judgement:
     verdict: Verdict
     reasons: tuple[str, ...]
     proving: tuple[str, ...] = ()  # new or changed tests that fail on the base and pass on the candidate
+    base_red: bool = False  # the only thing failing is a check that fails on the base branch just the same
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,19 @@ class TestRules:
     # scripts or configuration; no test runs, its required CI checks and the reviews decide.
     required: bool = True
     deps_cache: str = "/var/cache/ap2-deps"  # the launcher's dependency cache (read-only to the gate and runs)
+
+
+def same_failure(candidate: RunOutcome, base: RunOutcome) -> bool:
+    """The base branch fails this check in the same way the candidate does: every line the candidate printed
+    (numbers, such as positions and timings, ignored) the base printed as often. A candidate that adds an
+    error of its own prints a line the base does not have, so it is not excused by a red base."""
+
+    def lines(run: RunOutcome) -> Counter[str]:
+        text = run.stdout.decode("utf-8", "replace")
+        return Counter(re.sub(r"\d+", "#", line.strip()) for line in text.splitlines() if line.strip())
+
+    base_failed = base.exit_code != 0 or base.timed_out
+    return base_failed and candidate.timed_out == base.timed_out and not lines(candidate) - lines(base)
 
 
 def module_of(test_id: str) -> str:
@@ -421,13 +437,21 @@ class TestChecker:
         except IsolationError as error:
             raise IsolationError(f"test runs could not be done: {error}") from error
         judgement = judge(base_run, candidate_run, mixed_run, changed, kind, self.rules)
+        red_on_base = ""
         if early is not None:
             ok = early.exit_code == 0 and not early.timed_out
             tail = early.stdout.decode("utf-8", "replace")[-1500:]
+            inherited = not ok and self._red_on_base(base, paths, early)
             self.ledger.record_evidence(ticket_id, RUN_RECORD, head, Verdict.PASS if ok else Verdict.FAIL,
                                         detail={"exit": early.exit_code, "timed_out": early.timed_out,
-                                                "output_tail": tail, "with": "the candidate's tests"})  # fmt: skip
-            if not ok:
+                                                "output_tail": tail, "with": "the candidate's tests",
+                                                **({"inherited": True} if inherited else {})})  # fmt: skip
+            if inherited:
+                # The base branch fails the same check: not this change's doing, and nothing the writer can fix.
+                red_on_base = (
+                    f"the project's verify command (type check) fails on the base branch the same way: {tail[-300:]}"
+                )
+            elif not ok:
                 why = f"the project's verify command (type check) failed on the candidate: {tail[-600:]}"
                 judgement = Judgement(Verdict.FAIL, (*judgement.reasons, why) if judgement.verdict is Verdict.FAIL
                                       else (why,), judgement.proving)  # fmt: skip
@@ -438,6 +462,8 @@ class TestChecker:
             why = f"changed test files that were not run: {', '.join(uncollected[:5])}"
             kept = judgement.reasons if judgement.verdict is Verdict.FAIL else ()
             judgement = Judgement(Verdict.FAIL, (*kept, why), judgement.proving)
+        if red_on_base and judgement.verdict is Verdict.PASS:
+            judgement = Judgement(Verdict.FAIL, (red_on_base,), judgement.proving, base_red=True)
         self.ledger.record_evidence(
             ticket_id,
             TEST_VALIDITY,
@@ -458,12 +484,19 @@ class TestChecker:
 
     def run_record(self, ticket_id: str, base: str, head: str) -> Verdict:
         """Condition 4: run ``.autopilot/verify`` — taken from the base — against the candidate."""
+        return self.run_record_judged(ticket_id, base, head)[0]
+
+    def run_record_judged(self, ticket_id: str, base: str, head: str) -> tuple[Verdict, bool]:
+        """As :meth:`run_record`, and whether a failure is the base branch's own: the same check, run on the
+        base, fails in the same way (then the change is not what broke it). Recorded on the evidence."""
         script = self._verify_script(base)
         declared: list[dict[str, Any]] = []
+        paths: list[str] = []
         if script is None and self.rules.projects:
             paths = [c.path for c in self.mirror.changes(base, self.mirror.tree_of(head))]
             declared = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root,
                                               self._cached(self.mirror.tree_of(head)))
+        inherited = False
         if script is None and self.rules.projects and not declared:
             # The host declares how this repository is checked, and the change touches no project with a
             # verify command: there is no main flow of its own to run (CI is still required).
@@ -473,25 +506,56 @@ class TestChecker:
             verdict = Verdict.FAIL
             detail = {"reason": f"the base has no {VERIFY_PATH}"}
         else:
-            argv = (
-                ["sh", "-c", f"cd {REPO_DIR} && exec sh -s"]
-                if script is not None
-                else ["python3", "-I", "-c", jsprojects.VERIFY, REPO_DIR, json.dumps(declared)]
-            )
-            room = self.rooms.open(Role.EXEC)
-            try:
-                stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
-                outcome = room.run(argv, timeout_seconds=self.rules.timeout_seconds, stdin=script or b"")
-            finally:
-                room.close()
+            outcome = self._execute(self.mirror.tree_of(head), script, declared)
             verdict = Verdict.PASS if outcome.exit_code == 0 and not outcome.timed_out else Verdict.FAIL
             detail = {
                 "exit": outcome.exit_code,
                 "timed_out": outcome.timed_out,
                 "output_tail": outcome.stdout.decode("utf-8", "replace")[-1500:],
             }
+            if verdict is Verdict.FAIL:
+                inherited = self._red_on_base(base, paths, outcome, script=script, declared=declared)
+                if inherited:
+                    detail["inherited"] = True
         self.ledger.record_evidence(ticket_id, RUN_RECORD, head, verdict, detail=detail)
-        return verdict
+        return verdict, inherited
+
+    def _execute(self, tree: str, script: bytes | None, declared: Sequence[Mapping[str, Any]]) -> RunOutcome:
+        """The main-flow command (the base's verify script, or the declared projects' commands) against ``tree``."""
+        argv = (
+            ["sh", "-c", f"cd {REPO_DIR} && exec sh -s"]
+            if script is not None
+            else ["python3", "-I", "-c", jsprojects.VERIFY, REPO_DIR, json.dumps(list(declared))]
+        )
+        room = self.rooms.open(Role.EXEC)
+        try:
+            stage_snapshot(room, self.mirror.snapshot(tree, max_bytes=self.snapshot_bytes))
+            return room.run(argv, timeout_seconds=self.rules.timeout_seconds, stdin=script or b"")
+        finally:
+            room.close()
+
+    def _red_on_base(
+        self, base: str, paths: Sequence[str], failed: RunOutcome, *, script: bytes | None = None,
+        declared: Sequence[Mapping[str, Any]] | None = None,
+    ) -> bool:  # fmt: skip
+        """Run the same check on the base branch itself: ``True`` when it fails there in the same way. Not
+        being able to tell counts as "not the base's" (the writer is told, as before)."""
+        try:
+            tree = self.mirror.tree_of(base)
+            if script is None:
+                if declared is not None and not declared:
+                    return False
+                spec = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root, self._cached(tree))
+                if not spec:
+                    return False
+            else:
+                spec = []
+            return same_failure(failed, self._execute(tree, script, spec))
+        except SandboxBusy:
+            raise
+        except IsolationError as error:
+            log.warning("the check on the base branch could not be run: %s", error)
+            return False
 
     def _verify_script(self, base: str) -> bytes | None:
         blob = self.mirror.file_blob(base, VERIFY_PATH)

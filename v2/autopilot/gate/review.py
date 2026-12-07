@@ -192,6 +192,14 @@ def _verdict_of(value: object) -> tuple[str, tuple[Finding, ...]] | None:
     return verdict, tuple(findings)
 
 
+INCREMENTAL_NOTE = """This is a follow-up review. An earlier version of this change was reviewed and passed. The base
+branch has moved since and was merged into the change by the gate; the diff below is only what that
+changed in the files of this change. Judge whether the update broke the change or its tests, and whether
+the change still does what the ticket asks on the new base; what was reviewed before is not reviewed again.
+
+"""
+
+
 @dataclass
 class Reviewer:
     mirror: Mirror
@@ -203,13 +211,15 @@ class Reviewer:
 
     def review(
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
-        checklist: Sequence[Entry] = (),
+        checklist: Sequence[Entry] = (), delta: tuple[str, str] | None = None,
     ) -> ReviewResult:  # fmt: skip
+        """``delta`` (two tree-ish ids): an incremental review of just what changed between them (SPEC §5.1,
+        keeping up with the base); the evidence is marked so that it does not count as a review round."""
         family = agent.capabilities().family
-        diff = self.mirror.diff(base, head, max_bytes=self.max_diff_bytes)
-        prompt = PROMPT.format(
+        diff = self.mirror.diff(*(delta or (base, head)), max_bytes=self.max_diff_bytes)
+        prompt = (INCREMENTAL_NOTE if delta else "") + PROMPT.format(
             title=title.replace("\n", " ")[:300],
-            base=base[:12],
+            base=(delta[0] if delta else base)[:12],
             head=head[:12],
             diff=diff,
             fence=fence_for(diff),
@@ -254,6 +264,7 @@ class Reviewer:
             # Blocking findings first, so the ones kept are the ones that count (checklist blocks, hits).
             detail={"findings": [f.__dict__ for f in sorted(findings, key=lambda f: f.severity not in BLOCKING)][:50],
                     "agent": agent.name,
+                    **({"incremental": True} if delta else {}),
                     **({"checklist": answers} if answers else {})},  # fmt: skip
         )
         return ReviewResult(Outcome.PASSED if passed else Outcome.DEFECTS, family, findings)

@@ -20,6 +20,7 @@ from autopilot.kernel.interfaces import (
     Download,
     EndReason,
     Finding,
+    ForgeNotMergeable,
     ForgeRejected,
     ForgeTemporaryError,
     Issue,
@@ -240,6 +241,7 @@ class FakeForge:
     files: dict[tuple[str, str, str], str] = field(default_factory=dict)  # (repo, path, ref) -> text
     uploads: dict[str, Download] = field(default_factory=dict)  # attachment url -> file
     read_error: Exception | None = None  # what reading comments, issues, files and uploads raises, when set
+    behind: set[tuple[str, int]] = field(default_factory=set)  # pull requests the host will not merge (out of date)
     writes: list[str] = field(default_factory=list)
     _fail: tuple[bool, bool] = (False, False)
 
@@ -297,6 +299,7 @@ class FakeForge:
             for key, pull in list(self.pulls.items()):
                 if key[0] == repo and pull.head_branch == branch and not pull.merged:
                     self.pulls[key] = PullRequest(pull.number, branch, sha, False, pull.base_branch)
+                    self.behind.discard(key)  # a new head is up to date by construction in these tests
 
         self._write(f"push {repo} {branch} {sha}", effect)
 
@@ -366,6 +369,8 @@ class FakeForge:
         pull = self.pulls.get((repo, number))
         if pull is None or pull.merged or pull.head_sha != expected_head or pull.base_branch != expected_base:
             raise ForgeRejected("pull request is not at the expected head or target")
+        if (repo, number) in self.behind:
+            raise ForgeNotMergeable(f"PUT merge: 405 Pull Request is not mergeable (#{number})")
         merge_sha = f"merge-of-{expected_head}"
         merged = PullRequest(number, pull.head_branch, pull.head_sha, True, pull.base_branch, merge_sha)
         self._write(f"merge {repo} #{number}", lambda: self.pulls.__setitem__((repo, number), merged))

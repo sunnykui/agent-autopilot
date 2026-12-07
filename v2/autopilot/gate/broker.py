@@ -26,7 +26,7 @@ from autopilot.gate.approvals import RULES
 from autopilot.gate.executor import APPROVAL, PATCH_GATE, Candidate
 from autopilot.gate.text import closing_keyword, marker_of, with_marker
 from autopilot.kernel import locks
-from autopilot.kernel.interfaces import Forge, ForgeRejected, ForgeTemporaryError, PullRequest
+from autopilot.kernel.interfaces import Forge, ForgeNotMergeable, ForgeRejected, ForgeTemporaryError, PullRequest
 from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, Verdict
 
 BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
@@ -56,6 +56,11 @@ def revert_branch_of(ticket_id: str) -> str:
 
 class Refused(Exception):
     """The broker will not do this. Nothing was sent."""
+
+
+class NotMergeable(Refused):
+    """The code host would not merge: the branch is out of date or conflicts with its base. The gate brings
+    the branch up to date itself (flow ``_sync_base``); this is not a reason to call the owner."""
 
 
 class OutcomeUnknown(Exception):
@@ -328,6 +333,8 @@ class Broker:
             return action()
         except ForgeRejected as rejected:
             self._ledger.fail_intent(op_id, {"rejected": str(rejected)})
+            if isinstance(rejected, ForgeNotMergeable):
+                raise NotMergeable(f"the code host will not merge: {rejected}") from rejected
             raise Refused(f"the code host refused: {rejected}") from rejected
         except ForgeTemporaryError as error:
             raise OutcomeUnknown(op_id) from error
