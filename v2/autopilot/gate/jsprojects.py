@@ -46,7 +46,7 @@ class TestProject:
     hint: str = ""
 
     def owns(self, path: str) -> bool:
-        return path.startswith(self.dir.rstrip("/") + "/")
+        return self.dir == "." or path.startswith(self.dir.rstrip("/") + "/")  # ".": the repository root
 
     def files(self, paths: Sequence[str]) -> list[str]:
         """The changed files of this project, relative to its directory (what related tests start from). Any
@@ -76,8 +76,10 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
         if not isinstance(item, dict) or set(item) - fields:
             raise ProjectError(f"{at}: a table with {sorted(fields)}")
         directory, tool, command = item.get("dir"), item.get("tool"), item.get("command")
-        if not isinstance(directory, str) or not _DIR.match(directory) or {".", ".."} & set(directory.split("/")):
-            raise ProjectError(f"{at}.dir: a relative directory such as apps/web")
+        root = directory == "."
+        nested = isinstance(directory, str) and _DIR.match(directory) and not {".", ".."} & set(directory.split("/"))
+        if not isinstance(directory, str) or not (root or nested):
+            raise ProjectError(f"{at}.dir: a relative directory such as apps/web, or . for the repository root")
         if tool not in TOOLS:
             raise ProjectError(f"{at}.tool: one of {TOOLS}")
         if not isinstance(command, str) or not command.strip():
@@ -99,6 +101,8 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
         )
     if len({p.dir for p in projects}) != len(projects):
         raise ProjectError(f"{where}.projects: one entry per directory")
+    if len(projects) > 1 and any(p.dir == "." for p in projects):
+        raise ProjectError(f"{where}.projects: a project at the repository root is the only one")
     return python, tuple(projects)
 
 

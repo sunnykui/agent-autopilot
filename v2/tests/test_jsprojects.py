@@ -120,6 +120,18 @@ class DeclaredProjectTest(unittest.TestCase):
         judgement = self.checker.check("t1", self.base, head, paths, kind)
         return judgement.verdict, " ".join(judgement.reasons), judgement.proving
 
+    def test_a_project_at_the_repository_root(self) -> None:
+        for name in ("package.json", "tool.py", "calc.js", "calc.test.js"):
+            git(self.work, "mv", f"web/{name}", name)
+        git(self.work, "commit", "-q", "-m", "flat")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        self.use(project(dir="."))
+        fixed = {"calc.js": "export const add = (a, b) => a + b\n", "add.test.js": "check adds calc.js a + b\n"}
+        verdict, why, proving = self.check(fixed)
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertEqual(proving, ("add.test.js::adds",))
+
     def test_a_new_test_that_fails_on_the_base_proves_the_fix(self) -> None:
         fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
         verdict, why, proving = self.check(fixed)
@@ -253,13 +265,17 @@ class ProjectRulesTest(unittest.TestCase):
         ok = {"dir": "apps/web", "tool": "vitest", "command": "node_modules/.bin/vitest", "node": "26"}
         python, (web,) = jsprojects.parse({"python": False, "projects": [ok]}, "t")
         self.assertEqual((python, web.dir, web.tool), (False, "apps/web", "vitest"))
-        bad_ones = [{**ok, "dir": "../x"}, {**ok, "dir": "."}, {**ok, "dir": "apps/./web"}, {**ok, "tool": "mocha"},
+        bad_ones = [{**ok, "dir": "../x"}, {**ok, "dir": "./x"}, {**ok, "dir": "apps/./web"}, {**ok, "tool": "mocha"},
                     {**ok, "node": "latest"}, {**ok, "extra": 1}, {**ok, "install": "npm ci"}, {**ok, "command": " "}]
         for bad in bad_ones:
             with self.subTest(bad=bad), self.assertRaises(ProjectError):
                 jsprojects.parse({"projects": [bad]}, "t")
         with self.assertRaises(ProjectError):
             jsprojects.parse({"projects": [ok, ok]}, "t")
+        _, (root,) = jsprojects.parse({"python": False, "projects": [{**ok, "dir": "."}]}, "t")
+        self.assertTrue(root.owns("src/a.ts"))
+        with self.assertRaises(ProjectError):  # the root project owns every path: it is the only one
+            jsprojects.parse({"projects": [ok, {**ok, "dir": "."}]}, "t")
         with self.assertRaises(ProjectError):
             jsprojects.parse({"projects": 1}, "t")
 
