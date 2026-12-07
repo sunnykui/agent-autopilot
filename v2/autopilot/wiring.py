@@ -36,6 +36,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from autopilot.gate.acceptance import Acceptance
+from autopilot.gate.acceptance import parse as parse_acceptance
 from autopilot.gate.approvals import Approvals
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
@@ -47,6 +49,8 @@ from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.report import Digest, Reports
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
+from autopilot.gate.routines import Routines
+from autopilot.gate.routines import parse as parse_routines
 from autopilot.gate.testcheck import TestChecker, TestRules
 from autopilot.gate.verify import Environment, RoomVerifier
 from autopilot.kernel.config import ConfigError, Value
@@ -68,6 +72,7 @@ ROOM_TURN_SECONDS = 1800  # how long a worker waits for the test room before wai
 
 BUILT_IN_PROTECTED = (".github/**", ".autopilot/**")
 _AGENT_PLUGIN = "autopilot.plugins.agent_cli"
+_OWNER_PLUGIN = "autopilot.plugins.owner_run"
 
 
 def load(spec: str, **arguments: Any) -> Any:
@@ -108,6 +113,8 @@ class Gate:
     delivery: Delivery | None = None  # repositories with a [repos."x".delivery] table
     approvals: Approvals | None = None  # the owner's signed approvals (SPEC §3)
     reports: Reports | None = None  # the daily report and the weekly patrol
+    routines: Routines | None = None  # the owner's recurring jobs ([routines.NAME])
+    acceptance: Acceptance | None = None  # acceptance after merge ([repos."x".acceptance])
 
 
 def build(path: Path) -> Gate:
@@ -197,13 +204,22 @@ def build(path: Path) -> Gate:
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
             hold=hold,
-            delivers=name in delivery_raw,
+            delivers=name in delivery_raw or name in accept_raw,
             migration_dirs=_strings(tuple(delivery_raw.get(name, {}).get("migration_dirs", ())))
             + migrations_raw.get(name, ()),
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
 
+    try:
+        accept_raw = {
+            name: parse_acceptance(_table(block, "acceptance", f'repos."{name}"'), f'repos."{name}".acceptance')
+            for name, block in _table(raw, "repos", "").items()
+            if "acceptance" in block
+        }
+        routine_specs = parse_routines(_table(raw, "routines", ""))
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
     delivery_raw = {
         name: _table(block, "delivery", f'repos."{name}"')
         for name, block in _table(raw, "repos", "").items()
@@ -343,7 +359,15 @@ def build(path: Path) -> Gate:
         pin_days=int(report.get("pin_days", 3)), hour=int(report.get("hour", 9)),
         weekday=int(report.get("weekday", 0)),
     )  # fmt: skip
-    return Gate(flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports)
+    owner_command = gate.get("owner_run", ["sudo", "-n", "/usr/local/libexec/autopilot-owner-run"])
+    if not isinstance(owner_command, list) or not owner_command or not all(isinstance(a, str) for a in owner_command):
+        raise ConfigError("gate.owner_run: the helper's command line, as a list")
+    owner = importlib.import_module(_OWNER_PLUGIN).OwnerRunner(tuple(owner_command))
+    return Gate(
+        flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
+        routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
+        acceptance=Acceptance(ledger, owner, accept_raw, notifier, _now) if accept_raw else None,
+    )  # fmt: skip
 
 
 POLICY_PATH = ".autopilot/policy.toml"

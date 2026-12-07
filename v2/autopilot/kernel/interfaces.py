@@ -539,3 +539,35 @@ def check_executors(pipeline: Pipeline, available: Sequence[str]) -> None:
     missing = sorted(pipeline.executors() - set(available))
     if missing:
         raise PipelineError(f"no executor registered for: {', '.join(missing)}")
+
+
+class OwnerRunError(Exception):
+    """The owner-command helper refused or failed: the command did not start, or its state is unknown."""
+
+
+@dataclass(frozen=True)
+class RunState:
+    """An owner command's run: ``running``, ``done`` (with ``exit``) or ``lost`` (gone without an exit code)."""
+
+    state: str
+    exit: int | None = None
+    tail: str = ""
+    files: Mapping[str, str] = field(default_factory=dict)  # *.json the run wrote into its run directory
+
+
+def new_run_id() -> str:
+    import secrets
+
+    return secrets.token_hex(8)
+
+
+@runtime_checkable
+class OwnerCommands(Protocol):
+    """The owner's allow-listed commands, run as the owner (routines, acceptance after merge)."""
+
+    def start(self, name: str, run_id: str, env: Mapping[str, str] | None = None) -> None: ...
+
+    def status(self, name: str, run_id: str) -> RunState: ...
+
+    def stop(self, name: str, run_id: str) -> None: ...
+

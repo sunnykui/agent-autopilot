@@ -211,6 +211,14 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
                 print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
         if gate.delivery is not None:
             gate.delivery.run_once()
+        for part in (gate.acceptance, gate.routines):
+            if part is None:
+                continue
+            try:
+                for note in part.run_once():
+                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+            except Exception as error:  # noqa: BLE001 - tried again on the next pass; tickets go on
+                print(f"{type(part).__name__}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         if gate.reports is not None:
             try:
                 gate.reports.run_once()

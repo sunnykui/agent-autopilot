@@ -36,7 +36,7 @@ from autopilot.kernel.policy import PolicyDecision, decide
 SELECTORS = ("risk", "priority")
 # Sections of the host file besides the options. They describe how the gate is put together
 # (plugins, paths, agents) and are read by ``autopilot.wiring``; they are never repository policy.
-WIRING_SECTIONS = ("gate", "team", "agents")
+WIRING_SECTIONS = ("gate", "team", "agents", "routines")
 HOST_SECTIONS = ("options", "overrides", "repos", *WIRING_SECTIONS)
 
 
@@ -99,7 +99,8 @@ def _sections(block: object, where: str, selection: Selection) -> list[tuple[str
     return out
 
 
-REPO_WIRING = ("delivery", "tests", "migration_dirs")  # per-repository wiring: read by wiring.py, not an option layer
+# per-repository wiring: read by wiring.py, not an option layer
+REPO_WIRING = ("delivery", "tests", "migration_dirs", "acceptance")
 
 
 def _options_of(block: object) -> object:
