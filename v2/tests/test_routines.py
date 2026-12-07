@@ -213,6 +213,19 @@ class AcceptanceTest(Base):
         acceptance.run_once()
         self.assertEqual([n.title for n in self.notifier.sent], ["acceptance o/r"])  # max_failures=2 blind rounds
 
+    def test_a_busy_shared_test_account_is_a_wait_not_a_blind_round(self) -> None:
+        # The owner helper ends a command with 75 when its account lock stayed taken for the whole wait.
+        self.merged(1)
+        acceptance = self.acceptance()
+        acceptance.run_once()
+        self.owner.results["accept"] = 75
+        for _ in range(3):  # more rounds than max_failures: still no news, nothing decided
+            self.assertIn("busy", " ".join(acceptance.run_once()))
+            self.now[0] += 601
+            acceptance.run_once()
+        self.assertEqual(self.notifier.sent, [])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.MERGED)
+
     def test_settling_again_after_a_crash_finishes_the_job(self) -> None:
         ticket = self.merged(1)
         self.merged(2)

@@ -384,6 +384,7 @@ class PullRequest:
     merged: bool = False
     base_branch: str = ""
     merge_sha: str = ""  # the commit the merge put on the target branch; empty while unmerged
+    closed: bool = False  # closed without being merged (someone shut it); a merged request is never "closed"
 
 
 @dataclass(frozen=True)

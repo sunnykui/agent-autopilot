@@ -734,6 +734,39 @@ class DeliveryTest(unittest.TestCase):
         self.assertIn(f"d-{sha}", self.facts("dev")["failed"])  # type: ignore[arg-type]
         self.assertEqual(self.state(ticket), State.MERGED)  # an observation problem is nobody's fault
 
+    def test_units_still_in_flight_do_not_hold_a_release(self) -> None:
+        # v1 hand patch: "any unit running, published or awaiting acceptance blocks promotion" kept production from
+        # ever promoting while several units ran in parallel. Only merged, unaccepted changes are in a release.
+        path = (State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED)
+        for state in (State.RUNNING, State.PUBLISHED, State.ENQUEUED):
+            self.tickets += 1
+            other = f"{REPO}#{self.tickets}"
+            self.ledger.create_ticket(other, REPO)
+            for step in path[: path.index(state) + 1]:
+                self.ledger.move_ticket(other, step, reason="test", slot_limit=9)
+        ticket, sha = self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.assertEqual(self.targets.targets["prod"], TargetVersion(f"d-{sha}", 1))
+        self.assertEqual(self.state(ticket), State.CLOSED)
+
+    def test_the_give_up_clock_of_an_unsure_verification_survives_a_restart(self) -> None:
+        # v1 hand patch: the attempt count was written before each try so a crash loop could not retry forever.
+        self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        ticket, sha = self.merged_ticket({"b.py": "B = 2\n"})
+        self.verifier.unsure = {"dev": {"fb"}}
+        self.passes(1)
+        self.assertIsNotNone(self.facts("dev").get("batch"))
+        for _ in range(12):  # the gate restarts before every pass: a new object over the same ledger
+            self.delivery = Delivery(
+                ledger=self.ledger, forge=self.forge, broker=self.broker, mirrors=lambda repo: self.mirror,
+                verifiers=lambda repo: self.verifier, repos={REPO: self.cfg}, notifier=self.notifier,
+                identity=Identity("gate", "g@example.invalid"), clock=lambda: self.now[0],
+            )
+            self.passes(1, step=60)
+        self.assertIn(f"d-{sha}", self.facts("dev")["failed"])  # type: ignore[arg-type]
+        self.assertEqual(self.state(ticket), State.MERGED)
+
     def test_production_must_name_the_version_that_answered(self) -> None:
         self.merged_ticket({"a.py": "A = 2\n"})
         self.verifier.served = "an-old-replica"

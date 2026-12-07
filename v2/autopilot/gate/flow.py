@@ -802,6 +802,7 @@ class TicketFlow:
         facts = self.ledger.facts(ticket)
         asked = checklist.required(self.ledger, cfg.repo, paths)  # owner-approved questions this change triggers
         findings: list[str] = []
+        flagged: set[str] = set()  # the files this round's blocking findings are about
         since, previous = self._earlier_round(ticket, head)  # later rounds: what the round before found, and where
         out_until: list[float] = []  # when each reviewer family that is out of quota is back
         incremental = False  # a review of just what a base sync changed: no round, so nothing for ``_stuck``
@@ -847,11 +848,20 @@ class TicketFlow:
                 continue
             if result.outcome is ReviewOutcome.DEFECTS:
                 findings += [f"[{f.severity}] {f.path}: {f.message}" for f in result.findings if f.severity != "low"]
+                flagged |= {locate(f.path)[0] for f in result.findings if f.severity != "low"}
         if findings:
             stuck = "" if incremental else self._stuck(ticket)
             if stuck:
                 return self._wait_human(ticket, stuck)
             note = "Reviewers found problems; they are listed in the reference material."
+            again = sorted((flagged & {locate(p.finding.path)[0] for p in previous}) - {""})
+            if again:
+                note += (
+                    f" SAME FILE AGAIN: {', '.join(again[:5])} was flagged again after your last fix there. "
+                    "Patching case by case is not converging: restate the invariant this code must hold, fix every "
+                    "instance of that class of defect (not only the lines named), and rebuild that part around one "
+                    "mechanism that enforces it."
+                )
             self._fact(ticket, feedback=[note], hints=findings[:40])
             return Step.AGAIN
         if out_until:  # what the others could do is done; the rest waits for the family whose quota is back first
@@ -929,6 +939,9 @@ class TicketFlow:
                 self._fact(ticket, merge_sha=pull.merge_sha)
                 self.ledger.move_ticket(ticket, State.MERGED, reason=f"merged #{number} (found on the code host)")
                 return Step.MERGED
+            if pull is not None and pull.closed and not pull.merged:
+                # Someone closed it without merging: say so once; never merge into it or push to it again.
+                return self._wait_human(ticket, f"pull request #{number} was closed without merging")
             if pull is None or pull.merged or pull.head_sha != head:
                 return self._wait_human(ticket, f"pull request #{number} changed outside the gate")
             checks = self.forge.check_state(cfg.repo, head, cfg.base_branch)

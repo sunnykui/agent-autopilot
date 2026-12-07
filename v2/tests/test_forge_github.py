@@ -50,6 +50,16 @@ class GitHubTest(unittest.TestCase):
     def test_is_a_forge(self) -> None:
         self.assertIsInstance(self.forge({})[0], Forge)
 
+    def test_a_pull_request_closed_without_merging_says_so(self) -> None:
+        routes = {
+            ("GET", "/repos/o/r/pulls/5"): Response(200, {**pr(5, "agent/t1", SHA), "state": "closed"}, {}),
+            ("GET", "/repos/o/r/pulls/6"): Response(200, {**pr(6, "agent/t1", SHA), "state": "closed", "merged": True}, {}),
+            ("GET", "/repos/o/r/pulls/7"): Response(200, {**pr(7, "agent/t1", SHA), "state": "open"}, {}),
+        }
+        forge = self.forge(routes)[0]
+        states = [forge.pull_request("o/r", n) for n in (5, 6, 7)]
+        self.assertEqual([(p.closed, p.merged) for p in states if p], [(True, False), (False, True), (False, False)])
+
     def test_reads(self) -> None:
         forge, stub = self.forge({
             ("GET", "/repos/o/r/git/ref/heads/agent/t1"): Response(200, {"ref": "refs/heads/agent/t1", "object": {"sha": SHA}}, {}),
@@ -68,6 +78,7 @@ class GitHubTest(unittest.TestCase):
         pull = forge.pull_request("o/r", 5)
         assert pull is not None
         self.assertTrue(pull.merged)
+        self.assertFalse(pull.closed)  # a merged request is not "closed without merging"
         self.assertEqual([(p.number, p.merged) for p in forge.pull_requests("o/r", "agent/t1")], [(5, True), (6, False)])
         (issue,) = forge.issues("o/r", assignee="me")
         self.assertEqual((issue.number, issue.body, issue.labels), (1, "", frozenset({"x"})))

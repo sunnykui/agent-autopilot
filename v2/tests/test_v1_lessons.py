@@ -94,7 +94,7 @@ class LessonTable(unittest.TestCase):
     def test_every_named_test_exists(self) -> None:
         cache: dict[Path, set[str]] = {}
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in row.get("tests", []) or []:  # type: ignore
                 with self.subTest(f"{row['id']}: {ref}"):
                     self.assertIsInstance(ref, str)
                     path_text, sep, name = str(ref).partition("::")
@@ -106,11 +106,11 @@ class LessonTable(unittest.TestCase):
                         cache[path] = _test_names(path)
                     self.assertIn(name, cache[path], f"{path_text} has no test named {name}")
             tests = row.get("tests") or []
-            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")  # type: ignore[arg-type]
+            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")  # type: ignore
 
     def test_this_file_does_not_cite_itself(self) -> None:
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in row.get("tests", []) or []:  # type: ignore
                 self.assertNotIn("test_v1_lessons", str(ref), f"{row['id']} cites the table's own test")
 
     def test_report_how_many_lessons_are_still_planned(self) -> None:

@@ -228,6 +228,30 @@ class SyncTest(Rounds):
 
 
 class WriterToldTest(Rounds):
+    def told(self) -> list[str]:
+        """What the writer was told on each run after the first: instructions and reference material."""
+        return [" ".join((task.instructions, *task.hints)) for task in self.t.writer.started[1:]]
+
+    def test_a_file_flagged_again_tells_the_writer_to_restate_the_invariant_and_fix_the_class(self) -> None:
+        # v1: three rounds on one URL check were one missing mechanism; case-by-case patches never converged.
+        self.t.review_agent.answers = [FAIL, verdict("high", "calc.py:3", "another case of the same"), PASS]
+        self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py", FIX + " && echo '# tidy2' >> calc.py")
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        flow.run_once()
+        first, second = self.told()[:2]
+        self.assertNotIn("SAME FILE AGAIN", first)  # the first round has nothing to compare with
+        self.assertIn("SAME FILE AGAIN: calc.py", second)
+        self.assertIn("restate the invariant", second)
+        self.assertIn("every instance of that class", second)
+
+    def test_a_different_file_flagged_in_the_next_round_is_not_a_repeat(self) -> None:
+        self.t.review_agent.answers = [FAIL, verdict("high", "other.py", "a different place"), PASS]
+        self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py", FIX + " && echo '# tidy2' >> calc.py")
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        flow.run_once()
+        self.assertTrue(self.told())
+        self.assertNotIn("SAME FILE AGAIN", " ".join(self.told()))
+
     def test_the_end_of_the_ci_logs_reaches_the_writer(self) -> None:
         self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py")
         flow = self.t.flow()
@@ -358,6 +382,27 @@ class QuotaTest(Rounds):
         flow.limits = flow.limits.__class__(slots=2, ramp=False)
         flow.run_once()
         self.assertEqual(len(self.t.writer.started), rooms_before)
+
+
+class DeniedToolTest(Rounds):
+    def test_a_reviewer_whose_tool_was_denied_is_a_fault_that_names_the_denial_not_a_login(self) -> None:
+        # v1: an agy turn that tried a file outside the bundle was reported as a broken login for a week.
+        class Denied(QuotaReviewer):
+            def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+                self.seen.append(task)
+                return AgentResult(EndReason.TOOL_DENIED, Usage(known=False), "", self.words)
+
+        denied = Denied("other-family", "tool read_file auto-denied: /home/x/SKILL.md")
+        flow = self.t.flow()
+        flow.review_agents = [denied]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        faults = [d for d in self.decisions() if d.get("decision") == "reviewer_fault"]
+        self.assertTrue(faults)
+        note = str(faults[-1]["note"])
+        self.assertIn("tool_denied", note)
+        self.assertIn("auto-denied", note)
+        self.assertEqual(len(denied.seen), 2)  # retried once, as any reviewer fault is
+        self.assertFalse(self.ledger.facts(TICKET).get("login_waits.fake"))
 
 
 class QuotaTextTest(unittest.TestCase):

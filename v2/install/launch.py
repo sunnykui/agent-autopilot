@@ -232,8 +232,12 @@ def remove_tree(path):
         raise RuntimeError("this platform cannot remove a directory tree safely")
     try:
         shutil.rmtree(path)
-    except OSError:
-        # Second attempt with a different implementation (handles shapes the first one may not).
+    except Exception:  # noqa: BLE001 - an OSError, or a RecursionError on a very deep tree: never crash the launcher
+        # Second attempt with other tools (they handle shapes the first one may not). First make locked
+        # directories (mode 000 or 0500) enterable again: chmod -R does not follow links and works with
+        # descriptors, so a deep tree and a link out of the tree are both safe. Then remove, staying on
+        # one filesystem.
+        subprocess.run(["/usr/bin/chmod", "-R", "u+rwX", "--", path], check=False, capture_output=True)
         subprocess.run(["/usr/bin/rm", "-rf", "--one-file-system", "--", path], check=False, capture_output=True)
     return not os.path.lexists(path)
 
