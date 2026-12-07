@@ -170,6 +170,9 @@ def resume_hint(ticket: str) -> str:
     return approve_hint("resume", ticket)
 
 
+TEXT_REFRESH_SECONDS = 300  # how often the texts of tickets being worked are compared with their issues
+
+
 @dataclass(frozen=True)
 class Limits:
     slots: int = 1
@@ -206,6 +209,7 @@ class TicketFlow:
     merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
     workers: Workers | None = None  # None: tickets are worked in this process, one after another
     code_version: str = ""  # the gate's own code; a fault pause is retried once this changes ("": never)
+    _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
     _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
 
     # -- scheduler ----------------------------------------------------------
@@ -412,6 +416,7 @@ class TicketFlow:
     def intake(self, cfg: RepoConfig) -> str | None:
         """Claim the oldest eligible issue, if a slot and the per-repository allowance are free (no model call)."""
         if self.ledger.slots_in_use() >= min(self.limits.slots, self.ledger.slot_cap()):
+            self._refresh_running(cfg)
             return None
         if cfg.paused or cfg.hold:
             return None
@@ -433,6 +438,7 @@ class TicketFlow:
             except LedgerError:
                 known = None
             if known is not None and known is not State.ELIGIBLE:
+                self._refresh_text(ticket, issue)
                 continue  # already being handled
             if known is None:
                 self.ledger.create_ticket(ticket, cfg.repo)
@@ -966,6 +972,7 @@ class TicketFlow:
         assert target is not None
         if fresh and target is not State.RUNNING:
             raise ResumeError(f"{ticket} waits at {target.value}; only work in progress can start again")
+        self._reread(ticket)  # the owner often edits the ticket (its acceptance criteria) before resuming it
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
         reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "reviewer_faults": 0,
                                     "feedback": [], "hints": []}  # fmt: skip
@@ -979,6 +986,45 @@ class TicketFlow:
                    (EventKind.FACT, reset)],
         )  # fmt: skip
         return target
+
+    def _refresh_text(self, ticket: str, issue: Issue) -> None:
+        """Keep the ticket's title and text as the issue has them now: the writer and the reviewers read them
+        on every round, and an edit (narrowed acceptance criteria) must reach them."""
+        facts = self.ledger.facts(ticket)
+        if (facts.get("title"), facts.get("body")) != (issue.title, issue.body):
+            self._fact(ticket, title=issue.title, body=issue.body, kind=_kind(issue))
+
+    def _refresh_running(self, cfg: RepoConfig) -> None:
+        """With every slot taken nothing is claimed, but edits to the tickets being worked still count: the issues
+        are looked at every ``TEXT_REFRESH_SECONDS`` for that."""
+        now = self.clock()
+        if now - self._texts_seen.get(cfg.repo, 0.0) < TEXT_REFRESH_SECONDS:
+            return
+        self._texts_seen[cfg.repo] = now
+        try:
+            issues = self.forge.issues(cfg.repo, assignee=cfg.assignee)
+        except (ForgeTemporaryError, ForgeRejected):
+            return
+        for issue in issues:
+            ticket = f"{cfg.repo}#{issue.number}"
+            try:
+                state = self.ledger.ticket(ticket).state
+            except LedgerError:
+                continue
+            if state is not State.ELIGIBLE:
+                self._refresh_text(ticket, issue)
+
+    def _reread(self, ticket: str) -> None:
+        repo = self.ledger.ticket_repo(ticket)
+        cfg, number = self.repos.get(repo), self.ledger.facts(ticket).get("issue")
+        if cfg is None or not isinstance(number, int):
+            return
+        try:
+            found = [i for i in self.forge.issues(repo, assignee=cfg.assignee) if i.number == number]
+        except (ForgeTemporaryError, ForgeRejected):
+            return  # resumed with the text as it was; the next intake pass brings any edit
+        if found:
+            self._refresh_text(ticket, found[0])
 
     # -- the owner's approvals (SPEC §3) -------------------------------------
 

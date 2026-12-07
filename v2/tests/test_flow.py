@@ -620,6 +620,22 @@ class FlowTest(unittest.TestCase):
         paths = {c.path for c in self.mirror.changes(self.mirror.tree_of(base), self.mirror.tree_of(head))}
         self.assertEqual(paths, {"calc.py", "test_calc.py"})
 
+    def test_an_edited_ticket_reaches_the_writer_and_the_reviewers(self) -> None:
+        # Found on the real machine (videoclaw #321): the owner narrowed the acceptance criteria and resumed the
+        # ticket, but the text was read once at claim time, so every later round was judged by the old criteria.
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && echo junk > junk.txt"
+        flow = self.flow()
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        old = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = Issue(old.number, old.title, "narrowed criteria", old.labels, old.assignees)
+        flow.resume("o/r#1", fresh=True)
+        self.assertEqual(self.ledger.facts("o/r#1")["body"], "narrowed criteria")  # read again on resume
+        self.forge.open_issues[REPO][0] = Issue(old.number, "new title", "edited again", old.labels, old.assignees)
+        flow.intake(flow.repos[REPO])  # every pass that lists the issues brings edits to running tickets too
+        self.assertEqual((self.ledger.facts("o/r#1")["title"], self.ledger.facts("o/r#1")["body"]),
+                         ("new title", "edited again"))  # fmt: skip
+
     def test_a_merge_whose_answer_was_lost_is_found_and_recorded(self) -> None:
         # Found in review: an enqueued ticket was never looked at again.
         flow = self.flow()
