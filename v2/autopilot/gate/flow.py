@@ -146,6 +146,7 @@ class RepoConfig:
     migration_dirs: tuple[str, ...] = ()  # a change touching these is merged and released by the owner (SPEC §6.4)
     hold_labels: tuple[str, ...] = ()  # more labels that hold a ticket like HOLD_LABEL (v1's skip labels)
     test_hint: str = PYTHON_TESTS  # how tests are written here, for the writer
+    snapshot_bytes: int = 200_000_000  # the largest snapshot handed to any room (option snapshot.max_bytes)
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -465,7 +466,7 @@ class TicketFlow:
             self._fact(ticket, writer_runs=runs)
             return self._wait_resource(ticket, "no work room free", seconds=300)
         try:
-            baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=200_000_000))
+            baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=cfg.snapshot_bytes))
             result = self.writer.run(room, task, Budget(self._lim(cfg).work_timeout))
             patch = collect_patch(room, baseline) if result.end_reason is EndReason.COMPLETED else b""
         except LoginUnavailable as error:

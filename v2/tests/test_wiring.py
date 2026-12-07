@@ -143,3 +143,16 @@ class DeliveryWiringTest(unittest.TestCase):
             wiring._delivery_config("o/r", "main", spec, lambda repo: None)  # type: ignore[arg-type, return-value]
         with self.assertRaises(ConfigError):
             wiring._delivery_config("o/r", "main", {**self.SPEC, "deploy_now": True}, lambda repo: None)  # type: ignore[arg-type, return-value]
+
+
+class SnapshotLimitTest(unittest.TestCase):
+    def test_every_room_snapshot_takes_its_size_from_the_option(self) -> None:
+        # Found on a real repository: the writer's room had 200 MB written in, so the option did not reach it.
+        import re
+
+        root = Path(wiring.__file__).parent
+        literal = re.compile(r"\.snapshot\(.*max_bytes=\d")
+        found = [f"{p.relative_to(root)}:{n}" for p in root.rglob("*.py")
+                 for n, line in enumerate(p.read_text().splitlines(), 1) if literal.search(line)]  # fmt: skip
+        self.assertEqual(found, [])
+

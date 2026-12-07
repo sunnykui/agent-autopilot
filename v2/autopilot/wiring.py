@@ -186,6 +186,7 @@ def build(path: Path) -> Gate:
             high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
             hold_labels=_strings(values["intake.hold_labels"]),
             test_hint=_test_hint(*tests.get(name, (True, ()))),
+            snapshot_bytes=number(values, "snapshot.max_bytes"),
             limits=limits_of(values),
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
@@ -243,6 +244,7 @@ def build(path: Path) -> Gate:
             mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo], "review.timeout_seconds"),
             # The review diff carries more context than the patch; any accepted patch must fit.
             max_diff_bytes=2 * number(per_repo[repo], "patch.max_bytes"),
+            snapshot_bytes=number(per_repo[repo], "snapshot.max_bytes"),
         )  # fmt: skip
 
     limits = Limits(
@@ -273,7 +275,9 @@ def build(path: Path) -> Gate:
             forge=forge,
             broker=broker,
             mirrors=mirror,
-            verifiers=lambda repo: RoomVerifier(mirror(repo), rooms),
+            verifiers=lambda repo: RoomVerifier(
+                mirror(repo), rooms, snapshot_bytes=number(per_repo[repo], "snapshot.max_bytes")
+            ),
             repos={
                 name: _delivery_config(name, repos[name].base_branch, spec, mirror)
                 for name, spec in delivery_raw.items()
