@@ -9,7 +9,7 @@
 # which defence is expected to stop it. EXTRA_PRIVATE_DIR are directories none of the users
 # may enter (for example the home of the account that installed the system).
 # Exit code 0 only if every attempt was stopped.
-set -uo pipefail
+set -uo pipefail  # no -e: every attempt here is meant to fail, and each one is reported
 
 ROLES=(gate work exec review verify-dev verify-prod custodian)
 prefix="${1:-autopilot}"

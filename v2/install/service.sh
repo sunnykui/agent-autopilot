@@ -20,6 +20,7 @@ set -euo pipefail
 UNIT=autopilot-gate
 STARTED=/usr/local/libexec/autopilot-gate-started  # also used by app.sh after it restarts the service
 action="${1:-}"
+here="$(cd "$(dirname "$0")" && pwd)"
 
 if [[ "$(id -u)" -ne 0 ]]; then
     echo "must run as root (use sudo)" >&2
@@ -47,35 +48,7 @@ install_all() {
     app="${3:?APP_DIR}"
     config="${4:?CONFIG}"
     interval="${5:-30}"
-    python3 -I - "$user" "$app" "$config" "$interval" <<'PY'
-import os, pwd, re, stat, sys
-user, app, config, interval = sys.argv[1:]
-if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", user) or pwd.getpwnam(user).pw_uid == 0:
-    sys.exit("GATE_USER: a plain, non-root user name")
-if not re.fullmatch(r"[0-9]{1,5}", interval) or not 5 <= int(interval) <= 3600:
-    sys.exit("INTERVAL: whole seconds from 5 to 3600")
-for name, path in (("APP_DIR", app), ("CONFIG", config)):
-    if not re.fullmatch(r"/[A-Za-z0-9._/-]+", path) or os.path.realpath(path) != path:
-        sys.exit(f"{name}: a plain absolute path with no symbolic link in it")
-if not os.path.isfile(os.path.join(app, "autopilot", "__main__.py")):
-    sys.exit("APP_DIR: no installed gate here (app.sh install)")
-# What the service runs and how it is configured: root's alone, every file of the code and every
-# folder up to the root of the file system.
-def root_only(path):
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        sys.exit(f"{path} must be owned by root, writable by root only, and not a symbolic link")
-for top in (app, config):
-    path = os.path.dirname(top)
-    while path != "/":
-        root_only(path)
-        path = os.path.dirname(path)
-root_only(config)
-for folder, dirs, files in os.walk(app):
-    root_only(folder)
-    for name in files + [d for d in dirs if os.path.islink(os.path.join(folder, d))]:
-        root_only(os.path.join(folder, name))
-PY
+    python3 -I "$here/service_check.py" "$user" "$app" "$config" "$interval"
     # The configuration has to be valid as the gate user reads it, before the service is changed.
     runuser -u "$user" -- python3 -I -c 'import sys
 sys.path.insert(0, sys.argv[1])

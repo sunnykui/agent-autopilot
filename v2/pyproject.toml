@@ -9,6 +9,7 @@ dependencies = []
 strict = true
 python_version = "3.12"
 files = ["autopilot", "tools", "tests"]
+mypy_path = "install"  # install/service_check.py is imported by its test
 
 [tool.ruff]
 line-length = 120
