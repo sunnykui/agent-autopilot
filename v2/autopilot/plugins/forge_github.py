@@ -601,6 +601,10 @@ class GitHubForge:
             )  # fmt: skip
         except ForgeRejected as error:
             if re.search(r": (405|409)\b", str(error)):  # not mergeable: out of date or conflicting
+                again = self._get(f"/repos/{_repo(repo)}/pulls/{int(number)}")
+                if isinstance(again, dict) and "mergeable" in again and again["mergeable"] is None:
+                    # The host works the answer out in the background: neither a conflict nor out of date yet.
+                    raise ForgeTemporaryError(f"#{number}: mergeability is not worked out yet") from error
                 raise ForgeNotMergeable(str(error)) from error
             raise
         if not isinstance(reply, dict) or reply.get("merged") is not True or not isinstance(reply.get("sha"), str):

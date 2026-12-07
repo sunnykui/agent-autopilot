@@ -29,11 +29,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from autopilot.gate.executor import BUILT_IN_PROTECTED, is_protected
 from autopilot.gate.pagefetch import PageFetcher, PageRefused
 from autopilot.gate.review import fence_for
 from autopilot.gate.rooms import FILES_DIR
-from autopilot.gate.text import marker_of
 from autopilot.kernel.interfaces import Comment, Forge, ForgeRejected, ForgeTemporaryError
+from autopilot.kernel.redact import redact
 
 MAX_CHARS = 120_000  # everything the models are given about the discussion and the links
 MAX_COMMENTS = 50  # the newest ones are kept
@@ -198,9 +199,13 @@ def _block(heading: str, text: str) -> str:
     return f"{heading}\n{fence}\n{text.strip()}\n{fence}"
 
 
+_TRAILING_MARKER = re.compile(r"(?:\A|\n)<!-- op:[0-9a-f]{32} -->\s*\Z")
+
+
 def own_comment(comment: Comment) -> bool:
     """A comment the gate wrote (it carries the gate's tag)."""
-    return marker_of(comment.body) is not None
+    # The gate's tag is the last thing it writes; a quote-reply carries it inside a "> " line, in the middle.
+    return _TRAILING_MARKER.search(comment.body) is not None
 
 
 # -- finding the links ------------------------------------------------------------------------------------------
@@ -374,7 +379,7 @@ def _read_issue(forge: Forge, link: Link) -> Source | str:
     comments = [c for c in forge.issue_comments(link.repo, link.number) if not own_comment(c)]
     if comments:
         lines += ["", "Comments:"] + [f"[@{c.author or 'someone'}] {c.body.strip()[:1500]}" for c in comments[-20:]]
-    text = "\n".join(lines)
+    text = redact("\n".join(lines))
     if len(text) > ISSUE_CHARS:
         text = text[:ISSUE_CHARS] + "\n[cut: longer than the limit]"
     return Source(f"{link.repo}#{link.number}", text)
@@ -387,6 +392,8 @@ def _read_file(forge: Forge, link: Link) -> Source | str:
     # The reference may itself contain slashes (a branch such as feature/x): try the shortest first.
     for cut in range(1, min(4, len(segments))):
         ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])
+        if is_protected(path, BUILT_IN_PROTECTED):  # credentials and agent configuration are not ticket material
+            return "not read: a protected path (credentials or agent configuration)"
         text = forge.file_text(link.repo, path, ref, max_bytes=FILE_BYTES)
         if text is not None:
             shown = f"{link.repo}:{path}@{ref}"
@@ -398,7 +405,7 @@ def _read_file(forge: Forge, link: Link) -> Source | str:
         first, last = int(lines[1]), int(lines[2] or lines[1])
         text = "\n".join(text.splitlines()[max(first, 1) - 1 : max(last, first)])
         shown += f" lines {first}-{last}"
-    return Source(shown, text[:FILE_CHARS])
+    return Source(shown, redact(text)[:FILE_CHARS])
 
 
 def _read_upload(forge: Forge, link: Link, image_dir: Path | None, images: list[ImageRef]) -> Source | str:

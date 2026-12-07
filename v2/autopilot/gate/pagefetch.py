@@ -57,15 +57,32 @@ Resolver = Callable[[str, int], Sequence[str]]
 Sender = Callable[[str, str, int, str, str, int, float], Reply]
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# Local-use NAT64, Teredo and the discard prefix: tunnels and translators that can reach private hosts.
+_NOT_PUBLIC_V6 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b:1::/48", "2001::/32", "100::/64"))
+MAX_ADDRESSES = 4  # addresses of one host that are tried in turn
+
+
 def public(address: str) -> bool:
     """Whether ``address`` is a public unicast address a page may be fetched from."""
     try:
         ip = ipaddress.ip_address(address.split("%")[0])
     except ValueError:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped  # ::ffff:127.0.0.1 is 127.0.0.1
-    return ip.is_global and not (ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_private)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return public(str(ip.ipv4_mapped))  # ::ffff:127.0.0.1 is 127.0.0.1
+        if ip.sixtofour is not None:
+            return public(str(ip.sixtofour))  # 2002:7f00:1:: carries 127.0.0.1
+        if ip in _NAT64:
+            return public(str(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)))  # 64:ff9b::7f00:1 carries 127.0.0.1
+        if any(ip in net for net in _NOT_PUBLIC_V6):
+            return False
+    return (
+        ip.is_global
+        and not (ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_private)
+        and not (ip.is_reserved or ip.is_unspecified)
+    )
 
 
 def host_listed(host: str, patterns: Sequence[str]) -> bool:
@@ -198,11 +215,7 @@ class PageFetcher:
             addresses = list(_within(deadline - time.monotonic(), partial(self.resolve, host, port)))
             if not addresses or not all(public(a) for a in addresses):
                 raise PageRefused("the host resolves to an address that is not public")
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise PageRefused("the page was too slow")
-            reply = self.send(current.scheme, current.host, current.port, addresses[0], current.target,
-                              self.max_bytes, left)  # fmt: skip
+            reply = self._first_that_answers(current, addresses, deadline)
             if reply.status in (301, 302, 303, 307, 308):
                 where = reply.headers.get("location", "")
                 nxt = _split(urllib.parse.urljoin(current.url, where)) if where else None
@@ -214,6 +227,23 @@ class PageFetcher:
                 continue
             return _text_of(reply, self.max_bytes)
         raise PageRefused("too many redirects")
+
+
+    def _first_that_answers(self, url: _Url, addresses: Sequence[str], deadline: float) -> Reply:
+        """The page from the first checked address that connects (a dual-stack name may list an address this host
+        cannot reach first); only addresses of the checked list are ever tried."""
+        failure = PageRefused("the page could not be read")
+        for address in addresses[:MAX_ADDRESSES]:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise PageRefused("the page was too slow")
+            try:
+                return self.send(url.scheme, url.host, url.port, address, url.target, self.max_bytes, left)
+            except PageRefused as error:
+                if "too slow" in str(error):
+                    raise
+                failure = error
+        raise failure
 
 
 @dataclass(frozen=True)

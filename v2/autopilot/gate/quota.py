@@ -56,8 +56,9 @@ def hit(result: AgentResult) -> bool:
     out, a timeout or a finished run never are."""
     if result.end_reason is EndReason.QUOTA:
         return True
-    ended = result.end_reason not in (EndReason.COMPLETED, EndReason.NOT_LOGGED_IN, EndReason.TIMEOUT)
-    return ended and is_quota_text(words(result))
+    # Only a CLI that died without a reason of its own: a denied tool's detail carries the model's text and what
+    # tools printed, and a cancelled run was stopped from outside.
+    return result.end_reason is EndReason.CRASHED and is_quota_text(words(result))
 
 
 def reset_time(text: str, now: float, *, local: tzinfo | None = None) -> float | None:

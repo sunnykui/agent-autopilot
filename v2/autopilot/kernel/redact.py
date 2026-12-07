@@ -23,7 +23,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("forge token", re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b")),
     ("chat token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
     ("model api key", re.compile(r"\bsk-(ant-)?[A-Za-z0-9_-]{40,}\b")),
-    ("url with credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]{3,}@")),
+    ("url with credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]{3,}@")),
 )
 
 # What is masked in outgoing text: looser than the shapes above (a truncated token is still a token).
@@ -36,11 +36,11 @@ _MASKED: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b"),
     re.compile(r"\bwhsec_[A-Za-z0-9]{12,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"),  # a signed web token
-    re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),  # user:password in a URL
+    re.compile(r"(?<=://)[^/\s:@]*:[^/\s@]+(?=@)"),  # user:password in a URL (the user may be empty)
 )
 # "Authorization: Basic abc", "Authorization: Bearer abc": the header's whole value.
 _HEADER = re.compile(
-    r"(?i)\b(authorization|proxy-authorization)(\s*[:=]\s*)(?:(?:bearer|basic|token)\s+)?[^\s'\",;]+"
+    r"(?i)\b(authorization|proxy-authorization)(\s*[:=]\s*)[\"']?(?:(?:bearer|basic|token)\s+)?[^\s'\",;]+"
 )
 _BEARER = re.compile(r"(?i)\b(bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}")
 # "password=hunter2", "api_key: abc", {"password": "abc"} (also JSON inside a JSON string): the name stays, the

@@ -56,6 +56,17 @@ class RedactTest(unittest.TestCase):
         text = "the writer changed nothing; approve ask --config <host file> resume 'o/r#1' (sk-learn, a token bucket)"
         self.assertEqual(redact(text), text)
 
+    def test_quoted_header_values_and_empty_user_urls(self) -> None:
+        for text, leak in (
+            ('Authorization="Basic dXNlcjpwYXNz1234"', "dXNlcjpwYXNz1234"),
+            ("Authorization: 'Bearer abcdefghijkl12'", "abcdefghijkl12"),
+            ("redis://:prodpw99@10.0.0.5:6379", "prodpw99"),
+        ):
+            out = redact(text)
+            self.assertIn(MASK, out, text)
+            self.assertNotIn(leak, out, text)
+        self.assertEqual(redact("http://host:8080/x"), "http://host:8080/x")
+
     def test_names_stay_and_values_go(self) -> None:
         self.assertEqual(redact("password=hunter2hunter2"), f"password={MASK}")
         self.assertEqual(redact("Authorization: Bearer abcdefghijklmnop"), f"Authorization: {MASK}")

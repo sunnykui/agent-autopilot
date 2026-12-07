@@ -163,6 +163,26 @@ class LaterRoundTest(Rounds):
         self.assertEqual(locate("./a/b.py:12-15"), ("a/b.py", 12))
         self.assertEqual(locate("a/b.py"), ("a/b.py", None))
 
+    def test_locate_common_model_path_formats(self) -> None:
+        self.assertEqual(locate("file.py:42:10"), ("file.py", 42))
+        self.assertEqual(locate("file.py#L42"), ("file.py", 42))
+        self.assertEqual(locate("file.py:L42-L50"), ("file.py", 42))
+        self.assertEqual(locate("`file.py:42`"), ("file.py", 42))
+
+    def test_delta_covers_a_diff_side_prefix_and_quoted_paths(self) -> None:
+        diff = (
+            'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\nindex 1..2 100644\n--- "a/caf\\303\\251.py"\n'
+            '+++ "b/caf\\303\\251.py"\n@@ -1,1 +1,1 @@\n-a\n+b\n'
+            "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
+            "diff --git a/m.sh b/m.sh\nold mode 100644\nnew mode 100755\n"
+        )
+        delta = parse_delta(diff)
+        self.assertEqual(delta.lines["caf\u00e9.py"], frozenset({1}))
+        self.assertEqual(set(delta.lines), {"caf\u00e9.py", "img.png", "m.sh"})
+        self.assertTrue(delta.covers("b/m.sh", None))
+        self.assertTrue(delta.covers(*locate("b/caf\u00e9.py:1:5")))
+        self.assertFalse(delta.covers("other.py", None))
+
 
 class StuckTest(Rounds):
     CHURN = FIX + " && echo \"# $(date +%s%N)\" >> calc.py"  # a different candidate every round
@@ -468,6 +488,15 @@ class QuotaTextTest(unittest.TestCase):
         for text, expected in cases:
             with self.subTest(text=text):
                 self.assertEqual(quota.reset_time(text, self.NOW), expected + quota.CUSHION_SECONDS)
+
+    def test_only_a_crashed_cli_is_judged_by_its_words(self) -> None:
+        said = "quota exceeded, rate limit"
+        for reason, expected in (
+            (EndReason.CRASHED, True), (EndReason.QUOTA, True), (EndReason.TOOL_DENIED, False),
+            (EndReason.CANCELLED, False), (EndReason.TIMEOUT, False),
+        ):  # fmt: skip
+            with self.subTest(reason=reason):
+                self.assertIs(quota.hit(AgentResult(reason, Usage(known=False), "", said)), expected)
 
     def test_no_guess(self) -> None:
         for text in (

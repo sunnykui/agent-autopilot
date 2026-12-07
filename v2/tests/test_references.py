@@ -268,6 +268,28 @@ class PageGuardTest(unittest.TestCase):
         self.assertTrue(public("93.184.216.34"))
         self.assertTrue(public("2606:4700:4700::1111"))
 
+    def test_tunnel_and_reserved_addresses_are_not_public(self) -> None:
+        for bad in ("2002:7f00:1::", "2002:a9fe:a9fe::1", "64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1",
+                    "2001:0:4136:e378:8000:63bf:3fff:fdd2", "240.0.0.1", "255.255.255.255", "::"):
+            with self.subTest(bad):
+                self.assertFalse(public(bad))
+        self.assertTrue(public("64:ff9b::5db8:d822"))  # NAT64 of a public address
+
+    def test_the_next_checked_address_is_tried_when_the_first_does_not_connect(self) -> None:
+        fetcher, calls = self.fetcher()
+        fetcher.resolve = lambda host, port: ["2606:4700:4700::1111", "93.184.216.34"]
+        page = f"<html><body><p>{HELLO}</p></body></html>"
+
+        def send(scheme: str, host: str, port: int, ip: str, path: str, limit: int, seconds: float) -> Reply:
+            calls.append((ip,))
+            if ":" in ip:
+                raise PageRefused("the page could not be read (OSError)")
+            return Reply(200, {"content-type": "text/html"}, page.encode())
+
+        fetcher.send = send
+        self.assertEqual(fetcher.read("https://example.org/"), HELLO)
+        self.assertEqual(calls, [("2606:4700:4700::1111",), ("93.184.216.34",)])
+
     def test_one_bad_address_among_good_ones_refuses_the_name(self) -> None:
         fetcher, calls = self.fetcher()
         fetcher.resolve = lambda host, port: ["93.184.216.34", "10.0.0.5"]
@@ -418,13 +440,13 @@ class ReferenceTrustTest(unittest.TestCase):
 
     def test_a_link_into_another_repository_is_not_read_unless_listed(self) -> None:
         forge = FakeForge()
-        forge.files[("example/private", "deploy.yml", "main")] = "secret: 1"
+        forge.files[("example/private", "deploy.yml", "main")] = "mode: 1"
         body = "see https://github.com/example/private/blob/main/deploy.yml and example/private#3"
         found = collect(forge, REPO, 1, body, pages=None, now=1.0)
         self.assertEqual(found.sources, ())
         self.assertTrue(all("read_repos" in m.why for m in found.missing), found.missing)
         found = collect(forge, REPO, 1, body, pages=None, now=1.0, readable=("Example/Private",))
-        self.assertEqual([s.text for s in found.sources if "deploy" in s.label], ["secret: 1"])
+        self.assertEqual([s.text for s in found.sources if "deploy" in s.label], ["mode: 1"])
 
     def test_comments_of_accounts_without_write_access_are_kept_apart(self) -> None:
         forge = FakeForge()
@@ -437,6 +459,26 @@ class ReferenceTrustTest(unittest.TestCase):
         self.assertEqual(found.links, ())
         self.assertIn("WITHOUT write access", found.render())
         self.assertEqual(TicketContext.from_fact(found.to_fact()), found)
+
+    def test_a_quote_reply_of_a_gate_comment_is_the_owners(self) -> None:
+        mine = with_marker("question for you", "b" * 32)
+        quoted = "> " + mine.replace("\n", "\n> ") + "\n\nuse option A"
+        forge = FakeForge()
+        forge.talk[(REPO, 1)] = [Comment("owner", quoted), Comment("gate", mine)]
+        found = collect(forge, REPO, 1, "", pages=None, now=1.0)
+        self.assertEqual([c.author for c in found.comments], ["owner"])
+
+    def test_a_file_on_a_protected_path_is_not_read_and_fetched_text_is_masked(self) -> None:
+        forge = FakeForge()
+        forge.files[("example/private", ".env.prod", "main")] = "k=v"
+        forge.files[("example/private", "notes.md", "main")] = "password=hunter2hunter2"
+        base = "https://" + "github.com/example/private/blob/main/"
+        body = f"see {base}.env.prod and {base}notes.md"
+        found = collect(forge, REPO, 1, body, pages=None, now=1.0, readable=("example/private",))
+        texts = [s.text for s in found.sources]
+        self.assertNotIn("k=v", texts)
+        self.assertEqual(texts, ["password=[redacted]"])
+        self.assertTrue(any("protected" in m.why for m in found.missing), found.missing)
 
     def test_an_address_python_cannot_parse_is_listed_not_fatal(self) -> None:
         links = find_links(["x http://a\u2100b.example/ y"], REPO, 1)

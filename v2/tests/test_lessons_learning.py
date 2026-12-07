@@ -318,6 +318,16 @@ class TuningTest(LedgerCase):
         self.assertIn("kept", self.review(live=1800, after=[600.0, 700.0, 650.0], restore=restored)[0])
         self.assertEqual((restored, tuning.effective(self.ledger)), ([], {self.KEY: 1800}))
 
+    def test_a_kept_change_does_not_block_the_next_step(self) -> None:
+        self.apply()
+        self.now[0] += 8 * DAY
+        self.review(live=1800, after=[600.0, 700.0, 650.0])
+        self.assertEqual(tuning.history(self.ledger, self.KEY)[-1].status, tuning.KEPT)
+        self.apply(900)
+        self.assertEqual(tuning.effective(self.ledger), {self.KEY: 900})
+        with self.assertRaises(ConfigError):  # the new step is itself still being judged
+            self.apply(600)
+
     def test_too_early_or_too_few_tickets_is_no_conclusion(self) -> None:
         self.apply()
         restored: list[tuple[str, object]] = []

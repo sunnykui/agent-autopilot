@@ -98,6 +98,9 @@ class Entry:
 
     def covers(self, path: str) -> bool:
         """The path lies where the entry looks (folder, folder names, path pattern), whatever its lines say."""
+        from autopilot.gate.review import locate  # here: review imports this module
+
+        path = locate(path)[0]  # a finding's path may read "dir/file.py:42" or "./dir/file.py#L42"
         if self.scope and not (path == self.scope or path.startswith(self.scope + "/")):
             return False
         if self.dir_names and not {f.lower() for f in path.split("/")[:-1]} & {d.lower() for d in self.dir_names}:

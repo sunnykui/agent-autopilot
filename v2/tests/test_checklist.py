@@ -229,6 +229,16 @@ class LadderTest(unittest.TestCase):
         self.assertIn(longest, text)
 
 
+class CoversTest(unittest.TestCase):
+    def test_a_finding_path_with_a_line_suffix_is_judged_by_its_file(self) -> None:
+        entry = checklist.Entry("e1", REPO, "other", "media", (), (), path_pattern=r"\.(png|mp4)$")
+        for path in ("media/a.png", "media/a.png:42", "./media/a.png#L42", "media/a.png:42:7"):
+            with self.subTest(path):
+                self.assertTrue(entry.covers(path))
+        self.assertFalse(entry.covers("media/a.py:42"))
+        self.assertFalse(entry.covers("src/a.png:42"))
+
+
 class AnswerTest(unittest.TestCase):
     PASS = {"verdict": "pass", "findings": []}
     ASKED = {"abc": "edge_cases"}

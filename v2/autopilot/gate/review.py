@@ -133,9 +133,10 @@ class Delta:
     lines: Mapping[str, frozenset[int]]
 
     def covers(self, path: str, line: int | None) -> bool:
-        if path not in self.lines:
+        key = next((k for k in (path, path[2:] if path[:2] in ("a/", "b/") else None) if k in self.lines), None)
+        if key is None:  # a reviewer may copy the diff's "b/" side prefix
             return False
-        lines = self.lines[path]
+        lines = self.lines[key]
         if line is None or not lines:
             return True
         return any(abs(line - n) <= DELTA_MARGIN for n in lines)
@@ -153,11 +154,12 @@ def parse_delta(diff: str) -> Delta:
         if row.startswith("diff "):
             at = 0  # a header follows: its "--- " and "+++ " rows are not hunk rows
             named = _diff_target(row)
+            path = None  # a header without a path must not leak its rows into the previous file
             if named is not None:  # a binary or mode-only change has no "+++ " row: it is changed whole
                 path = named
                 lines.setdefault(path, set())
-        elif not at and row.startswith(("--- a/", "+++ b/")):
-            path = row[6:].split("\t")[0].strip('"')
+        elif not at and row.startswith(("--- a/", "+++ b/", '--- "a/', '+++ "b/')):
+            path = _unquote(row[4:].split("\t")[0])[2:]
             lines.setdefault(path, set())  # a deleted file stays in as changed whole (no "+++ b/" follows)
         elif path is not None and (hunk := _HUNK.match(row)):
             at = int(hunk.group(1))
@@ -173,13 +175,40 @@ def parse_delta(diff: str) -> Delta:
 
 def _diff_target(row: str) -> str | None:
     """The new path of a ``diff --git a/OLD b/NEW`` header row."""
-    _, sep, new = row.rpartition(' "b/') if row.endswith('"') else row.rpartition(" b/")
-    return new.rstrip('"').split("\t")[0] if sep and new else None
+    quoted = row.endswith('"')
+    _, sep, new = row.rpartition(' "b/') if quoted else row.rpartition(" b/")
+    return _unquote('"' + new if quoted else new).split("\t")[0] if sep and new else None
+
+
+def _unquote(text: str) -> str:
+    """A git C-quoted path (octal escapes for non-ASCII bytes) as the plain path; an unquoted one stays as it is."""
+    if not (len(text) >= 2 and text[0] == text[-1] == '"'):
+        return text
+    raw = bytearray()
+    body = text[1:-1]
+    simple = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11, '"': 34, "\\": 92}
+    i = 0
+    while i < len(body):
+        c = body[i]
+        if c == "\\" and i + 1 < len(body):
+            octal = body[i + 1 : i + 4]
+            if re.fullmatch(r"[0-3][0-7]{2}", octal):
+                raw.append(int(octal, 8))
+                i += 4
+                continue
+            raw.append(simple.get(body[i + 1], ord("?")))
+            i += 2
+            continue
+        raw.extend(c.encode())
+        i += 1
+    return raw.decode("utf-8", "replace")
 
 
 def locate(path: str) -> tuple[str, int | None]:
     """A finding's path as (file, first line): ``a/b.py:12-15`` -> (``a/b.py``, 12)."""
-    m = re.match(r"^(?:\./)?(?P<file>.*?)(?::(?P<line>\d+)(?:[-,]\d+)?)?\s*$", path.strip())
+    m = re.match(
+        r"^(?:\./)?(?P<file>.*?)(?:[:#]L?(?P<line>\d+)(?::\d+|[-,]L?\d+)?)?\s*$", _unquote(path.strip().strip("`"))
+    )
     assert m is not None  # every text matches
     return m.group("file"), int(m.group("line")) if m.group("line") else None
 

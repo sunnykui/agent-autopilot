@@ -99,39 +99,31 @@ BUILT_IN_PROTECTED: tuple[str, ...] = (
 )  # fmt: skip
 
 
-def _segments_match(pattern: str, segments: Sequence[str]) -> bool:
-    """``pattern`` (``a/b`` or ``a/b/**``, ``*`` inside a segment only) against the leading path segments."""
-    below = pattern.endswith("/**")
-    wanted = (pattern[:-3] if below else pattern).split("/")
-    if len(segments) < len(wanted) or (not below and len(segments) != len(wanted)):
-        return False
-    return all(fnmatch.fnmatchcase(have, want) for have, want in zip(segments, wanted, strict=False))
-
-
 _KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _KEY_LINES = 80  # a key block with no end marker is read this far
 
 
-def _suspicious(text: str) -> dict[int, tuple[str, str]]:
-    """Every line that looks like a credential: start of the line -> (label, unit). The unit is the line without its
-    carriage return; for a private key it is the block from the header to the end marker (or ``_KEY_LINES`` lines)."""
-    found: dict[int, tuple[str, str]] = {}
+def _suspicious(text: str) -> list[tuple[str, str]]:
+    """Every credential-looking unit as (label, unit), in order of appearance. The unit is the line without its
+    carriage return, once per line (a second secret on a line is the same unit: it changes the line); for a private
+    key it is the block from the header to the end marker (or ``_KEY_LINES`` lines), once per block, so a second key
+    or a real secret next to an old dummy key on one line is still seen."""
+    found: dict[tuple[str, int], tuple[str, str]] = {}
     for label, pattern in SECRET_PATTERNS:
         for match in pattern.finditer(text):
             start = text.rfind("\n", 0, match.start()) + 1
-            if start in found:
-                continue
             if label == "private key":
                 end = _KEY_END.search(text, match.end())
                 if end is not None:
                     stop = end.end()
                 else:  # no end marker: the next lines are the body
                     stop = match.end() + len("\n".join(text[match.end() :].split("\n")[:_KEY_LINES]))
-                found[start] = (label, "\n".join(x.rstrip("\r") for x in text[start:stop].split("\n")))
+                found[(label, match.start())] = (label, "\n".join(x.rstrip("\r") for x in text[start:stop].split("\n")))
             else:
                 end_of_line = text.find("\n", start)
-                found[start] = (label, text[start : end_of_line if end_of_line != -1 else len(text)].rstrip("\r"))
-    return found
+                line = text[start : end_of_line if end_of_line != -1 else len(text)].rstrip("\r")
+                found.setdefault(("line", start), (label, line))
+    return [found[k] for k in sorted(found, key=lambda k: k[1])]
 
 
 def looks_secret(patch: bytes) -> bool:
@@ -141,19 +133,22 @@ def looks_secret(patch: bytes) -> bool:
     return bool(_suspicious(patch.decode("utf-8", "replace")))
 
 
+def _glob(want: Sequence[str], have: Sequence[str]) -> bool:
+    """Path segments against pattern segments: ``*`` stays inside a segment, a ``**`` segment is zero or more."""
+    if not want:
+        return not have
+    if want[0] == "**":
+        return any(_glob(want[1:], have[skip:]) for skip in range(len(have) + 1))
+    return bool(have) and fnmatch.fnmatchcase(have[0], want[0]) and _glob(want[1:], have[1:])
+
+
 def is_protected(path: str, patterns: Sequence[str]) -> bool:
     folded = path.casefold()
+    parts = folded.split("/")
     for pattern in patterns:
         rule = pattern.casefold()
-        if rule.startswith("**/"):
-            parts = folded.split("/")
-            if any(_segments_match(rule[3:], parts[start:]) for start in range(len(parts))):
-                return True
-        elif rule.endswith("/**"):
-            prefix = rule[:-3]
-            if folded == prefix or folded.startswith(prefix + "/"):
-                return True
-        elif fnmatch.fnmatchcase(folded, rule):
+        # "d/**" is the directory itself and everything under it (a trailing "**" may match nothing).
+        if _glob(rule.split("/"), parts) or fnmatch.fnmatchcase(folded, rule):  # "*" in a whole-path form crosses "/"
             return True
     return False
 
@@ -347,8 +342,8 @@ class WriteExecutor:
             # unchanged header line is a new key, not an old one.
             previous = blobs[change.old_blob].decode("utf-8", "replace") if change.status != "A" else ""
             lines = Counter(item.rstrip("\r") for item in previous.split("\n"))
-            blocks = Counter(unit for label, unit in _suspicious(previous).values() if label == "private key")
-            for label, unit in (suspicious[start] for start in sorted(suspicious)):
+            blocks = Counter(unit for label, unit in _suspicious(previous) if label == "private key")
+            for label, unit in suspicious:
                 allowance = blocks if label == "private key" else lines
                 if allowance[unit] > 0:
                     allowance[unit] -= 1

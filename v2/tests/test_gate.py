@@ -222,6 +222,29 @@ class ExecutorTest(GateCase):
             self.executor.accept_patch("t1", base, patch, "msg")
         self.assertIs(caught.exception.reason, Reason.SECRET)
 
+    def test_second_secret_on_a_line_with_an_old_dummy_key_is_seen(self) -> None:
+        dummy = "-----BEGIN PRIVATE KEY-----\\nAAAA\\n-----END PRIVATE KEY-----"
+        old = '{"dummyKey": "' + dummy + '", "token": ""}'
+        (self.work / "fixture.json").write_text(old + "\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "fixture")
+        base = git(self.work, "rev-parse", "HEAD").decode().strip()
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        (self.work / "fixture.json").write_text(old.replace('"token": ""', '"token": "ghp_' + "e" * 36 + '"') + "\n")
+        git(self.work, "add", "-A")
+        patch = git(self.work, "diff", "--cached", "--binary", base)
+        with self.assertRaises(PatchRejected) as caught:
+            self.executor.accept_patch("t1", base, patch, "msg")
+        self.assertIs(caught.exception.reason, Reason.SECRET)
+
+    def test_protected_globs_with_wildcards_and_zero_directories(self) -> None:
+        self.assertTrue(is_protected("apps/api/secrets/prod.json", ["apps/*/secrets/**"]))
+        self.assertTrue(is_protected("apps/api/secrets", ["apps/*/secrets/**"]))
+        self.assertFalse(is_protected("apps/api/other/x", ["apps/*/secrets/**"]))
+        self.assertTrue(is_protected("src/conf.yml", ["src/**/conf.yml"]))  # "**" may match no directory
+        self.assertTrue(is_protected("src/a/b/conf.yml", ["src/**/conf.yml"]))
+        self.assertFalse(is_protected("srcx/conf.yml", ["src/**/conf.yml"]))
+
     def test_patch_that_unpacks_into_a_huge_file_is_refused(self) -> None:
         (self.work / "zeros.bin").write_bytes(b"\0" * 8_000_000)  # compresses to a few kilobytes of patch
         patch = self.patch()

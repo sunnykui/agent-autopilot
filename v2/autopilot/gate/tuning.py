@@ -95,7 +95,8 @@ def apply(
     if key not in schema.tunable_keys():
         raise ConfigError(f"{key}: not an option the learning may change")
     value = schema.validate_layer(LayerInput(Layer.HOST, "tuning", {key: new}))[key]  # type and range, like any layer
-    if current(ledger, key) is not None:
+    earlier = current(ledger, key)
+    if earlier is not None and earlier.status == APPLIED:  # a kept change is settled: a new step may follow it
         raise ConfigError(f"{key}: an earlier change is still being judged")
     change = Tuning(key, old, value, segment, baseline, now)
     _record(ledger, change)

@@ -10,7 +10,14 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 
-from autopilot.kernel.interfaces import ChangedFile, CheckState, Forge, ForgeRejected, ForgeTemporaryError
+from autopilot.kernel.interfaces import (
+    ChangedFile,
+    CheckState,
+    Forge,
+    ForgeNotMergeable,
+    ForgeRejected,
+    ForgeTemporaryError,
+)
 from autopilot.plugins.forge_github import GitHubForge, Response
 
 TOKEN = "tok_" + "x" * 30
@@ -178,6 +185,17 @@ class GitHubTest(unittest.TestCase):
         })  # fmt: skip
         self.assertEqual(forge.merge("o/r", 5, expected_head=SHA, expected_base="main"), SHA2)
         self.assertIn(f'"sha": "{SHA}"'.encode(), stub.calls[-1][3] or b"")
+
+    def test_a_405_while_mergeability_is_computed_is_temporary(self) -> None:
+        refused = Response(405, {"message": "Pull Request is not mergeable"}, {})
+        for mergeable, expected in ((None, ForgeTemporaryError), (False, ForgeNotMergeable)):
+            with self.subTest(mergeable=mergeable):
+                forge, _ = self.forge({
+                    ("GET", "/repos/o/r/pulls/5"): Response(200, {**pr(5, "agent/t1", SHA), "mergeable": mergeable}, {}),
+                    ("PUT", "/repos/o/r/pulls/5/merge"): refused,
+                })  # fmt: skip
+                with self.assertRaises(expected):
+                    forge.merge("o/r", 5, expected_head=SHA, expected_base="main")
 
     def test_required_checks(self) -> None:
         base = "/repos/o/r"
