@@ -843,7 +843,7 @@ id = "delivery-prod-cd-gate-unprotected-workflow"
 source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (1: push-to-main kubectl prod deploy workflow flagged, blocks T3 and auto merge); V1_LESSONS_TRIAGE.md row 20"
 lesson = "A repository whose workflow deploys production on every push to the main branch must be recognised before auto-merge is allowed, because merging would equal releasing."
 status = "covered"
-tests = ["tests/test_doctor.py::test_a_push_to_the_base_is_found_in_every_way_a_workflow_can_say_it", "tests/test_doctor.py::test_only_production_deployments_on_the_base_are_listed", "tests/test_doctor.py::test_production_deployed_on_every_push_without_approval_blocks", "tests/test_doctor.py::test_a_protected_environment_is_fine_an_unprotected_one_blocks_an_unknown_one_warns", "tests/test_doctor.py::test_none_yet_means_not_blocked_and_the_first_pass_looks"]
+tests = ["tests/test_doctor.py::test_a_push_to_the_base_is_found_in_every_way_a_workflow_can_say_it", "tests/test_doctor.py::test_only_production_deployments_on_the_base_are_listed", "tests/test_doctor.py::test_production_deployed_on_every_push_without_approval_blocks", "tests/test_doctor.py::test_a_protected_environment_is_fine_an_unprotected_one_blocks_an_unknown_one_warns", "tests/test_doctor.py::test_none_yet_waits_for_the_first_look_and_the_first_pass_looks"]
 
 [[lesson]]
 id = "delivery-crash-recoverable-promotion-and-breaker"

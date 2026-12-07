@@ -72,6 +72,36 @@ class Scan(unittest.TestCase):
         self.assertEqual(prod_deploys({"deploy.yml": PROD_ON_PUSH}, "develop"), [])  # pushes to another branch
 
 
+TWO_JOBS = """on:
+  push:
+    branches: [main]
+jobs:
+  approve:
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo gate
+  ship:
+    runs-on: ubuntu-latest
+    steps:
+      - run: kubectl apply -f k8s/prod.yaml
+  staging:
+    runs-on: ubuntu-latest
+    steps:
+      - run: kubectl apply -f k8s/staging.yaml
+"""
+
+
+class Jobs(unittest.TestCase):
+    def test_one_job_behind_an_environment_does_not_cover_another_job_of_the_file(self) -> None:
+        found = [(d.file, d.environment) for d in prod_deploys({"cd.yml": TWO_JOBS}, "main")]
+        self.assertEqual(sorted(found), [("cd.yml", ""), ("cd.yml", "production")])
+
+    def test_a_file_whose_every_deploy_job_has_the_environment_is_one_deploy(self) -> None:
+        found = [(d.file, d.environment) for d in prod_deploys({"g.yml": GUARDED}, "main")]
+        self.assertEqual(found, [("g.yml", "production")])
+
+
 class RepoChecks(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -166,8 +196,12 @@ class RepoFindings(RepoChecks):
 
 
 class Verdict(RepoChecks):
-    def test_none_yet_means_not_blocked_and_the_first_pass_looks(self) -> None:
-        self.assertEqual(self.doctor.blocked(REPO), "")
+    def test_none_yet_waits_for_the_first_look_and_the_first_pass_looks(self) -> None:
+        self.assertIn("not checked yet", self.doctor.blocked(REPO))  # no verdict is not a clean verdict
+        self.spec = RepoSpec(REPO, "main", gate_merges=False)
+        self.assertEqual(self.doctor.blocked(REPO), "")  # a repository the doctor does not gate is never held
+        self.spec = RepoSpec(REPO, "main")
+        self.assertEqual(self.doctor.blocked("o/unknown"), "")
         self.rules = NO_CHECKS
         notes = self.doctor.run_once()
         self.assertEqual(len(notes), 1)
@@ -203,6 +237,32 @@ class Verdict(RepoChecks):
         self.assertEqual(self.doctor.run_once(), [])
         self.assertEqual(self.doctor.blocked(REPO), before)
         self.rules = RuntimeError("boom")  # any failure to evaluate, not only the code host's
+        self.assertEqual(self.doctor.run_once(), [])
+        self.assertEqual(self.doctor.blocked(REPO), before)
+
+    def test_an_unreadable_verdict_waits_too(self) -> None:
+        self.ledger.record(EventKind.FACT, f"doctor:{REPO}", {"doctor": "garbage"})
+        self.assertIn("not checked yet", self.doctor.blocked(REPO))
+
+    def test_a_repository_that_stays_unchecked_is_told_to_the_owner_once(self) -> None:
+        self.rules = RuntimeError("fetch failed")
+        for _ in range(5):
+            self.doctor.run_once()
+        urgent = [n for n in self.notifier.sent if n.urgent]
+        self.assertEqual(len(urgent), 1)
+        self.assertIn("could not check", urgent[0].body)
+        self.rules = GOOD
+        self.doctor.run_once()
+        self.assertEqual(self.doctor.blocked(REPO), "")
+
+    def test_an_environment_lookup_that_fails_keeps_the_previous_blocking_verdict(self) -> None:
+        self.files = {"deploy.yml": GUARDED}
+        self.guarded = False
+        self.doctor.run_once()
+        before = self.doctor.blocked(REPO)
+        self.assertIn("environment", before)
+        self.guarded = ForgeTemporaryError("503")
+        self.now[0] += 48 * 3600
         self.assertEqual(self.doctor.run_once(), [])
         self.assertEqual(self.doctor.blocked(REPO), before)
 
@@ -348,6 +408,7 @@ mirrors = "{root}/state/mirrors"
 forge = {{ plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "{root}/token" }}
 isolation = {{ plugin = "autopilot.plugins.isolation_local:LocalIsolation" }}
 notifier = {{ plugin = "autopilot.plugins.notify_log:LogNotifier", path = "{root}/state/notices.log" }}
+deps_cache = "{root}/deps"
 [gate.doctor]
 paths = {{ rooms = "{root}/rooms" }}
 [team]
@@ -362,6 +423,9 @@ final_text = "result"
 "intake.assignee" = "me"
 [repos."o/r".doctor]
 reviews = 1
+[repos."o/r".tests]
+python = false
+projects = [{{ dir = "web", tool = "vitest", command = "v", install = ["ci"], cache_inputs = ["lock.json"] }}]
 """)
             gate = wiring.build(host)
             self.addCleanup(gate.ledger.close)
@@ -370,7 +434,12 @@ reviews = 1
             self.assertEqual((spec.repo, spec.base_branch, spec.reviews_required, spec.gate_merges),
                              ("o/r", "main", 1, True))  # fmt: skip
             self.assertEqual(gate.doctor.programs, ("claude",))
+            self.assertEqual(gate.flow.checkers("o/r").rules.deps_cache, f"{root}/deps")  # the one the launcher uses
+            self.assertEqual(gate.doctor.deps_cache, root / "deps")
+            self.assertIn("WARN  the dependency cache folder", "\n".join(f.line() for f in gate.doctor.host_findings()))
             self.assertEqual(set(gate.doctor.paths), {"ledger folder", "mirrors", "notices", "rooms"})
+            self.assertIn("not checked yet", gate.flow.merge_hold("o/r"))  # no verdict yet: merging waits
+            gate.ledger.record(EventKind.FACT, "doctor:o/r", {"doctor": {"at": 1.0, "blocking": []}})
             self.assertEqual(gate.flow.merge_hold("o/r"), "")
             gate.brake.hold("o/r", "stop", "a")
             self.assertIn("owner holds merging stopped", gate.flow.merge_hold("o/r"))

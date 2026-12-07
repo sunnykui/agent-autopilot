@@ -294,15 +294,21 @@ class Mirror:
         out = self._git("rev-list", "--first-parent", "--reverse", span).decode().split()
         return out
 
-    def log(self, rev: str, *, since: float, limit: int = 3000) -> list[tuple[str, float, str]]:
+    def log(
+        self, rev: str, *, since: float, limit: int = 3000, complete: bool = False
+    ) -> list[tuple[str, float, str]]:
         """Commits reachable from ``rev`` made at or after ``since`` (unix time): (commit, time, whole message),
-        newest first. Reads the mirror only."""
+        newest first. Reads the mirror only. With ``complete``, a history longer than ``limit`` that is still
+        inside the window raises ``GitError`` instead of returning only its newest part."""
         out = self._git("log", f"-{limit}", "--format=%H%x00%ct%x00%B%x01", rev, "--")
         found = []
-        for entry in out.decode("utf-8", "replace").split("\x01"):
+        entries = [e for e in out.decode("utf-8", "replace").split("\x01") if e.strip("\n")]
+        for entry in entries:
             parts = entry.strip("\n").split("\x00", 2)
             if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) >= since:
                 found.append((parts[0].strip(), float(parts[1]), parts[2]))
+        if complete and len(entries) >= limit and len(found) == len(entries):
+            raise GitError(f"more than {limit} commits in the window; the history was not read in full")
         return found
 
     def parent(self, commit: str) -> str | None:
@@ -319,6 +325,13 @@ class Mirror:
 
     def files_under(self, commit: str, prefix: str) -> dict[str, str]:
         """Regular files under ``prefix`` (``.``: the whole tree) at ``commit``: path -> blob."""
+        return self._entries_under(commit, prefix, (REGULAR, EXECUTABLE))
+
+    def symlinks_under(self, commit: str, prefix: str) -> dict[str, str]:
+        """Symbolic links under ``prefix`` at ``commit``: path -> blob (whose text is the link's target)."""
+        return self._entries_under(commit, prefix, (SYMLINK,))
+
+    def _entries_under(self, commit: str, prefix: str, modes: tuple[str, ...]) -> dict[str, str]:
         out: dict[str, str] = {}
         spec = [] if prefix in (".", "") else ["--", prefix.rstrip("/") + "/"]
         raw = self._git("ls-tree", "-r", "-z", "--full-tree", commit, *spec)
@@ -327,7 +340,7 @@ class Mirror:
                 continue
             meta, path = entry.split(b"\t", 1)
             mode, kind, blob = meta.decode().split()
-            if kind == "blob" and mode in (REGULAR, EXECUTABLE):
+            if kind == "blob" and mode in modes:
                 out[path.decode("utf-8", "surrogateescape")] = blob
         return out
 
