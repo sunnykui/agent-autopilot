@@ -12,7 +12,7 @@ from autopilot.gate.brake import DAY, Brake, Evidence, Rules, pull_title, revert
 from autopilot.gate.flow import Step
 from autopilot.gate.mirror import GitError, Mirror
 from autopilot.gate.ramp import WORKER_CRASH
-from autopilot.kernel.interfaces import CheckState
+from autopilot.kernel.interfaces import CheckState, Notice
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.plugins.fakes import FakeNotifier
 from tests import test_flow
@@ -80,6 +80,27 @@ class Signals(BrakeCase):
         self.look()
         self.look()
         self.assertEqual(len(self.notifier.sent), 1)  # still paused: told once
+
+    def test_a_pause_whose_notice_failed_tells_the_owner_on_a_later_look(self) -> None:
+        real = self.notifier.notify
+        calls = []
+
+        def flaky(notice: Notice) -> None:
+            calls.append(notice)
+            if len(calls) == 1:
+                raise OSError("channel down")
+            real(notice)
+
+        self.notifier.notify = flaky  # type: ignore[method-assign]
+        self.arm()
+        self.reverts = 2
+        with self.assertRaises(OSError):
+            self.look()
+        self.assertIn("2 of its merges", self.brake.stopped(REPO))  # the pause itself stands
+        self.look()
+        self.assertEqual(len(self.notifier.sent), 1)
+        self.look()
+        self.assertEqual(len(calls), 2)  # told once it went out; not again
 
     def test_it_opens_by_itself_when_the_window_is_clean_again(self) -> None:
         self.arm()
@@ -257,6 +278,23 @@ class RevertDetection(unittest.TestCase):
         self.commit(f'Revert "autopilot: fix b"\n\nThis reverts commit {sha}.')  # the same merge, reverted again
         self.assertEqual(self.found(), {ticket})
 
+    def test_a_merge_replaced_by_a_fix_forward_can_still_be_found_reverted(self) -> None:
+        sha = self.commit("autopilot: fix d")
+        ticket = self.merged(4, "fix d", sha)
+        self.ledger.record(EventKind.FACT, ticket, {"merge_sha": "", "fixed_merge_sha": sha})  # as acceptance does
+        self.commit(f'Revert "autopilot: fix d"\n\nThis reverts commit {sha}.')
+        self.assertEqual(self.found(), {ticket})
+
+    def test_a_window_longer_than_the_history_read_is_unknown_not_zero(self) -> None:
+        sha = self.commit("autopilot: fix e")
+        self.merged(5, "fix e", sha)
+        self.commit(f"Revert it\n\nThis reverts commit {sha}.")
+        for n in range(5):
+            self.commit(f"later {n}")
+        with self.assertRaises(GitError):
+            self.mirror.log(self.tip(), since=0.0, limit=4, complete=True)
+        self.assertEqual(len(self.mirror.log(self.tip(), since=0.0, limit=4)), 4)  # the old call is unchanged
+
     def test_a_revert_of_a_revert_and_unknown_merges_count_for_nothing(self) -> None:
         sha = self.commit("autopilot: fix c")
         self.merged(3, "fix c", sha)
@@ -358,6 +396,22 @@ class OwnerApproval(unittest.TestCase):
         self.brake.evaluate(REPO)  # the brake arms: its state moved on
         with self.assertRaises(ApprovalError):
             give(self.gate, request.id, SIGNATURE)
+
+    def test_two_approvals_bound_to_one_state_cannot_both_be_applied(self) -> None:
+        stop = ask(self.gate, self.args("brake-stop"))
+        go = ask(self.gate, self.args("brake-go"))  # asked while the state was the same
+        give(self.gate, stop.id, SIGNATURE)
+        give(self.gate, go.id, SIGNATURE)  # both checks pass: nothing has been applied yet
+        apply(self.gate)
+        apply(self.gate)
+        self.assertIn("owner holds merging stopped", self.brake.stopped(REPO))  # the later one did not override it
+
+    def test_an_applied_hold_found_again_after_a_crash_is_not_refused(self) -> None:
+        stop = ask(self.gate, self.args("brake-stop"))
+        give(self.gate, stop.id, SIGNATURE)
+        self.brake.hold(REPO, "stop", stop.id)  # applied, but the gate died before marking it
+        self.assertEqual(len(apply(self.gate)), 1)
+        self.assertIn("owner holds merging stopped", self.brake.stopped(REPO))
 
 
 if __name__ == "__main__":

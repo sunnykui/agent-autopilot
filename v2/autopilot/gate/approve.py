@@ -168,7 +168,13 @@ def _apply(gate: Any, request: Request) -> str:
             raise ApprovalError(str(error)) from None
     if request.action in BRAKE_ACTIONS:
         mode = {"brake-stop": "stop", "brake-go": "go", "brake-auto": ""}[request.action]
-        _brake(gate).hold(request.repo, mode, request.id)  # the same hold twice changes nothing
+        brake = _brake(gate)
+        # Signed for the state it was asked in: another hold applied since (two approvals asked in one state both
+        # pass their checks before either is applied) makes this one stale. The same approval found applied
+        # again after a crash only goes on to be marked.
+        if brake.hold_approval(request.repo) != request.id and brake.hold_subject(request.repo) != request.subject:
+            raise ApprovalError("the quality brake changed since this was asked for; ask again")
+        brake.hold(request.repo, mode, request.id)
         held = {"stop": "held stopped", "go": "let go whatever the signals say",
                 "": "left to the quality signals again"}  # fmt: skip
         return f"approved: merging in {request.repo} is {held[mode]}"

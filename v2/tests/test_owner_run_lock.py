@@ -84,6 +84,26 @@ class AccountLockTest(unittest.TestCase):
         second, _ = self.start(HOLD, self.lock, wait=5)
         self.assertEqual(second.wait(30), 0)
 
+    def test_a_lock_that_cannot_be_opened_never_runs_the_command_unlocked(self) -> None:
+        os.mkdir(self.lock)  # opening a directory for writing fails
+        proc, run_dir = self.start(HOLD, self.lock)
+        self.assertEqual(proc.wait(30), owner_run.EX_LOCK_UNUSABLE)
+        self.assertFalse(self.log.exists())
+        self.assertEqual((run_dir / "exit").read_text().strip(), str(owner_run.EX_LOCK_UNUSABLE))
+
+    def test_the_time_limit_counts_from_holding_the_lock_and_frees_it_after_the_group_ends(self) -> None:
+        script = owner_run.build_script("echo start >>$LOG; sleep 30", self.lock, 20, 1)
+        run_dir = self.root / "limit"
+        run_dir.mkdir()
+        env = {**os.environ, "AP_RUN_DIR": str(run_dir), "AP_CWD": str(self.root), "LOG": str(self.log)}
+        began = time.monotonic()
+        proc = subprocess.Popen(["bash", "-c", script], env=env, start_new_session=True)
+        self.addCleanup(proc.wait)
+        self.assertEqual(proc.wait(20), 124)  # ended by its own limit, not by the unit's backstop
+        self.assertLess(time.monotonic() - began, 15)
+        second, _ = self.start(HOLD, self.lock, wait=5)
+        self.assertEqual(second.wait(30), 0)
+
     def test_the_account_name_is_a_plain_name(self) -> None:
         cfg = {"owner": "root", "log_dir": str(self.root)}
         for bad in ("../x", "A", "a b", "x/y"):

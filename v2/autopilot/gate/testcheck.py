@@ -15,6 +15,7 @@ were dropped, and configuration that stops tests from being collected.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import logging
@@ -32,6 +33,7 @@ from autopilot.gate import jsprojects
 from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.rooms import REPO_DIR, overlay_files, stage_snapshot
+from autopilot.kernel import locks
 from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
@@ -339,7 +341,10 @@ class TestChecker:
         out = {}
         for project in self.rules.projects:
             if project.cache_inputs:
-                out[project.dir] = project.deps_key(self.mirror.files_under(tree, project.dir))
+                # A symbolic link is an input too (the install may read a lock file through it): the link and its
+                # target text count, so pointing it elsewhere is a different key.
+                links = {p: f"link:{b}" for p, b in self.mirror.symlinks_under(tree, project.dir).items()}
+                out[project.dir] = project.deps_key({**self.mirror.files_under(tree, project.dir), **links})
         return out
 
     def _cached(self, tree: str) -> dict[str, str]:
@@ -353,20 +358,37 @@ class TestChecker:
                 out[directory] = path
         return out
 
-    def _warm(self, base_tree: str, paths: Sequence[str]) -> None:
-        """Fill the dependency cache for the touched projects from the base's tree, in a room where only their
-        install runs (a candidate's tree never goes into the cache). A failure only costs the speed-up."""
-        if not self.rules.deps_cache:
-            return
-        keys = self._keys(base_tree)
-        touched = {p.dir for p in self.rules.projects if any(p.owns(q) for q in paths)}
-        now = time.time()
-        missing = {
+    def _missing(self, keys: Mapping[str, str], touched: set[str], now: float) -> dict[str, str]:
+        return {
             d: k for d, k in keys.items()
             if d in touched and not os.path.isdir(os.path.join(self.rules.deps_cache, k))
             # A key that could not be kept lately is not tried on every check (each try is a whole install).
             and now - float(str(self.ledger.facts(f"{DEPS_FAILED}:{k}").get(DEPS_FAILED) or 0)) > DEPS_RETRY_SECONDS
         }  # fmt: skip
+
+    def _warm(self, base_tree: str, paths: Sequence[str]) -> None:
+        """Fill the dependency cache for the touched projects from the base's tree, in a room where only their
+        install runs (a candidate's tree never goes into the cache). A failure only costs the speed-up.
+
+        One check at a time warms a key (a lock beside the ledger): the others wait for it, then find the cache
+        in place, instead of each spending a lane on the same install."""
+        if not self.rules.deps_cache:
+            return
+        keys = self._keys(base_tree)
+        touched = {p.dir for p in self.rules.projects if any(p.owns(q) for q in paths)}
+        if not self._missing(keys, touched, time.time()):
+            return
+        wait = 2.0 * self.rules.timeout_seconds
+        try:
+            with contextlib.ExitStack() as stack:
+                for key in sorted({k for d, k in keys.items() if d in touched}):
+                    stack.enter_context(locks.held(self.ledger.lock_path(f"deps-{key[:16]}"), wait=wait))
+                self._warm_locked(base_tree, self._missing(keys, touched, time.time()))  # looked at again, locked
+        except locks.Busy:
+            log.warning("dependency cache: another check is still installing the same dependencies")
+
+    def _warm_locked(self, base_tree: str, missing: Mapping[str, str]) -> None:
+        now = time.time()
         if not missing:
             return
         argv = ["python3", "-I", "-c", jsprojects.PREPARE, REPO_DIR,

@@ -7,7 +7,9 @@ that deploy production when the base branch is pushed, with nothing between the 
 
 A repository with a *blocking* failure has its merges wait for the owner until it is fixed. The verdict is kept
 in the ledger, read again once a day and when the gate starts. A look that cannot be completed (the code host
-did not answer) keeps the previous verdict; a repository never looked at is looked at on the next pass.
+did not answer) keeps the previous verdict; a repository never looked at is looked at on the next pass, and
+until it has a verdict its merges wait ("not checked yet"): no verdict is not a clean one. A repository that stays
+unchecked for several passes is told to the owner once.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from autopilot.kernel.ledger import EventKind, Ledger
 
 KEY = "doctor"
 REFRESH_SECONDS = 24 * 3600
+UNCHECKED_PASSES = 3  # passes without a verdict before the owner is told
 WORKFLOWS = ".github/workflows"
 MEMORY_DISK_TYPES = frozenset({"tmpfs", "ramfs"})
 MEMORY_PATHS = ("/tmp", "/var/tmp", "/dev/shm", "/run")
@@ -129,16 +132,59 @@ class ProdDeploy:
     environment: str = ""  # "": no environment is named, so nothing can ask anybody
 
 
+def jobs_of(text: str) -> dict[str, str]:
+    """The text of each job under ``jobs:`` (empty when the file has no readable ``jobs`` block)."""
+    lines = text.splitlines()
+    start = next((n + 1 for n, ln in enumerate(lines) if re.match(r"^jobs\s*:\s*(#.*)?$", ln)), None)
+    if start is None:
+        return {}
+    jobs: dict[str, list[str]] = {}
+    current, indent = "", None
+    for line in lines[start:]:
+        if line.strip() and not line.lstrip().startswith("#") and not line[0].isspace():
+            break
+        if not line.strip() or line.lstrip().startswith("#"):
+            if current:
+                jobs[current].append(line)
+            continue
+        here = len(line) - len(line.lstrip())
+        indent = here if indent is None else indent
+        named = re.match(r"^\s*([\w.-]+|\"[^\"]+\"|'[^']+')\s*:", line)
+        if here == indent and named:
+            current = named.group(1).strip("'\"")
+            jobs[current] = [line]
+        elif current:
+            jobs[current].append(line)
+    return {name: "\n".join(body) for name, body in jobs.items()}
+
+
+def _prod_environment(text: str) -> str:
+    env = ""
+    for named in environments(text):
+        if _PROD_WORD.search(named):
+            env = named
+    return env
+
+
 def prod_deploys(files: Mapping[str, str], branch: str) -> list[ProdDeploy]:
-    """Workflows that deploy production when ``branch`` is pushed (a name, a command or an environment says so)."""
+    """Workflows that deploy production when ``branch`` is pushed (a name, a command or an environment says so).
+    GitHub applies an environment's approval to the job that names it, so when a file has such a job, every other
+    job of the file that deploys production is judged on its own."""
     found = []
     for name, text in sorted(files.items()):
         if not pushes_to(text, branch):
             continue
-        env = ""
-        for named in environments(text):
-            if _PROD_WORD.search(named):
-                env = named
+        jobs = jobs_of(text)
+        if any(_prod_environment(body) for body in jobs.values()):
+            for job, body in jobs.items():
+                env = _prod_environment(body)
+                if env:
+                    found.append(ProdDeploy(name, env))
+                elif _PROD_CD_ACTION.search(body) and _PROD_WORD.search(job + "\n" + body) \
+                        and not (_NON_PROD_NAME.search(job) and not _PROD_WORD.search(job)):  # fmt: skip
+                    found.append(ProdDeploy(name, ""))
+            continue
+        env = _prod_environment(text)
         deploys = bool(_PROD_CD_ACTION.search(text))
         prodish = bool(_PROD_WORD.search(name)) or bool(_PROD_WORD.search(text))
         dev_only = bool(_NON_PROD_NAME.search(name)) and not _PROD_WORD.search(name)
@@ -203,12 +249,15 @@ class Doctor:
     login_problem: Callable[[str], str] = lambda name: ""  # "" good; else what is wrong (empty: cannot tell)
     token_file: Path | None = None
     paths: Mapping[str, Path] = field(default_factory=dict)  # what the gate keeps where: label -> folder or file
+    # where the gate looks for the launcher's dependency cache (None: no project keeps one)
+    deps_cache: Path | None = None
     mounts: Callable[[], list[tuple[str, str]]] = read_mounts
     # -- code host side (None: the code host cannot say) --------------------------------
     protection: Callable[[str, str], BranchProtection] | None = None
     environment_protected: Callable[[str, str], bool] | None = None
     workflows: Callable[[str, str], Mapping[str, str]] = lambda repo, branch: {}
     clock: Callable[[], float] = time.time
+    _unchecked_streak: dict[str, int] = field(default_factory=dict)
 
     # -- findings -----------------------------------------------------------
 
@@ -224,6 +273,10 @@ class Doctor:
                                f"{problem or 'sign in as the owner'}; then run install/sync_logins.py"))  # fmt: skip
         if self.token_file is not None:
             out.append(self._token())
+        if self.deps_cache is not None:
+            out.append(Finding(self.deps_cache.is_dir(), f"the dependency cache folder ({self.deps_cache}) exists",
+                               "set [gate] deps_cache to the folder the launcher keeps it in (launcher.json: "
+                               "deps_cache.dir, /var/cache/PREFIX-deps), or every test installs from scratch"))
         mounts = self.mounts()
         for label, path in sorted(self.paths.items()):
             where = [f"{label} ({path})"]
@@ -265,9 +318,9 @@ class Doctor:
                 out += self._protection(spec, rules)
         try:
             files = self.workflows(spec.repo, base)
+            out += self._deploys(spec, files)
         except (OSError, ForgeTemporaryError):
-            return None
-        out += self._deploys(spec, files)
+            return None  # an environment that cannot be read right now is a look not finished, not a pass
         return out
 
     def _protection(self, spec: RepoSpec, rules: BranchProtection) -> list[Finding]:
@@ -315,7 +368,7 @@ class Doctor:
             return None
         try:
             return self.environment_protected(repo, name)
-        except (ForgeTemporaryError, ForgeRejected):
+        except ForgeRejected:
             return None
 
     # -- the verdict kept in the ledger ---------------------------------------
@@ -338,14 +391,17 @@ class Doctor:
 
     def blocked(self, repo: str) -> str:
         """Why merges in ``repo`` wait for the owner because of the doctor, or "" when they do not."""
+        spec = next((s for s in self.repos() if s.repo == repo), None)
+        if spec is None or not spec.gate_merges:
+            return ""  # a repository the doctor does not gate is never held by it
         try:
             stored = self.ledger.facts(f"{KEY}:{repo}").get(KEY)
-        except Exception:  # noqa: BLE001 - an unreadable verdict is no verdict: the next look replaces it
-            return ""
-        if not isinstance(stored, dict):
-            return ""
-        problems = stored.get("blocking")
-        if not isinstance(problems, list) or not problems:
+        except Exception:  # noqa: BLE001 - an unreadable verdict is no verdict: merging waits for the next look
+            stored = None
+        if not isinstance(stored, dict) or not isinstance(stored.get("blocking"), list):
+            return "doctor: not checked yet (merging waits for the first look; autopilot doctor shows why)"
+        problems = stored["blocking"]
+        if not problems:
             return ""
         return "doctor: " + "; ".join(str(p) for p in problems[:3])[:300] + " (autopilot doctor shows the fix)"
 
@@ -366,7 +422,10 @@ class Doctor:
             except Exception:  # noqa: BLE001 - failure to evaluate keeps the previous verdict
                 found = None
             if found is None:
+                if stored is None or not isinstance(stored, dict):
+                    self._unchecked(spec.repo)
                 continue
+            self._unchecked_streak.pop(spec.repo, None)
             blocking = sorted(f.what for f in found if f.blocking and not f.ok)
             self.ledger.record(EventKind.FACT, f"{KEY}:{spec.repo}", {KEY: {"at": now, "blocking": blocking}})
             before = stored.get("blocking") if isinstance(stored, dict) else None
@@ -374,6 +433,14 @@ class Doctor:
                 notes.append(f"doctor {spec.repo}: " + ("; ".join(blocking) if blocking else "nothing blocks now"))
                 self._tell(spec.repo, blocking, found, int(now))
         return notes
+
+    def _unchecked(self, repo: str) -> None:
+        passes = self._unchecked_streak[repo] = self._unchecked_streak.get(repo, 0) + 1
+        if passes == UNCHECKED_PASSES:
+            body = (f"The doctor could not check {repo} on {passes} passes in a row (the code host did not answer, or "
+                    "the mirror could not be fetched), so the gate does not merge there yet. Run `autopilot doctor`.")
+            with contextlib.suppress(Exception):
+                self.notifier.notify(Notice(f"doctor:{repo}:unchecked", f"{repo}: doctor could not check", body, True))
 
     def _tell(self, repo: str, blocking: list[str], found: Sequence[Finding], stamp: int) -> None:
         if blocking:

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -104,6 +106,43 @@ class DriftTest(unittest.TestCase):
         self.assertLess(calls[0], text.index("launcher=/usr/local"))
         self.assertLess(calls[1], text.index('tmp="$(mktemp'))
         self.assertLess(text.index("app_drift.py\" write"), text.index('mv "$tmp" "$dest"'))
+
+
+class IdleCheckTest(unittest.TestCase):
+    """app.sh's idle check, run as bash with a stub launcher: failing to list a role is never "idle"."""
+
+    def run_busy(self, listings: dict[str, tuple[int, str]]) -> subprocess.CompletedProcess[str]:
+        text = (INSTALL / "app.sh").read_text()
+        start = text.index("busy_rooms() {")
+        func = text[start : text.index("\n}\n", start) + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "launcher.json").write_text(json.dumps({"roles": [*listings, "custodian"]}))
+            stub = root / "launch"
+            cases = "\n".join(
+                f"  {r}) printf '%s' {shlex.quote(out)}; exit {code};;" for r, (code, out) in listings.items()
+            )
+            stub.write_text(f'#!/bin/bash\ncase "$2" in\n{cases}\nesac\n')
+            stub.chmod(0o755)
+            live = re.sub(r"/etc/\S+?launcher\.json", str(root / "launcher.json"), func)
+            script = f"set -euo pipefail\nlauncher={stub}\n" + live
+            script += '\nif busy="$(busy_rooms)"; then echo "OK:$busy"; else echo "FAILED:$busy"; fi\n'
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+    def test_a_role_that_cannot_be_listed_is_not_idle(self) -> None:
+        done = self.run_busy({"writer": (0, "abc123 running"), "verify-prod": (1, "")})
+        self.assertTrue(done.stdout.startswith("FAILED:"), done.stdout + done.stderr)
+
+    def test_idle_and_busy_are_told_apart(self) -> None:
+        self.assertEqual(self.run_busy({"writer": (0, ""), "test": (0, "")}).stdout.strip(), "OK:")
+        self.assertIn("OK:test r1 live", self.run_busy({"writer": (0, ""), "test": (0, "r1 live")}).stdout)
+
+    def test_the_swap_is_guarded_by_a_second_look_and_a_stop(self) -> None:
+        text = (INSTALL / "app.sh").read_text()
+        swap = text.index('mv "$dest" "$dest.old"')
+        stop = text.rindex("systemctl stop autopilot-gate.service", 0, swap)
+        self.assertGreater(stop, text.index('tmp="$(mktemp'))
+        self.assertGreater(text.rindex('busy="$(busy_rooms)"', 0, swap), text.index('tmp="$(mktemp'))
 
 
 if __name__ == "__main__":

@@ -14,6 +14,10 @@ so nothing outside the plugins imports a plugin (SPEC §4.4)::
     # Optional second channel: a command of the owner's (argument list, the notice on its standard input).
     notifier_command = { plugin = "autopilot.plugins.notify_command:CommandNotifier",
                          command = ["/usr/local/bin/tell-owner"] }
+    # Where the launcher keeps the dependency cache (its launcher.json "deps_cache"."dir", /var/cache/PREFIX-deps);
+    # the default is the one for the launcher prefix ap2. The doctor warns when a project keeps a cache and the
+    # folder is missing.
+    deps_cache = "/var/cache/ap2-deps"
     disk_paths = ["/var/lib/ap2/gate/mirrors", "/var/lib/autopilot/runs"]   # free disk checked before a room starts
     approvals = { signers = "/etc/autopilot/owner_signers" }   # the owner's public keys (ssh allowed_signers)
     report = { hour = 9, pin_days = 3, weekday = 0 }           # daily report after 09:00; patrol on Mondays
@@ -261,6 +265,9 @@ def build(path: Path) -> Gate:
             raise ConfigError(f'repos."{name}".migration_dirs: a list of directories')
         migrations_raw[name] = tuple(dirs)
     tests, no_tests = tests_config(raw)
+    deps_cache = str(gate.get("deps_cache", LIVE_DEPS_CACHE))
+    if not deps_cache.startswith("/"):
+        raise ConfigError("gate.deps_cache: an absolute path (the folder the launcher keeps the dependency cache in)")
 
     # Until its policy has been read once, a repository is held: nothing moves on guessed values.
     for name, layers in base_layers.items():
@@ -279,7 +286,7 @@ def build(path: Path) -> Gate:
     def checker(repo: str) -> TestChecker:
         python, projects = tests.get(repo, (True, ()))
         rules = TestRules(timeout_seconds=number(per_repo[repo], "exec.timeout_seconds"), python=python,
-                          projects=projects, required=repo not in no_tests, deps_cache=LIVE_DEPS_CACHE)  # fmt: skip
+                          projects=projects, required=repo not in no_tests, deps_cache=deps_cache)  # fmt: skip
         size = number(per_repo[repo], "snapshot.max_bytes")
         return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size)
 
@@ -359,7 +366,9 @@ def build(path: Path) -> Gate:
         reverts=lambda repo, since: _count_reverts(mirror(repo), forge, ledger, repo, repos[repo].base_branch, since),
         notifier=notifier, repos=lambda: list(repos), clock=_now,
     )  # fmt: skip
-    doctor = _doctor(raw, gate, agents_raw, team, forge, mirror, ledger, notifier, repos, per_repo)
+    keeps_deps = any(p.cache_inputs for projects in tests.values() for p in projects[1])
+    doctor = _doctor(raw, gate, agents_raw, team, forge, mirror, ledger, notifier, repos, per_repo,
+                     Path(deps_cache) if keeps_deps else None)
     delivery_hold = delivery.merge_hold if delivery is not None else (lambda repo: "")
 
     def merge_stop(repo: str) -> str:
@@ -459,7 +468,7 @@ def _count_reverts(mirror: Mirror, forge: Forge, ledger: Ledger, repo: str, base
 def _doctor(
     raw: Mapping[str, object], gate: Mapping[str, Any], agents_raw: Mapping[str, Any], team: Mapping[str, Any],
     forge: Forge, mirror: Callable[[str], Mirror], ledger: Ledger, notifier: Notifier,
-    repos: Mapping[str, RepoConfig], per_repo: Mapping[str, Mapping[str, Value]],
+    repos: Mapping[str, RepoConfig], per_repo: Mapping[str, Mapping[str, Value]], deps_cache: Path | None = None,
 ) -> Doctor:  # fmt: skip
     """The doctor, from ``[gate.doctor]`` (``seeds_dir``: where the logins are kept; ``paths``: more folders the
     gate and its rooms keep files in, each a name = "path") and ``[repos."x".doctor] reviews = N``."""
@@ -514,7 +523,7 @@ def _doctor(
         programs=tuple(s.write[0] for s in specs),
         logins=_by_login(specs) if seeds is not None else {},
         which=shutil.which, login_problem=login_problem,
-        token_file=Path(str(token)) if token else None, paths=keep, mounts=read_mounts,
+        token_file=Path(str(token)) if token else None, paths=keep, deps_cache=deps_cache, mounts=read_mounts,
         protection=getattr(forge, "branch_protection", None),
         environment_protected=getattr(forge, "environment_protected", None),
         workflows=workflows, clock=_now,

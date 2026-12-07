@@ -10,6 +10,7 @@ from pathlib import Path
 
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.testcheck import FAILED, MISSING, PASSED, TestChecker, TestRules, TestRun, judge
+from autopilot.kernel.interfaces import Role, Sandbox
 from autopilot.kernel.ledger import Ledger, Verdict
 from autopilot.plugins.isolation_local import LocalIsolation
 
@@ -173,6 +174,69 @@ class CheckerTest(unittest.TestCase):
         # The candidate rewrites verify to always pass: the base's script is used, so it still fails.
         bad, _ = self.candidate({".autopilot/verify": "exit 0\n"})
         self.assertIs(self.checker.run_record("t1", self.base, bad), Verdict.FAIL)
+
+    def test_a_cold_cache_key_is_warmed_by_one_check_and_the_others_find_it_in_place(self) -> None:
+        import threading
+
+        from autopilot.gate.jsprojects import TestProject
+        from autopilot.kernel import locks
+
+        web = self.work / "web"
+        web.mkdir()
+        (web / "package-lock.json").write_text("{}\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "web")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        tree = self.mirror.tree_of(git(self.work, "rev-parse", "HEAD"))
+        cache = self.work.parent / "deps"
+        cache.mkdir()
+        project = TestProject("web", "vitest", "v", install=("npm ci",), cache_inputs=("package-lock.json",))
+        self.checker.rules = TestRules(timeout_seconds=60, python=False, projects=(project,), deps_cache=str(cache))
+        key = self.checker._keys(tree)["web"]
+        opened: list[object] = []
+        real = self.checker.rooms.open
+
+        def counting(role: Role) -> Sandbox:
+            opened.append(role)
+            return real(role)
+
+        self.checker.rooms.open = counting  # type: ignore[method-assign]
+        holding, done = threading.Event(), threading.Event()
+
+        def other_check() -> None:  # the first check to see the key cold: it installs and keeps it
+            with locks.held(self.ledger.lock_path(f"deps-{key[:16]}")):
+                holding.set()
+                done.wait(5)
+                (cache / key).mkdir()
+
+        thread = threading.Thread(target=other_check)
+        thread.start()
+        self.assertTrue(holding.wait(5))
+        threading.Timer(0.5, done.set).start()
+        self.checker._warm(tree, ["web/x.js"])
+        thread.join()
+        self.assertEqual(opened, [])  # it waited for the key, saw the cache, and spent no lane
+
+    def test_a_symbolic_link_that_is_an_install_input_changes_the_key_when_it_is_repointed(self) -> None:
+        from autopilot.gate.jsprojects import TestProject
+
+        web = self.work / "web"
+        web.mkdir()
+        (web / "a.lock").write_text("a\n")
+        (web / "b.lock").write_text("b\n")
+        (web / "lock").symlink_to("a.lock")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "web")
+        first = git(self.work, "rev-parse", "HEAD")
+        (web / "lock").unlink()
+        (web / "lock").symlink_to("b.lock")
+        git(self.work, "commit", "-q", "-am", "repoint")
+        second = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        project = TestProject("web", "vitest", "v", install=("npm ci",), cache_inputs=("*",))
+        self.checker.rules = TestRules(timeout_seconds=60, python=False, projects=(project,))
+        one, two = (self.checker._keys(self.mirror.tree_of(c))["web"] for c in (first, second))
+        self.assertNotEqual(one, two)
 
 
 class JudgeTest(unittest.TestCase):

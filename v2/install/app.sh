@@ -38,15 +38,25 @@ launcher=/usr/local/libexec/autopilot-launch
 runs_this_copy() {
     systemctl show -p ExecStart --value autopilot-gate.service 2>/dev/null | grep -qF " $dest run --config "
 }
+# Prints "ROLE LINE" for every room that exists. Returns 1 (and says so) when a role's list cannot be read:
+# "could not tell" is never "idle", so the caller stops instead of swapping code under a live room.
 busy_rooms() {
-    local role
-    for role in $(python3 -I -c 'import json; print(" ".join(r for r in json.load(open("/etc/autopilot/launcher.json"))["roles"] if r != "custodian"))'); do
-        "$launcher" list "$role" | sed "s/^/$role /"
+    local role roles listing
+    roles="$(python3 -I -c 'import json; print(" ".join(r for r in json.load(open("/etc/autopilot/launcher.json"))["roles"] if r != "custodian"))')" || return 1
+    for role in $roles; do
+        listing="$("$launcher" list "$role")" || { echo "cannot list rooms of role $role" >&2; return 1; }
+        if [[ -n "$listing" ]]; then
+            printf '%s\n' "$listing" | sed "s/^/$role /"
+        fi
     done
 }
+gate_runs=0
 if [[ "${FORCE:-}" != 1 && -x "$launcher" ]] && runs_this_copy && systemctl is-active --quiet autopilot-gate.service; then
+    gate_runs=1
     deadline=$((SECONDS + ${IDLE_WAIT:-3600}))
-    while busy="$(busy_rooms)" && [[ -n "$busy" ]]; do
+    while :; do
+        busy="$(busy_rooms)" || { echo "could not read the rooms; nothing installed (FORCE=1 to restart anyway)" >&2; exit 5; }
+        [[ -z "$busy" ]] && break
         if ((SECONDS >= deadline)); then
             echo "rooms still busy after ${IDLE_WAIT:-3600}s; nothing installed (FORCE=1 to restart anyway):" >&2
             echo "$busy" >&2
@@ -63,6 +73,18 @@ python3 -I "$here/install/app_drift.py" write "$tmp"
 chown -R root:root "$tmp"
 chmod -R u=rwX,go=rX "$tmp"
 rm -rf "$dest.old"
+# A room may have started since the idle check (and the copy above took a while): look once more, then stop the
+# service so no scheduler of the old code starts a worker while the tree is swapped. It is started again below.
+if ((gate_runs)); then
+    busy="$(busy_rooms)" || { echo "could not read the rooms; nothing installed" >&2; rm -rf "$tmp"; exit 5; }
+    if [[ -n "$busy" ]]; then
+        echo "a room started during the install; nothing installed (run again):" >&2
+        echo "$busy" >&2
+        rm -rf "$tmp"
+        exit 3
+    fi
+    systemctl stop autopilot-gate.service
+fi
 [[ -e "$dest" ]] && mv "$dest" "$dest.old"
 mv "$tmp" "$dest"
 rm -rf "$dest.old"
@@ -70,7 +92,7 @@ echo "installed $dest"
 # A running gate keeps the code it started with: restart the service (service.sh) if it runs this copy,
 # and fail loudly if the new code does not stay up.
 if runs_this_copy; then
-    if systemctl is-active --quiet autopilot-gate.service; then
+    if ((gate_runs)) || systemctl is-active --quiet autopilot-gate.service; then
         systemctl restart autopilot-gate.service
         /usr/local/libexec/autopilot-gate-started
         echo "restarted autopilot-gate"

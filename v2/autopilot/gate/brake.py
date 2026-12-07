@@ -34,6 +34,7 @@ from autopilot.kernel.ledger import EventKind, Ledger
 
 KEY = "brake"
 DAY = 86400
+LOG_LIMIT = 20000  # commits read per look; a longer window is "cannot tell", never "no reverts"
 EVALUATE_SECONDS = 600  # how often the signals are read again
 HOLDS = ("stop", "go", "")  # "" = the owner lets the signals decide again
 _REVERTS_COMMIT = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
@@ -73,21 +74,24 @@ def pull_title(issue_title: str) -> str:
 
 
 def reverted_tickets(mirror: Mirror, ledger: Ledger, repo: str, rev: str, since: float) -> set[str]:
-    """Tickets of ``repo`` whose merge was reverted on ``rev`` at or after ``since``. Raises ``GitError``."""
-    merged: dict[str, str] = {}  # ticket -> merge commit
+    """Tickets of ``repo`` whose merge (any merge the ticket ever had, a fix-forward included) was reverted on
+    ``rev`` at or after ``since``. Raises ``GitError`` (also when the window holds more commits than are read)."""
+    merged: dict[str, set[str]] = {}  # ticket -> every merge commit it ever had (a fix-forward replaces the field)
     titles: dict[str, str] = {}  # pull request title -> ticket
-    for ticket in ledger.tickets():
-        if ledger.ticket_repo(ticket) != repo:
+    mine = {t for t in ledger.tickets() if ledger.ticket_repo(t) == repo}
+    for event in ledger.events(kind=EventKind.FACT):
+        if event.ticket_id not in mine:
             continue
-        facts = ledger.facts(ticket)
-        sha = facts.get("merge_sha")
-        if isinstance(sha, str) and sha:
-            merged[ticket] = sha
-            titles[pull_title(str(facts.get("title", "")))] = ticket
+        for field_name in ("merge_sha", "fixed_merge_sha"):
+            sha = event.payload.get(field_name)
+            if isinstance(sha, str) and sha:
+                merged.setdefault(event.ticket_id, set()).add(sha)
+    for ticket in merged:
+        titles[pull_title(str(ledger.facts(ticket).get("title", "")))] = ticket
     found: set[str] = set()
-    for _, _, message in mirror.log(rev, since=since):
+    for _, _, message in mirror.log(rev, since=since, limit=LOG_LIMIT, complete=True):
         for prefix in _REVERTS_COMMIT.findall(message):
-            found |= {t for t, sha in merged.items() if sha.startswith(prefix)}
+            found |= {t for t, shas in merged.items() if any(sha.startswith(prefix) for sha in shas)}
         for title in _REVERT_TITLE.findall(message):
             if title.startswith('Revert "') or title.startswith("Reapply"):
                 continue  # a revert of a revert puts the change back
@@ -160,6 +164,14 @@ class Brake:
         self.ledger.record(EventKind.FACT, f"{KEY}:{repo}",
                            {"hold": {"mode": mode, "approval": approval, "at": self.clock()}})  # fmt: skip
 
+    def hold_approval(self, repo: str) -> str:
+        """The approval that set the owner's hold now ("" when none)."""
+        try:
+            hold = self.ledger.facts(f"{KEY}:{repo}").get("hold", {})
+        except Exception:  # noqa: BLE001 - unreadable: nothing is known to be applied
+            return ""
+        return str(hold.get("approval", "")) if isinstance(hold, dict) else ""
+
     def hold_subject(self, repo: str) -> str:
         """What a signed hold approval is tied to: the brake as it is now (so it cannot be replayed later)."""
         try:
@@ -201,15 +213,13 @@ class Brake:
         paused = bool(auto.get("paused"))
         if trips and not paused:
             reason = "; ".join(trips)
-            self._write(repo, auto, paused=True, since=now, reason=reason, checked=now)
-            self.notifier.notify(Notice(
-                f"brake:{repo}:{int(now)}", f"{repo}: merging paused",
-                f"Quality brake: {reason}. Tickets are still worked and published, but nothing is merged until the "
-                f"last {rules.window_days} days are clean again. Hold it either way with a signed approval "
-                "(autopilot approve ask brake-stop|brake-go REPO).", True))  # fmt: skip
+            self._write(repo, auto, paused=True, since=now, reason=reason, checked=now, notified=False)
+            self._tell_paused(repo, now, reason, rules)
             return f"paused: {reason}"
         if trips and paused:
             self._write(repo, auto, checked=now)
+            if auto.get("notified") is False:  # the pause was kept but the owner was never told: tell again
+                self._tell_paused(repo, float(str(auto["since"])), str(auto.get("reason", "")), rules)
             return ""
         if paused and self.readable(rules, evidence):
             self._write(repo, auto, paused=False, since=now, reason="", checked=now)
@@ -218,6 +228,16 @@ class Brake:
             return "opened: the window is clean"
         self._write(repo, auto, checked=now)
         return ""
+
+    def _tell_paused(self, repo: str, since: float, reason: str, rules: Rules) -> None:
+        """The notice has a stable id (the notifier delivers each once); ``notified`` is set only after it went
+        out, so a crash or a failing channel between the pause and the notice is retried on the next look."""
+        self.notifier.notify(Notice(
+            f"brake:{repo}:{int(since)}", f"{repo}: merging paused",
+            f"Quality brake: {reason}. Tickets are still worked and published, but nothing is merged until the "
+            f"last {rules.window_days} days are clean again. Hold it either way with a signed approval "
+            "(autopilot approve ask brake-stop|brake-go REPO).", True))  # fmt: skip
+        self.ledger.record(EventKind.FACT, f"{KEY}:{repo}", {"auto": {**self._read(repo)[0], "notified": True}})
 
     def _write(self, repo: str, auto: Mapping[str, object], **changes: object) -> None:
         # Only the ``auto`` field: the owner's ``hold`` is a different field and is never touched here.

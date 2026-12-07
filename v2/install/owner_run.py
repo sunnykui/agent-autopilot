@@ -11,9 +11,11 @@ text, its directory, time limit and the environment it may be given live in a ro
                            "env": ["KEY", ...], "account_lock": "shared-test-account", "account_wait": 1500}}}
 
 ``account_lock`` (optional) names a shared test account the command logs in with. Every command naming the same
-account takes turns on this host: it waits (up to ``account_wait`` seconds, default 1500, added to its time limit)
+account takes turns on this host: it waits (up to ``account_wait`` seconds, default 1500)
 for a lock file under ``log_dir/locks/`` and then runs; a wait that runs out ends with exit 75, which is "try
-later", not a failure of what was checked. Two browsers logging in with one account rotate each other's session
+later", not a failure of what was checked, and a lock file that cannot be opened ends with exit 74 without
+running the command. The time limit counts from the moment the lock is held, not from the start of the wait.
+Two browsers logging in with one account rotate each other's session
 and both fail for no product reason. A hand-run script can take part by holding the same lock file
 (``flock log_dir/locks/NAME``).
 
@@ -44,6 +46,8 @@ FILE_MAX = 1 << 20
 ACCOUNT = re.compile(r"[a-z][a-z0-9-]{1,40}")
 LOCK_WAIT = 1500  # seconds a command waits for its account's lock unless it says otherwise
 EX_TEMPFAIL = 75
+EX_LOCK_UNUSABLE = 74  # the lock file could not be opened: a fault of this host, not "try later"
+KILL_GRACE = 15  # seconds between the time limit's TERM and KILL
 
 
 def config():
@@ -63,16 +67,22 @@ def user_systemctl(cfg, *args):
                           capture_output=True, text=True, timeout=30, check=False)
 
 
-def build_script(run, lock_path=None, wait=LOCK_WAIT):
+def build_script(run, lock_path=None, wait=LOCK_WAIT, timeout=None):
     """The shell text a run executes. The exit code is written on any way out (renamed in place, never half
     written); a run killed outright at its time limit leaves none and reads as lost. With ``lock_path``, the
     command starts only once it holds that lock (held until it and everything it started has ended); a wait
-    that runs out is exit 75."""
+    that runs out is exit 75, a lock that cannot be opened is exit 74 (the command never runs unlocked). With
+    ``timeout``, the command (not the wait) gets that many seconds, then its whole process group is ended
+    before the lock is let go."""
     take = ""
     if lock_path:
-        take = f"exec 9>{shlex.quote(lock_path)} && {{ flock -w {int(wait)} 9 || exit {EX_TEMPFAIL}; }}; "
+        take = (f"exec 9>{shlex.quote(lock_path)} || exit {EX_LOCK_UNUSABLE}; "
+                f"flock -w {int(wait)} 9 || exit {EX_TEMPFAIL}; ")
+    body = f"({run})"
+    if timeout:
+        body = f"timeout -k {KILL_GRACE} {int(timeout)} bash -c {shlex.quote(run)}"
     return ('trap \'echo $? >"$AP_RUN_DIR/exit.tmp" && mv -f "$AP_RUN_DIR/exit.tmp" "$AP_RUN_DIR/exit"\' EXIT; '
-            f'cd "$AP_CWD" || exit 97; {take}({run}) >"$AP_RUN_DIR/output.log" 2>&1')
+            f'cd "$AP_CWD" || exit 97; {take}{body} >"$AP_RUN_DIR/output.log" 2>&1')
 
 
 def lock_file(cfg, command):
@@ -105,9 +115,10 @@ def start(cfg, name, run_id, pairs):
     os.chown(run_dir, owner.pw_uid, owner.pw_gid)  # the command writes here; root reads back without following links
     env["AP_RUN_DIR"] = run_dir
     log = os.path.join(run_dir, "output.log")
-    script = build_script(command["run"], lock, wait)
+    script = build_script(command["run"], lock, wait, int(command["timeout"]))
+    backstop = int(command["timeout"]) + wait + 2 * KILL_GRACE  # the unit's own limit: wait, run and the kill grace
     argv = ["systemd-run", "--user", "-M", f"{cfg['owner']}@", "--unit", unit(name, run_id), "--collect",
-            "--quiet", "-p", f"Slice={cfg['slice']}", "-p", f"RuntimeMaxSec={int(command['timeout']) + wait}",
+            "--quiet", "-p", f"Slice={cfg['slice']}", "-p", f"RuntimeMaxSec={backstop}",
             "-p", "KillMode=control-group", "--setenv", f"AP_CWD={command['cwd']}"]
     for key, value in env.items():
         argv += ["--setenv", f"{key}={value}"]
