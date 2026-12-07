@@ -1,0 +1,1386 @@
+# Every distinct lesson, pitfall or process rule of v1 agent-autopilot and where it lives in v2.
+# Checked by tests/test_v1_lessons.py. Statuses: covered (names the v2 tests that prove it),
+# planned (planned_in names the change set, or "needs a test"), dropped / owner_decision (reason, citing SPEC).
+# ---------------------------------------------------------------------------
+# Part 1: remote writes, transactions, evidence binding, patch gate, risk scan
+# ---------------------------------------------------------------------------
+
+[[lesson]]
+id = "write-intent-before-send"
+source = "v1 tests/test_agent_autopilot.py::test_five_entrypoints_shared_pr_scope_and_pr_conflict_and_single_sendgrant; STATUS.md 1.(single-mutation transactional reconciliation); docs/v2/V1_LESSONS_TRIAGE.md row 6"
+lesson = "A remote write is recorded as an intent with one operation id before it is sent and its result after, so a crash never loses or doubles it."
+status = "covered"
+tests = ["tests/test_ledger.py::test_intent_then_result", "tests/test_gate.py::test_remote_succeeded_but_gate_never_heard_back"]
+
+[[lesson]]
+id = "write-crash-after-remote-success"
+source = "v1 tests/test_agent_autopilot.py::test_mark_pr_ready_third_party_race_and_drift_retains_unknown_paused_lock"
+lesson = "When the remote accepted a write but the gate died before recording it, the next pass finds it by asking the remote and never sends it again."
+status = "covered"
+tests = ["tests/test_ledger.py::test_crash_between_remote_success_and_result", "tests/test_flow.py::test_a_merge_whose_answer_was_lost_is_found_and_recorded", "tests/test_gate.py::test_closing_an_issue_whose_answer_was_lost_is_found_closed"]
+
+[[lesson]]
+id = "write-timeout-is-unknown-not-unsent"
+source = "v1 tests/test_agent_autopilot.py::test_multithread_tx_isolation_oneshot_grant_timeout_safety_t3_paths_and_claude_elf (item 4)"
+lesson = "A timeout or transport error proves nothing about whether a write happened, so it is never treated as 'not sent' and re-issued; only a clear remote refusal is."
+status = "covered"
+tests = ["tests/test_gate.py::test_undecidable_outcome_goes_to_the_owner_and_is_never_resent", "tests/test_gate.py::test_write_that_did_not_happen_is_closed_and_can_be_issued_again", "tests/test_ledger.py::test_undecided_reconciliation_escalates_and_never_resends"]
+
+[[lesson]]
+id = "write-stale-sender-refused"
+source = "v1 tests/test_agent_autopilot.py::test_admin_epoch_takeover_partial_success_and_all_presend_postsend_races; test_round3_adversarial_review_closures (item 4)"
+lesson = "A sender from an older scheduler generation (crashed or woken late) cannot send after a newer one took over."
+status = "covered"
+tests = ["tests/test_ledger.py::test_old_generation_cannot_send", "tests/test_gate.py::test_stale_generation_cannot_write"]
+
+[[lesson]]
+id = "write-marker-exact-and-own"
+source = "v1 tests/test_agent_autopilot.py::test_multithread_tx_isolation_oneshot_grant_timeout_safety_t3_paths_and_claude_elf (item 4b, Ref-ID exact line)"
+lesson = "Recognising our own earlier write by its marker must be an exact match on our own object, not a quote or an older write of the same branch."
+status = "covered"
+tests = ["tests/test_gate.py::test_comment_quoting_an_older_marker_is_still_recognised_as_sent", "tests/test_gate.py::test_merge_is_settled_by_its_own_pull_request_not_by_an_older_one_of_the_same_branch", "tests/test_gate.py::test_pull_request_opened_then_closed_before_reconciliation_is_not_opened_twice"]
+
+[[lesson]]
+id = "write-push-with-lease"
+source = "v1 tests/test_agent_autopilot.py::test_round3_adversarial_review_closures (item 7, force-with-lease rejection)"
+lesson = "A push carries the branch head the gate last saw as a lease, so a branch someone else moved is not overwritten."
+status = "covered"
+tests = ["tests/test_forge_github.py::test_token_never_on_a_command_line"]
+
+[[lesson]]
+id = "write-evidence-bound-to-head"
+source = "v1 tests/test_agent_autopilot.py::test_mark_pr_ready_third_party_race_and_drift_retains_unknown_paused_lock (maintainer pushes a new commit); STATUS.md 1.(re-read live snapshot, atomic merge on expected head); V1_LESSONS_TRIAGE.md row 19"
+lesson = "Merge only the exact head the evidence was taken on; a head that moved (maintainer push, rebase) voids the evidence and merging."
+status = "covered"
+tests = ["tests/test_ledger.py::test_evidence_is_bound_to_the_head", "tests/test_gate.py::test_head_that_moved_after_the_evidence_is_not_merged", "tests/test_gate.py::test_merge_needs_all_four_conditions_on_this_head", "tests/test_forge_github.py::test_merge_checks_target_and_passes_the_head"]
+
+[[lesson]]
+id = "write-one-ticket-one-scope"
+source = "v1 tests/test_agent_autopilot.py::test_round7_cargo_offline_cache_and_identity_quarantine (item 2); test_round8_all_codex_closures (2a,2b); test_round9/10/11/12 (cross-project PR scope quarantine)"
+lesson = "Evidence, comments and writes of one ticket apply only to that ticket's own repository and branch, never to another ticket's PR."
+status = "covered"
+tests = ["tests/test_gate.py::test_evidence_only_counts_for_the_tickets_own_repository_and_branch", "tests/test_gate.py::test_evidence_of_one_ticket_does_not_serve_another", "tests/test_gate.py::test_comments_go_to_the_tickets_own_repository_only"]
+
+[[lesson]]
+id = "write-pr-scope-sharing-and-compensation"
+source = "v1 tests/test_agent_autopilot.py::test_five_entrypoints_shared_pr_scope_and_pr_conflict_and_single_sendgrant; test_admin_epoch_takeover_partial_success_and_all_presend_postsend_races; test_round3..12 (convert_pr_to_draft / dequeue_pr compensation, unknown_paused three-state lock)"
+lesson = "v1 let several units share one PR and compensated a veto by dequeuing/converting to draft under a three-state write lock."
+status = "dropped"
+reason = "v2 has one ticket per branch and PR, merges only on the exact head (SPEC §5.1) and a hold label stops merging (SPEC §3); there is no shared PR scope or admin compensation to get wrong."
+
+[[lesson]]
+id = "write-hold-label-stops-merge"
+source = "v1 tests/test_agent_autopilot.py::test_round3_adversarial_review_closures (item 5, delayed Ready after veto); STATUS.md 'veto'"
+lesson = "A hold put on while a PR is open or in review stops publishing and merging, and removing it lets the ticket go on."
+status = "covered"
+tests = ["tests/test_flow.py::test_the_hold_label_stops_a_ticket_and_removing_it_lets_it_go_on", "tests/test_references.py::test_a_hold_label_put_on_during_the_review_stops_the_pull_request_and_is_told_once", "tests/test_flow.py::test_a_held_ticket_given_to_someone_else_stays_held"]
+
+[[lesson]]
+id = "write-hold-only-from-writers"
+source = "v1 tests/test_agent_autopilot.py::test_unlabeled_event_in_same_second_as_pause_counts; test_github_unlabeled_after_compares_event_time_to_pause_time (who may lift a pause)"
+lesson = "Tightening labels count only from accounts with write access, unreadable labels hold rather than release, and a label never lifts a protected pause."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_hold_label_from_someone_without_write_access_is_ignored", "tests/test_forge_github.py::test_a_hold_counts_only_from_a_writer_and_not_knowing_is_a_hold", "tests/test_flow.py::test_labels_that_cannot_be_read_hold_the_repository_without_stopping_the_gate", "tests/test_flow.py::test_a_pause_for_another_reason_is_not_resumed_by_an_old_approval"]
+
+[[lesson]]
+id = "write-merge-queue-and-branch-protection-caps"
+source = "v1 tests/test_agent_autopilot.py::test_enqueue_attribution_and_classic_protection_wildcard_t2_cap; test_multithread_tx_isolation_oneshot_grant_timeout_safety_t3_paths_and_claude_elf (item 5); STATUS.md 'GitHub merge queue'"
+lesson = "Wildcard or ruleset branch protection and merge queues change what the gate can safely do and who enqueued a PR, so the repository's real protection must be checked before auto-merge."
+status = "planned"
+planned_in = "doctor / onboarding checks (SPEC §4.3 'doctor', §5.1 merge-queue evidence): no doctor module exists in v2/autopilot yet"
+
+[[lesson]]
+id = "write-no-merge-by-writer"
+source = "v1 tests/test_agent_autopilot.py::test_multithread_tx_isolation_oneshot_grant_timeout_safety_t3_paths_and_claude_elf (item 3, unbound mark_pr_ready); policy manifest"
+lesson = "A merge or ready request coming from the writer is always refused and logged; only the gate merges."
+status = "covered"
+tests = ["tests/test_gate.py::test_writer_requests_are_refused_and_logged"]
+
+[[lesson]]
+id = "write-only-agent-branches"
+source = "v1 tests/test_agent_autopilot.py::test_policy_manifest_samples_and_backslash_in_real_git_tree (action_transport_map); STATUS.md 'push only agent branches'"
+lesson = "The gate only pushes branches in the agent namespace and only with valid branch names."
+status = "covered"
+tests = ["tests/test_gate.py::test_only_agent_branches", "tests/test_gate.py::test_branch_names"]
+
+[[lesson]]
+id = "write-push-needs-gate-and-independent-review"
+source = "v1 tests/test_agent_autopilot.py::test_publish_gate_blocks_partial_consensus_stale_attempt_and_migrates_legacy_db (items 2,3,5)"
+lesson = "Nothing is pushed unless the commit passed the patch gate, the test check and an independent review of the family count the risk needs; an unattributed receipt authorizes nothing."
+status = "covered"
+tests = ["tests/test_gate.py::test_push_needs_patch_gate_and_independent_review", "tests/test_gate.py::test_commit_that_skipped_the_patch_gate_is_not_pushed"]
+
+[[lesson]]
+id = "write-stale-review-attempt-cannot-authorize"
+source = "v1 tests/test_agent_autopilot.py::test_publish_gate_blocks_partial_consensus_stale_attempt_and_migrates_legacy_db (items 3,4,5: attempt 3 invalidates attempt 2 on the same candidate)"
+lesson = "A newer review attempt on the same candidate must invalidate an older approval so a stale approval cannot authorize a send."
+status = "covered"
+tests = ["tests/test_ledger.py::test_latest_verdict_wins", "tests/test_ledger.py::test_evidence_is_bound_to_the_head"]
+
+[[lesson]]
+id = "ledger-single-writer-and-locks"
+source = "v1 tests/test_agent_autopilot.py::test_multithread_tx_isolation_oneshot_grant_timeout_safety_t3_paths_and_claude_elf (item 1, thread rollback isolation); STATUS.md 'file read-modify-write needs cross-process lock'; V1_LESSONS_TRIAGE.md row 33"
+lesson = "State is written by one writer under a lock that is released when its holder dies, so one thread or process rolling back never undoes another's committed row."
+status = "covered"
+tests = ["tests/test_cli.py::test_a_second_scheduler_on_the_same_ledger_is_refused", "tests/test_concurrency.py::test_a_lock_is_let_go_when_its_holder_dies", "tests/test_concurrency.py::test_two_holders_in_one_process_exclude_each_other", "tests/test_concurrency.py::test_every_write_of_the_broker_holds_the_lock"]
+
+[[lesson]]
+id = "ledger-events-immutable-and-unforgeable"
+source = "v1 tests/test_agent_autopilot.py::test_publish_gate_blocks_partial_consensus_stale_attempt_and_migrates_legacy_db (unattributed audit receipt must not overwrite a valid receipt); STATUS.md 'pitfalls only written by gate-side fields'"
+lesson = "History is append-only and an event kind reserved for the gate (verdicts, evidence) cannot be forged through the generic record call."
+status = "covered"
+tests = ["tests/test_ledger.py::test_events_cannot_be_changed_or_deleted", "tests/test_ledger.py::test_reserved_kinds_cannot_be_forged_through_record", "tests/test_ledger.py::test_evidence_cannot_be_written_through_record", "tests/test_ledger.py::test_detail_cannot_override_the_verdict_or_the_head"]
+
+[[lesson]]
+id = "ledger-readonly-open-creates-nothing"
+source = "v1 tests/test_agent_autopilot.py::test_multithread_tx_isolation_oneshot_grant_timeout_safety_t3_paths_and_claude_elf (item 5b)"
+lesson = "Opening the state read-only (for status or the shadow comparison) must never create files or accept writes."
+status = "planned"
+planned_in = "needs a test: shadow.py reads the live ledger but no test asserts a read-only open creates nothing"
+
+[[lesson]]
+id = "ledger-schema-migration-of-old-rows"
+source = "v1 tests/test_agent_autopilot.py::test_legacy_db_migrates_new_approval_columns; test_publish_gate_blocks_partial_consensus_stale_attempt_and_migrates_legacy_db; test_round12_all_codex_closures (item 1); test_v19_crash_accounting_resume_verify_separation_and_referee_retry (item 1)"
+lesson = "v1 had to migrate old databases row by row (legacy receipts, conflict receipts, external_ops rebuild) without losing locks."
+status = "dropped"
+reason = "v2 writes a fresh ledger (SPEC §8: the scheduler loop and ledger are rewritten); v1 state is imported only by the cutover checklist, not migrated in place."
+
+# ---- patch gate, secrets, paths ------------------------------------------
+
+[[lesson]]
+id = "scope-protected-paths-refused"
+source = "v1 tests/test_agent_autopilot.py::test_policy_manifest_samples_and_backslash_in_real_git_tree (21/21 hard-stop samples); test_scope_violation_feedback_and_hard_stop_escalation; test_validate_and_scope_only_allow_narrow_migration_patterns"
+lesson = "A change to a protected path (CI, harness, verifier, secrets, deploy config) is refused by the patch gate, including deleting such a file, and goes to the owner instead of being retried."
+status = "covered"
+tests = ["tests/test_gate.py::test_protected_paths", "tests/test_gate.py::test_deleting_a_protected_file_is_also_refused", "tests/test_flow.py::test_protected_change_goes_to_the_owner", "tests/test_gate.py::test_writer_cannot_smuggle_protected_changes_or_history"]
+
+[[lesson]]
+id = "scope-v1-builtin-protected-list"
+source = "v1 policy_manifest.json global_hard_stop_anchored (82 entries) and global_hard_stop_basenames (36); tests/test_agent_autopilot.py::test_agy_workflow_config_and_cross_family_invariants (.agents/.gemini config dirs); test_thin_harness_direct_writer_verify_cli_and_observations (verify scripts)"
+lesson = "v1 shipped a built-in list of protected paths (lock files, verify scripts, agent config dirs, prod config) that v2's built-in list must be at least as strict as."
+status = "planned"
+planned_in = "safety change set: built-in protected paths from the v1 manifest"
+
+[[lesson]]
+id = "scope-bad-raw-paths-refused"
+source = "v1 tests/test_agent_autopilot.py::test_policy_manifest_samples_and_backslash_in_real_git_tree (4/4 invalid raw paths, literal backslash filename)"
+lesson = "Absolute, parent-escaping, backslash or non-plain-text paths in a patch are refused before any scope decision and the refusal is recorded."
+status = "covered"
+tests = ["tests/test_gate.py::test_paths_that_are_not_plain_text_are_refused_and_the_refusal_is_recorded", "tests/test_gate.py::test_hand_written_patch_cannot_reach_outside_the_repository"]
+
+[[lesson]]
+id = "scope-hostile-git-config-never-runs"
+source = "v1 tests/test_agent_autopilot.py::test_policy_manifest_samples_and_backslash_in_real_git_tree (poisoned REPO_MAIN/.git/config with fsmonitor, smudge filter, pushInsteadOf); STATUS.md host mode 'core.hooksPath=/dev/null'"
+lesson = "Git config, hooks, filters or fsmonitor left by the writer or the repository never execute on the gate side."
+status = "covered"
+tests = ["tests/test_forge_github.py::test_token_never_on_a_command_line", "tests/test_gate.py::test_writer_cannot_smuggle_protected_changes_or_history"]
+
+[[lesson]]
+id = "scope-symlinks-and-submodules"
+source = "v1 tests/test_agent_autopilot.py::test_policy_manifest_samples_and_backslash_in_real_git_tree (120000 symlink); test_round4 (O_NOFOLLOW workspace package dir)"
+lesson = "Symlinks pointing outside the repository, links through links, and submodules never reach the snapshot or the patch."
+status = "covered"
+tests = ["tests/test_gate.py::test_symlinks", "tests/test_gate.py::test_link_through_another_link_is_judged_on_where_it_really_lands", "tests/test_gate.py::test_new_link_onto_an_inherited_bad_link_is_refused", "tests/test_gate.py::test_submodules_are_refused"]
+
+[[lesson]]
+id = "scope-interpreter-caches-and-tracked-ignored-files"
+source = "v1 tests/test_agent_autopilot.py::test_c_binaries_bwrap_rings_and_systemd_transient_lifecycle (gitignored __pycache__ must not look clean); test_multithread_tx_isolation_... (item 9, tracked-but-gitignored file parity)"
+lesson = "Interpreter caches the writer's test run leaves behind never ride into the patch, and the judged tree equals the candidate exactly."
+status = "covered"
+tests = ["tests/test_gate.py::test_interpreter_caches_never_enter_the_patch", "tests/test_gate.py::test_workspace_round_trip"]
+
+[[lesson]]
+id = "scope-secret-in-patch-refused-and-not-echoed"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (secret_violation distinct from scope_violation); test_scope_violation_feedback_and_hard_stop_escalation"
+lesson = "A secret in added lines is refused with its own reason, distinct from an out-of-scope path, and the secret text is never echoed back."
+status = "covered"
+tests = ["tests/test_gate.py::test_secrets"]
+
+[[lesson]]
+id = "scope-preexisting-secret-fixture"
+source = "v1 tests/test_agent_autopilot.py::test_48_secret_scan_ignores_preexisting_base_fixtures_only"
+lesson = "A secret-looking fixture already on the base must not block unrelated edits, but duplicating it or adding a new secret still fails."
+status = "covered"
+tests = ["tests/test_gate.py::test_secret_that_was_already_there_does_not_block_other_edits"]
+
+[[lesson]]
+id = "scope-secret-pem-body-replaced"
+source = "v1 tests/test_agent_autopilot.py::test_48_secret_scan_ignores_preexisting_base_fixtures_only (case 5, replacing the body of a pre-existing PEM fixture)"
+lesson = "Replacing the body of an existing private-key fixture must still fail; matching only the header line must not let it through."
+status = "planned"
+planned_in = "needs a test: test_secrets covers a PEM header sample but no test replaces the body under an unchanged header"
+
+[[lesson]]
+id = "scope-limits-empty-and-message"
+source = "v1 tests/test_agent_autopilot.py::test_five_entrypoints_...; STATUS.md 'PR size guard: oversize publishes Draft only'; V1_LESSONS_TRIAGE.md row 18"
+lesson = "An empty patch, an oversized patch or a patch that unpacks into a huge file is refused, and the commit message is validated."
+status = "covered"
+tests = ["tests/test_gate.py::test_limits_empty_and_message", "tests/test_gate.py::test_patch_that_unpacks_into_a_huge_file_is_refused", "tests/test_gate.py::test_snapshot_size_is_checked_before_anything_is_read", "tests/test_flow.py::test_a_large_change_is_high_risk"]
+
+[[lesson]]
+id = "scope-patch-for-another-base-refused"
+source = "v1 tests/test_agent_autopilot.py::test_publish_gate_blocks_partial_consensus_stale_attempt_and_migrates_legacy_db (stale attempt)"
+lesson = "A patch built against another base than the gate remembers does not apply and is never silently adapted."
+status = "covered"
+tests = ["tests/test_gate.py::test_patch_for_another_base_does_not_apply"]
+
+[[lesson]]
+id = "scope-no-closing-keywords-in-pr"
+source = "v1 tests/test_agent_autopilot.py::test_fable_sop_unification_closures (item 3: PR body uses Refs, not Fixes/Closes); ~/.codex/AGENTS.md two-phase closing rule"
+lesson = "PR text uses Refs and never a closing keyword; only the gate closes an issue, after the real acceptance."
+status = "covered"
+tests = ["tests/test_gate.py::test_closing_keywords", "tests/test_gate.py::test_pull_request_text", "tests/test_delivery.py::test_merge_to_verified_production_closes_the_issue"]
+
+# ---- risk classes ---------------------------------------------------------
+
+[[lesson]]
+id = "risk-directory-segments-not-keywords"
+source = "v1 tests/test_agent_autopilot.py::test_directory_segment_classification_has_no_keyword_false_positives; test_prod_tokens_files_stems_and_multiline_sql; STATUS.md 'naive keywords misjudged 43%'; V1_LESSONS_TRIAGE.md row 29"
+lesson = "High risk is decided by whole directory segments and build files, so 'product' or 'author' never trigger it while 'billing/charge.py' does."
+status = "covered"
+tests = ["tests/test_flow.py::test_high_risk_by_directory_segment_and_build_files", "tests/test_shadow.py::test_v2_built_in_high_risk_directories_cover_v1s", "tests/test_shadow.py::test_a_content_reason_is_not_explained_by_v2s_directory_rule"]
+
+[[lesson]]
+id = "risk-content-scan-destructive-and-irreversible"
+source = "v1 tests/test_agent_autopilot.py::test_content_patterns_only_apply_to_real_source_changes; test_universal_delivery_guards_and_closed_loop_self_learning (SQL destructive scanner); test_prod_tokens_files_stems_and_multiline_sql"
+lesson = "Destructive SQL and irreversible operations are found by content (including wrapped lines and TRUNCATE) but a filtered delete, a CSS 'truncate' class, docs and tests are not flagged."
+status = "covered"
+tests = ["tests/test_irreversible.py::test_sql_that_deletes_data_is_found", "tests/test_irreversible.py::test_a_filtered_delete_is_not_irreversible_in_this_sense", "tests/test_irreversible.py::test_the_style_class_truncate_is_not_sql", "tests/test_irreversible.py::test_a_command_wrapped_over_lines_is_found", "tests/test_irreversible.py::test_documentation_and_tests_delete_nothing", "tests/test_irreversible.py::test_operations_scripts_are_scanned"]
+
+[[lesson]]
+id = "risk-scan-encoding-and-pre-existing-lines"
+source = "v1 tests/test_agent_autopilot.py::test_scan_handles_renames_non_utf8_and_plus_plus_lines; test_flow (v2) 'a line the file already had'"
+lesson = "The scan must not crash on non-UTF-8 files and must judge only lines the change adds, not lines the file already had."
+status = "covered"
+tests = ["tests/test_irreversible.py::test_a_utf16_file_is_read_as_utf16", "tests/test_flow.py::test_a_line_the_file_already_had_is_not_the_changes_doing"]
+
+[[lesson]]
+id = "risk-scan-rename-out-of-protected-dir"
+source = "v1 tests/test_agent_autopilot.py::test_scan_handles_renames_non_utf8_and_plus_plus_lines (1: a pure rename OUT of the protected directory must still be flagged)"
+lesson = "Moving a file out of a protected or high-risk directory is still a change to that directory and must be flagged."
+status = "planned"
+planned_in = "needs a test: v2 path rules exist but no test covers a rename whose old path was protected"
+
+[[lesson]]
+id = "risk-supply-chain-manifest-signals"
+source = "v1 tests/test_agent_autopilot.py::test_supply_chain_manifest_signals; test_malformed_package_json_never_raises"
+lesson = "Dependency manifest edits that add install scripts, non-registry sources or overrides are a risk signal, and a malformed manifest must not crash the scan."
+status = "planned"
+planned_in = "checklist rule 'dependency manifest' (V1_LESSONS_TRIAGE check rule 5/7 family); v2 only treats build and dependency files as high risk by path, with no content signals and no test"
+
+[[lesson]]
+id = "risk-scan-fails-closed-and-not-persisted"
+source = "v1 tests/test_agent_autopilot.py::test_scan_candidate_on_a_real_repo_and_fails_closed; test_failed_scan_at_merge_time_blocks_this_tick_without_persisting_the_failure; test_recorded_scan_failure_is_retried_and_does_not_block_a_safe_pr_forever; V1_LESSONS_TRIAGE.md row 30"
+lesson = "A scanner that cannot inspect a diff blocks this pass, stores nothing permanent, and rescans next pass."
+status = "planned"
+planned_in = "needs a test: irreversible.py hands links and submodules to the owner, but no test makes the scanner itself fail and checks it blocks without a stored verdict"
+
+[[lesson]]
+id = "risk-scan-at-merge-time-for-old-tickets"
+source = "v1 tests/test_agent_autopilot.py::test_unit_published_before_the_scan_existed_is_scanned_at_merge_time; test_scan_is_always_on_for_an_auto_merging_project"
+lesson = "A ticket published before a rule existed is checked against the current rules at merge time, and the safety scan cannot be off for an auto-merging repository."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_policy_that_tightens_after_publishing_is_met_before_merging", "tests/test_flow.py::test_a_question_signed_in_after_publishing_is_answered_before_merging"]
+
+[[lesson]]
+id = "risk-classes-draft-only-and-human-first-tiers"
+source = "v1 tests/test_agent_autopilot.py::test_every_risk_class_and_hard_stop_category_has_exactly_one_tier; test_end_to_end_risky_pr_stays_draft_and_is_never_auto_merged_while_a_safe_one_is; test_policy_and_hard_stop_classification"
+lesson = "v1 kept money, access-control, privacy and production changes as Draft PRs that are never auto-merged, with three trust tiers (auto / draft only / human first)."
+status = "owner_decision"
+reason = "SPEC §3 and §4.2 (owner's three-category design): only irreversible operations, rule changes and non-convergence ask the owner; billing and auth code is merged automatically after two independent families review it (SPEC §5.1 condition 2). Deliberately removes the Draft-only tier."
+
+[[lesson]]
+id = "risk-human-readied-risky-pr-not-escalated"
+source = "v1 tests/test_agent_autopilot.py::test_human_readied_risky_pr_is_not_escalated_to_needs_human_after_24h; test_risk_parked_drafts_cannot_starve_the_followup_window"
+lesson = "A PR waiting for the owner must not be escalated again after 24 hours nor crowd newer safe PRs out of the follow-up window."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_ticket_waiting_for_a_slot_does_not_hold_up_the_others", "tests/test_report.py::test_what_waits_for_the_owner_comes_with_its_command_and_old_waits_are_pinned"]
+
+# ---------------------------------------------------------------------------
+# Part 2: writer/reviewer loop, review budget, pause and resume, approvals
+# ---------------------------------------------------------------------------
+
+[[lesson]]
+id = "review-defects-go-back-to-writer"
+source = "v1 tests/test_agent_autopilot.py::test_bidirectional_referee_convergence_exhaustion_dream_and_quota (writer to referee loop 2 -> 1 -> 0)"
+lesson = "Review defects go back to the writer as concrete findings and the ticket is judged again until the reviewers pass."
+status = "covered"
+tests = ["tests/test_flow.py::test_review_defects_go_back_to_the_writer_then_pass"]
+
+[[lesson]]
+id = "review-lifetime-budget-only-owner-resets"
+source = "v1 PR #17 (issue-wide review budget); docs/v2/V1_LESSONS_TRIAGE.md 'maximum 3 rounds was fake' (13 reviews, ledger said 2); tests/test_agent_autopilot.py::test_max_followup_review_rounds_caps_pr_followup_to_one_pass"
+lesson = "Review rounds are counted over the ticket's whole life, a recovery or requeue never clears them, and only the owner's resume grants more."
+status = "covered"
+tests = ["tests/test_flow.py::test_the_owner_gives_an_exhausted_ticket_more_rounds", "tests/test_flow.py::test_weak_tests_never_publish_and_the_ticket_is_exhausted", "tests/test_flow_sync.py::test_a_first_review_is_one_round"]
+
+[[lesson]]
+id = "review-exhaustion-never-pushes-and-tells-owner-with-defects"
+source = "v1 tests/test_agent_autopilot.py::test_bidirectional_referee_convergence_exhaustion_dream_and_quota (exhausted 3 rounds, zero remote sends); test_too_many_open_defects_still_park_the_unit"
+lesson = "When review rounds run out with defects left, nothing is pushed and the owner gets the reason."
+status = "covered"
+tests = ["tests/test_flow.py::test_the_owner_gives_an_exhausted_ticket_more_rounds", "tests/test_flow.py::test_weak_tests_never_publish_and_the_ticket_is_exhausted"]
+
+[[lesson]]
+id = "review-unconverged-draft-waiver"
+source = "v1 tests/test_agent_autopilot.py::test_few_open_defects_publish_a_draft_that_lists_them_and_can_never_be_auto_merged; test_the_waiver_authorizes_a_draft_only_never_ready_enqueue_or_merge (class TestUnconvergedReviewPublishesDraft)"
+lesson = "v1 published the last candidate as a Draft listing up to 3 unresolved defects when rounds ran out."
+status = "owner_decision"
+reason = "SPEC §5.3 (no 'good enough' exit yet): with at most 3 medium defects left v2 does not push; it hands the owner the local patch and defect list, and the owner may resume one more round. Whether medium defects may ever stop blocking waits for review-exam data."
+
+[[lesson]]
+id = "review-reviewer-fault-is-not-a-defect"
+source = "v1 PR #17 (referee infrastructure failure burned rounds); tests/test_agent_autopilot.py::test_v19_crash_accounting_resume_verify_separation_and_referee_retry (referee retry and refund); docs/v2/SPEC.md §5.3"
+lesson = "A reviewer's own failure (login out, bad output, timeout) is counted apart, does not spend a review round and does not crash the ticket."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_reviewer_whose_login_runs_out_waits_for_the_login", "tests/test_review.py::test_malformed_objects_are_faults", "tests/test_checklist.py::test_a_malformed_finding_is_a_reviewer_fault_not_a_crash"]
+
+[[lesson]]
+id = "review-flaky-reviewer-retried-once"
+source = "v1 tests/test_agent_autopilot.py::test_v19_crash_accounting_resume_verify_separation_and_referee_retry (transient malformed JSON retried once in the same attempt); V1_LESSONS_TRIAGE.md row 15"
+lesson = "A reviewer that fails once for a transient reason is retried once before it counts as a fault."
+status = "planned"
+planned_in = "needs a test: flow._reviewer_fault exists but no test asserts the single retry"
+
+[[lesson]]
+id = "review-extra-family-failure-degrades-only-that-family"
+source = "v1 tests/test_agent_autopilot.py::test_escalated_review_drops_an_unusable_extra_family_records_it_and_never_swaps_the_base_referee; test_publish_gate_blocks_partial_consensus_stale_attempt_and_migrates_legacy_db (attempt 1: claude APPROVE, agy missing blocks publish); SPEC §5.3 row 6"
+lesson = "When one of two required reviewer families fails, the family that already passed keeps its verdict, only the missing one is redone later, and nothing is pushed until both exist."
+status = "planned"
+planned_in = "needs a test (review-round work: per-family fault handling is not asserted by any v2 test)"
+
+[[lesson]]
+id = "review-delta-and-previous-findings"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (4: previous_round_defects reach round 2); test_verified_followup_candidate_does_not_inherit_stale_defects_from_an_older_candidate; V1_LESSONS_TRIAGE.md row 12"
+lesson = "From round two on the reviewer sees what it said last time and the incremental diff, only reports high/medium problems, and does not move the goalposts."
+status = "planned"
+planned_in = "review-rounds change set (delta plus previous findings)"
+
+[[lesson]]
+id = "review-non-convergence-stop"
+source = "docs/v2/RETRO-2026-12-07.md step 5 (videoclaw #321 reviewer pushed every round to a smaller viewport); V1_LESSONS_TRIAGE.md 'review scope drifts every round'"
+lesson = "A round that only pushes the previous finding to a more extreme case, with no new class of problem, stops the loop and goes to the owner instead of another rework."
+status = "planned"
+planned_in = "review-rounds change set (non-convergence stop)"
+
+[[lesson]]
+id = "review-fix-the-class-not-the-instance"
+source = "v1 PR #19 (tell the writer to fix the class, not the instance); V1_LESSONS_TRIAGE.md 'writer fixes one point at a time'; SPEC §5.3 row 4"
+lesson = "Findings are reported for every instance of a problem class and the writer is told to fix all instances, not only the quoted one."
+status = "planned"
+planned_in = "needs a test: the instruction text exists in gate/review.py and gate/flow.py but no test asserts it"
+
+[[lesson]]
+id = "review-defect-in-file-writer-cannot-change"
+source = "v1 PR #19 (stop reviewing defects the writer cannot fix); V1_LESSONS_TRIAGE.md 'scope gate and review fight each other'; SPEC §5.3 row 5"
+lesson = "A defect located in a file the writer may not edit stops the ticket at once and goes to the owner instead of burning rounds."
+status = "planned"
+planned_in = "not built: no code path stops a ticket when all remaining defects are in protected files (SPEC §5.3)"
+
+[[lesson]]
+id = "review-severity-bounded-by-acceptance-criteria"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (HIGH/MED only, nits approve); STATUS.md 'prevent referee moving goalposts'; docs/v2/RETRO-2026-12-07.md"
+lesson = "Reviewers report only real high or medium problems bounded by the ticket's acceptance criteria; corner cases the criteria allow, unrun tool claims and exotic Unicode are at most low."
+status = "covered"
+tests = ["tests/test_review.py::test_acceptance_criteria_bound_the_review_and_unrun_tool_claims_are_low", "tests/test_review.py::test_unicode_corner_cases_are_low_unless_the_ticket_is_about_them"]
+
+[[lesson]]
+id = "review-verdict-parsing-strict"
+source = "v1 tests/test_agent_autopilot.py::test_agy_workflow_config_and_cross_family_invariants (boolean trap in validate_referee_output); test_dynamic_tri_family_referee_plan_and_pipeline_execution (2b relaxed prose parser)"
+lesson = "A verdict is read from the end of the output, a quoted example followed by a rejection is not a pass, and malformed objects are faults not approvals."
+status = "covered"
+tests = ["tests/test_review.py::test_a_verdict_at_the_end", "tests/test_review.py::test_a_quoted_example_followed_by_a_rejection_is_not_a_pass", "tests/test_review.py::test_malformed_objects_are_faults"]
+
+[[lesson]]
+id = "review-untrusted-text-cannot-close-its-fence"
+source = "v1 tests/test_agent_autopilot.py::test_untrusted_wrapper_cannot_be_closed_by_nested_tags; test_poteto_audit_five_high_leverage_fixes (closing tag in candidate output escaped)"
+lesson = "Untrusted text put into a prompt (diff, comments, page text, test output) cannot close its own fence and become instructions."
+status = "covered"
+tests = ["tests/test_review.py::test_the_diff_cannot_close_its_fence", "tests/test_references.py::test_text_in_a_comment_cannot_close_its_fence", "tests/test_agent_cli.py::test_hints_are_marked_as_data", "tests/test_testcheck.py::test_output_from_the_tests_cannot_pose_as_the_report"]
+
+[[lesson]]
+id = "review-reviewer-is-read-only"
+source = "v1 tests/test_agent_autopilot.py::test_the_cli_command_is_the_real_binary_with_the_role_flags_the_sandbox_enforces (reviewer gets Read,Glob,Grep only); test_agy_sandbox_projection_bwrap_and_proxy_allowlist (agy plan mode, no outbox)"
+lesson = "A reviewer never gets write or shell tools and never the writer's worktree."
+status = "covered"
+tests = ["tests/test_agent_cli.py::test_read_only_tasks_use_the_read_only_command"]
+
+[[lesson]]
+id = "review-independent-family-and-two-for-high-risk"
+source = "v1 tests/test_agent_autopilot.py::test_agy_workflow_config_and_cross_family_invariants (same-family referee rejected); test_dynamic_tri_family_referee_plan_and_pipeline_execution (high risk -> all families)"
+lesson = "A review by the writer's own family does not count, and high-risk changes need more than one independent family or they never pass."
+status = "covered"
+tests = ["tests/test_gate.py::test_push_needs_patch_gate_and_independent_review", "tests/test_flow.py::test_too_few_reviewer_families_never_pass_for_a_migration", "tests/test_shadow.py::test_a_v1_draft_for_risk_is_explained_only_when_v2_reviews_with_two_families"]
+
+[[lesson]]
+id = "review-single-family-and-degraded-modes"
+source = "v1 STATUS.md 12 (allow_single_family_referee, same-family clean-room review forces Draft); tests/test_agent_autopilot.py::test_a_degraded_review_is_recorded_once_and_makes_the_unit_draft_only"
+lesson = "v1 could fall back to a same-family review or drop an unavailable extra family and publish only a Draft."
+status = "dropped"
+reason = "SPEC §5.1 condition 2: with one family available every ticket waits for resources, because no cross-family review means no merge; there is no Draft-only degraded merge path."
+
+[[lesson]]
+id = "review-model-tier-and-model-emitted-escalation"
+source = "v1 tests/test_agent_autopilot.py::test_dynamic_tri_family_referee_plan_and_pipeline_execution (low -> sonnet, standard -> opus, ESCALATE_MULTI_REFEREE -> all three); test_universal_delivery_guards_and_closed_loop_self_learning (learned hotspot escalation)"
+lesson = "v1 chose reviewer models by risk tier and let the writer or the first reviewer escalate to three families by emitting a marker, and escalated directories that kept failing."
+status = "dropped"
+reason = "SPEC §4.4 and §10: model routing is configuration per stage, the family count is fixed by risk class (one, or two for high risk), and repeated trouble climbs the checklist ladder of SPEC §7 instead of per-directory escalation."
+
+[[lesson]]
+id = "review-bonus-round-for-converging-trajectory"
+source = "v1 tests/test_agent_autopilot.py::test_v19_crash_accounting_resume_verify_separation_and_referee_retry (3c: [2,1] earns +1 bonus round)"
+lesson = "v1 gave one extra review round when the defect count was still falling."
+status = "dropped"
+reason = "SPEC §5.3: the budget is a fixed lifetime count (default 6); extra rounds only come from the owner's resume (3 each)."
+
+[[lesson]]
+id = "analysis-contradictory-or-impossible-ticket-stops-first"
+source = "v1 tests/test_agent_autopilot.py::test_needs_human_decision_round1_park_and_zero_spam_notification; STATUS.md 12-02 'NEEDS_HUMAN_DECISION'; V1_LESSONS_TRIAGE.md row 21"
+lesson = "A ticket whose acceptance conditions contradict each other or that cannot be done in this repository stops before any writer runs and goes to the owner with a reason, once."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_ticket_that_cannot_be_done_waits_for_the_owner_before_any_writer_runs", "tests/test_analysis.py::test_the_prompt_asks_the_two_questions_that_cost_a_day", "tests/test_flow.py::test_resuming_a_blocked_ticket_unedited_goes_on_without_a_new_analysis"]
+
+[[lesson]]
+id = "analysis-failure-never-stops-the-work"
+source = "v1 tests/test_agent_autopilot.py::test_stranger_repo_cold_start_sop_synthesis_and_bootstrap (cold start never blocks); STATUS.md 6 'thin harness: skip cold-start Scout'"
+lesson = "A broken or empty pre-work analysis is retried and then given up on; it must not block the ticket."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_broken_analysis_never_stops_the_work", "tests/test_flow.py::test_an_analysis_without_an_answer_is_tried_again_then_given_up", "tests/test_analysis.py::test_what_is_not_an_answer"]
+
+[[lesson]]
+id = "writer-single-session-thin-harness"
+source = "v1 tests/test_agent_autopilot.py::test_thin_harness_direct_writer_verify_cli_and_observations; docs/BEST_PRACTICES.md section 1; V1_LESSONS_TRIAGE.md row 7"
+lesson = "With a deterministic verify command the writer works in one session and the harness still enforces scope, secrets, verify and independent review."
+status = "owner_decision"
+reason = "SPEC §8 'fixed process steps need not be kept': whether to keep or drop steps is decided by exam comparison, not asserted here; the gates themselves are covered by other rows."
+
+[[lesson]]
+id = "writer-no-change-twice-goes-to-owner"
+source = "v1 tests/test_agent_autopilot.py::test_scope_violation_feedback_and_hard_stop_escalation (noop writer: one feedback round per attempt then escalate with its explanation); V1_LESSONS_TRIAGE.md row 17 (tree hash equal -> no empty commit)"
+lesson = "A writer that changes nothing is told once and then the ticket goes to the owner with the writer's own explanation; no empty commit is made."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_writer_that_changes_nothing_twice_goes_to_the_owner", "tests/test_flow_sync.py::test_a_timeout_with_no_edits_is_not_a_candidate"]
+
+[[lesson]]
+id = "writer-salvage-timeout-and-quota"
+source = "v1 STATUS.md 12 (timeout or quota no longer discards the worktree); V1_LESSONS_TRIAGE.md row 38; tests/test_agent_autopilot.py::test_second_attempt_reuses_the_candidate_and_only_reviews"
+lesson = "A writer that runs out of time or quota hands its unfinished edits to the next run, and a good change made before the timeout is still judged."
+status = "covered"
+tests = ["tests/test_flow_sync.py::test_a_writer_that_runs_out_of_time_after_a_good_change_is_judged_on_what_it_did", "tests/test_flow_sync.py::test_unfinished_edits_the_gate_refuses_start_the_next_run", "tests/test_flow_sync.py::test_a_writer_that_ran_out_of_quota_hands_its_edits_to_the_next"]
+
+[[lesson]]
+id = "writer-resume-restores-candidate"
+source = "v1 tests/test_agent_autopilot.py::test_v19_crash_accounting_resume_verify_separation_and_referee_retry (4: reclaim restores candidate tree and defects, writer not re-run); test_second_attempt_reuses_the_candidate_and_only_reviews; test_a_reuse_grant_is_single_use_and_void_when_the_issue_changed_or_the_unit_was_paused"
+lesson = "After a crash or restart a verified candidate is judged again without re-running the writer, unless the owner asked for a fresh start or the issue changed."
+status = "covered"
+tests = ["tests/test_flow.py::test_resume_judges_the_candidate_again_before_asking_the_writer", "tests/test_flow.py::test_a_fresh_resume_drops_the_candidate_and_starts_from_the_base", "tests/test_flow.py::test_a_woken_ticket_finishes_judging_without_the_writer", "tests/test_flow.py::test_an_edited_ticket_reaches_the_writer_and_the_reviewers"]
+
+[[lesson]]
+id = "writer-verify-and-review-counts-separate"
+source = "v1 tests/test_agent_autopilot.py::test_v19_crash_accounting_resume_verify_separation_and_referee_retry (3a: two verify failures do not burn review rounds); V1_LESSONS_TRIAGE.md row 16"
+lesson = "Failed test checks and review rounds are counted separately, so a flaky check cannot exhaust review."
+status = "covered"
+tests = ["tests/test_flow.py::test_weak_tests_never_publish_and_the_ticket_is_exhausted", "tests/test_flow.py::test_the_owner_gives_an_exhausted_ticket_more_rounds"]
+
+[[lesson]]
+id = "writer-verify-failure-tail"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (2a: verify excerpt keeps the chronological tail error, never '0 errors'); test_the_quoted_line_is_the_error_not_the_first_frame...; V1_LESSONS_TRIAGE.md row 10"
+lesson = "When checks fail, the writer gets the real error from the tail of the output, not the head or an alphabetical pick."
+status = "planned"
+planned_in = "review-rounds change set (CI log tail to writer); local test-check failure text (testcheck.py tail[-600:]) has no test either"
+
+[[lesson]]
+id = "writer-hostile-test-output-is-data"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (verify_receipt with untrusted_test_output, gate metadata); V1_LESSONS_TRIAGE.md row 11"
+lesson = "Test output and any text from candidate code is data to the gate: the verdict comes from the gate's own exit-code and report reading, never from text the candidate printed."
+status = "covered"
+tests = ["tests/test_testcheck.py::test_output_from_the_tests_cannot_pose_as_the_report", "tests/test_testcheck.py::test_a_run_without_a_report_fails"]
+
+[[lesson]]
+id = "checks-base-red-is-not-the-changes-fault"
+source = "v1 tests/test_agent_autopilot.py::test_baseline_red_helpers_and_delegated_precheck_interval; STATUS.md 1 (baseline-red recognition, 6 rechecks then owner); docs/v2/V1_LESSONS_TRIAGE.md 'baseline already red'"
+lesson = "A check that already fails the same way on the base branch makes the ticket wait and re-check later instead of spending a rework round on the writer."
+status = "covered"
+tests = ["tests/test_flow_sync.py::test_checks_failing_on_the_base_too_make_the_ticket_wait_not_rework", "tests/test_flow_sync.py::test_checks_failing_only_on_the_change_still_go_back_to_the_writer", "tests/test_flow_sync.py::test_a_base_that_recovered_is_merged_into_the_change_before_the_writer_is_blamed", "tests/test_jsprojects.py::test_a_test_failing_on_the_base_too_does_not_block"]
+
+[[lesson]]
+id = "checks-base-red-gives-up-after-n"
+source = "v1 tests/test_agent_autopilot.py::test_baseline_red_helpers_and_delegated_precheck_interval (baseline_red_persisted -> needs-human after N); STATUS.md 1"
+lesson = "A base that stays red after the allowed number of waits goes to the owner instead of waiting forever."
+status = "planned"
+planned_in = "needs a test: flow.py counts base_red_waits against Limits but no test reaches the limit"
+
+[[lesson]]
+id = "checks-pending-ci-tells-owner-once"
+source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (CI follow-up); STATUS.md 8 (pr follow-up)"
+lesson = "A check that stays pending for hours is reported to the owner once, and a CI failure sends the ticket back to the writer with the failing check names."
+status = "covered"
+tests = ["tests/test_flow_sync.py::test_checks_pending_for_hours_tell_the_owner_once", "tests/test_flow.py::test_failed_ci_sends_the_ticket_back"]
+
+[[lesson]]
+id = "checks-base-moved-ticket-kept-up-to-date"
+source = "v1 STATUS.md 9 (strict branch protection BEHIND PRs rebased automatically, at most one per tick); V1_LESSONS_TRIAGE.md row 22"
+lesson = "A PR that falls behind the base is brought up to date by the gate itself without a writer when the update does not touch the change's files, and not forever."
+status = "covered"
+tests = ["tests/test_flow_sync.py::test_the_second_of_two_tickets_on_one_file_is_brought_up_to_date_by_the_gate", "tests/test_flow_sync.py::test_an_update_that_touches_no_file_of_the_change_keeps_its_reviews", "tests/test_flow_sync.py::test_a_conflicting_update_is_a_writer_round_on_the_new_base", "tests/test_flow_sync.py::test_a_ticket_is_not_kept_up_forever"]
+
+[[lesson]]
+id = "checks-verify-timeout-is-a-failure-with-a-message"
+source = "v1 tests/test_agent_autopilot.py::test_baseline_red_helpers_and_delegated_precheck_interval (verify timeout becomes rc=124 failing result); test_a_timed_out_check_kills_its_whole_process_group"
+lesson = "A check that times out is an ordinary failing result with its reason, and its whole process group is killed."
+status = "covered"
+tests = ["tests/test_isolation_launcher.py::test_timeout_is_reported", "tests/test_concurrency.py::test_a_hung_worker_is_stopped_and_counted"]
+
+[[lesson]]
+id = "checks-test-must-prove-the-change"
+source = "v1 docs/BEST_PRACTICES.md section 3 and ~/.codex/AGENTS.md ('fix a bug: write the failing test first, Red then Green'); V1_LESSONS_TRIAGE.md checklist row 6 (issue items must all be in the change)"
+lesson = "A bug fix must come with a test that fails on the base and passes on the change; a test that passes on the base proves nothing."
+status = "covered"
+tests = ["tests/test_testcheck.py::test_a_real_regression_test_proves_the_fix", "tests/test_testcheck.py::test_a_test_that_also_passes_on_the_base_proves_nothing", "tests/test_jsprojects.py::test_a_new_test_that_fails_on_the_base_proves_the_fix"]
+
+[[lesson]]
+id = "checks-new-test-files-actually-run"
+source = "v1 tests/test_agent_autopilot.py::test_universal_require_labels_toolchains_and_verify_env (verify env, touched files); docs/v2/SPEC.md §5.1 condition 3"
+lesson = "A new test file the runner never collects, or tests dropped, skipped or hidden, fail the candidate even if the process exits 0."
+status = "covered"
+tests = ["tests/test_jsprojects.py::test_a_new_test_file_the_runner_never_runs_fails_the_candidate", "tests/test_testcheck.py::test_dropping_skipping_or_hiding_tests_is_caught"]
+
+[[lesson]]
+id = "failures-every-run-gets-an-outcome"
+source = "v1 tests/test_agent_autopilot.py::test_v19_crash_accounting_resume_verify_separation_and_referee_retry (2: killed claim backfilled 'failed:killed'); STATUS.md 8 (NULL outcome); V1_LESSONS_TRIAGE.md row 14"
+lesson = "Every run ends with an outcome, including a crash or a kill, and a run cut short by a restart is not charged to the ticket."
+status = "covered"
+tests = ["tests/test_ledger.py::test_every_run_gets_an_outcome", "tests/test_flow.py::test_a_run_cut_short_by_a_restart_is_not_counted", "tests/test_concurrency.py::test_a_clean_exit_resets_the_count_and_crashes_go_to_the_owner"]
+
+[[lesson]]
+id = "failures-environment-vs-agent-budget"
+source = "v1 tests/test_agent_autopilot.py::test_an_environment_stop_waits_on_its_own_budget_and_leaves_the_recovery_cycles_untouched; test_writer_notes_about_where_it_ran_are_environment_and_task_problems_are_not; test_the_agents_own_failures_still_use_the_recovery_cycles"
+lesson = "Faults of the environment (login, network, tooling) wait on their own budget and do not spend the agent's retries or review rounds."
+status = "covered"
+tests = ["tests/test_flow.py::test_when_no_writer_has_a_login_the_ticket_waits_uncounted", "tests/test_flow.py::test_a_login_that_runs_out_mid_run_is_a_wait_not_a_failure", "tests/test_flow.py::test_a_fault_in_one_ticket_does_not_stop_the_pass"]
+
+[[lesson]]
+id = "failures-diagnose-before-retry"
+source = "v1 tests/test_agent_autopilot.py::class TestDiagnoseBeforeRetry (13380-13603): signature, classification without a model, waitable classes back off minutes, tail evidence, secrets redacted from labels and prompts"
+lesson = "A failed run keeps its evidence with a stable signature and a class; only rule-known transient classes wait and retry, an unexplained repeat reaches the owner with the real last error, and secrets never leave in labels or evidence."
+status = "planned"
+planned_in = "safety change set (redaction); the diagnosis and failure-class ladder itself is not built in v2/autopilot (no diagnosis module)"
+
+[[lesson]]
+id = "failures-fault-paused-ticket-retried-after-fix"
+source = "v1 tests/test_agent_autopilot.py::test_a_crash_that_never_reached_the_diagnosis_still_parks_after_three_with_the_old_marker; test_paused_at_is_refreshed_by_every_writer_not_only_mark_unit_needs_human"
+lesson = "A ticket paused by an internal fault is not left for the owner forever: it is tried again when the gate's own code changes and goes on without the owner."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_fault_pause_is_tried_again_once_the_gates_code_changes", "tests/test_flow.py::test_a_fixed_fault_goes_on_without_the_owner", "tests/test_flow.py::test_other_pauses_still_need_the_owner_after_a_new_version"]
+
+# ---- pause and resume, approvals ------------------------------------------
+
+[[lesson]]
+id = "pause-always-has-a-way-back"
+source = "v1 tests/test_agent_autopilot.py::class TestPauseRecoveryContract (test_every_pause_kind_written_by_code_has_a_resume_hint, test_hints_only_name_existing_cli_subcommands); STATUS.md 10; V1_LESSONS_TRIAGE.md row 25"
+lesson = "Every pause type has a recovery path and every hint printed to the owner names a command that really exists."
+status = "covered"
+tests = ["tests/test_states.py::test_every_pause_has_a_way_back", "tests/test_flow.py::test_the_resume_hint_names_a_real_command", "tests/test_delivery.py::test_every_command_a_freeze_notice_names_exists", "tests/test_flow.py::test_only_a_paused_ticket_can_be_resumed"]
+
+[[lesson]]
+id = "pause-resume-by-label-removal"
+source = "v1 tests/test_agent_autopilot.py::test_label_removal_resumes_every_human_resolvable_pause_but_never_vetoes_or_protected_paths; STATUS.md 10 (remove the needs-human label to retry)"
+lesson = "The owner removing the hold label is a retry signal and resumes the ticket, while pauses that need a real approval stay closed."
+status = "covered"
+tests = ["tests/test_flow.py::test_the_hold_label_stops_a_ticket_and_removing_it_lets_it_go_on", "tests/test_flow.py::test_a_pause_for_another_reason_is_not_resumed_by_an_old_approval"]
+
+[[lesson]]
+id = "pause-resume-respects-slot-and-is-atomic"
+source = "v1 tests/test_agent_autopilot.py::test_resume_enforces_scope_pending_ops_and_preflight_is_read_only; test_manual_resume_removes_label_outside_the_lock_and_aborts_cleanly_on_label_failure"
+lesson = "Resuming a ticket checks capacity first, applies once, and a failure part way leaves nothing half done."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_resume_approval_waits_for_a_free_slot_and_is_applied_once", "tests/test_flow.py::test_a_crash_part_way_through_a_fresh_resume_leaves_nothing_half_done", "tests/test_ledger.py::test_resuming_a_waiting_ticket_cannot_exceed_the_slot_limit"]
+
+[[lesson]]
+id = "pause-merged-ticket-never-reimplemented"
+source = "v1 tests/test_agent_autopilot.py::test_resume_of_merged_unit_returns_to_acceptance_not_to_the_work_queue; test_h1_awaiting_dev_acceptance_blocks_reprobe_and_reclaim"
+lesson = "A ticket that is already merged is never sent back to the writer; a failed acceptance resumes into acceptance."
+status = "covered"
+tests = ["tests/test_states.py::test_waiting_is_not_a_side_door_out_of_a_merged_ticket", "tests/test_states.py::test_owner_outcomes_only_after_merge_and_only_by_owner"]
+
+[[lesson]]
+id = "pause-open-issue-with-merged-pr-not-reclaimed"
+source = "v1 tests/test_agent_autopilot.py::test_h1_awaiting_dev_acceptance_blocks_reprobe_and_reclaim"
+lesson = "An issue that is still open only because acceptance is pending is not probed or claimed again as new work."
+status = "planned"
+planned_in = "needs a test: flow.intake is ledger-keyed but no test shows a merged-awaiting-verification ticket's open issue is skipped"
+
+[[lesson]]
+id = "pause-closed-or-unassigned-issue-let-go"
+source = "v1 tests/test_agent_autopilot.py::test_closed_issue_is_parked_for_hours_and_live_units_get_the_budget; test_keep_parked_filter_drops_closed_and_foreign_units"
+lesson = "A ticket whose issue was closed or taken from the owner stops costing attention and gets no pull request, but the gate's own close after merge does not let it go."
+status = "covered"
+tests = ["tests/test_references.py::test_an_issue_closed_during_the_review_gets_no_pull_request", "tests/test_references.py::test_an_issue_taken_from_the_owner_during_the_review_gets_no_pull_request", "tests/test_references.py::test_a_published_ticket_whose_issue_is_closed_is_let_go_and_its_pull_request_is_left_alone", "tests/test_references.py::test_a_ticket_waiting_for_the_owner_is_let_go_when_the_owner_unassigns_it", "tests/test_references.py::test_the_gates_own_close_after_the_merge_does_not_let_the_ticket_go"]
+
+[[lesson]]
+id = "approval-signed-single-use-and-bound"
+source = "v1 approve-paths / approve_unit_protected_paths (tests/test_agent_autopilot.py::test_db_approve_unit_protected_paths_resumes_and_freezes_on_claim; test_validate_and_scope_only_allow_narrow_migration_patterns); STATUS.md 'approve-paths'"
+lesson = "An owner approval covers exactly what was asked (all blocked paths, not part), is used once, expires, and approves nothing for another head, branch, purpose or text."
+status = "covered"
+tests = ["tests/test_approvals.py::test_the_owners_signature_approves_once", "tests/test_approvals.py::test_a_signature_for_another_purpose_or_text_approves_nothing", "tests/test_approvals.py::test_an_expired_request_approves_nothing", "tests/test_flow.py::test_an_approval_does_not_carry_over_to_another_head", "tests/test_flow.py::test_an_approval_names_the_branch_it_may_be_merged_into", "tests/test_flow.py::test_a_rule_change_kept_through_rework_still_needs_approval"]
+
+[[lesson]]
+id = "approval-migrations-never-approved-for-the-gate-to-merge"
+source = "v1 tests/test_agent_autopilot.py::test_validate_and_scope_only_allow_narrow_migration_patterns; test_a_migration_block_still_needs_approve_paths; V1_LESSONS_TRIAGE.md checklist 2"
+lesson = "A migration, secret or control file can never be approved for the gate to merge; the owner merges it and delivery resumes once the database shows it applied."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_migration_cannot_be_approved_for_the_gate_to_merge", "tests/test_flow.py::test_a_migration_waits_for_the_owner_and_goes_on_once_they_merge_it", "tests/test_delivery.py::test_a_migration_is_released_on_its_own_after_the_owner_applies_it"]
+
+[[lesson]]
+id = "approval-irreversible-line-owner-merges"
+source = "v1 tests/test_agent_autopilot.py::test_policy_and_hard_stop_classification (db_migration, destructive data, secret_change keep the human gate); STATUS.md 11 'only high-risk waits for a human'"
+lesson = "Deleting data or irreversible operations are merged by the owner; everything else is not an owner decision."
+status = "covered"
+tests = ["tests/test_flow.py::test_an_irreversible_line_waits_for_the_owner_to_merge_it", "tests/test_flow.py::test_a_draft_only_repository_waits_for_the_owner_to_merge"]
+
+[[lesson]]
+id = "approval-only-gate-side-lifts-a-freeze"
+source = "v1 tests/test_agent_autopilot.py::test_resume_refuses_protected_path_pause_and_stale_pause_version"
+lesson = "An old owner request cannot lift a later pause or freeze; a request is tied to the pause it answered."
+status = "covered"
+tests = ["tests/test_delivery.py::test_an_old_owner_request_never_lifts_a_later_freeze", "tests/test_delivery.py::test_an_approval_for_one_freeze_does_not_lift_the_next_one", "tests/test_delivery.py::test_requests_handled_by_an_earlier_version_are_not_applied_again"]
+
+[[lesson]]
+id = "notify-same-cause-once"
+source = "v1 tests/test_agent_autopilot.py::test_re_parking_with_the_same_reason_is_one_ask_not_one_per_tick; test_needs_human_decision_round1_park_and_zero_spam_notification; V1_LESSONS_TRIAGE.md row 21"
+lesson = "The same reason for asking the owner is announced once, even across processes and restarts, and an unsendable notice does not block other work."
+status = "covered"
+tests = ["tests/test_interfaces_imports.py::test_same_cause_is_notified_once", "tests/test_concurrency.py::test_two_processes_send_a_notice_once", "tests/test_flow.py::test_a_notice_that_cannot_be_sent_does_not_block_the_other_approvals", "tests/test_flow.py::test_a_passing_trouble_keeps_the_approval_and_a_long_one_is_reported_once"]
+
+[[lesson]]
+id = "notify-real-time-only-for-approval-stops"
+source = "git log 35609c1 'gate real-time needs-human emails to approval stops'; v1 tests/test_agent_autopilot.py::test_digest_counts_interventions_by_cause_and_separates_system_faults"
+lesson = "Only stops that need the owner's approval interrupt in real time; routine news waits for the daily report and production trouble is urgent."
+status = "covered"
+tests = ["tests/test_report.py::test_urgent_notices_go_out_at_once_and_the_rest_wait_for_the_report"]
+
+[[lesson]]
+id = "human-gate-only-three-classes"
+source = "v1 tests/test_agent_autopilot.py::class TestHumanGatePolicy; STATUS.md 11 ('only high-risk waits for a human; unreadable context, non-converging review, broken environment are not reasons'); V1_LESSONS_TRIAGE.md row 28"
+lesson = "Unreadable links, unconverged review and a broken environment are never a reason to wait for the owner; they are diagnosed or waited out by the system."
+status = "covered"
+tests = ["tests/test_references.py::test_a_link_that_could_not_be_read_is_listed_and_the_analysis_is_told_what_to_do", "tests/test_flow.py::test_when_no_writer_has_a_login_the_ticket_waits_uncounted", "tests/test_flow_sync.py::test_checks_failing_on_the_base_too_make_the_ticket_wait_not_rework"]
+
+[[lesson]]
+id = "human-gate-every-escalation-goes-through-the-state-machine"
+source = "v1 tests/test_agent_autopilot.py::test_every_escalation_in_the_pipeline_goes_through_the_gate (anti-bypass AST contract)"
+lesson = "No code path may put a ticket into a waiting-for-owner state except through the one transition table."
+status = "covered"
+tests = ["tests/test_states.py::test_skipping_a_gate_is_refused", "tests/test_ledger.py::test_refused_transition_leaves_no_trace", "tests/test_ledger.py::test_every_state_change_has_an_audit_event"]
+
+# ---------------------------------------------------------------------------
+# Part 3: intake and context, acceptance, circuit breaker and report,
+# logins and quota, host protection, routines, concurrency
+# ---------------------------------------------------------------------------
+
+[[lesson]]
+id = "intake-own-issues-and-opt-in-label"
+source = "memory videoclaw-own-issues-only (only issues assigned to the owner); v1 tests/test_agent_autopilot.py::test_universal_require_labels_toolchains_and_verify_env (require_labels); docs/v2/V1_LESSONS_TRIAGE.md '18 hand-written rules' row 1"
+lesson = "Only tickets assigned to the owner (and carrying the opt-in label where configured) are taken; a held ticket or one given to a colleague is left alone."
+status = "covered"
+tests = ["tests/test_flow.py::test_intake_honours_labels_and_slots", "tests/test_flow.py::test_a_held_issue_is_not_taken", "tests/test_flow.py::test_a_held_ticket_given_to_someone_else_stays_held"]
+
+[[lesson]]
+id = "intake-links-and-comments-read-by-the-gate"
+source = "~/.codex/AGENTS.md 'external links must all be read'; v1 tests/test_agent_autopilot.py::test_universal_custom_routine_full_issue_body_and_instant_pitfall_sync (full issue body plus comments); test_m2_m6_strict_link_shorthand_and_spa_shell_rejection; V1_LESSONS_TRIAGE.md row 27"
+lesson = "The gate reads the issue body, comments and linked issues and attachments itself before work starts, and the writer, analyst and reviewers all get the same material."
+status = "covered"
+tests = ["tests/test_references.py::test_comments_and_linked_material_reach_the_analyst_the_writer_and_the_reviewers", "tests/test_references.py::test_links_are_found_once_in_the_body_and_the_comments", "tests/test_references.py::test_only_eight_linked_issues_are_read", "tests/test_references.py::test_the_gates_own_comments_are_skipped_and_never_change_the_key", "tests/test_references.py::test_a_new_comment_from_the_owner_runs_the_analysis_again"]
+
+[[lesson]]
+id = "intake-unreadable-link-is-a-note-not-a-stop"
+source = "v1 tests/test_agent_autopilot.py::test_unreachable_links_degrade_instead_of_blocking_under_the_lax_policy; class TestWriterIntakeContract (INTAKE_CONTRACT_NOTE: do not stop, do not try gh); STATUS.md 11"
+lesson = "A link or attachment the gate could not read is listed as unread and the work goes on; it is never a reason to stop and the writer is told so."
+status = "covered"
+tests = ["tests/test_references.py::test_a_link_that_could_not_be_read_is_listed_and_the_analysis_is_told_what_to_do", "tests/test_references.py::test_a_file_that_is_too_large_or_missing_is_listed", "tests/test_references.py::test_images_are_listed_not_read_and_text_attachments_are_read", "tests/test_references.py::test_comments_that_cannot_be_read_are_said_so_and_the_ones_read_before_stay"]
+
+[[lesson]]
+id = "intake-private-attachment-token-scope"
+source = "v1 tests/test_agent_autopilot.py::test_user_attachment_uses_credential_and_never_leaks_it_to_signed_hop; test_plain_http_or_odd_attachment_urls_never_receive_the_github_token; test_user_attachment_anonymous_404_without_redirect_fails_closed; memory dev-echoai-admin-login (private attachments need the local token, signed hop without it)"
+lesson = "Private attachments are fetched with the GitHub token only on the GitHub address, the signed redirect hop never carries it, and plain-http or foreign addresses never get it."
+status = "covered"
+tests = ["tests/test_forge_github.py::test_an_attachment_is_fetched_with_the_token_and_the_signed_address_without_it", "tests/test_forge_github.py::test_the_token_goes_only_to_github_and_only_for_uploads", "tests/test_forge_github.py::test_a_redirect_to_somewhere_else_is_not_followed", "tests/test_forge_github.py::test_attachment_errors", "tests/test_forge_github.py::test_an_attachment_is_cut_at_the_limit"]
+
+[[lesson]]
+id = "intake-page-fetch-ssrf-and-allowlist"
+source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetcher_requires_and_enforces_path_allowlist; test_login_script_enforces_prefix_scheme_and_port_itself; test_authenticated_page_script_refuses_foreign_origin"
+lesson = "Pages the gate reads must be on an allow-listed host, default port and plain address, redirects are re-checked each hop, and non-public addresses are refused."
+status = "covered"
+tests = ["tests/test_references.py::test_addresses_that_are_not_public_are_refused", "tests/test_references.py::test_a_redirect_to_another_host_is_refused", "tests/test_references.py::test_a_redirect_is_checked_again_at_every_hop", "tests/test_references.py::test_only_listed_hosts_default_ports_and_plain_addresses", "tests/test_references.py::test_the_connection_goes_to_the_address_that_was_checked", "tests/test_wiring.py::test_a_policy_cannot_widen_what_the_gate_fetches_from_the_web"]
+
+[[lesson]]
+id = "intake-login-gated-page-read-with-host-credentials"
+source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetcher_only_for_configured_host_and_fails_closed_when_misconfigured; test_login_script_never_echoes_credentials_in_errors; memory dev-echoai-admin-login; STATUS.md 10; V1_LESSONS_TRIAGE.md row 27 and SPEC §5.4 rule 13"
+lesson = "A Dev page that needs a login is read by the gate with a host-side login (password never on a command line or in an error), restricted to allow-listed paths and links vouched for by trusted authors."
+status = "planned"
+planned_in = "not built: gate/pagefetch.py refuses login pages (test_size_login_and_type_limits) but v2 has no authenticated browser reader; related safety item: owner comments on issue (trusted authors)"
+
+[[lesson]]
+id = "intake-trusted-authors-for-credentialed-reads"
+source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetch_only_for_links_vouched_by_trusted_authors"
+lesson = "Credentialed reads follow only links written by the owner or collaborators, never a stranger's comment."
+status = "planned"
+planned_in = "safety change set: owner comments on issue (comment authors are read; trust filtering by author is not asserted by any test)"
+
+[[lesson]]
+id = "intake-transient-vs-permanent-failure"
+source = "v1 tests/test_agent_autopilot.py::test_intake_failure_classification; test_transient_intake_failure_backs_off_then_escalates; test_classifier_is_not_fooled_by_digits_inside_issue_numbers_and_knows_429; test_login_word_in_a_url_does_not_turn_a_503_into_a_permanent_failure; V1_LESSONS_TRIAGE.md row 26"
+lesson = "A timeout, 5xx or rate limit while reading context is retried with back-off and only a persistent or permanent failure reaches the owner, once, with the real cause."
+status = "covered"
+tests = ["tests/test_references.py::test_intake_that_keeps_failing_is_told_once_with_the_cause_and_once_when_it_recovers", "tests/test_references.py::test_a_short_outage_is_not_news_and_a_long_one_is_even_with_few_passes", "tests/test_references.py::test_not_being_able_to_read_the_issue_is_not_a_reason_to_let_go", "tests/test_forge_github.py::test_errors", "tests/test_forge_github.py::test_a_list_the_token_cannot_see_is_an_error_not_an_empty_list"]
+
+[[lesson]]
+id = "intake-short-page-and-spa-shell-rejected"
+source = "v1 tests/test_agent_autopilot.py::test_m2_m6_strict_link_shorthand_and_spa_shell_rejection (readable text under 200 chars is a login wall or SPA shell; silent truncation refused)"
+lesson = "A page that reduces to almost no readable text is reported as unread instead of passed on as if it were the content, and truncation is always marked."
+status = "planned"
+planned_in = "not built: gate/pagefetch.py reduces HTML and marks over-length cuts (tests exist) but has no minimum-readable-text check for login walls or single-page-app shells"
+
+[[lesson]]
+id = "intake-issue-edit-and-resume-comments"
+source = "v1 STATUS.md 10 (comment, edit or label change on GitHub must wake a paused ticket); tests/test_agent_autopilot.py::test_github_unlabeled_after_compares_event_time_to_pause_time"
+lesson = "A ticket edited or commented on by the owner is judged again against the new text, and a comment written before resuming is read on resume."
+status = "covered"
+tests = ["tests/test_flow.py::test_an_edited_ticket_reaches_the_writer_and_the_reviewers", "tests/test_references.py::test_a_comment_the_owner_writes_before_resuming_is_read_on_resume", "tests/test_flow.py::test_an_edit_in_the_middle_of_the_work_that_cannot_be_done_only_tells_the_owner"]
+
+# ---- acceptance and delivery ---------------------------------------------
+
+[[lesson]]
+id = "acceptance-per-ticket-settlement-and-missing-summary"
+source = "v1 tests/test_agent_autopilot.py::test_h4_accept_dev_per_unit_settlement_and_missing_summary_guard; test_accept_batch_defers_fresh_lookup_race_but_settles_old_or_real_failures; test_acceptance_failure_retries_then_is_recorded_without_a_human"
+lesson = "A batch acceptance settles each ticket on its own (passed closes, failed retries then goes to the owner, deferred waits), and a run that wrote no summary decides nothing."
+status = "covered"
+tests = ["tests/test_routines.py::test_passed_closes_deferred_waits_failed_goes_to_the_owner_in_the_end", "tests/test_routines.py::test_no_summary_decides_nothing_and_in_the_end_is_news", "tests/test_routines.py::test_settling_again_after_a_crash_finishes_the_job"]
+
+[[lesson]]
+id = "acceptance-not-deployed-yet-is-not-a-failure"
+source = "v1 tests/test_agent_autopilot.py::test_transient_classifier_window; test_accept_batch_defers_fresh_lookup_race_but_settles_old_or_real_failures; docs/v2/RETRO-2026-12-07.md step 7 (first run correctly 'not deployed, check later')"
+lesson = "Verifying before the merged code is actually served is deferred to the next round and never recorded as a failed acceptance."
+status = "covered"
+tests = ["tests/test_delivery.py::test_production_must_name_the_version_that_answered", "tests/test_routines.py::test_passed_closes_deferred_waits_failed_goes_to_the_owner_in_the_end"]
+
+[[lesson]]
+id = "acceptance-close-only-after-real-acceptance"
+source = "~/.codex/AGENTS.md 'two-phase closing: tests are only local-tested, real acceptance before closing'; v1 tests/test_agent_autopilot.py::test_fable_sop_unification_closures (merge parks in awaiting_dev_acceptance, not done)"
+lesson = "A merged ticket is not done: the gate closes the issue only after acceptance or verification passes on the running environment."
+status = "covered"
+tests = ["tests/test_delivery.py::test_merge_to_verified_production_closes_the_issue", "tests/test_routines.py::test_passed_closes_deferred_waits_failed_goes_to_the_owner_in_the_end", "tests/test_flow.py::test_a_delivered_ticket_is_looked_back_on_when_it_closes"]
+
+[[lesson]]
+id = "delivery-prod-cd-gate-unprotected-workflow"
+source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (1: push-to-main kubectl prod deploy workflow flagged, blocks T3 and auto merge); V1_LESSONS_TRIAGE.md row 20"
+lesson = "A repository whose workflow deploys production on every push to the main branch must be recognised before auto-merge is allowed, because merging would equal releasing."
+status = "planned"
+planned_in = "doctor / onboarding checks (SPEC §4.3 doctor, §11 risk 3): not started; v2 only has test_shadow replay of this for v1 comparison"
+
+[[lesson]]
+id = "delivery-crash-recoverable-promotion-and-breaker"
+source = "v1 tests/test_agent_autopilot.py::test_universal_delivery_guards_and_closed_loop_self_learning (PromotionWal pending, breaker tripped for failed prod promote)"
+lesson = "A promotion interrupted by a crash is recovered from its record, and a digest that failed in production is not deployed again by itself."
+status = "covered"
+tests = ["tests/test_delivery.py::test_a_deploy_accepted_before_the_gate_crashed_is_verified_not_lost", "tests/test_delivery.py::test_a_failed_digest_is_not_deployed_again_by_itself", "tests/test_delivery.py::test_a_crash_right_after_a_failure_is_recorded_still_rolls_back_and_withdraws"]
+
+[[lesson]]
+id = "delivery-destructive-sql-scanner-in-pipeline"
+source = "v1 tests/test_agent_autopilot.py::test_universal_delivery_guards_and_closed_loop_self_learning (SQL destructive scanner, git-blob migration check); STATUS.md 10 (scanner was test-only, not wired into the pipeline)"
+lesson = "A destructive-SQL scanner is useless unless wired into the pipeline that decides who merges; migrations and destructive lines route to the owner."
+status = "covered"
+tests = ["tests/test_flow.py::test_an_irreversible_line_waits_for_the_owner_to_merge_it", "tests/test_irreversible.py::test_sql_that_deletes_data_is_found", "tests/test_flow.py::test_a_migration_waits_for_the_owner_and_goes_on_once_they_merge_it"]
+
+[[lesson]]
+id = "delivery-python-ast-static-safety"
+source = "v1 tests/test_agent_autopilot.py::test_universal_delivery_guards_and_closed_loop_self_learning (AST checks: shadowed module-level import, duplicate dictionary key)"
+lesson = "Static checks on changed Python (shadowed imports, duplicate dict keys) caught bugs before review."
+status = "dropped"
+reason = "SPEC §5.1: correctness evidence is the test-validity check and the repository's own verify command; v2 does not ship private static analysers (the repo's lint belongs in its verify command)."
+
+[[lesson]]
+id = "delivery-rollback-when-batch-fails"
+source = "STATUS.md 8 (CI red -> revert Ready to Draft -> requeue); v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation; docs/v2/V1_LESSONS_TRIAGE.md row 23/24"
+lesson = "A failed production check rolls the batch back, withdraws the culprit and gives it a new attempt, and two rollbacks a day freeze the target."
+status = "covered"
+tests = ["tests/test_delivery.py::test_a_clear_failure_rolls_back_withdraws_the_ticket_and_gives_it_a_new_attempt", "tests/test_delivery.py::test_two_rollbacks_in_a_day_freeze_the_target", "tests/test_delivery.py::test_partial_failure_in_production_rolls_back_the_batch_and_promotes_the_rest"]
+
+[[lesson]]
+id = "delivery-soak-window-and-merge-budget"
+source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (soak window, max_merges=0 defers rather than escalating, base unavailable defers)"
+lesson = "v1 delayed auto-merge during a soak window and under a merge budget so a human could still intervene."
+status = "owner_decision"
+reason = "SPEC §3/§5.1: v2 relies on four evidence conditions plus automatic rollback instead of a time delay; a soak delay would conflict with the speed goal (SPEC §1) and is not specified. The per-repository allowance of unclosed pushed tickets (SPEC §4.3) is covered by test_two_tickets_publishing_at_once_keep_the_repositorys_allowance."
+
+[[lesson]]
+id = "delivery-verification-map-per-feature"
+source = "v1 templates/verification-map.template.json; tests/test_agent_autopilot.py::test_universal_delivery_guards_and_closed_loop_self_learning; STATUS.md 12-02 (two-stage real-machine acceptance)"
+lesson = "Each feature has a verification entry (entry, directories, script, production evidence kind) and a change is verified against the entries it touches plus a baseline."
+status = "covered"
+tests = ["tests/test_delivery.py::test_production_checks_only_what_changed_plus_the_baseline", "tests/test_delivery.py::test_production_without_a_signed_baseline_check_is_never_released", "tests/test_delivery.py::test_entries_are_strict_data", "tests/test_delivery.py::test_templates_stay_inside_their_scope"]
+
+[[lesson]]
+id = "delivery-verify-the-running-version"
+source = "~/.codex/AGENTS.md 'confirm running instances are the new version'; STATUS.md 18/23 (rule row 42 triage 'live code vs master')"
+lesson = "Before judging a deploy the gate checks that every instance serves the expected build and the evidence names the version that actually answered."
+status = "covered"
+tests = ["tests/test_delivery.py::test_production_must_name_the_version_that_answered", "tests/test_delivery_plugins.py::test_what_instances_serve_and_what_the_database_applied"]
+
+# ---- circuit breaker and report -------------------------------------------
+
+[[lesson]]
+id = "breaker-trips-on-bad-quality"
+source = "v1 tests/test_agent_autopilot.py::test_brake_opens_on_bad_quality_holds_until_clean_and_releases_itself; test_revert_detection_maps_revert_commits_back_to_autopilot_prs_of_any_age; test_github_ui_revert_prs_without_a_sha_are_detected_and_counted_once; V1_LESSONS_TRIAGE.md row 31"
+lesson = "Too many reverts, acceptance failures or runs without a result in a window stop automatic merging (not PR creation) until quality recovers on its own."
+status = "planned"
+planned_in = "not built: scheduler circuit breaker (SPEC §4.3 scheduler, §6 limiting); only per-target rollback freeze exists in delivery"
+
+[[lesson]]
+id = "breaker-unknown-input-neither-trips-nor-releases"
+source = "v1 tests/test_agent_autopilot.py::test_unknown_revert_count_never_releases_an_open_brake_and_never_trips_a_closed_one; test_maybe_evaluate_breaker_arms_first_treats_gh_failure_as_unknown_and_survives_disabled_config; V1_LESSONS_TRIAGE.md row 32"
+lesson = "When the evidence cannot be read (GitHub down, revert count unknown) the breaker neither trips nor releases."
+status = "planned"
+planned_in = "not built: scheduler circuit breaker (see breaker-trips-on-bad-quality)"
+
+[[lesson]]
+id = "breaker-owner-hold-and-fail-closed-state"
+source = "v1 tests/test_agent_autopilot.py::test_owner_hold_during_a_slow_evaluation_is_never_overwritten; test_unreadable_breaker_state_fails_closed; test_merge_re_reads_the_brake_right_before_sending; test_zero_thresholds_do_not_make_the_brake_always_open_and_worker_crashes_count_as_no_result; test_old_crashes_do_not_trip_a_brand_new_brake"
+lesson = "An owner hold is never overwritten by a slow automatic evaluation, an unreadable state means stopped, the state is re-read just before merging, and history from before the breaker existed does not trip it."
+status = "planned"
+planned_in = "not built: scheduler circuit breaker (see breaker-trips-on-bad-quality)"
+
+[[lesson]]
+id = "breaker-target-rollbacks-freeze-promotion"
+source = "docs/v2/SPEC.md §6.3 ('two automatic rollbacks a day freeze promotion'); v1 STATUS.md 12-02 'circuit breaker: two rollbacks or acceptance failures in 7 days pause auto-merge'"
+lesson = "Two automatic rollbacks of the same target in a day stop automatic promotion of that target until the owner lifts it."
+status = "covered"
+tests = ["tests/test_delivery.py::test_two_rollbacks_in_a_day_freeze_the_target", "tests/test_delivery.py::test_a_lifted_rollbacks_freeze_does_not_come_back_for_the_same_rollbacks"]
+
+[[lesson]]
+id = "report-needs-you-first-with-commands"
+source = "v1 tests/test_agent_autopilot.py::test_digest_puts_what_needs_the_owner_first; test_digest_with_no_interventions_says_so; V1_LESSONS_TRIAGE.md row 31"
+lesson = "The daily report puts what waits for the owner first, with the command to act and the age of old waits, and says plainly when nothing needs them."
+status = "covered"
+tests = ["tests/test_report.py::test_what_waits_for_the_owner_comes_with_its_command_and_old_waits_are_pinned", "tests/test_report.py::test_finished_work_and_owner_actions_are_counted"]
+
+[[lesson]]
+id = "report-once-a-day-and-retried-delivery"
+source = "v1 tests/test_agent_autopilot.py::test_daily_digest_is_keyed_once_retries_failed_delivery_and_manual_runs_do_not_occupy_the_slot"
+lesson = "The daily report is sent once per day after its hour, a failed delivery is retried, and a crash after sending loses no notice."
+status = "covered"
+tests = ["tests/test_report.py::test_the_report_goes_out_once_a_day_after_its_hour", "tests/test_report.py::test_a_crash_after_sending_the_report_loses_no_notice"]
+
+[[lesson]]
+id = "report-counts-interventions-by-cause"
+source = "v1 tests/test_agent_autopilot.py::test_digest_counts_interventions_by_cause_and_separates_system_faults; test_real_park_reasons_are_classified_by_anchored_prefix_not_free_text; STATUS.md 11 'human-touch metric'"
+lesson = "Every time the owner is asked is counted by cause, system faults are told apart from real approvals, and the number is the measure of whether to give more autonomy."
+status = "planned"
+planned_in = "needs a test: the report counts owner actions in total (test_finished_work_and_owner_actions_are_counted) but not by cause, and does not separate system faults from real approvals"
+
+[[lesson]]
+id = "report-only-owners-open-issues"
+source = "v1 tests/test_agent_autopilot.py::test_keep_parked_filter_drops_closed_and_foreign_units; test_digest_filters_before_capping_and_lists_failed_acceptances; test_digest_keep_parked_shows_everything_when_the_login_cannot_be_resolved"
+lesson = "The 'needs you' list shows only open issues assigned to the owner, filters before capping so nothing is pushed out, and shows everything when the owner's identity cannot be resolved."
+status = "planned"
+planned_in = "needs a test: report.py lists waits from the ledger but no test asserts closed or foreign tickets are filtered or that listing is not capped away"
+
+[[lesson]]
+id = "report-long-resource-wait-is-news"
+source = "v1 tests/test_agent_autopilot.py::test_a_long_hold_shows_up_in_the_digest; test_an_unrepairable_resource_is_a_visible_wait_and_repairs_are_bounded"
+lesson = "A resource wait that lasts hours (broken login, missing tool) appears in the report; a short one is a normal refresh and is not news."
+status = "planned"
+planned_in = "needs a test: report.py lists allowance stops (test_intake_stopped_by_the_allowance_is_listed_apart) but not long waiting_resource holds"
+
+[[lesson]]
+id = "report-reviewer-verdict-skew"
+source = "docs/v2/V1_LESSONS_TRIAGE.md 'one referee never approves' (18 of 18 rejected); v1 STATUS.md 12 evolution experiments"
+lesson = "A reviewer that always approves or always rejects is named in the report so someone checks whether it is lax or merely strict."
+status = "covered"
+tests = ["tests/test_report.py::test_a_reviewer_that_always_says_the_same_is_named"]
+
+# ---- logins, quota, families ----------------------------------------------
+
+[[lesson]]
+id = "login-usable-means-the-room-will-accept-it"
+source = "v1 tests/test_agent_autopilot.py::test_usable_means_the_sandbox_would_accept_it_not_that_a_file_exists; test_the_writer_login_is_checked_too_and_an_unusable_login_names_the_family; V1_LESSONS_TRIAGE.md row 36"
+lesson = "A login counts as usable only if the run environment really accepts it (not expired, not a self-renewing refresh token, not a symlink), and the unusable family is named."
+status = "covered"
+tests = ["tests/test_agent_cli.py::test_missing_login_is_raised_not_run", "tests/test_agent_cli.py::test_the_login_need_only_outlast_one_typical_run", "tests/test_login_sync.py::test_refresh_tokens_left_in_place_are_detected_wherever_they_are", "tests/test_login_sync.py::test_expiry_must_be_a_finite_number", "tests/test_login_sync.py::test_a_keyring_login_hands_out_its_access_token_only"]
+
+[[lesson]]
+id = "login-no-refresh-token-in-the-room"
+source = "v1 tests/test_agent_autopilot.py::test_agy_sandbox_projection_bwrap_and_proxy_allowlist (OAuth projection strips refresh_token and id_token_email); test_multithread_tx_isolation_oneshot_grant_... (item 8, Codex auth projection strips refresh_token)"
+lesson = "A model login placed in a run room has no refresh token or email, so a prompt-injected run cannot keep the account."
+status = "covered"
+tests = ["tests/test_login_sync.py::test_a_self_renewing_token_is_caught_even_when_its_refresh_field_is_dropped", "tests/test_login_sync.py::test_refresh_tokens_left_in_place_are_detected_wherever_they_are"]
+
+[[lesson]]
+id = "login-short-wait-and-retry-not-failure"
+source = "v1 tests/test_agent_autopilot.py::test_dispatch_runs_the_preflight_before_it_resolves_identity_and_claims; test_an_unrepairable_resource_is_a_visible_wait_and_repairs_are_bounded; docs/v2/RETRO-2026-12-07.md step 2"
+lesson = "A missing or nearly expired login makes the ticket wait for the login with a wake time and does not count as a failure; a login that expires mid-run is a wait, not a failure."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_short_login_is_tried_again_after_the_login_sync_interval", "tests/test_flow.py::test_a_writer_turned_away_by_its_login_waits_for_the_login", "tests/test_flow.py::test_a_login_that_runs_out_mid_run_is_a_wait_not_a_failure", "tests/test_flow.py::test_a_retrospective_whose_login_ran_out_is_tried_again"]
+
+[[lesson]]
+id = "login-refresh-bounded-single-flight"
+source = "v1 tests/test_agent_autopilot.py::test_an_expired_login_is_refreshed_on_the_host_with_a_bounded_budget; test_one_refresh_per_family_at_a_time_and_one_budget_for_the_whole_host; test_a_refresh_that_cannot_extend_a_still_valid_login_waits_for_it_to_lapse_instead_of_burning_the_budget"
+lesson = "Refreshing a login is bounded per hour, single-flight per family, shared by all projects, and does not burn its budget when a refresh cannot extend a login that is still valid."
+status = "owner_decision"
+reason = "SPEC §4.1/§10: renewal belongs to the dedicated login custody user (one refresh under a lock before each run); the gate only schedules it. test_no_renewal_while_the_login_has_time_left covers only the no-needless-renewal half; the budget and single-flight policy are an open design choice recorded in SPEC 'real probes' list (two sessions across one renewal)."
+
+[[lesson]]
+id = "login-backup-writer-when-primary-unavailable"
+source = "v1 tests/test_agent_autopilot.py::test_out_of_quota_switches_the_next_claim_to_the_fallback_writer_until_the_reset; test_host_wide_family_quota_switches_writer_to_agy_and_skips_exhausted_extra_referee; V1_LESSONS_TRIAGE.md row 39"
+lesson = "When the primary writer cannot run (login out or quota), the next configured writer takes over, and when none can the ticket waits uncounted."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_backup_writer_writes_while_the_writers_login_is_out", "tests/test_flow.py::test_the_backup_is_tried_when_the_login_is_missing_before_the_run", "tests/test_flow.py::test_when_no_writer_has_a_login_the_ticket_waits_uncounted", "tests/test_flow_sync.py::test_a_writer_that_ran_out_of_quota_hands_its_edits_to_the_next"]
+
+[[lesson]]
+id = "quota-host-wide-and-switch-back"
+source = "v1 tests/test_agent_autopilot.py::test_host_wide_family_quota_switches_writer_to_agy_and_skips_exhausted_extra_referee; test_out_of_quota_switches_the_next_claim_to_the_fallback_writer_until_the_reset; test_bidirectional_referee_convergence_exhaustion_dream_and_quota (quota wake time parsing); STATUS.md 12"
+lesson = "A quota hit by one project or reviewer marks the family unavailable for the whole host until the reset time, the writer returns to its primary after the reset, and an exhausted extra reviewer is skipped."
+status = "planned"
+planned_in = "review-rounds change set (quota waits host-wide)"
+
+[[lesson]]
+id = "quota-reviewer-quota-refunds-the-round"
+source = "v1 tests/test_agent_autopilot.py::test_round8_all_codex_closures (item 7: referee QuotaExhausted refunds review round, waiting_quota, no escalation)"
+lesson = "A reviewer out of quota waits for its reset without spending a review round or sending the ticket to the owner."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_reviewer_whose_login_runs_out_waits_for_the_login"]
+
+[[lesson]]
+id = "family-failed-at-run-time-left-out-until-ttl"
+source = "v1 tests/test_agent_autopilot.py::test_a_family_that_failed_at_run_time_is_left_out_of_the_next_plan_until_the_ttl_passes; test_agy_is_found_outside_the_service_path_and_a_family_without_a_cli_is_not_usable"
+lesson = "A reviewer family that fails at run time, or has no CLI installed, is left out of the next plan until a TTL passes, and only extra families are marked broken, never the base reviewer."
+status = "planned"
+planned_in = "review-rounds change set (quota waits host-wide / family availability); CLI-presence check belongs to doctor (not started)"
+
+[[lesson]]
+id = "agent-cli-real-end-reasons"
+source = "v1 tests/test_agent_autopilot.py::test_cli_turn_output_and_session_usage_parsers (strict envelope, incomplete stream fails, terminal status must be success); test_a_cli_message_that_merely_says_check_failed_is_not_a_ci_failure"
+lesson = "A model CLI run is judged by its real end reason (completed, timed out, quota, login missing, incomplete stream), never by free text in its output."
+status = "covered"
+tests = ["tests/test_agent_cli.py::test_real_end_reasons", "tests/test_agent_cli.py::test_timeout", "tests/test_agent_cli.py::test_missing_login_is_raised_not_run", "tests/test_interfaces_imports.py::test_agent_reports_real_end_reason"]
+
+[[lesson]]
+id = "agent-cli-usage-and-cost-completeness"
+source = "v1 tests/test_agent_autopilot.py::test_cli_turn_output_and_session_usage_parsers (cost_known only when every turn reported cost; Codex cumulative snapshots; no double count); test_parallel_dual_referee_consensus_fail_closed_and_run_history_telemetry (partial cost)"
+lesson = "Token and cost totals are summed without double counting, and a total is marked partial when any turn lacks a cost so the report never shows a falsely complete cost."
+status = "planned"
+planned_in = "needs a test: agent_cli reads one usage block per run; no test covers multi-turn, cumulative or partial-cost totals"
+
+[[lesson]]
+id = "agent-cli-stdin-never-waited-on"
+source = "~/.codex/AGENTS.md ('codex exec must be run with </dev/null'); v1 tests/test_agent_autopilot.py::test_every_referee_family_has_a_host_refresh_when_its_cli_exists (codex refresh ends with </dev/null)"
+lesson = "A non-interactive model CLI must never wait on standard input."
+status = "planned"
+planned_in = "needs a test: agent_cli passes the task by file or argument, but no test asserts stdin is closed or null"
+
+# ---- host protection, concurrency -----------------------------------------
+
+[[lesson]]
+id = "host-heavy-work-cap-and-ramp"
+source = "v1 STATUS.md 3 (global heavy-worker cap, routines exempt); tests/test_agent_autopilot.py::test_global_cap_blocks_second_heavy_project_but_not_routines; test_multi_slot_parallel_dispatch_and_force_promotion; test_four_parallel_units_is_an_allowed_concurrency_step; V1_LESSONS_TRIAGE.md row 1"
+lesson = "Heavy work is capped by execution slots, and concurrency climbs one step per quiet stretch up to the owner's ceiling and drops to one after an incident."
+status = "covered"
+tests = ["tests/test_ledger.py::test_slots_and_published_cap", "tests/test_concurrency.py::test_the_ramp_cap_bounds_every_move_into_a_slot", "tests/test_concurrency.py::test_it_climbs_one_level_per_quiet_stretch_up_to_the_owners_ceiling", "tests/test_concurrency.py::test_an_incident_drops_it_to_one_and_starts_the_count_again", "tests/test_concurrency.py::test_with_the_ramp_off_it_stays_at_the_ceiling_through_incidents"]
+
+[[lesson]]
+id = "host-pressure-steal-load-disk"
+source = "v1 tests/test_agent_autopilot.py::test_steal_and_load_backoff_thresholds; test_dispatch_gate_holds_heavy_projects_as_ordinary_wait; test_global_limits_malformed_values_fall_back_to_safe_defaults; STATUS.md 3 (CPU steal over 15 percent or load over 4 is an ordinary wait); ~/.codex/AGENTS.md (/tmp quota)"
+lesson = "Before starting heavy work the gate samples CPU steal and load (and disk) at zero token cost and waits as an ordinary wait when the host is under pressure; unreadable metrics fail open."
+status = "planned"
+planned_in = "safety change set: host pressure load/steal/disk"
+
+[[lesson]]
+id = "host-niced-slice-and-fanout-caps"
+source = "v1 tests/test_agent_autopilot.py::test_transient_units_are_niced_and_rings_cap_fanout; test_slice_template_stays_below_burst_baseline"
+lesson = "Work runs niced in a CPU/memory-limited slice below the host's burst baseline, with toolchain thread fan-out capped, so heavy runs cannot starve the host."
+status = "planned"
+planned_in = "safety change set: host pressure (resource limits for rooms); install/ has no slice or Nice settings and no test"
+
+[[lesson]]
+id = "host-only-one-scheduler"
+source = "v1 tests/test_agent_autopilot.py::test_multi_slot_parallel_dispatch_and_force_promotion (flock held by dying process skips slot-1); test_delegated_multi_slot_concurrent_claims (real OS flock fallback)"
+lesson = "A second scheduler on the same state is refused, a ticket another process is working on is not started, and a lock held by a dead process does not block."
+status = "covered"
+tests = ["tests/test_cli.py::test_a_second_scheduler_on_the_same_ledger_is_refused", "tests/test_concurrency.py::test_a_ticket_another_process_works_on_is_not_started", "tests/test_concurrency.py::test_a_lock_is_let_go_when_its_holder_dies"]
+
+[[lesson]]
+id = "host-rooms-exclusive-and-one-turn-per-lane"
+source = "v1 tests/test_agent_autopilot.py::test_multi_slot_parallel_dispatch_and_force_promotion (prepare_isolated_worktree safe under concurrent threads sharing managed.git)"
+lesson = "Rooms that cannot be shared are taken in turn, one run per lane, and cleaned only once nobody is alive in them."
+status = "covered"
+tests = ["tests/test_concurrency.py::test_the_exclusive_room_is_taken_in_turn", "tests/test_concurrency.py::test_one_turn_per_lane", "tests/test_concurrency.py::test_rooms_are_cleaned_only_once_no_worker_is_alive", "tests/test_gate.py::test_exec_room_is_exclusive", "tests/test_isolation_launcher.py::test_test_rooms_run_side_by_side_one_per_lane"]
+
+[[lesson]]
+id = "host-safe-process-reaping"
+source = "v1 STATUS.md (safe wait process: reclaim by identity not by name); V1_LESSONS_TRIAGE.md row 5; tests/test_agent_autopilot.py::test_c_binaries_bwrap_rings_and_systemd_transient_lifecycle (killpg on broken pipe)"
+lesson = "Stopping a run kills its whole process group by identity, a hung worker is stopped and counted, and runaway output is cut off."
+status = "covered"
+tests = ["tests/test_concurrency.py::test_a_hung_worker_is_stopped_and_counted", "tests/test_isolation_launcher.py::test_runaway_output_is_cut_off", "tests/test_isolation_launcher.py::test_timeout_is_reported", "tests/test_isolation_launcher.py::test_runs_left_by_a_crashed_gate_can_be_found_and_destroyed"]
+
+[[lesson]]
+id = "host-preflight-bounded-repair-and-wait"
+source = "v1 tests/test_agent_autopilot.py::class TestPreflight (test_a_known_repair_is_recorded_first_then_runs_and_the_check_is_rechecked; test_the_tick_deadline_defers_instead_of_starving_the_dispatch; test_bad_owner_config_or_state_can_never_stop_the_dispatch_tick; test_passing_checks_are_cached_and_empty_config_is_free); V1_LESSONS_TRIAGE.md row 35"
+lesson = "Environment checks before work run on a tick deadline, a bad check config can never stop the dispatch loop, and a failed check is an ordinary wait with a bounded repair, not a human problem."
+status = "planned"
+planned_in = "needs a test: a fault in one ticket does not stop the pass (covered) but repository environment checks with bounded repairs (preflight with fix commands) are not built in v2"
+
+[[lesson]]
+id = "routines-probe-before-spending-tokens"
+source = "v1 tests/test_agent_autopilot.py::test_universal_custom_routine_full_issue_body_and_instant_pitfall_sync (precheck idle skips); test_universal_require_labels_toolchains_and_verify_env (delegated precheck_cmd); test_baseline_red_helpers_and_delegated_precheck_interval (precheck interval)"
+lesson = "A scheduled routine runs only when its cheap zero-token probe says there is work, a broken probe is a failure not a quiet no, and daily runs are capped."
+status = "covered"
+tests = ["tests/test_routines.py::test_the_probe_decides_whether_the_run_starts", "tests/test_routines.py::test_a_broken_probe_is_a_failure_not_a_quiet_no", "tests/test_routines.py::test_runs_a_day_are_capped", "tests/test_routines.py::test_a_failed_start_waits_for_the_interval"]
+
+[[lesson]]
+id = "routines-failure-news-once-and-no-duplicate-runs"
+source = "v1 tests/test_agent_autopilot.py::test_delegated_multi_slot_concurrent_claims (definite spawn failure releases, timeout keeps the claim); test_a_failed_routine_leaves_the_real_error_on_the_unit_and_in_the_pitfall"
+lesson = "A failing routine is news once and again on recovery, a restart picks up the run still going, an unreadable state never starts a second copy, and a definite spawn failure does not block the next try."
+status = "covered"
+tests = ["tests/test_routines.py::test_a_failure_is_news_once_and_its_recovery_too", "tests/test_routines.py::test_a_restart_picks_up_the_run_still_going", "tests/test_routines.py::test_an_unreadable_state_never_starts_a_second_copy", "tests/test_routines.py::test_a_failed_start_waits_before_trying_again"]
+
+# ---------------------------------------------------------------------------
+# Part 4: isolation and credentials, dependency caches, toolchains, onboarding,
+# lessons and self-evolution, operations
+# ---------------------------------------------------------------------------
+
+[[lesson]]
+id = "isolation-rings-landlock-network-allowlist"
+source = "v1 tests/test_agent_autopilot.py::test_c_binaries_bwrap_rings_and_systemd_transient_lifecycle; test_agy_sandbox_projection_bwrap_and_proxy_allowlist; class TestThinGuardrail; test_round4 (tool_ring never mounts ~/.cargo wholesale)"
+lesson = "v1 ran model and test processes inside bwrap rings with Landlock, a safe-shell shim and a per-family CONNECT allowlist proxy, masking home secrets and the shared repository."
+status = "dropped"
+reason = "SPEC §4.1: v2 isolates by separate system users per role (gate, writer, exec, reviewer) with no credentials in the rooms, and §10 leaves writer egress unrestricted in the personal tier; the real boundary is proven by install/probe_identities.sh and install/probe_launcher.py, not by unit tests."
+
+[[lesson]]
+id = "isolation-credentials-never-in-a-room-with-the-code"
+source = "v1 tests/test_agent_autopilot.py::test_round9..test_round29 (credential dirs, memfd projection, ro-bind-data); STATUS.md 'agy login carries cloud scope'; docs/v2/SPEC.md §4.1 'only hard guarantee'"
+lesson = "GitHub, cloud and deploy credentials must never be visible to the writer or to code under test; model logins in a room are per-run copies that are thrown away."
+status = "covered"
+tests = ["tests/test_isolation_launcher.py::test_streams_exit_code_and_env", "tests/test_forge_github.py::test_token_never_on_a_command_line"]
+
+[[lesson]]
+id = "isolation-reclaim-never-deletes-what-it-does-not-own"
+source = "v1 tests/test_agent_autopilot.py::test_round10_all_codex_closures; test_round11; test_round12; test_round13; test_round14; test_round15; test_round16 (scrub refuses standalone repo, symlinked, relocated, locked or foreign worktrees; reclaim keeps 'reclaiming' without positive proof)"
+lesson = "Cleaning up after a run must verify it owns what it deletes (identity, not path), keep the slot reserved without proof, and never remove another run's or a foreign repository's data."
+status = "covered"
+tests = ["tests/test_isolation_launcher.py::test_runs_left_by_a_crashed_gate_can_be_found_and_destroyed", "tests/test_concurrency.py::test_rooms_are_cleaned_only_once_no_worker_is_alive"]
+
+[[lesson]]
+id = "isolation-credential-purge-toctou-and-crash-windows"
+source = "v1 tests/test_agent_autopilot.py::test_round17..test_round29 (fd-pinned purge, inode reuse, hardlinked auth.json, O_TMPFILE crash, xattr owner tokens, fsync EIO, rollback must not wipe a neighbour's file)"
+lesson = "v1 spent thirteen audit rounds making credential directories safe against swapped paths, reused inodes, hardlinks and crashes between steps of a purge."
+status = "dropped"
+reason = "SPEC §4.1: each run gets its own temporary home (login seed copied in by the custody user, destroyed at the end, run changes discarded) so there is no long-lived credential directory, lease or purge ledger to attack."
+
+[[lesson]]
+id = "isolation-dependency-cache-integrity"
+source = "v1 tests/test_agent_autopilot.py::test_round9 (symlinked .ready/node_modules refused); test_round18..test_round24 (fd-pinned cache mounts, published.json, stale quarantine with RENAME_NOREPLACE, unverified replacement preserved)"
+lesson = "A dependency cache must be built only from trusted inputs, checked before use, never follow links out of the repository and never be replaced by a candidate-controlled directory."
+status = "covered"
+tests = ["tests/test_jsprojects.py::test_dependencies_come_from_the_cache_filled_from_the_base_only", "tests/test_jsprojects.py::test_the_overlay_never_writes_through_a_link_out_of_the_repository", "tests/test_jsprojects.py::test_a_workspace_with_more_than_one_node_modules_is_not_cached", "tests/test_jsprojects.py::test_the_cache_key_follows_the_inputs_only", "tests/test_jsprojects.py::test_a_tree_that_could_not_be_kept_is_not_tried_on_every_check"]
+
+[[lesson]]
+id = "toolchain-non-javascript-ecosystems"
+source = "v1 tests/test_agent_autopilot.py::test_round7_cargo_offline_cache_and_identity_quarantine; test_round8 (nested Rust workspace needs --manifest-path); test_round9 (workspace member in write scope); test_round10 (tracked .cargo/vendor path dependency); test_universal_require_labels_toolchains_and_verify_env (Go private modules, go.sum offline, uv)"
+lesson = "Rust, Go and uv projects need an offline dependency cache built from the base tree, a nested workspace needs its manifest path, and private Go modules must fail closed."
+status = "planned"
+planned_in = "not built: v2 test checks support Python unittest and JavaScript projects only (test_jsprojects, test_testcheck); add when a repository needs it"
+
+[[lesson]]
+id = "verify-only-changed-projects-and-related-tests"
+source = "v1 tests/test_agent_autopilot.py::test_universal_require_labels_toolchains_and_verify_env (AP_TOUCHED_FILES reaches verify); test_baseline_red_helpers... (_paths_present_in_tree)"
+lesson = "Checks run for the projects the change touches (and tests related to the changed files), and a change outside every project runs no tests."
+status = "covered"
+tests = ["tests/test_jsprojects.py::test_a_change_outside_every_project_runs_no_tests", "tests/test_jsprojects.py::test_only_the_projects_own_changed_files_start_related_tests", "tests/test_jsprojects.py::test_a_related_test_the_change_breaks_is_caught", "tests/test_jsprojects.py::test_deleting_a_file_its_tests_use_is_caught"]
+
+[[lesson]]
+id = "verify-command-comes-from-the-base"
+source = "v1 tests/test_agent_autopilot.py::test_thin_harness_direct_writer_verify_cli_and_observations (verify scripts hard-protected); STATUS.md 6 (anti-tamper verify CLI); V1_LESSONS_TRIAGE.md row 8"
+lesson = "The verify command and its scripts are read from the base, not from the candidate, so a writer cannot change what proves its own work."
+status = "covered"
+tests = ["tests/test_testcheck.py::test_run_record_uses_the_bases_verify_script", "tests/test_jsprojects.py::test_the_declared_verify_command_is_condition_four", "tests/test_flow.py::test_a_ticket_that_asks_for_a_protected_change_is_worked_on_and_waits_before_pushing"]
+
+[[lesson]]
+id = "verify-report-not-left-by-candidate"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (verify_receipt written by the host, test output untrusted)"
+lesson = "A report file the candidate left behind is never taken as the result; the gate reads only the report its own run produced."
+status = "covered"
+tests = ["tests/test_jsprojects.py::test_a_report_left_behind_by_the_candidate_is_not_taken", "tests/test_testcheck.py::test_a_run_without_a_report_fails"]
+
+# ---- onboarding, configuration -------------------------------------------
+
+[[lesson]]
+id = "config-strict-validation-and-layers"
+source = "v1 tests/test_agent_autopilot.py::test_thin_harness_direct_writer_verify_cli_and_observations (parse rejects invalid max_review_rounds and non-bool direct_writer); test_universal_require_labels_toolchains_and_verify_env (scalar require_labels, overlap rejection); test_config_parsing_ignores_wrong_types"
+lesson = "Configuration with wrong types, unknown keys or out-of-range values is rejected loudly instead of silently ignored, and each effective value reports the layer it came from."
+status = "covered"
+tests = ["tests/test_config_policy.py::test_unknown_key_wrong_type_and_range_are_errors", "tests/test_config_policy.py::test_later_layers_win_and_sources_are_reported", "tests/test_settings.py::test_unknown_tables_and_keys_are_errors", "tests/test_settings.py::test_every_option_is_documented_and_bounded"]
+
+[[lesson]]
+id = "config-repo-cannot-loosen-host-rules"
+source = "v1 tests/test_agent_autopilot.py::test_every_risk_class_and_hard_stop_category_has_exactly_one_tier; STATUS.md 6 (scripts/** moved out of default write scope); docs/v2/SPEC.md §4.3 policy"
+lesson = "A repository's own policy can tighten but not loosen host-only rules, loosening waits for the owner's confirmation, and a policy with commands is refused."
+status = "covered"
+tests = ["tests/test_config_policy.py::test_repo_policy_cannot_set_host_only_options", "tests/test_config_policy.py::test_tightening_applies_at_once", "tests/test_config_policy.py::test_loosening_keeps_the_stricter_confirmed_value", "tests/test_config_policy.py::test_commands_and_unknown_fields_are_rejected", "tests/test_wiring.py::test_a_policy_that_sets_host_only_options_is_refused"]
+
+[[lesson]]
+id = "config-frozen-per-ticket-but-tightening-always-applies"
+source = "v1 tests/test_agent_autopilot.py::test_db_approve_unit_protected_paths_resumes_and_freezes_on_claim (approved paths frozen at claim); test_the_defect_cap_is_configurable"
+lesson = "Settings are frozen when a ticket starts, but rules that tightened afterwards are still met before any push or merge."
+status = "covered"
+tests = ["tests/test_flow.py::test_a_policy_that_tightens_after_publishing_is_met_before_merging", "tests/test_wiring.py::test_tightening_applies_at_once_and_loosening_waits"]
+
+[[lesson]]
+id = "onboard-cold-start-sop-synthesis-and-bootstrap"
+source = "v1 tests/test_agent_autopilot.py::test_stranger_repo_cold_start_sop_synthesis_and_bootstrap; test_thin_harness... (onboard prefers scripts/ap-verify.sh)"
+lesson = "v1 synthesised engineering rules and a verify script for a repository that had none and could write starter files into it."
+status = "dropped"
+reason = "SPEC §4.3 policy: each repository carries an explicit .autopilot/policy.toml that the owner confirms once (test_first_version_pauses_until_confirmed); v2 never writes into a repository to bootstrap itself."
+
+[[lesson]]
+id = "onboard-no-guessing-the-package-manager"
+source = "v1 STATUS.md 12 (lockfile exact detection, no-lockfile npm repo no longer mistaken for pnpm); tests/test_agent_autopilot.py::test_universal_require_labels_toolchains_and_verify_env (SDK discovery)"
+lesson = "The project type and how to run its tests come from explicit declarations or exact file evidence, never from a guess."
+status = "covered"
+tests = ["tests/test_jsprojects.py::test_a_declaration_is_checked_strictly", "tests/test_jsprojects.py::test_a_project_at_the_repository_root", "tests/test_testcheck.py::test_a_repository_without_tests_runs_none"]
+
+[[lesson]]
+id = "doctor-cli-and-auth-presence"
+source = "v1 tests/test_agent_autopilot.py::test_doctor_agy_optional_and_workflow_aware (missing gh or agy CLI marks doctor unready only when a workflow needs it); test_gh_auth_is_skipped_when_the_project_has_its_own_token"
+lesson = "A health check names exactly which required CLI or authentication is missing for the workflows that are enabled, and an optional family does not make the host unready."
+status = "planned"
+planned_in = "doctor (SPEC §4.3): no doctor module exists in v2/autopilot; install/probe_*.py scripts are real-machine probes with no unit tests"
+
+# ---- lessons, checklist and self-evolution -------------------------------
+
+[[lesson]]
+id = "lessons-written-by-the-gate-from-structured-fields"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (5: PITFALLS only host-side fields, no cross-task prompt injection); V1_LESSONS_TRIAGE.md 'defect 2 and 6' and STATUS.md 'pitfalls poisoning'"
+lesson = "Lessons are built from structured fields the gate observed, as plain sentences with a scope the gate derives, never from model free text, test output or tool failures, and they are never shown to reviewers."
+status = "covered"
+tests = ["tests/test_retro.py::test_lessons_from_the_final_object", "tests/test_retro.py::test_lessons_are_plain_sentences", "tests/test_retro.py::test_limits_and_unknown_categories", "tests/test_retro.py::test_scope_is_the_common_directory", "tests/test_checklist.py::test_the_reviewer_gets_the_signed_question_and_no_lesson_text"]
+
+[[lesson]]
+id = "lessons-need-two-independent-tickets"
+source = "v1 tests/test_agent_autopilot.py::test_m7_pitfall_explicit_area_and_fingerprint_aggregation; V1_LESSONS_TRIAGE.md defect 3 ('same source repeated counted as independent evidence') and 'checklist rules replay'"
+lesson = "One ticket's repeated review comments are one piece of evidence; a rule needs a second independent ticket before it becomes a check."
+status = "covered"
+tests = ["tests/test_checklist.py::test_one_ticket_is_a_hint_two_tickets_are_a_check", "tests/test_checklist.py::test_a_wider_folder_starts_counting_again"]
+
+[[lesson]]
+id = "lessons-ladder-hint-report-block"
+source = "v1 tests/test_agent_autopilot.py::test_universal_delivery_guards_and_closed_loop_self_learning (3: hits>=2 become gate patches after maturation); V1_LESSONS_TRIAGE.md defect 1 ('zero promotion: all 102 stayed advisory')"
+lesson = "Repeated lessons climb a ladder from hint to report-only check to blocking check, only by the owner's signature, and checks that never catch anything or are always overturned are offered for retirement."
+status = "covered"
+tests = ["tests/test_checklist.py::test_a_signed_batch_makes_checks_block_all_at_once", "tests/test_checklist.py::test_a_blocking_check_changes_only_by_signature", "tests/test_checklist.py::test_a_check_that_never_catches_anything_is_offered_for_retiring", "tests/test_checklist.py::test_a_blocking_check_whose_blocks_are_overturned_is_offered_for_retiring", "tests/test_checklist.py::test_the_owner_reads_everything_the_signature_binds"]
+
+[[lesson]]
+id = "lessons-after-rework-next-writer-sees-them"
+source = "v1 tests/test_agent_autopilot.py::test_universal_custom_routine_full_issue_body_and_instant_pitfall_sync (instant PITFALLS sync, not waiting 24h); test_fable_sop_unification_closures (1)"
+lesson = "A lesson learned from a reworked ticket reaches the next writer at once, not a day later."
+status = "covered"
+tests = ["tests/test_flow.py::test_after_rework_the_retrospective_leaves_a_lesson_the_next_writer_sees"]
+
+[[lesson]]
+id = "lessons-expire-without-recurrence"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (5: 30-day TTL decay); STATUS.md 7; V1_LESSONS_TRIAGE.md row 13"
+lesson = "A lesson that does not recur in 30 days stops being shown, so the list stays short."
+status = "planned"
+planned_in = "needs a test: SPEC §7 describes retirement of checks but lessons themselves have no expiry test"
+
+[[lesson]]
+id = "lessons-isolated-per-repository-and-scope"
+source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (5: signature includes project id so projects do not collide); test_fable_sop_unification_closures (canonical area keys)"
+lesson = "A lesson learned in one repository or directory is never applied to another."
+status = "planned"
+planned_in = "needs a test: retro scope is derived from paths (test_scope_is_the_common_directory) but no test shows a second repository does not receive the first one's lessons"
+
+[[lesson]]
+id = "lessons-tool-failures-are-not-lessons"
+source = "docs/v2/V1_LESSONS_TRIAGE.md defect 6 (reviewer rate limits and script stack traces recorded as project experience); v1 tests/test_agent_autopilot.py::test_acceptance_failure_retries_then_is_recorded_without_a_human"
+lesson = "Environment and tool faults (rate limits, broken scripts, not-yet-deployed) never become project lessons."
+status = "planned"
+planned_in = "needs a test: retro.py takes only the review object but no test asserts a reviewer or environment fault writes no lesson"
+
+[[lesson]]
+id = "lessons-seed-checks-from-v1-triage"
+source = "docs/v2/V1_LESSONS_TRIAGE.md 'checklist entries (7)' and 'candidates (5)': auth write with read permission, migration state at run time, billing idempotency, string-compare status, token in URL or path prefix, issue items all present, regex narrowing; locale keys, gate registry, env var defaults, tolerant model output parsing"
+lesson = "The seven checklist rules and five candidates distilled from 102 v1 pitfalls start in v2 as report-only checks with a trigger readable from the diff."
+status = "planned"
+planned_in = "needs a test: the checklist engine is built (test_checklist) but the seven shipped rule entries and five candidates are not loaded or asserted anywhere in v2; also SPEC leftover: rule 3 must use the repo's declared high-risk directories and rule 7 must be narrowed"
+
+[[lesson]]
+id = "lessons-global-and-observation-buffers"
+source = "v1 tests/test_agent_autopilot.py::test_thin_harness_direct_writer_verify_cli_and_observations (OBSERVATIONS.md); test_universal_delivery_guards_and_closed_loop_self_learning (GLOBAL_LESSONS.md and learned_risk_areas.json); docs/BEST_PRACTICES.md 'observation buffer'"
+lesson = "v1 kept a cross-project lesson file and an observation buffer, and auto-escalated review to three families for directories with repeated defects."
+status = "dropped"
+reason = "docs/v2/V1_LESSONS_TRIAGE.md defects 1-6 and SPEC §7: the lessons file was a ledger of events with zero promotions; v2 stores lessons per scope on the host with the ladder above and keeps events in the ledger."
+
+[[lesson]]
+id = "evolution-patrol-finds-the-largest-segment-and-checks-itself"
+source = "v1 tests/test_agent_autopilot.py::test_closed_loop_self_evolution_experiments_and_delegated_telemetry (apply, verify after 25h, roll back when not better; dismissed experiments not re-proposed for 7 days); test_north_star_throughput_burn_stall_detector"
+lesson = "A weekly pass names the largest time segment and one proposal, and checks a week later that the number really improved or the proposal is dropped."
+status = "covered"
+tests = ["tests/test_report.py::test_the_patrol_names_the_largest_segment_and_checks_its_proposal_a_week_later", "tests/test_report.py::test_a_missed_patrol_day_is_caught_up", "tests/test_report.py::test_a_patrol_day_missed_by_less_than_eight_days_is_caught_up"]
+
+[[lesson]]
+id = "evolution-auto-rollback-of-applied-change"
+source = "v1 tests/test_agent_autopilot.py::test_closed_loop_self_evolution_experiments_and_delegated_telemetry (6: adjust_cooldown rolled back automatically; a manual edit is never overwritten by rollback; rollback failure keeps state applied)"
+lesson = "An automatic tuning change that did not improve its target is rolled back automatically, a manual edit made since is never overwritten, and a failed rollback stays retryable."
+status = "planned"
+planned_in = "needs a test: SPEC §7 only allows proposals on tunable options within range; applying and rolling back a tunable value is not built"
+
+[[lesson]]
+id = "evolution-unhealthy-project-never-gets-more-concurrency"
+source = "v1 tests/test_agent_autopilot.py::test_closed_loop_self_evolution_experiments_and_delegated_telemetry (2: unhealthy project must not get a slot_underutilization promotion)"
+lesson = "A repository with recent incidents never climbs to more concurrency, and an incident drops it back to one slot."
+status = "covered"
+tests = ["tests/test_concurrency.py::test_an_incident_drops_it_to_one_and_starts_the_count_again", "tests/test_concurrency.py::test_only_tickets_claimed_at_the_level_count", "tests/test_concurrency.py::test_what_counts_as_an_incident"]
+
+[[lesson]]
+id = "evolution-cost-regression-vs-own-median"
+source = "v1 tests/test_agent_autopilot.py::test_closed_loop_self_evolution_experiments_and_delegated_telemetry (5: 5x cost vs its own 7-day median is flagged)"
+lesson = "A ticket whose cost jumps far above its own recent median is flagged."
+status = "planned"
+planned_in = "needs a test: ledger records cost per attempt (SPEC §2 cost metric) but no patrol rule or test flags a cost regression"
+
+[[lesson]]
+id = "evolution-metrics-per-ticket-not-per-run"
+source = "docs/v2/V1_LESSONS_TRIAGE.md 'metric definition skew' (failure rate by runs, waiting_quota counted as failure, old stopped tickets counted); v1 PR #17"
+lesson = "Rates are computed per ticket by its last outcome inside the window, and automatic retries and waits for quota are not failures."
+status = "covered"
+tests = ["tests/test_report.py::test_finished_work_and_owner_actions_are_counted", "tests/test_flow.py::test_a_run_cut_short_by_a_restart_is_not_counted"]
+
+# ---- pull request follow-up ----------------------------------------------
+
+[[lesson]]
+id = "pr-followup-ci-red-reworked-on-the-same-pr"
+source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (2: CI red -> back to draft -> requeue -> update the same PR with nonce-tagged untrusted feedback)"
+lesson = "A red CI sends the ticket back to the writer with the failing check names, and the fix is pushed to the same branch and pull request, never a duplicate."
+status = "covered"
+tests = ["tests/test_flow.py::test_failed_ci_sends_the_ticket_back"]
+
+[[lesson]]
+id = "pr-followup-human-review-comments"
+source = "v1 STATUS.md 8 (zero-token PR follow-up listening to real CI, conflicts and trusted reviews from OWNER/MEMBER/COLLABORATOR excluding the bot, with a watermark against loops)"
+lesson = "Review comments a trusted human leaves on the pull request come back to the writer once, without looping on the gate's own comments."
+status = "planned"
+planned_in = "not built: v2 reads issue comments (test_references) but not review comments on the pull request"
+
+[[lesson]]
+id = "pr-followup-honest-maturation"
+source = "v1 tests/test_agent_autopilot.py::test_v19_pr_followup_safe_automerge_prod_cd_gate_and_honest_maturation (matures exactly once after merge, unmerged PR never matures); STATUS.md 8"
+lesson = "Autonomy only grows from tickets that really merged and stayed clean, counted once each."
+status = "covered"
+tests = ["tests/test_concurrency.py::test_only_tickets_claimed_at_the_level_count", "tests/test_concurrency.py::test_it_climbs_one_level_per_quiet_stretch_up_to_the_owners_ceiling"]
+
+# ---- operations and process lessons from the owner's rules -----------------
+
+[[lesson]]
+id = "ops-install-only-from-merged-main-and-diff-first"
+source = "memory autopilot-cpu-guard (live code was an unmerged branch plus master; reinstall nearly rolled it back twice); STATUS.md; docs/v2/V1_LESSONS_TRIAGE.md row 42; SPEC §5.4 rule 20"
+lesson = "Installing must compare the live code with the install source and stop when they differ in more than the intended change or when a claim is still held."
+status = "planned"
+planned_in = "safety change set: app.sh drift check"
+
+[[lesson]]
+id = "ops-scheduler-runs-as-a-service-never-as-root"
+source = "memory autopilot-v2-reinstall-restart (a session background scheduler was killed at the 2-hour limit; a second gate exits on the lock); v1 STATUS.md 3"
+lesson = "The scheduler runs as a system service under its own non-root user with code and config it cannot rewrite, and a second copy is refused."
+status = "covered"
+tests = ["tests/test_service_check.py::test_the_service_never_runs_as_root", "tests/test_service_check.py::test_a_writable_file_deep_in_the_code", "tests/test_service_check.py::test_a_writable_configuration_or_folder_above_it", "tests/test_cli.py::test_a_second_scheduler_on_the_same_ledger_is_refused"]
+
+[[lesson]]
+id = "ops-no-private-data-in-the-public-repository"
+source = "v1 STATUS.md 2 (zero personal or business hard-coding); docs/v2/V1_LESSONS_TRIAGE.md header (private paths only in the host's restricted directory); memory corrections-become-checks"
+lesson = "A public repository must contain no real repository names, accounts or private words, and this is checked by a machine."
+status = "covered"
+tests = ["tests/test_tools.py::test_a_real_repository_in_code_is_caught", "tests/test_tools.py::test_a_private_word_is_caught_anywhere", "tests/test_tools.py::test_placeholders_and_prose_pass"]
+
+[[lesson]]
+id = "ops-corrections-become-checks"
+source = "memory corrections-become-checks; ~/.codex/AGENTS.md 'self-evolution anti-recurrence: every fix leaves a machine-executable check'"
+lesson = "Every correction should end as a type, lint, import or test rule rather than a note; v2 enforces its module boundaries, shell scripts and install layout by checks."
+status = "covered"
+tests = ["tests/test_interfaces_imports.py::test_this_repo_is_clean", "tests/test_interfaces_imports.py::test_violations_are_caught", "tests/test_tools.py::test_shell_syntax_is_checked", "tests/test_tools.py::test_a_script_that_goes_on_after_an_error_is_caught"]
+
+[[lesson]]
+id = "ops-test-suite-hermetic"
+source = "v1 tests/test_agent_autopilot.py::class TestSuiteIsHermetic (test_default_state_root_is_never_the_live_host_state, test_default_cache_root_is_never_the_live_host_cache); STATUS.md 11 (a tripped real brake turned merge tests red); V1_LESSONS_TRIAGE.md row 37"
+lesson = "Tests use temporary state and cache directories and must never read or write the live host state."
+status = "planned"
+planned_in = "needs a test: v2 tests build temporary ledgers, but nothing asserts the default state and cache roots are not the live /var/lib/ap2 paths"
+
+[[lesson]]
+id = "ops-work-dirs-configurable-and-off-tmp"
+source = "docs/v2/V1_LESSONS_TRIAGE.md hand-written rule 5 and SPEC §5.4 rule 21; ~/.codex/AGENTS.md (/tmp is a RAM disk with a 3 GB quota, large files go under ~/.cache/agent-work)"
+lesson = "Where worktrees, temp dirs and caches live is a host setting per repository (no hidden directories in the path, nothing large on the memory disk)."
+status = "planned"
+planned_in = "needs a test: room snapshot size and paths are options (test_every_room_snapshot_takes_its_size_from_the_option) but no test pins the workspace location rule"
+
+[[lesson]]
+id = "ops-prod-release-without-per-release-question"
+source = "memory prod-autopromote-no-per-release-ask; ~/.codex/AGENTS.md 'automation: do not stop for confirmation in normal steps'"
+lesson = "When every gate is met a release goes out without asking the owner; only rule changes, migrations, deletions and key or production-config changes stop."
+status = "covered"
+tests = ["tests/test_delivery.py::test_merge_to_verified_production_closes_the_issue", "tests/test_delivery.py::test_production_gets_the_artifact_dev_verified_or_nothing", "tests/test_delivery.py::test_an_approved_release_applies_only_while_what_was_approved_still_holds"]
+
+[[lesson]]
+id = "ops-pause-with-the-skip-label-not-a-veto"
+source = "memory prod-autopromote-no-per-release-ask ('pause one issue with the skip label; a veto blocks prod release by design'); v1 tests/test_agent_autopilot.py::test_label_removal_resumes_every_human_resolvable_pause_but_never_vetoes_or_protected_paths"
+lesson = "Pausing one ticket is a label on that ticket and does not block releases of other tickets."
+status = "covered"
+tests = ["tests/test_flow.py::test_the_hold_label_stops_a_ticket_and_removing_it_lets_it_go_on", "tests/test_flow.py::test_the_repositorys_own_hold_labels_hold_like_autopilot_hold", "tests/test_delivery.py::test_a_target_held_back_by_a_failed_version_is_reported"]
+
+[[lesson]]
+id = "ops-repo-specific-environment-knowledge"
+source = "memory dev-e2e-account-upkeep (shared test account runs out of credits, language gets polluted); docs/v2/V1_LESSONS_TRIAGE.md hand-written rules row 9 and 'write into process files' (restart live instances, touch-style UI tests)"
+lesson = "Facts about one repository's test accounts, environments and quirks belong in that repository's own verify files, not in the autopilot."
+status = "dropped"
+reason = "V1_LESSONS_TRIAGE.md (hand-written project rules table): such knowledge moves into each repository's .autopilot/ files and verify skill when it is onboarded (SPEC §5.2 verification scripts)."
+
+[[lesson]]
+id = "ops-executor-model-independence-of-who-merges"
+source = "memory autopilot-v2-share-logins (shared subscription logins are accepted, no dedicated logins); SPEC §11 risk 4 (machine and owner share one GitHub identity)"
+lesson = "The machine shares the owner's model logins and GitHub identity, so audit relies on the ledger and approval only on the local signed approval entry."
+status = "owner_decision"
+reason = "Owner decisions of 2026-12-06/07 recorded in memory and SPEC §11 (risks 1, 4): shared logins, unrestricted Claude concurrency, accepted account-ban risk; nothing to build, only to remember."
+
+[[lesson]]
+id = "model-hard-unit-gets-the-stronger-writer-model"
+source = "v1 tests/test_agent_autopilot.py::test_a_hard_unit_is_one_that_is_labelled_so_or_already_failed_once; test_the_pipeline_source_wires_the_hard_model_and_the_quota_fallback"
+lesson = "v1 gave a stronger writer model to tickets labelled hard or that had already failed once."
+status = "dropped"
+reason = "SPEC §4.4 and §10: model choice and tier per stage and per priority or risk class is a configuration layer (settings overrides), not a code rule; the exam in SPEC §8 decides which tier is worth its cost."
+
+[[lesson]]
+id = "delegated-project-kind-and-slots"
+source = "v1 tests/test_agent_autopilot.py::test_delegated_multi_slot_concurrent_claims; test_closed_loop_self_evolution_experiments_and_delegated_telemetry (6d: malformed telemetry must not swallow the outcome); test_baseline_red_helpers_and_delegated_precheck_interval"
+lesson = "v1 ran a project kind where an external script is the worker, with its own slots, claims, spawn-failure cleanup and telemetry file."
+status = "dropped"
+reason = "SPEC §4.3 scheduler (routine plugins) and §1 non-goals: scheduled routines are a plugin with a probe, a daily cap and a summary file (see the routines rows), not a second pipeline with claims and leases."
+
+[[lesson]]
+id = "portability-keychain-api-keys-macos-single-subscription"
+source = "v1 STATUS.md 12 (open-source readiness: ANTHROPIC/OPENAI/GEMINI API keys, macOS keychain login probing, F_GETPATH, launchd, single-subscription degrade mode)"
+lesson = "v1 prepared the code for other operators: API-key logins, macOS paths and a single-subscription mode."
+status = "dropped"
+reason = "SPEC §9 step 8 and §1: open-source packaging (hardened tier, other platforms) is a separate later project; the personal tier targets this Linux host only."
+
+[[lesson]]
+id = "review-receipts-and-per-round-evidence-recorded"
+source = "v1 tests/test_agent_autopilot.py::test_parallel_dual_referee_consensus_fail_closed_and_run_history_telemetry (review receipts per round with family, verdict and attempt id)"
+lesson = "Each review verdict is stored with its round, family and the head it judged so the history can be audited and replayed."
+status = "covered"
+tests = ["tests/test_ledger.py::test_evidence_is_bound_to_the_head", "tests/test_ledger.py::test_latest_verdict_wins", "tests/test_ledger.py::test_every_state_change_has_an_audit_event"]
+
+[[lesson]]
+id = "evolution-normal-rework-is-not-a-finding"
+source = "v1 tests/test_agent_autopilot.py::test_closed_loop_self_evolution_experiments_and_delegated_telemetry (1: healthy high-throughput project with one rework then approval yields zero findings)"
+lesson = "Normal rework (one rework then approval) must not raise a patrol finding or a self-tuning proposal."
+status = "planned"
+planned_in = "needs a test: the weekly patrol exists (test_report) but no test shows a healthy repository yields no proposal"
