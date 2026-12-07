@@ -368,14 +368,14 @@ id = "review-fix-the-class-not-the-instance"
 source = "v1 PR #19 (tell the writer to fix the class, not the instance); V1_LESSONS_TRIAGE.md 'writer fixes one point at a time'; SPEC §5.3 row 4"
 lesson = "Findings are reported for every instance of a problem class and the writer is told to fix all instances, not only the quoted one."
 status = "planned"
-planned_in = "needs a test: the instruction text exists in gate/review.py and gate/flow.py but no test asserts it"
+planned_in = "needs a test and the writer-side text: gate/review.py only asks the reviewer to report every instance (line 49) and no test asserts it; the feedback the writer gets after a REVISE (gate/flow.py) says nothing about root cause, sibling cases, one mechanism at the layer that owns the invariant, or adding a test that covers the class (v1 build_defect_feedback, commit 1aadcff). Needs the text plus a test that asserts both the reviewer clause and the writer feedback"
 
 [[lesson]]
 id = "review-defect-in-file-writer-cannot-change"
 source = "v1 PR #19 (stop reviewing defects the writer cannot fix); V1_LESSONS_TRIAGE.md 'scope gate and review fight each other'; SPEC §5.3 row 5"
 lesson = "A defect located in a file the writer may not edit stops the ticket at once and goes to the owner instead of burning rounds."
 status = "planned"
-planned_in = "not built: no code path stops a ticket when all remaining defects are in protected files (SPEC §5.3)"
+planned_in = "not built (no code path in gate/flow.py or gate/review.py). Needs, as in v1 defect_outside_write_scope (commit 1aadcff): a conservative detector (location is one plain existing path plus an optional line or anchor, the patch gate refuses that path for the writer, and neither failure_case nor minimal_fix names an editable existing file; anything undecidable counts as fixable); when every open defect of a round is on such files the ticket stops at once without another recovery round and the owner is told which files; when only some are, the round goes on and the writer is told which files are not its own and must not work around them; the owner-side note survives scope, test and empty-candidate retries. A test for each branch"
 
 [[lesson]]
 id = "review-severity-bounded-by-acceptance-criteria"
@@ -1384,3 +1384,204 @@ source = "v1 tests/test_agent_autopilot.py::test_closed_loop_self_evolution_expe
 lesson = "Normal rework (one rework then approval) must not raise a patrol finding or a self-tuning proposal."
 status = "planned"
 planned_in = "needs a test: the weekly patrol exists (test_report) but no test shows a healthy repository yields no proposal"
+
+# ---------------------------------------------------------------------------
+# Part 5: v1 changes that were live but not on the v2 branch when Parts 1-4 were written
+# (master 35609c1, PR #17 5945b36, PR #19 1aadcff, open PR #16 f1cc14b..201133a, and hand-patched live routines)
+# ---------------------------------------------------------------------------
+
+[[lesson]]
+id = "pause-closed-issue-gets-no-label-comment-or-notice"
+source = "v1 35609c1 skills/agent-autopilot/scripts/agent_autopilot.py (_dispatch_needs_human_notifications: issue already CLOSED on GitHub, never label, comment, email, or write the dedup ledger)"
+lesson = "A ticket whose issue is already closed is let go without any label, comment or notice, so a later reopen is not silenced by a dedup entry written for a stop nobody needed."
+status = "covered"
+tests = ["tests/test_references.py::test_a_published_ticket_whose_issue_is_closed_is_let_go_and_its_pull_request_is_left_alone"]
+
+[[lesson]]
+id = "pause-issue-read-failure-is-not-a-let-go"
+source = "v1 35609c1 skills/agent-autopilot/scripts/agent_autopilot.py (_github_issue_snapshot: a timeout or OSError from gh returns None = ask again next tick, never 'closed')"
+lesson = "Failing to read an issue (timeout, refusal, missing tool) is retried on the next pass and is never taken as the issue being closed or unassigned."
+status = "covered"
+tests = ["tests/test_references.py::test_not_being_able_to_read_the_issue_is_not_a_reason_to_let_go"]
+
+[[lesson]]
+id = "pause-pr-closed-with-its-issue-is-settled-quietly"
+source = "v1 35609c1 skills/agent-autopilot/scripts/ap_core/github_flow.py + db.py (reconcile_published_prs_for_project: PR CLOSED and issue CLOSED settles the unit done via mark_published_unit_done_if_unchanged, only if no veto, pending write, PR swap or new candidate)"
+lesson = "When a pull request is closed because its issue was closed, the ticket is settled quietly instead of being reported as 'PR closed without merging', and only if nothing changed under it meanwhile."
+status = "covered"
+tests = ["tests/test_references.py::test_a_published_ticket_whose_issue_is_closed_is_let_go_and_its_pull_request_is_left_alone", "tests/test_references.py::test_the_gates_own_close_after_the_merge_does_not_let_the_ticket_go"]
+
+[[lesson]]
+id = "pause-pr-closed-by-a-human-without-merging"
+source = "v1 35609c1 skills/agent-autopilot/scripts/ap_core/github_flow.py (PR CLOSED while the issue is still open: needs-human 'PR closed without merging', no retry, no real-time email)"
+lesson = "A pull request someone closed without merging, while its issue is still open, is recognised for what it is and goes to the owner once with that cause, instead of the gate trying to merge or republish into it."
+status = "planned"
+planned_in = "needs a code change and a test: kernel PullRequest has no open or closed state (interfaces.py), so flow.settle only sees 'changed outside the gate' when the head moves; a closed PR with the same head would pass checks and meet a merge refusal. Add the state to the forge view and a test that a closed PR is a single owner notice with the cause"
+
+[[lesson]]
+id = "notify-new-cause-on-the-same-ticket-is-news-again"
+source = "v1 35609c1 skills/agent-autopilot/scripts/agent_autopilot.py (_reason_sig now hashes pause_reason_kind + blocked paths + reason; old signatures migrated so an upgrade does not resend)"
+lesson = "A ticket that stops again for a different cause is announced again, while the same cause stays one notice; changing how causes are keyed must not resend old notices."
+status = "covered"
+tests = ["tests/test_flow.py::test_the_owner_resumes_a_waiting_ticket_and_a_new_pause_is_news_again", "tests/test_interfaces_imports.py::test_same_cause_is_notified_once"]
+
+[[lesson]]
+id = "review-budget-zero-token-update-is-not-a-review"
+source = "v1 5945b36 skills/agent-autopilot/scripts/ap_core/db.py (lifetime_review_attempts skips receipts with raw_path zero-token-clean-rebase) and dream.py HIGH_ROUND_UNITS_SQL"
+lesson = "Keeping a pull request up to date with the base, when no referee ran, does not use up a review round."
+status = "covered"
+tests = ["tests/test_flow_sync.py::test_the_second_of_two_tickets_on_one_file_is_brought_up_to_date_by_the_gate", "tests/test_flow_sync.py::test_an_update_that_touches_no_file_of_the_change_keeps_its_reviews"]
+
+[[lesson]]
+id = "review-budget-option-must-be-a-real-integer"
+source = "v1 5945b36 skills/agent-autopilot/scripts/ap_core/chef_loop.py (max_total_review_attempts: bool, non-int or < 1 raises PolicyFreezeError)"
+lesson = "A review-budget setting that is a boolean, a string or below one is refused loudly and never read as a number."
+status = "covered"
+tests = ["tests/test_config_policy.py::test_unknown_key_wrong_type_and_range_are_errors"]
+
+[[lesson]]
+id = "review-denied-tool-is-reported-as-denied-not-as-a-broken-login"
+source = "v1 5945b36 skills/agent-autopilot/scripts/agent_autopilot.py (agy_denied_action_reason: an empty agy turn whose stderr says auto-denied is reported as a tool or file outside the bundle) and chef_loop.py (_note_review_degraded records the real per-family reason instead of 'login unusable')"
+lesson = "A reviewer turn that produced nothing because a tool or file was denied is reported with that cause in the reviewer-fault note, never as a login problem, so the owner does not spend a week debugging a login that was fine."
+status = "planned"
+planned_in = "needs a config rule and a test: install/agents.example.toml has tool_denied patterns for claude and codex but none for agy, and no test drives a TOOL_DENIED reviewer through gate/review.py to assert a reviewer_fault note that names tool_denied (only test_interfaces_imports uses the end reason, on a fake). Add the agy pattern and one review test"
+
+[[lesson]]
+id = "review-prompt-lists-no-writer-controlled-text-unfenced"
+source = "v1 5945b36 skills/agent-autopilot/scripts/agent_autopilot.py (agy_headless_readonly_notice: file names from the change with newline, control character or angle bracket are left out of the trusted preamble)"
+lesson = "Text the writer controls (diff, file names, ticket text) is never placed in the trusted part of a reviewer prompt where it could close a list or plant instructions."
+status = "covered"
+tests = ["tests/test_review.py::test_the_diff_cannot_close_its_fence", "tests/test_agent_cli.py::test_hints_are_marked_as_data"]
+
+[[lesson]]
+id = "review-same-file-flagged-again-restate-the-invariant"
+source = "v1 1aadcff skills/agent-autopilot/scripts/ap_core/chef_loop.py (build_defect_feedback: repeat_file block when reviewers flag a file again after the writer's fix there; three rounds on one URL check were one missing mechanism)"
+lesson = "When reviewers flag the same file again after a fix, the writer is told that patching case by case is not converging and to restate the invariant and rebuild that part around one mechanism."
+status = "planned"
+planned_in = "needs the writer-feedback text and a test: v2 flow sends the next REVISE findings but compares nothing with the previous round's files. Same change set as review-fix-the-class-not-the-instance"
+
+[[lesson]]
+id = "delegated-no-github-credential-in-a-room"
+source = "v1 PR #16 f1cc14b skills/agent-autopilot/scripts/ap_core/delegated_guard.py (the delegated command ran as the owner with the ambient gh token for every repository, workflow scope, keyring and SSH keys; now no credential inside and GitHub only through a host broker)"
+lesson = "Code that runs steered by issue text (the writer, repository scripts, test runs) never has the GitHub token, the owner's other credentials or the ability to reach them, and everything it needs from GitHub the gate does for it."
+status = "planned"
+planned_in = "needs a unit test: verified in code and spec that the token is read only by plugins/forge_github.py (token_file in wiring) and shadow.py, that rooms start through install/launch.py with a fixed environment (HOME, USER, PATH, LANG plus only the names the caller passes) and that SPEC 4.1 puts the token with the gate user only; but the only tests are test_token_never_on_a_command_line (arguments) and a real-host drill in install/probe_launcher.py (gate home mode 0700) which tests/ does not run. Add a test that every room start in flow, review, analysis, testcheck, retro and acceptance passes an environment without any token-like name and that no agent or isolation plugin spec in wiring names a token_file. The existing row isolation-credentials-never-in-a-room-with-the-code is covered only by weaker tests"
+
+[[lesson]]
+id = "delegated-gh-arguments-are-never-forwarded-from-a-room"
+source = "v1 PR #16 f1cc14b skills/agent-autopilot/scripts/ap_core/delegated_guard.py and gh_shim.py (broker parses gh arguments with gh's own flag table: unknown, repeated and clustered flags refused; one repository; merge pinned to the verified head; no PR review submission because an approval would count as the owner's; file arguments only shipped attachments)"
+lesson = "No command line, flag table, review submission or file argument chosen by a model run ever reaches GitHub with the owner's authority, so the gate and GitHub can never read one command two ways."
+status = "dropped"
+reason = "v2 has no gh and no pass-through at all: rooms cannot reach GitHub and the gate performs a fixed set of operations itself (kernel Forge: push with expected head, merge with expected head and base, comment, close, labels), none of which takes model-written arguments; Forge has no review-submission operation (kernel/interfaces.py) and merge is pinned by the existing rows write-evidence-bound-to-head and write-only-agent-branches. SPEC 4.1."
+
+[[lesson]]
+id = "delegated-push-cannot-carry-a-workflow-change-or-revive-an-old-one"
+source = "v1 PR #16 f1cc14b skills/agent-autopilot/scripts/ap_core/delegated_guard.py (receive-pack check: every ref under the agent prefix and every new tip keeps .github identical to the current base, so a branch from an old base cannot revive a workflow that would hand secrets to branch code)"
+lesson = "A pushed branch can neither change a workflow or other protected path nor bring back an older version of one by being built on an old base."
+status = "covered"
+tests = ["tests/test_gate.py::test_writer_cannot_smuggle_protected_changes_or_history", "tests/test_gate.py::test_patch_for_another_base_does_not_apply"]
+
+[[lesson]]
+id = "delegated-workspace-must-not-share-git-with-an-outside-worktree"
+source = "v1 PR #16 f1cc14b skills/agent-autopilot/scripts/ap_core/delegated_guard.py (WorkspaceExclusiveTest: .git/commondir, config.worktree and hooks of a shared repository make a host-side git run what the guard planted)"
+lesson = "A repository directory that a model run could write is never also one the gate or the owner runs git in."
+status = "dropped"
+reason = "v2 rooms get a copy of the candidate snapshot (stdin in, patch out, SPEC section 4.1 and the 2026-12-06 decision), and the gate works only in its own mirror under its own user, so there is no workspace, worktree, commondir or hook directory shared between a room and a gate-side git. Hostile git configuration on the gate side is already the row scope-hostile-git-config-never-runs."
+
+[[lesson]]
+id = "delegated-model-config-from-the-owner-never-enters-a-room"
+source = "v1 PR #16 4212c12, 67a5fb1, f2eda03 skills/agent-autopilot/scripts/ap_core/delegated_guard.py (model CLI homes rebuilt per run from allowlisted config; MCP servers, env and header tables, helper and key-like entries, transcripts, shell snapshots and state databases stripped or hidden; history private per slot)"
+lesson = "The owner's own model configuration (MCP servers, hooks, environment tables, helpers, session history, shell snapshots) never reaches a run, and nothing a run writes there is later executed or obeyed by the host."
+status = "dropped"
+reason = "v2 rooms run as dedicated system users with their own empty home and a fresh per-run home that is destroyed afterwards (SPEC section 4.1, install/launch.py); nothing is copied from the owner's home except the allowlisted login fields written by install/sync_logins.py, and run changes are discarded, never written back. There is no config scrubber to get wrong because there is no config copy."
+
+[[lesson]]
+id = "login-rotation-in-a-room-cannot-invalidate-the-owners-login"
+source = "v1 PR #16 67a5fb1, f2eda03, 201133a skills/agent-autopilot/scripts/ap_core/delegated_guard.py (_login_changes and sync_logins: write back only token fields, only when account fields are present and unchanged, only if the host copy was not refreshed meanwhile, strict JSON without non-finite numbers, refusals reported; the copy opened O_NONBLOCK|O_NOFOLLOW so a FIFO or symlink cannot hang or redirect it)"
+lesson = "A refresh-token rotation inside a run must not leave the owner's own login invalid, and a login file the run could have replaced is never trusted or written back blindly."
+status = "covered"
+tests = ["tests/test_login_sync.py::test_a_keyring_login_hands_out_its_access_token_only", "tests/test_login_sync.py::test_a_self_renewing_token_is_caught_even_when_its_refresh_field_is_dropped"]
+
+[[lesson]]
+id = "login-values-must-be-finite-numbers"
+source = "v1 PR #16 201133a skills/agent-autopilot/scripts/ap_core/delegated_guard.py (_login_changes drops NaN and infinite floats, json.dump allow_nan=False)"
+lesson = "A login whose expiry or token fields are NaN, infinite, boolean or not a number is rejected and never written out as strict-looking JSON."
+status = "covered"
+tests = ["tests/test_login_sync.py::test_expiry_must_be_a_finite_number"]
+
+[[lesson]]
+id = "isolation-hostile-leftovers-cannot-stop-cleanup-or-escape-it"
+source = "v1 PR #16 67a5fb1, f2eda03 skills/agent-autopilot/scripts/ap_core/delegated_guard.py (per-run cleanup never follows symlinks, survives modes 000 and 0500, deep trees, a FIFO planted where a file is expected, and swallows its own errors so the runner never crashes)"
+lesson = "A run that leaves unreadable directories, links out of its tree, very deep nesting or special files behind cannot make cleanup fail, hang, follow a link out, or leave the next run a dirty home."
+status = "planned"
+planned_in = "needs a unit test: install/launch.py remove_tree (rmtree, then rm -rf --one-file-system, leftovers retried from a root-only trash) and an install-time drill in install/probe_launcher.py cover locked directories and links, but nothing in tests/ runs them and no drill covers very deep nesting or a FIFO. Load launch.py by path as test_login_sync does with sync_logins.py and assert a tree with a 000 directory, a link to an outside file, a very deep chain and a FIFO is removed or kept in trash with the outside target untouched"
+
+[[lesson]]
+id = "isolation-a-run-cannot-pre-create-the-next-runs-directory"
+source = "v1 PR #16 4212c12 skills/agent-autopilot/scripts/ap_core/delegated_guard.py (a fresh tmpfs over the run dir's top cache component so a run cannot pre-occupy a later run's directory; test_run_dir_path_cannot_be_preoccupied)"
+lesson = "A run cannot occupy, swap or pre-create the directory a later run will use."
+status = "dropped"
+reason = "v2 run homes are made by the root launcher under a root-owned parent with a random id: created as a staging directory, chowned without following links, then renamed to run.<id> (install/launch.py cmd_create), under a lock, and run_home checks owner and type before any use; there is no path chosen by a run to pre-occupy. The role directories are only reachable by their own user."
+
+[[lesson]]
+id = "isolation-ssh-aliases-and-keys-of-the-owner-are-not-reachable"
+source = "v1 PR #16 f1cc14b, 4212c12, 67a5fb1, f2eda03 skills/agent-autopilot/scripts/ap_core/delegated_guard.py (only listed SSH aliases, never GitHub, no Include, no default id_* key names, keys not shared with other Host blocks, shared keys compared on resolved paths, no key accepted by this host's sshd)"
+lesson = "A run can use only SSH hosts and keys the owner explicitly set aside for it, never the owner's default or GitHub keys, and the allowlist cannot be sidestepped through includes, links or shared keys."
+status = "dropped"
+reason = "v2 rooms are other system users with no access to the owner's home, ssh config or keys at all; the only deploy-side access is the gate's own plugins (SPEC section 4.1 table: the execution and review rooms hold no credentials, the writer room only its model login). There is no per-project SSH allowlist to validate."
+
+[[lesson]]
+id = "delegated-guard-options-are-validated-and-cannot-reopen-credentials"
+source = "v1 PR #16 f1cc14b skills/agent-autopilot/scripts/ap_core/delegated_guard.py (GuardSettings: extra paths may not be or contain home, .ssh, .config, .aws, .kube, .codex, .claude and similar; unknown isolation mode, malformed repo, ports, workflow names and base ref rejected)"
+lesson = "A repository's own settings can never widen what a run may read or write to include credentials or host code."
+status = "dropped"
+reason = "v2 repository policy cannot set host-only options and unknown keys are errors (rows config-repo-cannot-loosen-host-rules and config-strict-validation-and-layers); there are no per-project writable or readable host paths in policy at all, and paths are the launcher's fixed configuration."
+
+[[lesson]]
+id = "delivery-units-still-in-flight-do-not-hold-a-release"
+source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (2026-12-03: the 'any unit running, published or awaiting acceptance blocks promotion' rule kept production from ever promoting while several units ran in parallel; only a change that is in the release range and not yet accepted blocks)"
+lesson = "Work that has put nothing into the code being released (running, or an open unmerged pull request) never holds a release; only a merged change in the range that is not yet accepted does."
+status = "planned"
+planned_in = "needs a test: delivery builds batches only from merged tickets so this should hold by design, but no test in tests/test_delivery.py runs a promotion while another ticket is running or published and asserts the release still goes ahead"
+
+[[lesson]]
+id = "delivery-verification-trouble-is-not-the-products-fault"
+source = "LIVE-ONLY hand patches ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (_is_real_verification_failure, _is_transient_prod_verify_failure, MAX_TRANSIENT_VERIFY_ATTEMPTS=3, MAX_PROD_VERIFY_ATTEMPTS=3, 120 s between attempts: a timeout, a 502/503/504, a connection reset or an infrastructure error is retried; a failed assertion, HTTP 500, api_crash or placeholder secret is a real failure and never retried)"
+lesson = "A verification that could not run (timeout, gateway or connection trouble) is retried and is never counted as the change being wrong, while a real failed check is never retried away."
+status = "covered"
+tests = ["tests/test_delivery.py::test_cannot_tell_is_retried_then_treated_as_unverified", "tests/test_delivery.py::test_a_clear_failure_rolls_back_withdraws_the_ticket_and_gives_it_a_new_attempt", "tests/test_delivery.py::test_an_unclear_failure_freezes_promotion_and_merging"]
+
+[[lesson]]
+id = "delivery-verification-attempts-survive-a-crash"
+source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (prod_verify_attempts written to the pending WAL before each try, so an interrupted attempt still counts and a crash loop cannot retry forever)"
+lesson = "The count of verification attempts is recorded before each try, so a crash in the middle neither resets the count nor allows endless retries."
+status = "planned"
+planned_in = "needs a test: delivery keeps the first-unsure time in the batch (unsure_since, next_try) but test_cannot_tell_is_retried_then_treated_as_unverified runs in one process; add a test that rebuilds the delivery object between passes and asserts the give-up time is not reset"
+
+[[lesson]]
+id = "acceptance-one-browser-per-shared-test-account"
+source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (E2E_ACCOUNT_LOCK flock, host-wide, 1500 s wait: two browsers logging in with the same Dev account rotate each other's session and both fail for no product reason; a commit was locked as failed because of it on 2026-12-03)"
+lesson = "Every run that logs in with the shared Dev test account, whether a ticket acceptance, a release verification or a manual run, takes turns, so two sessions never invalidate each other."
+status = "planned"
+planned_in = "needs code and a test: acceptance.py runs one acceptance per repository and delivery verifies per target, but nothing serialises the two against each other or against owner-run scripts on the same account (no lock in gate/acceptance.py, gate/delivery.py or install/owner_run.py). Add a host-wide lock keyed by the test account and a test that two overlapping runs are not started together"
+
+[[lesson]]
+id = "acceptance-timeout-or-infrastructure-error-is-not-a-failed-acceptance"
+source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (a timeout, busy host, unsettled deploy or git hiccup is retried on a later tick and locks the commit only after three such failures; a real spec failure locks it at once) and jp-dev-autopin.py (gate timeout 180 s to 900 s, caught and retried instead of a bare traceback)"
+lesson = "A verification run that ended without a result because of a timeout or an infrastructure error decides nothing and is tried again, and only repeated blindness is escalated to the owner."
+status = "covered"
+tests = ["tests/test_routines.py::test_no_summary_decides_nothing_and_in_the_end_is_news", "tests/test_routines.py::test_passed_closes_deferred_waits_failed_goes_to_the_owner_in_the_end"]
+
+[[lesson]]
+id = "acceptance-one-retry-for-a-flaky-ui-wait"
+source = "LIVE-ONLY hand patch ~/.local/share/agent-autopilot/routines/jp-prod-autopromote.py (CI=1 turns on the repo's Playwright retries: 1; a 20 s visibility wait missed once under load, green alone; a real defect fails the retry too)"
+lesson = "One automatic retry of a single UI test under load is acceptable because a real defect fails the retry as well."
+status = "dropped"
+reason = "This is a setting of the repository's own acceptance script (its Playwright config), which SPEC section 5.2 puts in that repository's verify files and runs from the main branch by commit SHA; v2 acceptance already retries a failed round before going to the owner (test_passed_closes_deferred_waits_failed_goes_to_the_owner_in_the_end), so no gate-side retry is added."
+
+[[lesson]]
+id = "ops-live-only-host-routines-are-not-in-any-repository"
+source = "LIVE-ONLY files ~/.local/share/agent-autopilot/routines/ (jp-dev-autopin.py, jp-prod-autopromote.py with its bridge _v2_merges_in_range_accepted that accepts a v2 pull request when its issue is closed, one2x-prep.py, videoclaw-e2e-heal.sh, videoclaw-workspace-sync.sh, notify-needs-human-mail.py, notify-digest-mail.py): none of them is in the repository on master, PR #16 or the v2 branch"
+lesson = "Host scripts that are edited in place and exist nowhere in version control, such as the Dev pin, the production promoter, the prep, the account healer and the mail senders, can lose hand-made fixes at the next reinstall."
+status = "owner_decision"
+reason = "Which of these survive the cutover is the owner's call: v2 replaces production promotion and acceptance with gate/delivery.py and gate/acceptance.py and takes routines as plugins (SPEC section 4.3), while the Dev image pin (jp-dev-autopin), the workspace sync, the e2e account healer (row lessons-seed-checks-from-v1-triage names its credit and language check) and the prep script have no v2 owner. Until decided they should be copied into a repository so a reinstall cannot drop their patches."
