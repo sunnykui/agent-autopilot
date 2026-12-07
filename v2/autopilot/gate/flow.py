@@ -150,7 +150,9 @@ Ticket: {title}
 Rules:
 - Make the change with the smallest correct edit. Do not touch files the ticket does not need.
 - For a bug fix, add or change a unit test ({tests}) that fails
-  without your fix and passes with it. For a new feature, add tests for it. Run the tests.
+  without your fix and passes with it. For a new feature, add tests for it. Run the tests if you can; when the
+  room cannot (dependencies not installed, no network for a package registry), still make the change and its
+  tests: the gate runs every test itself afterwards, in a separate room with the dependencies installed.
 - Change CI configuration, .autopilot/, agent instruction files, install-time scripts, credentials or
   anything else that decides how the work is checked only when the ticket asks for exactly that change;
   such a change waits for the owner's approval.
@@ -158,8 +160,9 @@ Rules:
 - When done, reply with a two-line summary of what you changed.
 - If the ticket cannot be done without a decision only the owner can make (a product choice the ticket and its
   comments leave open), change nothing and end your message with one line: NEEDS_HUMAN_DECISION: <the question>
-- If you could not work because of the room itself (a missing tool, no network, no disk space), change nothing and
-  end your message with one line: ENVIRONMENT: <what was missing>
+- If you could not edit the files at all because of the room itself (no disk space, the files cannot be written),
+  change nothing and end your message with one line: ENVIRONMENT: <what was missing>. Tests or tools that cannot
+  run here are never a reason for this line.
   Use these lines only when true; each must be one of the last lines of your message, spelled exactly.
 """
 

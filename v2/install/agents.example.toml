@@ -19,7 +19,7 @@ errors = [
 [agents.codex]
 family = "openai"
 login = "codex"
-write = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-"]
+write = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "-"]
 read_only = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "-"]
 output = "jsonl"
 final_text = { path = "item.text", where = { type = "item.completed", "item.type" = "agent_message" } }

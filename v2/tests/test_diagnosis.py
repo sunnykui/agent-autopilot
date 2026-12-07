@@ -261,5 +261,18 @@ class WriterSignalFlowTest(Harness):
         self.assertIn("ENVIRONMENT: <what was missing>", prompt)
 
 
+
+
+class WriterPromptTest(unittest.TestCase):
+    def test_tests_that_cannot_run_in_the_room_are_no_reason_to_stop(self) -> None:
+        # videoclaw#327 (2026-12-07): a writer whose sandbox had no network for npm changed nothing and answered
+        # ENVIRONMENT, so the ticket only waited; the gate runs the tests itself in a room with the dependencies.
+        from autopilot.gate.flow import WRITER_PROMPT
+
+        text = " ".join(WRITER_PROMPT.split())
+        self.assertIn("still make the change and its tests", text)
+        self.assertIn("Tests or tools that cannot run here are never a reason for this line.", text)
+
+
 if __name__ == "__main__":
     unittest.main()
