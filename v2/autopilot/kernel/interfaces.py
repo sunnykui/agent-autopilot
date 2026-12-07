@@ -25,7 +25,7 @@ INTERFACE_VERSIONS: Mapping[str, int] = {
     "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
-    "Forge": 4,  # 2: fetch, issues, check_state; merge takes expected_base. 3: merge_sha, close_issue. 4: context
+    "Forge": 4,  # 3: merge_sha, close_issue. 4: context, not-mergeable, failed_checks (2: fetch, issues, check_state)
     "Pipeline": 1,
 }
 
@@ -446,6 +446,14 @@ class CheckState(enum.Enum):
     NONE_REQUIRED = "none_required"  # the target branch requires no checks: not evidence of anything
 
 
+@dataclass(frozen=True)
+class FailedCheck:
+    """A required check that failed on a commit, and the end of its log (for the writer to read)."""
+
+    name: str
+    log_tail: str = ""
+
+
 class ForgeTemporaryError(Exception):
     """Timeout, 5xx, rate limit, eventual consistency: retry with back-off (SPEC §5.4 rule 12)."""
 
@@ -487,6 +495,11 @@ class Forge(Protocol):
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
         """The checks ``base_branch`` requires, as reported for commit ``sha``."""
+        ...
+
+    def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:
+        """The required checks of ``base_branch`` that failed for commit ``sha``, each with the end of its log
+        where the host has one. Empty when none failed or nothing can be told."""
         ...
 
     def push(self, repo: str, branch: str, sha: str, *, expected_head: str | None) -> None:

@@ -85,7 +85,7 @@ def grade(question: Question, outcome: Outcome, findings: Sequence[tuple[str, st
     A defect is found when a blocking finding is on the answer's file and, if the question lists
     words to match, says one of them; a blocking finding on that file about something else is
     ``other_defect`` and does not count as found."""
-    if outcome is Outcome.REVIEWER_FAULT:
+    if outcome in (Outcome.REVIEWER_FAULT, Outcome.OUT_OF_QUOTA):
         return "fault"
     if question.kind == "control":
         return "false_positive" if outcome is Outcome.DEFECTS else "clean"

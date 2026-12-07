@@ -15,8 +15,9 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from autopilot.gate import quota
 from autopilot.gate.checklist import Entry, questions
-from autopilot.gate.mirror import Mirror
+from autopilot.gate.mirror import GitError, Mirror, TooLarge
 from autopilot.gate.rooms import stage_snapshot
 from autopilot.kernel.interfaces import (
     AgentAdapter,
@@ -42,7 +43,7 @@ The change under review (base {base} -> candidate {head}):
 {fence}diff
 {diff}
 {fence}
-
+{earlier}
 Check, in this order: does the change do what the ticket asks; is it correct for the inputs the
 program will really get (errors, concurrency, data invariants); do the tests really test the change
 (assertions that would fail without it); does it touch anything outside the ticket's scope; any
@@ -67,10 +68,26 @@ leave out (a size range, a device, a fallback they permit) is at most low, and a
 that says the ticket is not met quotes the criterion it breaks. A claim about what a compiler, type
 checker, linter or test run reports is at most low unless you ran it here: the gate runs those itself.
 {questions}
-End your answer with exactly one JSON object and nothing after it:
+End your answer with exactly one JSON object and nothing after it ("path" is the file, with ":LINE" where you can):
 {{"verdict": "pass" | "fail", "findings": [{{"severity": "high" | "medium" | "low",
   "category": {categories}, "path": "...", "message": "..."}}]}}
 Use "fail" if there is any high or medium finding.
+"""
+
+
+EARLIER = """
+This is a later round. The earlier round found these blocking problems (family, severity, path, message):
+
+{fence}
+{problems}
+{fence}
+
+The writer has changed the code since then ({since} -> {head}).{delta_note}
+{delta}Do this first: for each earlier problem, check whether the candidate fixes it, and report it again (same
+path and category) if it does not. Do not push an earlier finding to a more extreme case: a problem that is fixed as
+it was reported is fixed. Then review what changed since the last round. A new high or medium finding must be about
+code changed since then, unless it is high severity; a new finding about code that did not change since the last
+round is at most low (the gate lowers it itself).
 """
 
 
@@ -78,6 +95,7 @@ class Outcome(enum.Enum):
     PASSED = "passed"
     DEFECTS = "defects"  # code problems: uses up a round, goes back to the writer
     REVIEWER_FAULT = "reviewer_fault"  # the reviewer itself failed: does not use up a round
+    OUT_OF_QUOTA = "out_of_quota"  # the reviewer's model quota is used up: a wait, never a fault; ``note``: its words
 
 
 @dataclass(frozen=True)
@@ -94,6 +112,86 @@ class ReviewResult:
     family: str
     findings: tuple[Finding, ...] = ()
     note: str = ""
+
+
+@dataclass(frozen=True)
+class Prior:
+    """A blocking finding of an earlier round, with the family that raised it."""
+
+    family: str
+    finding: Finding
+
+
+DELTA_MARGIN = 3  # lines of context around a change that still count as "the code changed since the last round"
+
+
+@dataclass(frozen=True)
+class Delta:
+    """Where the code changed between the last reviewed head and the new one: path -> new-side line numbers
+    (added lines, and the place of removed ones). A path with no lines (deleted, binary) counts as changed whole."""
+
+    lines: Mapping[str, frozenset[int]]
+
+    def covers(self, path: str, line: int | None) -> bool:
+        if path not in self.lines:
+            return False
+        lines = self.lines[path]
+        if line is None or not lines:
+            return True
+        return any(abs(line - n) <= DELTA_MARGIN for n in lines)
+
+
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def parse_delta(diff: str) -> Delta:
+    """The changed places of a unified diff (as ``Mirror.diff`` prints it)."""
+    lines: dict[str, set[int]] = {}
+    path: str | None = None
+    at = 0
+    for row in diff.splitlines():
+        if row.startswith("diff "):
+            at = 0  # a header follows: its "--- " and "+++ " rows are not hunk rows
+        elif not at and row.startswith(("--- a/", "+++ b/")):
+            path = row[6:].split("\t")[0].strip('"')
+            lines.setdefault(path, set())  # a deleted file stays in as changed whole (no "+++ b/" follows)
+        elif path is not None and (hunk := _HUNK.match(row)):
+            at = int(hunk.group(1))
+        elif path is not None and at and row.startswith("+"):
+            lines[path].add(at)
+            at += 1
+        elif path is not None and at and row.startswith("-"):
+            lines[path].add(at)
+        elif path is not None and at and row.startswith(" "):
+            at += 1
+    return Delta({p: frozenset(n) for p, n in lines.items()})
+
+
+def locate(path: str) -> tuple[str, int | None]:
+    """A finding's path as (file, first line): ``a/b.py:12-15`` -> (``a/b.py``, 12)."""
+    m = re.match(r"^(?:\./)?(?P<file>.*?)(?::(?P<line>\d+)(?:[-,]\d+)?)?\s*$", path.strip())
+    assert m is not None  # every text matches
+    return m.group("file"), int(m.group("line")) if m.group("line") else None
+
+
+def limit_to_delta(
+    findings: Sequence[Finding], delta: Delta, previous: Sequence[Prior], keep: frozenset[str] = frozenset()
+) -> tuple[tuple[Finding, ...], int]:  # fmt: skip
+    """After the first round: a new medium finding about code the delta did not change is low (SPEC §5.3: the
+    reviewer does not move the goalposts). Kept as they are: high findings, a finding that repeats an earlier one
+    (same file and category), and the categories in ``keep`` (a checklist answer needs its blocking finding).
+    Returns the findings and how many were lowered."""
+    earlier = {(locate(p.finding.path)[0], p.finding.category) for p in previous}
+    out: list[Finding] = []
+    lowered = 0
+    for f in findings:
+        file, line = locate(f.path)
+        if f.severity != "medium" or f.category in keep or (file, f.category) in earlier or delta.covers(file, line):
+            out.append(f)
+            continue
+        out.append(Finding("low", f.path, f"[not in code changed since the last round] {f.message}"[:2000], f.category))
+        lowered += 1
+    return tuple(out), lowered
 
 
 SEVERITIES = frozenset({"high", "medium", "low"})
@@ -211,18 +309,32 @@ class Reviewer:
 
     def review(
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
-        checklist: Sequence[Entry] = (), delta: tuple[str, str] | None = None,
+        checklist: Sequence[Entry] = (), delta: tuple[str, str] | None = None, *,
+        previous: Sequence[Prior] = (), since: str = "",
     ) -> ReviewResult:  # fmt: skip
         """``delta`` (two tree-ish ids): an incremental review of just what changed between them (SPEC §5.1,
-        keeping up with the base); the evidence is marked so that it does not count as a review round."""
+        keeping up with the base); the evidence is marked so that it does not count as a review round.
+
+        ``previous``, ``since``: a later round: the blocking findings of the round before, and the head that
+        round reviewed. The reviewer then also gets the change since that head, and a new medium finding about
+        code outside it is lowered (``limit_to_delta``). Not used with ``delta``: that is no round."""
         family = agent.capabilities().family
         diff = self.mirror.diff(*(delta or (base, head)), max_bytes=self.max_diff_bytes)
+        since_text, since_delta = "", None
+        if since and since != head and delta is None:
+            try:
+                since_text = self.mirror.diff(since, head, max_bytes=self.max_diff_bytes)
+                since_delta = parse_delta(since_text)
+            except (GitError, TooLarge):  # no delta to show: the reviewer reads the whole change, nothing is lowered
+                since_text, since_delta = "", None
+        later = since_delta is not None
         prompt = (INCREMENTAL_NOTE if delta else "") + PROMPT.format(
             title=title.replace("\n", " ")[:300],
             base=(delta[0] if delta else base)[:12],
             head=head[:12],
             diff=diff,
             fence=fence_for(diff),
+            earlier=self._earlier(previous, since, head, since_text) if later else "",
             categories=" | ".join(f'"{c}"' for c in CATEGORIES),
             questions=questions(checklist),
         )
@@ -244,6 +356,12 @@ class Reviewer:
         if result.end_reason is EndReason.NOT_LOGGED_IN:
             # The login ran out during the review: a wait for the renewed login, not a fault of the reviewer.
             raise LoginUnavailable(f"{agent.name}: the login ran out during the review")
+        said = quota.words(result)
+        if quota.hit(result):
+            # Out of quota: the family waits for its reset, which is neither a defect nor a fault of the reviewer.
+            self.ledger.record(EventKind.GATE_DECISION, ticket_id, {"gate": REVIEW, "decision": "out_of_quota",
+                                                                    "family": family, "note": said[:500]})  # fmt: skip
+            return ReviewResult(Outcome.OUT_OF_QUOTA, family, note=said)
         asked = {e.id: e.category for e in checklist}
         parsed = parse_answer(result.final_text, asked) if result.end_reason is EndReason.COMPLETED else None
         if parsed is None:
@@ -253,8 +371,12 @@ class Reviewer:
             self.ledger.record(EventKind.GATE_DECISION, ticket_id, fault)
             return ReviewResult(Outcome.REVIEWER_FAULT, family, note=note)
         verdict, findings, answers = parsed
+        lowered = 0
+        if since_delta is not None:
+            keep = frozenset(asked[key] for key, a in answers.items() if a["problem"])
+            findings, lowered = limit_to_delta(findings, since_delta, previous, keep)
         blocking = [f for f in findings if f.severity in BLOCKING]
-        passed = verdict == "pass" and not blocking
+        passed = (verdict == "pass" or lowered > 0) and not blocking
         self.ledger.record_evidence(
             ticket_id,
             REVIEW,
@@ -265,6 +387,19 @@ class Reviewer:
             detail={"findings": [f.__dict__ for f in sorted(findings, key=lambda f: f.severity not in BLOCKING)][:50],
                     "agent": agent.name,
                     **({"incremental": True} if delta else {}),
-                    **({"checklist": answers} if answers else {})},  # fmt: skip
+                    **({"checklist": answers} if answers else {}),
+                    **({"since": since, "lowered": lowered} if later else {})},  # fmt: skip
         )
         return ReviewResult(Outcome.PASSED if passed else Outcome.DEFECTS, family, findings)
+
+    @staticmethod
+    def _earlier(previous: Sequence[Prior], since: str, head: str, delta: str) -> str:
+        """The part of the prompt that makes this a later round."""
+        problems = "\n".join(
+            f"- {p.family}, {p.finding.severity}, {p.finding.path}: {p.finding.message}" for p in previous
+        ) or "(none: the earlier round passed)"
+        shown = f"\n{fence_for(delta)}diff\n{delta}\n{fence_for(delta)}\n\n" if delta else "\n"
+        return EARLIER.format(
+            fence=fence_for(problems), problems=problems, since=since[:12], head=head[:12], delta=shown,
+            delta_note=" The change since then is below, besides the whole change above." if delta else "",
+        )

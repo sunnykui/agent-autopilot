@@ -112,6 +112,11 @@ class ConformanceTest(unittest.TestCase):
                 result, _ = self.run_task(words)
                 self.assertIs(result.end_reason, reason)
 
+    def test_a_quota_end_carries_the_clis_own_words(self) -> None:
+        result, _ = self.run_task("quota")
+        self.assertIs(result.end_reason, EndReason.QUOTA)
+        self.assertIn("usage limit reached", result.detail)  # the reset time is read from these
+
     def test_timeout(self) -> None:
         result, _ = self.run_task("sleep", seconds=2)
         self.assertIs(result.end_reason, EndReason.TIMEOUT)

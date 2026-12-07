@@ -222,6 +222,8 @@ class CliAgent:
         said = f"{_tail(outcome.stderr)}\n{final_text}\n{_tail(outcome.stdout)}"
         for rule in spec.errors:
             if rule.pattern.search(said):
+                if rule.reason is EndReason.QUOTA:
+                    detail = said.strip()[-_TAIL:]  # the CLI's own words: they say when the quota is back
                 return AgentResult(rule.reason, usage, final_text, detail or rule.pattern.pattern)
         return AgentResult(EndReason.CRASHED, usage, final_text, detail or f"exit {outcome.exit_code}")
 
