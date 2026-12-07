@@ -102,6 +102,11 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             self.decide('[options]\n"intake.assignee" = "someone-else"\n')
 
+    def test_a_policy_cannot_widen_what_the_gate_fetches_from_the_web(self) -> None:
+        # Which web hosts the gate reads is the owner's decision (intake.read_hosts), never a repository's.
+        with self.assertRaises(ConfigError):
+            self.decide('[options]\n"intake.read_hosts" = ["example.org"]\n')
+
 
 if __name__ == "__main__":
     unittest.main()

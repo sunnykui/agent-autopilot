@@ -229,5 +229,96 @@ class GitHubTest(unittest.TestCase):
         self.assertFalse(os.environ.get("GIT_CONFIG_VALUE_0"))
 
 
+class TicketContextReadsTest(GitHubTest):
+    FILE = "/user-attachments/files/1/notes.txt"
+    UPLOAD = f"https://github.com{FILE}"
+    SIGNED = "https://objects.githubusercontent.com/signed/abc?sig=1"
+
+    def raw_forge(self, answers: list[tuple[int, dict[str, str], bytes]]) -> tuple[GitHubForge, list[tuple[str, Mapping[str, str]]]]:
+        sent: list[tuple[str, Mapping[str, str]]] = []
+
+        def raw(url: str, headers: Mapping[str, str], limit: int) -> tuple[int, Mapping[str, str], bytes]:
+            sent.append((url, dict(headers)))
+            return answers.pop(0)
+
+        forge, _ = self.forge({})
+        forge.raw = raw
+        return forge, sent
+
+    def test_comments_come_with_their_authors_and_issues_with_their_state(self) -> None:
+        forge, _ = self.forge({
+            ("GET", "/repos/o/r/issues/4/comments"): Response(200, [
+                {"user": {"login": "alice"}, "body": "first"}, {"user": None, "body": None}], {}),
+            ("GET", "/repos/o/r/issues/4"): Response(200, {
+                "number": 4, "title": "t", "body": "b", "state": "closed", "pull_request": {}, "user": {"login": "bob"},
+                "labels": [{"name": "x"}], "assignees": [{"login": "me"}]}, {}),
+        })  # fmt: skip
+        self.assertEqual([(c.author, c.body) for c in forge.issue_comments("o/r", 4)], [("alice", "first"), ("", "")])
+        view = forge.issue_view("o/r", 4)
+        assert view is not None
+        self.assertEqual((view.state, view.is_pull, view.author, view.assignees), ("closed", True, "bob", frozenset({"me"})))
+        self.assertIsNone(forge.issue_view("o/r", 99))
+
+    def test_file_text_reads_small_text_files_only(self) -> None:
+        import base64
+
+        def file(text: bytes, size: int | None = None) -> Response:
+            return Response(200, {"type": "file", "encoding": "base64", "size": size or len(text),
+                                  "content": base64.b64encode(text).decode()}, {})  # fmt: skip
+
+        forge, stub = self.forge({
+            ("GET", "/repos/o/r/contents/src/a.py?ref=main"): file(b"print(1)\n"),
+            ("GET", "/repos/o/r/contents/bin?ref=main"): file(b"\xff\xfe\x00"),
+            ("GET", "/repos/o/r/contents/big?ref=main"): file(b"x", size=5000),
+            ("GET", "/repos/o/r/contents/dir?ref=main"): Response(200, [{"name": "a"}], {}),
+        })  # fmt: skip
+        self.assertEqual(forge.file_text("o/r", "src/a.py", "main", max_bytes=1000), "print(1)\n")
+        self.assertTrue(stub.calls[0][1].endswith("/contents/src/a.py?ref=main"))
+        self.assertIsNone(forge.file_text("o/r", "bin", "main", max_bytes=1000))
+        self.assertIsNone(forge.file_text("o/r", "big", "main", max_bytes=1000))
+        self.assertIsNone(forge.file_text("o/r", "dir", "main", max_bytes=1000))
+        self.assertIsNone(forge.file_text("o/r", "../x", "main", max_bytes=1000))
+        self.assertIsNone(forge.file_text("o/r", "none", "main", max_bytes=1000))
+
+    def test_an_attachment_is_fetched_with_the_token_and_the_signed_address_without_it(self) -> None:
+        forge, sent = self.raw_forge([(302, {"Location": self.SIGNED}, b""),
+                                      (200, {"Content-Type": "text/plain; charset=utf-8"}, b"hello")])  # fmt: skip
+        got = forge.download(self.UPLOAD, max_bytes=100)
+        assert got is not None
+        self.assertEqual((got.content_type, got.data, got.truncated), ("text/plain", b"hello", False))
+        self.assertEqual(sent[0][1]["Authorization"], f"Bearer {TOKEN}")
+        self.assertEqual(sent[1][0], self.SIGNED)
+        self.assertNotIn("Authorization", sent[1][1])
+
+    def test_an_attachment_is_cut_at_the_limit(self) -> None:
+        forge, _ = self.raw_forge([(200, {"Content-Type": "image/png"}, b"x" * 11)])
+        got = forge.download("https://private-user-images.githubusercontent.com/1/a.png?jwt=x", max_bytes=10)
+        assert got is not None
+        self.assertEqual((len(got.data), got.truncated), (10, True))
+
+    def test_the_token_goes_only_to_github_and_only_for_uploads(self) -> None:
+        forge, sent = self.raw_forge([])
+        for url in (f"https://evil.test{self.FILE}", f"http://github.com{self.FILE}", "https://github.com/o/r/blob/main/a.py",
+                    f"https://github.com:8443{self.FILE}", f"https://user@github.com{self.FILE}",
+                    f"https://github.com.evil.test{self.FILE}"):  # fmt: skip
+            with self.subTest(url):
+                self.assertIsNone(forge.download(url, max_bytes=10))
+        self.assertEqual(sent, [])
+
+    def test_a_redirect_to_somewhere_else_is_not_followed(self) -> None:
+        for where in ("https://evil.test/x", "http://objects.githubusercontent.com/x", "https://169.254.169.254/x"):
+            forge, sent = self.raw_forge([(302, {"Location": where}, b"")])
+            with self.subTest(where):
+                self.assertIsNone(forge.download(self.UPLOAD, max_bytes=10))
+                self.assertEqual(len(sent), 1)
+
+    def test_attachment_errors(self) -> None:
+        forge, _ = self.raw_forge([(404, {}, b"")])
+        self.assertIsNone(forge.download(self.UPLOAD, max_bytes=10))
+        forge, _ = self.raw_forge([(503, {}, b"")])
+        with self.assertRaises(ForgeTemporaryError):
+            forge.download(self.UPLOAD, max_bytes=10)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,7 +25,7 @@ INTERFACE_VERSIONS: Mapping[str, int] = {
     "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
-    "Forge": 3,  # 2: fetch, issues, check_state; merge takes expected_base. 3: merge_sha, close_issue
+    "Forge": 4,  # 2: fetch, issues, check_state; merge takes expected_base. 3: merge_sha, close_issue. 4: context
     "Pipeline": 1,
 }
 
@@ -399,6 +399,37 @@ class Issue:
 
 
 @dataclass(frozen=True)
+class Comment:
+    """One comment on an issue or pull request, with its author's login. ``body`` is untrusted text (SPEC §3)."""
+
+    author: str
+    body: str
+
+
+@dataclass(frozen=True)
+class IssueView:
+    """An issue or pull request as read by number (any state). ``body`` is untrusted text (SPEC §3)."""
+
+    number: int
+    title: str
+    body: str
+    state: str  # "open" | "closed"
+    is_pull: bool = False
+    labels: frozenset[str] = frozenset()
+    assignees: frozenset[str] = frozenset()
+    author: str = ""
+
+
+@dataclass(frozen=True)
+class Download:
+    """A file read from the code host: its media type and its bytes (at most the limit asked for)."""
+
+    content_type: str
+    data: bytes
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
 class ChangedFile:
     """One file a pull request changes. ``previous`` is the old path of a rename ("" otherwise); ``patch``
     is GitHub's diff text for the file, None when GitHub left it out (binary or too large)."""
@@ -476,6 +507,25 @@ class Forge(Protocol):
     def comments(self, repo: str, number: int) -> Sequence[str]: ...
 
     def comment(self, repo: str, number: int, body: str) -> None: ...
+
+    def issue_comments(self, repo: str, number: int) -> Sequence[Comment]:
+        """Every comment on an issue or pull request, oldest first, with its author. Raises when it cannot tell."""
+        ...
+
+    def issue_view(self, repo: str, number: int) -> IssueView | None:
+        """The issue or pull request ``number`` in any state; ``None`` when it does not exist or the token cannot
+        see it. Raises when it cannot tell."""
+        ...
+
+    def file_text(self, repo: str, path: str, ref: str, *, max_bytes: int) -> str | None:
+        """A text file of ``repo`` at ``ref``; ``None`` when there is no such file, or it is binary or larger
+        than ``max_bytes``. Raises when it cannot tell."""
+        ...
+
+    def download(self, url: str, *, max_bytes: int) -> Download | None:
+        """A file attached to an issue (GitHub's upload hosts only), fetched with the token when it is private;
+        ``None`` when it is not readable (missing, not allowed, a host the code host does not own)."""
+        ...
 
     def merge(self, repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
         """Merge the pull request if its head still is ``expected_head`` and it still goes into

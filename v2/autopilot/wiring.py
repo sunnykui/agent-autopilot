@@ -47,6 +47,7 @@ from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.jsprojects import parse as parse_tests
 from autopilot.gate.mirror import Identity, Mirror
+from autopilot.gate.pagefetch import valid_pattern
 from autopilot.gate.report import Digest, Reports
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
@@ -203,6 +204,7 @@ def build(path: Path) -> Gate:
             protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
             high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
             hold_labels=_strings(values["intake.hold_labels"]),
+            read_hosts=_strings(values["intake.read_hosts"]),
             test_hint=_test_hint(*tests.get(name, (True, ()))),
             snapshot_bytes=number(values, "snapshot.max_bytes"),
             owner_merges=bool(values["merge.by_owner"]),
@@ -216,6 +218,9 @@ def build(path: Path) -> Gate:
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
+        for host in repos[name].read_hosts:
+            if not valid_pattern(host):
+                raise ConfigError(f"repos.{name}: intake.read_hosts: {host!r} is not a host name (or *.name)")
 
     try:
         accept_raw = {

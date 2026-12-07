@@ -49,6 +49,15 @@ BUILTIN = Schema(
             settable_in=ANY_LAYER,
         ),
         Option(
+            "intake.read_hosts",
+            Kind.STR_LIST,
+            (),
+            "Web hosts (a name, or *.name for its sub-domains) whose public pages the gate may read when a ticket"
+            " links to them. Any other web link is listed as not read. Only the host file sets it: what the gate"
+            " fetches is decided by the owner, not by a repository.",
+            stricter=Stricter.SUBSET,
+        ),
+        Option(
             "intake.assignee",
             Kind.STR,
             "",

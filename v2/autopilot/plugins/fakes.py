@@ -14,13 +14,16 @@ from autopilot.kernel.interfaces import (
     ChangeSet,
     CheckResult,
     CheckState,
+    Comment,
     DeliveryCapabilities,
     DeliveryUnavailable,
+    Download,
     EndReason,
     Finding,
     ForgeRejected,
     ForgeTemporaryError,
     Issue,
+    IssueView,
     Mode,
     Notice,
     Outcome,
@@ -232,6 +235,11 @@ class FakeForge:
     checks: dict[tuple[str, str], CheckState] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)  # repo -> a local git dir standing in for the remote
     closed_issues: set[tuple[str, int]] = field(default_factory=set)
+    talk: dict[tuple[str, int], list[Comment]] = field(default_factory=dict)  # comments people wrote
+    threads: dict[tuple[str, int], IssueView] = field(default_factory=dict)  # issues and pull requests read by number
+    files: dict[tuple[str, str, str], str] = field(default_factory=dict)  # (repo, path, ref) -> text
+    uploads: dict[str, Download] = field(default_factory=dict)  # attachment url -> file
+    read_error: Exception | None = None  # what reading comments, issues, files and uploads raises, when set
     writes: list[str] = field(default_factory=list)
     _fail: tuple[bool, bool] = (False, False)
 
@@ -319,6 +327,37 @@ class FakeForge:
 
     def comments(self, repo: str, number: int) -> Sequence[str]:
         return tuple(self.notes.get((repo, number), ()))
+
+    def issue_comments(self, repo: str, number: int) -> Sequence[Comment]:
+        if self.read_error is not None:
+            raise self.read_error
+        own = [Comment("owner", body) for body in self.notes.get((repo, number), ())]  # the gate writes as the owner
+        return (*self.talk.get((repo, number), ()), *own)
+
+    def issue_view(self, repo: str, number: int) -> IssueView | None:
+        if self.read_error is not None:
+            raise self.read_error
+        if (repo, number) in self.threads:
+            return self.threads[(repo, number)]
+        issue = next((i for i in self.open_issues.get(repo, []) if i.number == number), None)
+        if issue is None:
+            return None
+        state = "closed" if (repo, number) in self.closed_issues else "open"
+        return IssueView(number, issue.title, issue.body, state, False, issue.labels, issue.assignees, issue.author)
+
+    def file_text(self, repo: str, path: str, ref: str, *, max_bytes: int) -> str | None:
+        if self.read_error is not None:
+            raise self.read_error
+        text = self.files.get((repo, path, ref))
+        return text if text is not None and len(text.encode()) <= max_bytes else None
+
+    def download(self, url: str, *, max_bytes: int) -> Download | None:
+        if self.read_error is not None:
+            raise self.read_error
+        found = self.uploads.get(url)
+        if found is None:
+            return None
+        return Download(found.content_type, found.data[:max_bytes], len(found.data) > max_bytes)
 
     def comment(self, repo: str, number: int, body: str) -> None:
         self._write(f"comment {repo} #{number}", lambda: self.notes.setdefault((repo, number), []).append(body))

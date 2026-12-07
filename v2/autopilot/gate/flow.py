@@ -19,6 +19,8 @@ from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
+from autopilot.gate.pagefetch import PageFetcher
+from autopilot.gate.references import TicketContext, collect
 from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import Outcome as ReviewOutcome
@@ -40,6 +42,7 @@ from autopilot.kernel.interfaces import (
     IsolationBackend,
     IsolationError,
     Issue,
+    IssueView,
     LoginUnavailable,
     Notice,
     Notifier,
@@ -130,6 +133,7 @@ class Step(enum.Enum):
     APPROVED = "approved"  # the owner's signed approval sent a waiting ticket on
     STARTED = "started"  # handed to a ticket worker of its own
     CRASHED = "crashed"  # its worker died or hung
+    RELEASED = "released"  # its issue was closed or taken from the owner: the ticket was let go
     AGAIN = "again"  # internal: back to the writer within the same pass
 
 
@@ -148,6 +152,7 @@ class RepoConfig:
     delivers: bool = False  # merged work goes on to deployment and verification; tickets close there
     migration_dirs: tuple[str, ...] = ()  # a change touching these is merged and released by the owner (SPEC §6.4)
     hold_labels: tuple[str, ...] = ()  # more labels that hold a ticket like HOLD_LABEL (v1's skip labels)
+    read_hosts: tuple[str, ...] = ()  # web hosts whose public pages a ticket links to may be read (intake.read_hosts)
     test_hint: str = PYTHON_TESTS  # how tests are written here, for the writer
     snapshot_bytes: int = 200_000_000  # the largest snapshot handed to any room (option snapshot.max_bytes)
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
@@ -173,6 +178,12 @@ def resume_hint(ticket: str) -> str:
 
 ANALYSIS_TRIES = 2  # an analysis that gives no answer this many times is given up for that text
 TEXT_REFRESH_SECONDS = 300  # how often the texts of tickets being worked are compared with their issues
+INTAKE_TROUBLE_PASSES = 6  # intake that failed this many passes in a row (or ...
+INTAKE_TROUBLE_SECONDS = 1800  # ... for this long) is news for the owner, once; so is its recovery
+# Where a ticket's issue is looked at again: not once its change is on the main branch (the gate closes the issue then).
+_AFTER_MERGE = frozenset({State.MERGED, State.DEPLOYED, State.VERIFIED, State.ROLLED_BACK, State.REVERTING,
+                          State.CLOSED, State.RELEASED})  # fmt: skip
+_BEFORE_MERGE = frozenset({State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED})
 
 
 @dataclass(frozen=True)
@@ -214,7 +225,12 @@ class TicketFlow:
     # Analysis before work (gate/analysis.py): the strongest models first; none: the writer starts at once.
     analysts: Sequence[AgentAdapter] = ()
     analyst: Callable[[str], Analyst] | None = None
+    pages: Callable[[tuple[str, ...]], PageFetcher] = PageFetcher  # reads the web pages a ticket links to
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
+    _context_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # ticket -> last refresh
+    _views: dict[tuple[str, int], IssueView | None] = field(default_factory=dict, init=False, repr=False)
+    # repo -> [first failure at, failed passes, told (0 or 1)]
+    _trouble: dict[str, list[float]] = field(default_factory=dict, init=False, repr=False)
     _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
 
     # -- scheduler ----------------------------------------------------------
@@ -223,10 +239,12 @@ class TicketFlow:
         """One pass: settle unknown writes, wake due waits, follow published work, continue, take new work."""
         done: list[tuple[str, Step]] = []
         self._holds = {}  # hold labels are read afresh each pass
+        self._views = {}  # so are the issues themselves (closed, unassigned)
         done += self.reap_workers()
         self._ramp()
         self.broker.reconcile()
         self._wake_due()
+        self._let_go()
         # First: what the owner approved or merged goes on in this same pass.
         for ticket in self.ledger.tickets(State.WAITING_HUMAN):
             if self._held(ticket):
@@ -429,8 +447,10 @@ class TicketFlow:
             return None
         try:
             issues = sorted(self.forge.issues(cfg.repo, assignee=cfg.assignee), key=lambda i: i.number)
-        except (ForgeTemporaryError, ForgeRejected):  # this repository takes nothing this pass; the rest go on
+        except (ForgeTemporaryError, ForgeRejected) as error:  # this repository takes nothing this pass; the rest go on
+            self._intake_failed(cfg, error)
             return None
+        self._intake_worked(cfg)
         for issue in issues:
             if cfg.require_label and cfg.require_label not in issue.labels:
                 continue
@@ -449,6 +469,7 @@ class TicketFlow:
                 self.ledger.create_ticket(ticket, cfg.repo)
             # Recorded (again) even for a known eligible ticket: a crash may have come between the two writes.
             self._fact(ticket, issue=issue.number, title=issue.title, body=issue.body, kind=_kind(issue))
+            self._refresh_context(ticket, issue.body, force=True)  # the comments and links, before analysis reads them
             try:
                 self.ledger.move_ticket(ticket, State.CLAIMED, reason="assigned", slot_limit=self.limits.slots)
             except SlotsFull:
@@ -477,6 +498,9 @@ class TicketFlow:
         if step is not None:
             return step
         while True:
+            halted = self._halt(ticket, cfg)  # the issue may have been closed or held while the last step ran
+            if halted is not None:
+                return halted
             facts = self.ledger.facts(ticket)
             limits = self._lim(cfg)
             extra = _int(facts.get("owner_resumes")) * limits.rounds_on_resume
@@ -507,7 +531,7 @@ class TicketFlow:
             return None
         facts = self.ledger.facts(ticket)
         title, body = str(facts.get("title", "")), str(facts.get("body", ""))
-        key = text_key(title, body)
+        key = self._key(facts)
         if facts.get("analysis_of") == key:
             return None
         began = bool(facts.get("head"))
@@ -517,7 +541,8 @@ class TicketFlow:
         if failures >= ANALYSIS_TRIES:
             return None  # this text could not be analysed: the work goes on without it, as before analysts
         try:
-            found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body)
+            found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body,
+                                                   self._context_text(facts))  # fmt: skip
         except LoginUnavailable as error:
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
         except SandboxBusy as error:
@@ -543,9 +568,20 @@ class TicketFlow:
             return None
         return self._wait_human(ticket, why[:3000] + ". Edit the issue and resume it, or resume it as it is")
 
+    def _key(self, facts: Mapping[str, object]) -> str:
+        """What the ticket's analysis is tied to: its title, its body and the comments on it."""
+        found = TicketContext.from_fact(facts.get("context"))
+        return text_key(str(facts.get("title", "")), str(facts.get("body", "")),
+                        found.discussion() if found is not None else "")  # fmt: skip
+
+    def _context_text(self, facts: Mapping[str, object]) -> str:
+        """The comments on the ticket and what it links to, as reference material ("" when there is none)."""
+        found = TicketContext.from_fact(facts.get("context"))
+        return found.render() if found is not None else ""
+
     def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:
         """The analysis of the ticket's current text, if it is ready."""
-        if facts.get("analysis_of") != text_key(str(facts.get("title", "")), str(facts.get("body", ""))):
+        if facts.get("analysis_of") != self._key(facts):
             return None
         found = Analysis.from_fact(facts.get("analysis"))
         return found if found is not None and found.verdict != BLOCKED else None
@@ -572,12 +608,13 @@ class TicketFlow:
                 " for each case checked by a test, add or extend a test that fails without the change."
             )
             hints = (analysis.for_writer(), *hints)
+        talk = self._context_text(facts)
         task = TaskPackage(
             ticket,
             WRITER_PROMPT.format(
                 title=_one_line(str(facts.get("title", ""))), instructions=instructions, tests=cfg.test_hint
             ),
-            hints=(f"The ticket as filed:\n{facts.get('body', '')}", *hints),
+            hints=(f"The ticket as filed:\n{facts.get('body', '')}", *((talk,) if talk else ()), *hints),
         )
         # Counted before the run (a crash during it still counts); handed back when it never started or the
         # gate was stopped during it (a restart is not the writer's doing).
@@ -692,6 +729,9 @@ class TicketFlow:
                 f"the change touches the rules ({', '.join(protected[:5])}); it passed the tests and "
                 f"{required} independent reviews and waits for your signed approval before it is pushed"
             ))  # fmt: skip
+        halted = self._halt(ticket, cfg)  # reviews take long: nothing is pushed for an issue closed meanwhile
+        if halted is not None:
+            return halted
         return self._publish(ticket, cfg, Candidate(ticket, base, head, tuple(paths)), required, writer_family)
 
     def _review(
@@ -709,6 +749,9 @@ class TicketFlow:
             analysis = self._analysis(facts)
             if analysis is not None:
                 body = f"{body}\n\n{analysis.for_review()}"
+            talk = self._context_text(facts)
+            if talk:
+                body = f"{body}\n\n{talk}"
             try:
                 result = reviewer.review(agent, ticket, base, head, title, body, asked)
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
@@ -1061,6 +1104,26 @@ class TicketFlow:
         facts = self.ledger.facts(ticket)
         if (facts.get("title"), facts.get("body")) != (issue.title, issue.body):
             self._fact(ticket, title=issue.title, body=issue.body, kind=_kind(issue))
+        self._refresh_context(ticket, issue.body)
+
+    def _refresh_context(self, ticket: str, body: str, *, force: bool = False) -> None:
+        """Keep the comments on the ticket's issue and what it links to (``gate/references.py``). Read for the
+        tickets being worked only, every ``TEXT_REFRESH_SECONDS`` (``force``: now), and written when changed.
+        Never fails: what cannot be read is listed in the context as not read."""
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        facts = self.ledger.facts(ticket)
+        number = facts.get("issue")
+        if cfg is None or not isinstance(number, int) or self.ledger.ticket(ticket).position in _AFTER_MERGE:
+            return
+        now = self.clock()
+        if not force and now - self._context_seen.get(ticket, 0.0) < TEXT_REFRESH_SECONDS:
+            return
+        self._context_seen[ticket] = now
+        before = TicketContext.from_fact(facts.get("context"))
+        pages = self.pages(cfg.read_hosts) if cfg.read_hosts else None
+        found = collect(self.forge, cfg.repo, number, body, pages=pages, now=now, previous=before)
+        if found != before:
+            self._fact(ticket, context=found.to_fact())
 
     def _refresh_running(self, cfg: RepoConfig) -> None:
         """With every slot taken nothing is claimed, but edits to the tickets being worked still count: the issues
@@ -1071,8 +1134,10 @@ class TicketFlow:
         self._texts_seen[cfg.repo] = now
         try:
             issues = self.forge.issues(cfg.repo, assignee=cfg.assignee)
-        except (ForgeTemporaryError, ForgeRejected):
+        except (ForgeTemporaryError, ForgeRejected) as error:
+            self._intake_failed(cfg, error)
             return
+        self._intake_worked(cfg)
         for issue in issues:
             ticket = f"{cfg.repo}#{issue.number}"
             try:
@@ -1093,6 +1158,100 @@ class TicketFlow:
             return  # resumed with the text as it was; the next intake pass brings any edit
         if found:
             self._refresh_text(ticket, found[0])
+            self._refresh_context(ticket, found[0].body, force=True)  # a comment the owner just wrote counts
+
+    # -- an issue that is closed, taken away or held while its ticket is worked --------------------------
+
+    def _gone(self, cfg: RepoConfig, ticket: str, *, fresh: bool) -> str:
+        """Why the ticket's issue no longer asks for work ("" when it still does, or when that cannot be told).
+        Closed, or no longer assigned to the owner. Read once per pass unless ``fresh``."""
+        number = _int(self.ledger.facts(ticket).get("issue"))
+        key = (cfg.repo, number)
+        if fresh or key not in self._views:
+            try:
+                self._views[key] = self.forge.issue_view(cfg.repo, number)
+            except (ForgeTemporaryError, ForgeRejected):
+                return ""  # not knowing is not a reason to let go of work
+        view = self._views[key]
+        if view is None:
+            return ""
+        if view.state == "closed":
+            return "its issue was closed"
+        if cfg.assignee.casefold() not in {name.casefold() for name in view.assignees}:
+            return f"its issue is no longer assigned to {cfg.assignee}"
+        return ""
+
+    def _let_go(self) -> None:
+        """Tickets whose change is not on the main branch yet and whose issue was closed or taken from the
+        owner are let go (released). The pull request, if one is open, is left as it is: nothing more is written
+        for the ticket. After the merge the gate itself closes the issue, so those states are never looked at.
+        A ticket a worker is busy with is skipped; the worker looks before it writes."""
+        for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED,
+                                          State.WAITING_HUMAN, State.WAITING_RESOURCE):  # fmt: skip
+            if self.ledger.ticket(ticket).position not in _BEFORE_MERGE or self._held(ticket):
+                continue
+            self._owned(ticket, self._release_if_gone)
+
+    def _release_if_gone(self, ticket: str) -> Step:
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        why = self._gone(cfg, ticket, fresh=False) if cfg is not None else ""
+        return self._release(ticket, why) if why else Step.IDLE
+
+    def _release(self, ticket: str, why: str) -> Step:
+        try:
+            self.ledger.move_ticket(ticket, State.RELEASED, reason=why,
+                                    along=[(EventKind.GATE_DECISION, {"gate": "flow", "decision": "released",
+                                                                      "note": why})])  # fmt: skip
+        except (TransitionError, LedgerError):
+            return Step.IDLE  # it moved on meanwhile
+        self._notify(ticket, "released", f"let go: {why}. Nothing more is written for it; a pull request it has "
+                     "open is left as it is", urgent=False)  # fmt: skip
+        return Step.RELEASED
+
+    def _halt(self, ticket: str, cfg: RepoConfig) -> Step | None:
+        """Before the gate writes anything for a ticket being worked: its issue is read afresh. Closed or taken
+        from the owner: the ticket is let go. A hold label: nothing is written until it is removed."""
+        why = self._gone(cfg, ticket, fresh=True)
+        if why:
+            return self._release(ticket, why)
+        number = _int(self.ledger.facts(ticket).get("issue"))
+        try:
+            held = any(self.forge.held(cfg.repo, number, label) for label in cfg.holds())
+        except Exception:  # noqa: BLE001 - not knowing means held, as everywhere else
+            held = True
+        if held:
+            self._notify(ticket, "held", "stopped by a hold label (or labels that cannot be read) on its issue: "
+                         "nothing is written until it is removed", urgent=False)  # fmt: skip
+            return Step.IDLE
+        return None
+
+    # -- intake that keeps failing --------------------------------------------------------------------------
+
+    def _intake_failed(self, cfg: RepoConfig, error: Exception) -> None:
+        """The issue list of a repository could not be read. A few passes (or minutes) of that is weather; more
+        is news, told once with the cause."""
+        now = self.clock()
+        since, passes, told = self._trouble.setdefault(cfg.repo, [now, 0.0, 0.0])
+        self._trouble[cfg.repo][1] = passes = passes + 1
+        if not told and (passes >= INTAKE_TROUBLE_PASSES or now - since >= INTAKE_TROUBLE_SECONDS):
+            self._trouble[cfg.repo][2] = 1.0
+            minutes = max(1, round((now - since) / 60))
+            self.notifier.notify(Notice(
+                f"{cfg.repo}:intake-stuck:{since:.0f}", f"{cfg.repo}: intake keeps failing",
+                f"The issue list of {cfg.repo} could not be read in {passes:.0f} passes over {minutes} minutes "
+                f"({type(error).__name__}: {error})"[:300] + ". No new ticket is taken from it until this works again.",
+                True,
+            ))  # fmt: skip
+
+    def _intake_worked(self, cfg: RepoConfig) -> None:
+        """The issue list could be read: a trouble that was told is over (told once, too)."""
+        trouble = self._trouble.pop(cfg.repo, None)
+        if trouble is not None and trouble[2]:
+            minutes = max(1, round((self.clock() - trouble[0]) / 60))
+            self.notifier.notify(Notice(f"{cfg.repo}:intake-recovered:{trouble[0]:.0f}",
+                                        f"{cfg.repo}: intake works again",
+                                        f"The issue list of {cfg.repo} can be read again after {minutes} minutes.",
+                                        False))  # fmt: skip
 
     # -- the owner's approvals (SPEC §3) -------------------------------------
 

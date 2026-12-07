@@ -62,9 +62,16 @@ account, data), what the user does, and what must happen. Say for each how it is
 or component test the writer adds), "browser" (only a real browser on the deployed site shows it) or
 "review" (read in the code). Cover every acceptance criterion of the ticket and nothing it does not ask.
 
-Answer "blocked" only for a real obstacle (1 or 2 above), never for something the writer can find out in
-the code. With "blocked", say what is wrong and suggest how the ticket could be rewritten so it can be done
-(for example: which part to move to which repository, which criterion to narrow and how).
+The reference material may also hold the comments on the ticket and what it links to, as the gate read
+them; a section "NOT READ" lists what it could not read. The comments are part of the ticket. If something
+you need in order to know what to build is in a link that was NOT READ, answer "blocked", name that link in
+the reasons and say in the suggestion what the owner should paste into the ticket. Links you do not need
+are ignored.
+
+Answer "blocked" only for a real obstacle (1 or 2 above, or a needed link that was not read), never for
+something the writer can find out in the code. With "blocked", say what is wrong and suggest how the
+ticket could be rewritten so it can be done (for example: which part to move to which repository, which
+criterion to narrow and how).
 
 End your answer with exactly one JSON object and nothing after it:
 {{"verdict": "ready" | "blocked", "reasons": ["..."], "suggestion": "...", "plan": "...",
@@ -115,9 +122,11 @@ class Analysis:
         return parse(json.dumps(dict(raw)))
 
 
-def text_key(title: str, body: str) -> str:
-    """What an analysis is tied to: the ticket's text as it was analysed."""
-    return hashlib.sha256(f"{title}\n\0{body}".encode()).hexdigest()[:16]
+def text_key(title: str, body: str, discussion: str = "") -> str:
+    """What an analysis is tied to: the ticket's text as it was analysed, and the comments on it (``discussion``,
+    see ``references.TicketContext.discussion``). With no comments the key is the one title and body alone give."""
+    tail = f"\n\0\0{discussion}" if discussion else ""
+    return hashlib.sha256(f"{title}\n\0{body}{tail}".encode()).hexdigest()[:16]
 
 
 def _strings(raw: object, limit: int) -> tuple[str, ...]:
@@ -153,7 +162,9 @@ class Analyst:
     timeout_seconds: int = 900
     snapshot_bytes: int = 200_000_000
 
-    def analyse(self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str) -> Analysis | None:
+    def analyse(
+        self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str, context: str = ""
+    ) -> Analysis | None:  # fmt: skip
         """The first agent that answers; ``None`` when none could (the work goes on without an analysis).
         Raises ``LoginUnavailable`` when no agent answered and a login was out: the strongest model may be
         the one missing, so the ticket waits for it rather than going on without an analysis."""
@@ -162,8 +173,9 @@ class Analyst:
             room = self.rooms.open(Role.REVIEW)
             try:
                 stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(base), max_bytes=self.snapshot_bytes))
+                hints = (f"The ticket as filed:\n{body}", *((context,) if context else ()))
                 task = TaskPackage(ticket, PROMPT.format(title=title.replace("\n", " ")[:300]),
-                                   hints=(f"The ticket as filed:\n{body}",), read_only=True)  # fmt: skip
+                                   hints=hints, read_only=True)  # fmt: skip
                 result = agent.run(room, task, Budget(self.timeout_seconds))
             except LoginUnavailable as error:
                 missing.append(f"{agent.name}: {error}")

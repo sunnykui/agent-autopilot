@@ -30,9 +30,12 @@ from pathlib import Path
 from autopilot.kernel.interfaces import (
     ChangedFile,
     CheckState,
+    Comment,
+    Download,
     ForgeRejected,
     ForgeTemporaryError,
     Issue,
+    IssueView,
     PullRequest,
 )
 
@@ -41,6 +44,11 @@ _SHA = re.compile(r"^[0-9a-f]{40}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
 _TIMEOUT = 30
 _PAGES = 20
+# Where an issue's uploads live. Only these hosts are ever read for an attachment; the token goes to
+# github.com alone, and the short-lived signed address it answers with is fetched without it.
+_UPLOAD_HOSTS = ("github.com", "private-user-images.githubusercontent.com", "user-images.githubusercontent.com")
+_SIGNED_HOST_SUFFIXES = (".githubusercontent.com", ".amazonaws.com")
+_UPLOAD_PATH = re.compile(r"^/(user-attachments/|[\w.-]+/[\w.-]+/assets/)")
 
 
 @dataclass(frozen=True)
@@ -51,6 +59,8 @@ class Response:
 
 
 Transport = Callable[[str, str, Mapping[str, str], bytes | None], Response]
+#: (url, headers, most bytes wanted) -> (status, headers, body); redirects are answered, never followed.
+RawTransport = Callable[[str, Mapping[str, str], int], tuple[int, Mapping[str, str], bytes]]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -80,6 +90,20 @@ def urllib_transport(method: str, url: str, headers: Mapping[str, str], data: by
         raise ForgeTemporaryError(f"{method} {url.split('?')[0]}: {type(error).__name__}") from error
 
 
+def urllib_raw(url: str, headers: Mapping[str, str], limit: int) -> tuple[int, Mapping[str, str], bytes]:
+    request = urllib.request.Request(url, headers=dict(headers))
+    try:
+        with _OPENER.open(request, timeout=_TIMEOUT) as reply:  # noqa: S310 - https, a fixed host list
+            return reply.status, dict(reply.headers), reply.read(limit + 1)
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, dict(error.headers), error.read(limit + 1)
+        finally:
+            error.close()
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise ForgeTemporaryError(f"GET {url.split('?')[0]}: {type(error).__name__}") from error
+
+
 @dataclass
 class GitHubForge:
     """``mirrors`` maps a repository to the gate's bare mirror of it (where pushed commits live)."""
@@ -89,6 +113,7 @@ class GitHubForge:
     api: str = "https://api.github.com"
     web: str = "https://github.com"
     transport: Transport = urllib_transport
+    raw: RawTransport = urllib_raw
     git: str = "git"
     name: str = "github"
 
@@ -247,6 +272,70 @@ class GitHubForge:
     def comments(self, repo: str, number: int) -> Sequence[str]:
         items = self._get_all(f"/repos/{_repo(repo)}/issues/{int(number)}/comments")
         return tuple(str(item.get("body") or "") for item in items if isinstance(item, dict))
+
+    def issue_comments(self, repo: str, number: int) -> Sequence[Comment]:
+        items = self._get_all(f"/repos/{_repo(repo)}/issues/{int(number)}/comments")
+        return tuple(
+            Comment(str((item.get("user") or {}).get("login") or ""), str(item.get("body") or ""))
+            for item in items
+            if isinstance(item, dict)
+        )
+
+    def issue_view(self, repo: str, number: int) -> IssueView | None:
+        item = self._get(f"/repos/{_repo(repo)}/issues/{int(number)}")
+        if not isinstance(item, dict) or not isinstance(item.get("number"), int):
+            return None
+        return IssueView(
+            number=item["number"],
+            title=str(item.get("title") or ""),
+            body=str(item.get("body") or ""),
+            state="closed" if item.get("state") == "closed" else "open",
+            is_pull="pull_request" in item,
+            labels=frozenset(_names(item.get("labels"), "name")),
+            assignees=frozenset(_names(item.get("assignees"), "login")),
+            author=str((item.get("user") or {}).get("login", "")),
+        )
+
+    def file_text(self, repo: str, path: str, ref: str, *, max_bytes: int) -> str | None:
+        if not path or ".." in path.split("/") or not ref or ref.startswith("-"):
+            return None
+        body = self._get(f"/repos/{_repo(repo)}/contents/{_quote(path)}?ref={urllib.parse.quote(ref, safe='')}")
+        if not isinstance(body, dict) or body.get("type") != "file":
+            return None  # a directory, a link or a submodule
+        size, content = body.get("size"), body.get("content")
+        if not isinstance(size, int) or size > max_bytes or body.get("encoding") != "base64":
+            return None
+        try:
+            return base64.b64decode(str(content or "")).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None  # binary
+
+    def download(self, url: str, *, max_bytes: int) -> Download | None:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "https" or host not in _UPLOAD_HOSTS or parts.port not in (None, 443) or parts.username:
+            return None
+        if host == "github.com" and not _UPLOAD_PATH.match(parts.path):
+            return None
+        headers = {"User-Agent": "autopilot", "Accept": "*/*"}
+        if host == "github.com":
+            headers["Authorization"] = f"Bearer {self._token()}"
+        status, reply, data = self.raw(url, headers, max_bytes)
+        if status in (301, 302, 303, 307, 308):
+            where = {k.lower(): v for k, v in reply.items()}.get("location", "")
+            target = urllib.parse.urlsplit(urllib.parse.urljoin(url, where))
+            if target.scheme != "https" or target.username or not (target.hostname or "").lower().endswith(
+                _SIGNED_HOST_SUFFIXES
+            ):
+                return None
+            # The signed address carries its own permission; the token stays behind.
+            status, reply, data = self.raw(target.geturl(), {"User-Agent": "autopilot", "Accept": "*/*"}, max_bytes)
+        if status >= 500 or status == 429:
+            raise ForgeTemporaryError(f"GET {host}: {status}")
+        if status != 200:
+            return None
+        kind = {k.lower(): v for k, v in reply.items()}.get("content-type", "")
+        return Download(kind.split(";")[0].strip().lower(), data[:max_bytes], len(data) > max_bytes)
 
     def issues(self, repo: str, *, assignee: str) -> Sequence[Issue]:
         who = urllib.parse.quote(assignee, safe="")
