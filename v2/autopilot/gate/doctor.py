@@ -239,6 +239,7 @@ class Doctor:
 
     def _token(self) -> Finding:
         assert self.token_file is not None
+        # In the gate's own process (never a room): readable and holding more than blanks.
         try:
             ok = bool(self.token_file.read_text(encoding="utf-8").strip())
         except OSError:

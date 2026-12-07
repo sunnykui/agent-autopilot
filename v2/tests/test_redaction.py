@@ -91,7 +91,7 @@ class ExitsTest(unittest.TestCase):
         self.ledger.move_ticket("o/r#1", State.CLAIMED, reason="x", slot_limit=2)
         self.ledger.move_ticket("o/r#1", State.RUNNING, reason="x")
         self.ledger.move_ticket("o/r#1", State.WAITING_HUMAN, reason=f"clone failed: {GITHUB}", wake="owner:o/r#1")
-        flow = SimpleNamespace(repos={}, limits=Limits())
+        flow = SimpleNamespace(repos={}, limits=Limits(), issue_gone=lambda ticket: False)
         reports = Reports(self.ledger, flow, FakeNotifier())  # type: ignore[arg-type]
         self.assertIn("clone failed", reports.daily())
         self.assertNotIn("ghp_", reports.daily())

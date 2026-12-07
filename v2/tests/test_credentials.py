@@ -33,7 +33,9 @@ V2 = Path(__file__).resolve().parent.parent
 PACKAGE = V2 / "autopilot"
 # The modules that may name the token file: the code host plugin reads it; the read-only shadow run builds that
 # plugin from a path, and the command line passes the path to it.
-MAY_NAME_THE_TOKEN_FILE = {"plugins/forge_github.py", "shadow.py", "__main__.py"}
+# The gate's own process only, never a room: wiring hands the path to the plugin and the doctor, and the doctor
+# checks that the file is readable and not blank.
+MAY_NAME_THE_TOKEN_FILE = {"plugins/forge_github.py", "shadow.py", "__main__.py", "wiring.py", "gate/doctor.py"}
 
 
 @dataclass
