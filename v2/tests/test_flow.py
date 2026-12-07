@@ -16,6 +16,8 @@ from autopilot.gate.approve import apply, ask, give
 from autopilot.gate.broker import Broker, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import Candidate, PatchRules, WriteExecutor
 from autopilot.gate.flow import (
+    LOGIN_QUICK_TRIES,
+    LOGIN_WAIT_SECONDS,
     Limits,
     RepoConfig,
     ResumeError,
@@ -35,9 +37,11 @@ from autopilot.kernel.interfaces import (
     EndReason,
     ForgeRejected,
     Issue,
+    LoginUnavailable,
     PullRequest,
     Role,
     Sandbox,
+    SandboxBusy,
     TaskPackage,
     Usage,
 )
@@ -553,6 +557,56 @@ class FlowTest(unittest.TestCase):
         self.now[0] += 3600
         self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
         self.assertEqual(len(self.writer.started), runs)
+
+    def test_a_short_login_is_tried_again_after_the_login_sync_interval(self) -> None:
+        # Seen live (#24): the login was renewed minutes after the check, and the ticket slept 30 minutes.
+        flow = self.flow()
+
+        def short(*args: object, **kwargs: object) -> object:
+            raise LoginUnavailable("valid 600 s, needs 3900 s")
+
+        self.writer.run = short  # type: ignore[method-assign,assignment]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        wake = self.ledger.ticket("o/r#1").wake
+        self.assertEqual(wake, f"at:{self.now[0] + LOGIN_WAIT_SECONDS:.0f}")
+        self.assertLessEqual(LOGIN_WAIT_SECONDS, 300)
+        # Waiting is not writing: a run that never started does not use up the ticket's writer runs.
+        for _ in range(3):
+            self.now[0] += LOGIN_WAIT_SECONDS
+            self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertEqual(self.ledger.facts("o/r#1").get("writer_runs", 0), 0)
+        opener = self.rooms.open
+
+        def taken(role: Role) -> Sandbox:
+            raise SandboxBusy(role.value)
+
+        self.rooms.open = taken  # type: ignore[method-assign,assignment]  # nor does a work room that is taken
+        self.now[0] += LOGIN_WAIT_SECONDS
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.rooms.open = opener  # type: ignore[method-assign]
+        self.assertEqual(self.ledger.facts("o/r#1").get("writer_runs", 0), 0)
+        self.assertEqual(self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 4)  # the taken room was no login wait
+        # After an hour of quick tries: the general pace, and the owner hears once.
+        for _ in range(LOGIN_QUICK_TRIES - 4):
+            self.now[0] += LOGIN_WAIT_SECONDS
+            flow.run_once()
+        self.assertEqual(self.notifier.sent, [])
+        for _ in range(2):
+            self.now[0] += 1800
+            self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertEqual(self.ledger.ticket("o/r#1").wake, f"at:{self.now[0] + Limits().resource_wait_seconds:.0f}")
+        self.assertEqual([n.title for n in self.notifier.sent], [f"o/r#1: login {self.writer.name}"])
+        del self.writer.run  # the login is back
+        self.now[0] += 1800
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 0)
+
+    def test_a_writer_turned_away_by_its_login_waits_for_the_login(self) -> None:
+        self.writer.end_reason = EndReason.NOT_LOGGED_IN
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertEqual(self.ledger.ticket("o/r#1").wake, f"at:{self.now[0] + LOGIN_WAIT_SECONDS:.0f}")
+        self.assertEqual(self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 1)
 
     def test_a_fault_in_one_ticket_does_not_stop_the_pass(self) -> None:
         flow = self.flow()

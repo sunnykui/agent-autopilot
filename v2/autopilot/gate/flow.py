@@ -55,6 +55,11 @@ HIGH_RISK_PATHS = (
 
 
 LARGE_CHANGE_FILES = 25  # v1 never merged more than this by itself; v2 has two families review it
+# A login that is missing or ends too soon is usually renewed on the host within minutes and copied over
+# every 5 minutes (install/logins.sh): look again after one copy. Each look stages a room before the
+# agent checks its login, so after an hour the general resource wait applies and the owner hears once.
+LOGIN_WAIT_SECONDS = 300
+LOGIN_QUICK_TRIES = 12
 
 
 def is_high_risk(paths: Sequence[str], dirs: Sequence[str]) -> bool:
@@ -378,17 +383,21 @@ class TicketFlow:
             WRITER_PROMPT.format(title=_one_line(str(facts.get("title", ""))), instructions=instructions),
             hints=(f"The ticket as filed:\n{facts.get('body', '')}", *hints),
         )
-        self._fact(ticket, writer_runs=_int(facts.get("writer_runs")) + 1)
+        # Counted before the run (a crash during it still counts); handed back when it never started.
+        runs = _int(facts.get("writer_runs"))
+        self._fact(ticket, writer_runs=runs + 1)
         try:
             room = self.rooms.open(Role.WORK)
         except SandboxBusy:
+            self._fact(ticket, writer_runs=runs)
             return self._wait_resource(ticket, "no work room free", seconds=300)
         try:
             baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=200_000_000))
             result = self.writer.run(room, task, Budget(self._lim(cfg).work_timeout))
             patch = collect_patch(room, baseline) if result.end_reason is EndReason.COMPLETED else b""
         except LoginUnavailable as error:
-            return self._wait_resource(ticket, f"model login: {error}")
+            self._fact(ticket, writer_runs=runs)
+            return self._wait_login(ticket, self.writer.name, f"model login: {error}")
         except IsolationError as error:
             return self._retry_or_human(ticket, facts, f"work room failed: {error}")
         finally:
@@ -403,7 +412,10 @@ class TicketFlow:
                 "usd": result.usage.cost_usd,
             },
         )
-        if result.end_reason in (EndReason.QUOTA, EndReason.NOT_LOGGED_IN):
+        if result.end_reason is EndReason.NOT_LOGGED_IN:
+            return self._wait_login(ticket, self.writer.name, "writer: not_logged_in")
+        self._login_ok(ticket, self.writer.name)
+        if result.end_reason is EndReason.QUOTA:
             return self._wait_resource(ticket, f"writer: {result.end_reason.value}")
         if result.end_reason is not EndReason.COMPLETED:
             return self._retry_or_human(
@@ -473,12 +485,15 @@ class TicketFlow:
                 result = reviewer.review(agent, ticket, base, head, title, body)
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
                     result = reviewer.review(agent, ticket, base, head, title, body)
-            except (LoginUnavailable, SandboxBusy) as error:
-                return self._wait_resource(ticket, f"reviewer {agent.name}: {error}")
+            except LoginUnavailable as error:
+                return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
+            except SandboxBusy as error:
+                return self._wait_resource(ticket, f"reviewer {agent.name}: {error}", seconds=300)
             except IsolationError as error:
                 return self._reviewer_fault(ticket, f"reviewer {agent.name}: room failed: {error}")
             if result.outcome is ReviewOutcome.REVIEWER_FAULT:
                 return self._reviewer_fault(ticket, f"reviewer {agent.name} keeps failing: {result.note}")
+            self._login_ok(ticket, agent.name)
             if result.outcome is ReviewOutcome.DEFECTS:
                 findings += [f"[{f.severity}] {f.path}: {f.message}" for f in result.findings if f.severity != "low"]
         if findings:
@@ -685,6 +700,26 @@ class TicketFlow:
         if failures > 1:
             return self._wait_human(ticket, why)
         return Step.AGAIN
+
+    def _wait_login(self, ticket: str, agent: str, why: str) -> Step:
+        """Waiting for ``agent``'s model login: quickly at first, then at the general pace with one notice.
+        Counted per agent, so one agent that works does not hide another whose login never comes."""
+        key = f"login_waits.{agent}"
+        waits = _int(self.ledger.facts(ticket).get(key)) + 1
+        self._fact(ticket, **{key: waits})
+        if waits <= LOGIN_QUICK_TRIES:
+            return self._wait_resource(ticket, why, seconds=LOGIN_WAIT_SECONDS)
+        if waits == LOGIN_QUICK_TRIES + 1:
+            hours = LOGIN_QUICK_TRIES * LOGIN_WAIT_SECONDS / 3600
+            self._notify(ticket, f"login {agent}", f"has waited {hours:g} h for a model login and keeps waiting: {why}",
+                         urgent=False)  # fmt: skip
+        return self._wait_resource(ticket, why)
+
+    def _login_ok(self, ticket: str, agent: str) -> None:
+        """``agent`` ran with a working login: its next shortage starts with quick tries again."""
+        key = f"login_waits.{agent}"
+        if _int(self.ledger.facts(ticket).get(key)):
+            self._fact(ticket, **{key: 0})
 
     def _wait_resource(self, ticket: str, why: str, *, seconds: int | None = None) -> Step:
         wake = f"at:{self.clock() + (seconds or self.limits.resource_wait_seconds):.0f}"
