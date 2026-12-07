@@ -88,6 +88,8 @@ install_all() {
 
     install -d -m 0755 -o root -g root "$(dirname "$LAUNCHER")" "$CONFIG_DIR" "$base/runs"
     install -d -m 0700 -o root -g root "$base/runs/.trash"
+    # The dependency cache: root's, readable by every run (outside the hidden base), filled by `keep` only.
+    install -d -m 0755 -o root -g root "/var/cache/$prefix-deps"
     install -m 0755 -o root -g root "$here/launch.py" "$LAUNCHER"
     for role in "${LAUNCHABLE[@]}"; do
         id "$prefix-$role" >/dev/null
@@ -114,6 +116,7 @@ print(json.dumps(kept | {
     "max_tasks": 4096,
     "max_memory_mb": max(1024, memory_mb * 2 // 5),
     "path": path,
+    "deps_cache": {"dir": f"/var/cache/{prefix}-deps", "max_entries": 8, "max_bytes": 6_000_000_000},
 }, indent=2))
 PY
     install -m 0644 -o root -g root "$tmp" "$CONFIG_DIR/launcher.json"

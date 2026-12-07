@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
+import os
 import posixpath
 import secrets
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,9 +31,12 @@ from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.rooms import REPO_DIR, overlay_files, stage_snapshot
 from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
-from autopilot.kernel.ledger import Ledger, Verdict
+from autopilot.kernel.ledger import EventKind, Ledger, Verdict
+
+log = logging.getLogger(__name__)
 
 TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
+DEPS_FAILED, DEPS_RETRY_SECONDS = "deps_cache_failed", 6 * 3600
 VERIFY_PATH = ".autopilot/verify"
 
 PASSED, FAILED, MISSING, ERROR, SKIPPED = "passed", "failed", "missing", "error", "skipped"
@@ -111,6 +117,7 @@ class TestRules:
     # False (tests.required = false, with no Python run and no projects): a repository without tests, such as
     # scripts or configuration; no test runs, its required CI checks and the reviews decide.
     required: bool = True
+    deps_cache: str = "/var/cache/ap2-deps"  # the launcher's dependency cache (read-only to the gate and runs)
 
 
 def module_of(test_id: str) -> str:
@@ -234,9 +241,11 @@ class TestChecker:
         runners: list[list[str]] = []
         if self.rules.python:
             runners.append(["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern])
-        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root)
+        cached = self._cached(tree)
+        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root, cached)
         if projects:
             runners.append(["python3", "-I", "-c", jsprojects.RUNNER, REPO_DIR, json.dumps(projects)])
+        verify = [{**v, "cache": cached.get(v["dir"], "")} for v in verify]
         runs: list[TestRun] = []
         room = self.rooms.open(Role.EXEC)
         try:
@@ -277,6 +286,7 @@ class TestChecker:
         verify = [] if self._verify_script(base) is not None else jsprojects.verify_spec(
             self.rules.projects, paths, self.rules.node_root)
         verified: list[RunOutcome] = []
+        self._warm(self.mirror.tree_of(base), paths)
         candidate_run = self._run(self.mirror.tree_of(head), paths, verify, verified)
         early = verified[0] if verified else None
         if not candidate_run.ok:
@@ -293,19 +303,77 @@ class TestChecker:
             # A file the change deletes relates to nothing on the candidate: the tests that used it are found
             # on the base, where they still pass, and then count as lost when the candidate does not pass them.
             deleted = [q for q in paths if self.mirror.file_blob(head, q) is None]
-            base_run = self._declared_in(room, sorted(set(changed) | failing | set(deleted)))
+            cached = self._cached(self.mirror.tree_of(base))
+            base_run = self._declared_in(room, sorted(set(changed) | failing | set(deleted)), cached)
             if not changed:
                 return base_run, candidate_run, base_run, early
             present = {p: self.mirror.file_blob(head, p) for p in support}
             files = {p: self.mirror.blob(b, max_bytes=self.snapshot_bytes) for p, b in present.items() if b}
             overlay_files(room, files, [p for p, b in present.items() if b is None])
-            mixed_run = self._declared_in(room, changed)
+            mixed_run = self._declared_in(room, changed, cached)
         finally:
             room.close()
         return base_run, candidate_run, mixed_run, early
 
-    def _declared_in(self, room: Sandbox, paths: Sequence[str]) -> TestRun:
-        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root)
+    def _keys(self, tree: str) -> dict[str, str]:
+        """Project dir -> the cache key of its dependencies in ``tree``, for projects that keep a cache."""
+        out = {}
+        for project in self.rules.projects:
+            if project.cache_inputs:
+                out[project.dir] = project.deps_key(self.mirror.files_under(tree, project.dir))
+        return out
+
+    def _cached(self, tree: str) -> dict[str, str]:
+        """Project dir -> the cache tree to copy in place of installing, for those already in the cache."""
+        out = {}
+        for directory, key in self._keys(tree).items():
+            path = os.path.join(self.rules.deps_cache, key)
+            if os.path.isdir(path):
+                out[directory] = path
+        return out
+
+    def _warm(self, base_tree: str, paths: Sequence[str]) -> None:
+        """Fill the dependency cache for the touched projects from the base's tree, in a room where only their
+        install runs (a candidate's tree never goes into the cache). A failure only costs the speed-up."""
+        keys = self._keys(base_tree)
+        touched = {p.dir for p in self.rules.projects if any(p.owns(q) for q in paths)}
+        now = time.time()
+        missing = {
+            d: k for d, k in keys.items()
+            if d in touched and not os.path.isdir(os.path.join(self.rules.deps_cache, k))
+            # A key that could not be kept lately is not tried on every check (each try is a whole install).
+            and now - float(str(self.ledger.facts(f"{DEPS_FAILED}:{k}").get(DEPS_FAILED) or 0)) > DEPS_RETRY_SECONDS
+        }  # fmt: skip
+        if not missing:
+            return
+        argv = ["python3", "-I", "-c", jsprojects.PREPARE, REPO_DIR,
+                json.dumps(jsprojects.prepare_spec(self.rules.projects, missing, self.rules.node_root))]  # fmt: skip
+        try:
+            room = self.rooms.open(Role.EXEC)
+            try:
+                keep = getattr(room, "keep", None)
+                if keep is None:
+                    return
+                stage_snapshot(room, self.mirror.snapshot(base_tree, max_bytes=self.snapshot_bytes))
+                outcome = room.run(argv, timeout_seconds=self.rules.timeout_seconds)
+                lines = outcome.stdout.decode("utf-8", "replace").splitlines()
+                for key in missing.values():
+                    try:
+                        if f"kept {key}" not in lines:
+                            raise IsolationError(f"not kept ({' | '.join(lines)[-300:]})")
+                        keep(key)
+                    except IsolationError as error:
+                        log.warning("dependency cache: %s", error)
+                        self.ledger.record(EventKind.FACT, f"{DEPS_FAILED}:{key}", {DEPS_FAILED: now})
+            finally:
+                room.close()
+        except SandboxBusy:
+            raise
+        except IsolationError as error:
+            log.warning("dependency cache: %s", error)
+
+    def _declared_in(self, room: Sandbox, paths: Sequence[str], cached: Mapping[str, str]) -> TestRun:
+        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root, cached)
         if not projects:
             return TestRun({})
         nonce = self.nonce()
@@ -394,7 +462,8 @@ class TestChecker:
         declared: list[dict[str, Any]] = []
         if script is None and self.rules.projects:
             paths = [c.path for c in self.mirror.changes(base, self.mirror.tree_of(head))]
-            declared = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root)
+            declared = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root,
+                                              self._cached(self.mirror.tree_of(head)))
         if script is None and self.rules.projects and not declared:
             # The host declares how this repository is checked, and the change touches no project with a
             # verify command: there is no main flow of its own to run (CI is still required).

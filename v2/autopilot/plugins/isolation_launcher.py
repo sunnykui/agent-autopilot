@@ -100,6 +100,16 @@ class LauncherSandbox:
         if done.returncode != 0:
             raise IsolationError(f"could not hand over login {name!r}: {_tail(done.stderr)}")
 
+    def keep(self, key: str) -> None:
+        """Hand ``$HOME/.gate-deps/<key>`` to the host's read-only dependency cache (only after a run that
+        installed reviewed code and nothing else)."""
+        if self.closed:
+            raise IsolationError("sandbox is closed")
+        done = subprocess.run([*self.command, "keep", self.role_name, self.run_id, key], capture_output=True,
+                              check=False, stdin=subprocess.DEVNULL)  # fmt: skip
+        if done.returncode != 0:
+            raise IsolationError(f"could not keep dependencies: {_tail(done.stderr)}")
+
     def close(self) -> None:
         if self.closed:
             return

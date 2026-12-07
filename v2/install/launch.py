@@ -11,6 +11,7 @@ anything as root or as the gate, and it reads no file the caller names.
     launch destroy ROLE RUN_ID
     launch list ROLE                           -> prints existing run ids
     launch login ROLE RUN_ID NAME --min-valid SEC   -> puts a model login into the run home
+    launch keep ROLE RUN_ID KEY                -> moves the run's .gate-deps/KEY into the dependency cache
 
 ``run`` passes stdin, stdout and stderr through, so files go in and out as
 streams handled by the role user itself (for example ``tar``); the launcher
@@ -51,6 +52,8 @@ CONFIG_PATH = "/etc/autopilot/launcher.json"
 EX_USAGE, EX_SOFTWARE, EX_TEMPFAIL, EX_TIMEOUT = 64, 70, 75, 124
 
 RUN_ID = re.compile(r"^[0-9a-f]{16}$")
+DEPS_KEY = re.compile(r"^[0-9a-f]{64}$")
+MAX_FILES = 1_000_000  # entries in one kept dependency tree
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 RESERVED_ENV = {"HOME", "USER", "LOGNAME", "PATH", "SHELL", "LANG"}
 NAME = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
@@ -143,7 +146,18 @@ def load_config():
         # Rooms that run repository code hold no credentials at all (SPEC §4.1).
         if set(allowed) & (set(exclusive) | {custodian}):
             raise RuntimeError(f"login {name!r} may not go to a code-execution room or the custodian")
+    deps = cfg.get("deps_cache")
+    if deps is not None:
+        ok = isinstance(deps, dict) and isinstance(deps.get("dir"), str) and trusted(deps["dir"], directory=True)
+        for key in ("max_entries", "max_bytes"):
+            value = deps.get(key) if isinstance(deps, dict) else None
+            ok = ok and not isinstance(value, bool) and isinstance(value, int) and value > 0
+        if not ok:
+            raise RuntimeError("deps_cache: a root-only dir, max_entries and max_bytes")
+        if any(deps["dir"] == h or deps["dir"].startswith(h.rstrip("/") + "/") for h in hidden):
+            raise RuntimeError("deps_cache must be visible to runs (outside hidden_dirs)")
     return {
+        "deps_cache": deps,
         "custodian": custodian,
         "seeds_dir": seeds_dir,
         "logins": logins,
@@ -476,6 +490,100 @@ def cmd_login(cfg, args):
     return 0
 
 
+def cmd_keep(cfg, args):
+    """Move a dependency tree a run prepared into the shared, read-only dependency cache.
+
+    The gate calls this only for a room where nothing but the install of reviewed code has run, right after
+    that run (every process of it is gone: ``run`` kills its control group). The copy belongs to root, has no
+    write, set-user or set-group bits, and holds only directories, regular files and symbolic links; runs read
+    it and copy it into their own home. The key is the gate's hash of what the install reads.
+    """
+    if len(args) != 3:
+        raise Refused("usage: keep ROLE RUN_ID KEY")
+    role, run_id, key = args
+    deps = cfg["deps_cache"]
+    if deps is None:
+        raise Refused("no deps_cache in the launcher config")
+    if role not in cfg["exclusive"]:
+        raise Refused("only a test room's dependencies are kept")
+    if not DEPS_KEY.match(key):
+        raise Refused("bad key")
+    user = role_user(cfg, role)
+    parent = role_dir(cfg, role)
+    # The role's lock keeps the run as it is; the cache's lock keeps two lanes from keeping or pruning at once.
+    with RoleLock(parent), RoleLock(deps["dir"]):
+        home = run_home(cfg, role, run_id, user)
+        stop_units(unit_prefix(cfg, role, run_id) + "*.service")  # nothing of the run may change the tree now
+        final = os.path.join(deps["dir"], key)
+        if os.path.lexists(final):
+            return 0
+        source = home
+        for part in (".gate-deps", key):
+            source = os.path.join(source, part)
+            st = os.lstat(source)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != user.pw_uid:
+                raise Refused(f"{part} is not a directory of the run")
+        # Measured before anything is copied, without following links: a huge tree never reaches the disk.
+        total = files = 0
+        for top, dirs, names in os.walk(source):
+            for name in dirs + names:
+                st = os.lstat(os.path.join(top, name))
+                total, files = total + max(st.st_size, st.st_blocks * 512), files + 1  # a sparse file counts whole
+                if total > deps["max_bytes"] or files > MAX_FILES:
+                    raise Refused(f"more than {deps['max_bytes']} bytes or {MAX_FILES} entries")
+        staging = os.path.join(deps["dir"], f".new.{key}.{secrets.token_hex(4)}")
+        os.mkdir(staging, 0o700)
+        try:
+            copy = ["/usr/bin/cp", "-R", "--no-dereference", "--preserve=mode,timestamps,links",
+                    "--no-preserve=ownership", "--one-file-system", "--", source + "/.", staging]
+            done = subprocess.run(copy, check=False, capture_output=True, text=True)
+            if done.returncode != 0:
+                raise RuntimeError(f"copy failed: {done.stderr.strip()[-300:]}")
+            total = 0
+            for top, dirs, files in os.walk(staging):
+                for name in dirs + files:
+                    path = os.path.join(top, name)
+                    st = os.lstat(path)
+                    if stat.S_ISLNK(st.st_mode):
+                        continue
+                    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+                        raise Refused(f"not a file, directory or link: {os.path.relpath(path, staging)}")
+                    total += st.st_size
+                    if total > deps["max_bytes"]:
+                        raise Refused(f"more than {deps['max_bytes']} bytes")
+                    os.chmod(path, _readable(st.st_mode), follow_symlinks=False)
+            os.chmod(staging, 0o755)
+            os.rename(staging, final)
+        finally:
+            if os.path.lexists(staging):
+                remove_tree(staging)
+        try:
+            _prune(deps)
+        except OSError as error:  # kept all the same; the next keep prunes again
+            print(f"warning: prune: {error}", file=sys.stderr)
+    return 0
+
+
+def _readable(mode):
+    """Owner's read and execute bits for everyone, write for nobody, no set-user, set-group or sticky bit."""
+    own = stat.S_IMODE(mode) & 0o500
+    return own | own >> 3 | own >> 6
+
+
+def _prune(deps):
+    """Keep the newest ``max_entries`` trees (by the time they were kept); drop leftovers of crashed keeps."""
+    for entry in os.scandir(deps["dir"]):
+        age = time.time() - entry.stat(follow_symlinks=False).st_mtime
+        if entry.name.startswith((".new.", ".old.")) and age > 3600:
+            remove_tree(entry.path)
+    entries = [e for e in os.scandir(deps["dir"]) if DEPS_KEY.match(e.name)]
+    entries.sort(key=lambda e: e.stat(follow_symlinks=False).st_mtime, reverse=True)
+    for entry in entries[deps["max_entries"]:]:
+        old = os.path.join(deps["dir"], f".old.{entry.name}.{secrets.token_hex(4)}")
+        os.rename(entry.path, old)  # out of sight first: a run never finds half a tree
+        remove_tree(old)
+
+
 def cmd_destroy(cfg, args):
     if len(args) != 2:
         raise Refused("usage: destroy ROLE RUN_ID")
@@ -512,10 +620,11 @@ def main(argv):
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     os.umask(0o077)
-    commands = {"create": cmd_create, "run": cmd_run, "destroy": cmd_destroy, "list": cmd_list, "login": cmd_login}
+    commands = {"create": cmd_create, "run": cmd_run, "destroy": cmd_destroy, "list": cmd_list, "login": cmd_login,
+                "keep": cmd_keep}
     try:
         if len(argv) < 2 or argv[1] not in commands:
-            raise Refused("usage: launch create|run|destroy|list|login ...")
+            raise Refused("usage: launch create|run|destroy|list|login|keep ...")
         return commands[argv[1]](load_config(), list(argv[2:]))
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)

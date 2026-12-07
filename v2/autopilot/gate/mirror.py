@@ -289,9 +289,10 @@ class Mirror:
         return [p.decode("utf-8", "surrogateescape") for p in raw.split(b"\0") if p]
 
     def files_under(self, commit: str, prefix: str) -> dict[str, str]:
-        """Regular files under ``prefix`` at ``commit``: path -> blob."""
+        """Regular files under ``prefix`` (``.``: the whole tree) at ``commit``: path -> blob."""
         out: dict[str, str] = {}
-        raw = self._git("ls-tree", "-r", "-z", "--full-tree", commit, "--", prefix.rstrip("/") + "/")
+        spec = [] if prefix in (".", "") else ["--", prefix.rstrip("/") + "/"]
+        raw = self._git("ls-tree", "-r", "-z", "--full-tree", commit, *spec)
         for entry in raw.split(b"\0"):
             if not entry:
                 continue

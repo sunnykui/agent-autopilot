@@ -37,6 +37,10 @@ elif cmd == "list":
     print("\n".join(["0123456789abcdef"] if os.path.exists(state + "/" + args[0]) else []))
 elif cmd == "destroy":
     os.remove(state + "/" + args[0])
+elif cmd == "keep":
+    if args[2] == "bad":
+        print("refused: bad key", file=sys.stderr); sys.exit(64)
+    open(state + "/kept", "a").write(" ".join(args) + "\n")
 """
 
 
@@ -49,6 +53,14 @@ class LauncherBackendTest(unittest.TestCase):
         script.write_text(STAND_IN, encoding="utf-8")
         script.chmod(script.stat().st_mode | stat.S_IXUSR)
         self.backend = LauncherIsolation(("env", f"STAND_IN_STATE={self.state}", sys.executable, "-I", str(script)))
+
+    def test_keep_hands_the_prepared_tree_to_the_launcher(self) -> None:
+        sandbox = self.backend.open(api.Role.EXEC)
+        sandbox.keep("ab" * 32)
+        self.assertEqual((self.state / "kept").read_text(), f"exec 0123456789abcdef {'ab' * 32}\n")
+        with self.assertRaisesRegex(api.IsolationError, "bad key"):
+            sandbox.keep("bad")
+        sandbox.close()
 
     def test_backend_conforms(self) -> None:
         self.assertIsInstance(self.backend, api.IsolationBackend)

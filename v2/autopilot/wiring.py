@@ -233,20 +233,7 @@ def build(path: Path) -> Gate:
         if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip("/") for d in dirs):
             raise ConfigError(f'repos."{name}".migration_dirs: a list of directories')
         migrations_raw[name] = tuple(dirs)
-    tests: dict[str, tuple[bool, tuple[TestProject, ...]]] = {}
-    no_tests: set[str] = set()  # repositories without tests (tests.required = false)
-    for name, block in _table(raw, "repos", "").items():
-        if "tests" in block:
-            table = dict(_table(block, "tests", f'repos."{name}"'))
-            required = table.pop("required", True)
-            try:
-                tests[name] = parse_tests(table, f'repos."{name}".tests')
-            except ProjectError as error:
-                raise ConfigError(str(error)) from error
-            if not isinstance(required, bool) or (not required and (tests[name][0] or tests[name][1])):
-                raise ConfigError(f'repos."{name}".tests.required: false only with python = false and no projects')
-            if not required:
-                no_tests.add(name)
+    tests, no_tests = tests_config(raw)
 
     # Until its policy has been read once, a repository is held: nothing moves on guessed values.
     for name, layers in base_layers.items():
@@ -380,6 +367,26 @@ def build(path: Path) -> Gate:
 
 POLICY_PATH = ".autopilot/policy.toml"
 POLICY_MAX_BYTES = 64_000
+
+
+def tests_config(raw: Mapping[str, object]) -> tuple[dict[str, tuple[bool, tuple[TestProject, ...]]], set[str]]:
+    """Each repository's ``tests`` table: (python, projects) per repository, and those without tests
+    (``tests.required = false``). Also what ``config check`` validates, so a bad table never waits for a restart."""
+    tests: dict[str, tuple[bool, tuple[TestProject, ...]]] = {}
+    no_tests: set[str] = set()
+    for name, block in _table(raw, "repos", "").items():
+        if "tests" in block:
+            table = dict(_table(block, "tests", f'repos."{name}"'))
+            required = table.pop("required", True)
+            try:
+                tests[name] = parse_tests(table, f'repos."{name}".tests')
+            except ProjectError as error:
+                raise ConfigError(str(error)) from error
+            if not isinstance(required, bool) or (not required and (tests[name][0] or tests[name][1])):
+                raise ConfigError(f'repos."{name}".tests.required: false only with python = false and no projects')
+            if not required:
+                no_tests.add(name)
+    return tests, no_tests
 
 
 def _policy_file(repo: str) -> str:

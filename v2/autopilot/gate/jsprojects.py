@@ -11,6 +11,15 @@ A repository that is not plain Python names its test projects under ``[repos."o/
     command = "node_modules/.bin/vitest"
     verify = "npm run typecheck"   # optional: condition 4 when the base has no .autopilot/verify
     hint = "vitest, a file named *.test.ts or *.test.tsx under src/__tests__"
+    cache_inputs = ["package.json", "package-lock.json", "patches/*"]   # optional, see below
+
+``cache_inputs`` (patterns relative to ``dir``; ``*`` also crosses ``/``) names every file the install reads.
+With it, the installed ``node_modules`` is kept in the host's dependency cache under a hash of those files,
+the install commands and the toolchain, and a later room with the same hash copies it instead of installing
+(seconds instead of minutes). The cache is filled only from the base's tree, in a room where nothing but the
+install ran, and handed to root (the launcher's ``keep``): a candidate can never put anything into it. A file
+the install reads but the list leaves out makes a candidate with a changed copy of it run against the base's
+dependencies, so list generously.
 
 Only tests related to the change run (``vitest related`` / ``jest --findRelatedTests``): a full suite can
 take many minutes and the three runs of SPEC §4.1 would take three times that; CI still runs everything.
@@ -20,6 +29,9 @@ the same shape), turned into the per-test results the judgement reads.
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
+import json
 import posixpath
 import re
 from collections.abc import Mapping, Sequence
@@ -44,6 +56,7 @@ class TestProject:
     node: str = ""
     verify: str = ""
     hint: str = ""
+    cache_inputs: tuple[str, ...] = ()
 
     def owns(self, path: str) -> bool:
         return self.dir == "." or path.startswith(self.dir.rstrip("/") + "/")  # ".": the repository root
@@ -52,6 +65,19 @@ class TestProject:
         """The changed files of this project, relative to its directory (what related tests start from). Any
         file, not only code: a changed JSON or text file that a test imports has related tests too."""
         return [posixpath.relpath(p, self.dir) for p in paths if self.owns(p)]
+
+    def deps_key(self, files: Mapping[str, str]) -> str:
+        """The cache key of this project's installed dependencies; ``files``: the tree's files under ``dir``
+        (path from the repository root -> blob id). Empty when the project keeps no cache."""
+        if not self.cache_inputs:
+            return ""
+        inputs = sorted(
+            (rel, blob) for path, blob in files.items() if self.owns(path)
+            for rel in [posixpath.relpath(path, self.dir)]
+            if any(fnmatch.fnmatchcase(rel, pattern) for pattern in self.cache_inputs)
+        )  # fmt: skip
+        what = {"dir": self.dir, "node": self.node, "install": list(self.install), "inputs": inputs, "v": 1}
+        return hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()
 
 
 def is_test_file(path: str) -> bool:
@@ -72,7 +98,7 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
         raise ProjectError(f"{where}.projects: a list of tables")
     for index, item in enumerate(declared):
         at = f"{where}.projects[{index}]"
-        fields = {"dir", "tool", "command", "install", "node", "verify", "hint"}
+        fields = {"dir", "tool", "command", "install", "node", "verify", "hint", "cache_inputs"}
         if not isinstance(item, dict) or set(item) - fields:
             raise ProjectError(f"{at}: a table with {sorted(fields)}")
         directory, tool, command = item.get("dir"), item.get("tool"), item.get("command")
@@ -93,10 +119,17 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
         for key in ("verify", "hint"):
             if not isinstance(item.get(key, ""), str):
                 raise ProjectError(f"{at}.{key}: text")
+        inputs = item.get("cache_inputs", [])
+        if not isinstance(inputs, list) or not all(
+            isinstance(i, str) and i.strip() and not i.startswith("/") and ".." not in i.split("/") for i in inputs
+        ):
+            raise ProjectError(f"{at}.cache_inputs: patterns relative to dir, such as package-lock.json")
+        if inputs and not install:
+            raise ProjectError(f"{at}.cache_inputs: only with install commands")
         projects.append(
             TestProject(
                 directory, str(tool), command, tuple(install), node,
-                str(item.get("verify", "")), str(item.get("hint", "")),
+                str(item.get("verify", "")), str(item.get("hint", "")), tuple(inputs),
             )
         )
     if len({p.dir for p in projects}) != len(projects):
@@ -106,8 +139,11 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
     return python, tuple(projects)
 
 
-def spec(projects: Sequence[TestProject], paths: Sequence[str], node_root: str) -> list[dict[str, Any]]:
-    """What the room runner gets: the touched projects with the files their related tests start from."""
+def spec(
+    projects: Sequence[TestProject], paths: Sequence[str], node_root: str, cached: Mapping[str, str] | None = None
+) -> list[dict[str, Any]]:
+    """What the room runner gets: the touched projects with the files their related tests start from.
+    ``cached``: project dir -> a cache tree to copy instead of installing."""
     out = []
     for project in projects:
         files = project.files(paths)
@@ -115,24 +151,71 @@ def spec(projects: Sequence[TestProject], paths: Sequence[str], node_root: str) 
             out.append({
                 "dir": project.dir, "tool": project.tool, "command": project.command, "install": list(project.install),
                 "path": posixpath.join(node_root, project.node, "bin") if project.node else "", "files": files,
+                "cache": (cached or {}).get(project.dir, ""),
             })  # fmt: skip
     return out
 
 
-def verify_spec(projects: Sequence[TestProject], paths: Sequence[str], node_root: str) -> list[dict[str, Any]]:
+def verify_spec(
+    projects: Sequence[TestProject], paths: Sequence[str], node_root: str, cached: Mapping[str, str] | None = None
+) -> list[dict[str, Any]]:
     """The touched projects that declare a verify command."""
     return [
         {"dir": p.dir, "install": list(p.install), "verify": p.verify,
-         "path": posixpath.join(node_root, p.node, "bin") if p.node else ""}  # fmt: skip
+         "path": posixpath.join(node_root, p.node, "bin") if p.node else "", "cache": (cached or {}).get(p.dir, "")}
         for p in projects
         if p.verify and any(p.owns(path) for path in paths)
+    ]  # fmt: skip
+
+
+def prepare_spec(projects: Sequence[TestProject], keys: Mapping[str, str], node_root: str) -> list[dict[str, Any]]:
+    """For PREPARE: the projects to install and leave in ``$HOME/.gate-deps/<key>`` (dir -> key)."""
+    return [
+        {"dir": p.dir, "install": list(p.install), "keep": keys[p.dir],
+         "path": posixpath.join(node_root, p.node, "bin") if p.node else ""}  # fmt: skip
+        for p in projects
+        if p.dir in keys
     ]
 
 
+# The install, shared by the scripts below. Once per room: a later run in the same room (the candidate's tests
+# over the base, after the base's own run) reuses it. The marker is outside the repository, where no staged
+# file can put one. A project with a cache tree copies that instead; if the copy fails, it installs.
+INSTALL = r"""
+import hashlib, os, shutil, subprocess
+def install(project, where, env, run):
+    marker = os.path.join(os.environ["HOME"],
+                          ".gate-installed-" + hashlib.sha256(project["dir"].encode()).hexdigest()[:16])
+    if os.path.exists(marker):
+        return None
+    target = os.path.join(where, "node_modules")
+    cached = os.path.join(project.get("cache") or "/nonexistent", "node_modules")
+    def clear():
+        # The cache is read-only; a copy of it, too, until made writable: writable first, then removed.
+        if os.path.lexists(target):
+            run(["chmod", "-R", "u+w", target], where, env)
+            shutil.rmtree(target, ignore_errors=True)
+    if project.get("cache") and os.path.isdir(cached):
+        clear()
+        done = run(["cp", "-R", "--preserve=mode,timestamps,links", cached, target], where, env)
+        # Tools write into node_modules (.vite, .cache): the room's copy is its own and writable.
+        if done.returncode == 0 and run(["chmod", "-R", "u+w", target], where, env).returncode == 0:
+            open(marker, "w").close()
+            return None
+        clear()
+    for command in project["install"]:
+        done = run(["sh", "-c", command], where, env)
+        if done.returncode != 0:
+            return f"{project['dir']}: {command!r} failed (exit {done.returncode}): " + \
+                done.stdout.decode("utf-8", "replace")[-1500:]
+    open(marker, "w").close()
+    return None
+"""
+
 # Runs inside the execution room with ``python3 -I``: argv = repo dir, JSON spec; stdin = a nonce that frames
 # the report. Everything the tools print is captured, so it cannot be taken for the report.
-RUNNER = r"""
-import hashlib, json, os, re, subprocess, sys
+RUNNER = INSTALL + r"""
+import json, re, sys
 nonce = sys.stdin.readline().strip()
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
 results, notes = {}, []
@@ -158,18 +241,7 @@ for number, project in enumerate(projects):
     env = dict(os.environ, CI="1")
     if project["path"]:
         env["PATH"] = project["path"] + os.pathsep + env.get("PATH", "")
-    # Installed once per room: a later run in the same room (the candidate's tests over the base, after the
-    # base's own run) reuses it. The marker is outside the repository, where no staged file can put one.
-    marker = os.path.join(os.environ.get("HOME", root),
-                          ".gate-installed-" + hashlib.sha256(project["dir"].encode()).hexdigest()[:16])
-    failed = None
-    for command in [] if os.path.exists(marker) else project["install"]:
-        done = run(["sh", "-c", command], where, env)
-        if done.returncode != 0:
-            failed = f"{project['dir']}: {command!r} failed (exit {done.returncode}): {tail(done.stdout)}"
-            break
-    if not failed:
-        open(marker, "w").close()
+    failed = install(project, where, env, run)
     if failed:
         notes.append(failed)
         continue
@@ -213,9 +285,12 @@ os.write(1, ("\n" + nonce + json.dumps(results) + nonce + "\n").encode())
 """
 
 # Condition 4 for declared projects: install and run each touched project's verify command.
-VERIFY = r"""
-import hashlib, json, os, subprocess, sys
+VERIFY = INSTALL + r"""
+import json, sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
+def run(argv, cwd, env):
+    return subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT)
 code = 0
 for project in projects:
     where = os.path.join(root, project["dir"])
@@ -223,19 +298,51 @@ for project in projects:
     if project["path"]:
         env["PATH"] = project["path"] + os.pathsep + env.get("PATH", "")
     # Right after the test run in the same room, the install is done already (the test runner's marker).
-    marker = os.path.join(os.environ.get("HOME", root),
-                          ".gate-installed-" + hashlib.sha256(project["dir"].encode()).hexdigest()[:16])
-    install = [] if os.path.exists(marker) else project["install"]
-    for command in [*install, project["verify"]]:
-        print(f"== {project['dir']}: {command}", flush=True)
-        done = subprocess.run(["sh", "-c", command], cwd=where, env=env, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        sys.stdout.write(done.stdout.decode("utf-8", "replace")[-3000:])
-        if done.returncode != 0:
-            print(f"verify: {project['dir']} failed (exit {done.returncode})", flush=True)
-            code = 1
-            break
+    print(f"== {project['dir']}: install", flush=True)
+    failed = install(project, where, env, run)
+    if failed:
+        print(f"verify: {failed}", flush=True)
+        code = 1
+        continue
+    print(f"== {project['dir']}: {project['verify']}", flush=True)
+    done = run(["sh", "-c", project["verify"]], where, env)
+    sys.stdout.write(done.stdout.decode("utf-8", "replace")[-3000:])
+    if done.returncode != 0:
+        print(f"verify: {project['dir']} failed (exit {done.returncode})", flush=True)
+        code = 1
 if code == 0:
     print("verify: ok", flush=True)
 sys.exit(code)
+"""
+
+
+# Install only, for the dependency cache: argv = repo dir, JSON prepare_spec. Prints one line per project kept.
+PREPARE = INSTALL + r"""
+import json, sys
+root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
+def run(argv, cwd, env):
+    return subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT)
+for project in projects:
+    where = os.path.join(root, project["dir"])
+    if not os.path.isfile(os.path.join(where, "package.json")):
+        continue
+    env = dict(os.environ, CI="1")
+    if project["path"]:
+        env["PATH"] = project["path"] + os.pathsep + env.get("PATH", "")
+    failed = install(project, where, env, run)
+    target = os.path.join(where, "node_modules")
+    # Only one node_modules is kept: a workspace that installs more (packages/*/node_modules) is not cached.
+    nested = [top for top, dirs, _ in os.walk(where) if top != where and "node_modules" in dirs
+              and not (top + "/").startswith(target + "/")]
+    if not failed and not os.path.isdir(target):
+        failed = "no node_modules after the install"
+    elif not failed and nested:
+        failed = f"more than one node_modules (a workspace): {nested[0]}"
+    if not failed:
+        keep = os.path.join(os.environ["HOME"], ".gate-deps", project["keep"])
+        os.makedirs(keep)
+        if run(["cp", "-R", "--preserve=mode,timestamps,links", target, keep], where, env).returncode != 0:
+            failed = "could not copy node_modules for the cache"
+    print(f"failed {failed[-300:]}" if failed else f"kept {project['keep']}", flush=True)
 """

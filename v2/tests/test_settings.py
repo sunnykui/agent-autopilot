@@ -120,6 +120,12 @@ class CommandTest(unittest.TestCase):
             code, text = self.run_cli("config", "check", "--host", str(bad))
             self.assertEqual(code, 1)
             self.assertIn("slots.max", text)
+            # The tests tables too: a bad one is found by the check, not by the gate failing to start.
+            bad.write_text('[repos."o/r".tests]\npython = false\n[[repos."o/r".tests.projects]]\ndir = "web"\n'
+                           'tool = "jest"\ncommand = "jest"\ncache_inputs = ["../x"]\n')
+            code, text = self.run_cli("config", "check", "--host", str(bad))
+            self.assertEqual(code, 1)
+            self.assertIn("cache_inputs", text)
         code, text = self.run_cli("config", "describe")
         self.assertEqual(code, 0)
         self.assertIn("slots.max (int) default=1", text)

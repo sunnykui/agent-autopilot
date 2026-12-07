@@ -14,6 +14,31 @@ if [[ "$(id -u)" -ne 0 || "$action" != install || "$dest" != /* ]]; then
     echo "usage: sudo $0 install [APP_DIR]" >&2
     exit 2
 fi
+# A restart stops whatever the gate is doing in its rooms (a writer, a review, a test run), and a worker
+# started after the swap would load the new code under the old scheduler. So when the service runs this
+# copy, wait until no room exists, then swap and restart at once. FORCE=1 skips the wait; IDLE_WAIT
+# (seconds, default 3600) bounds it.
+launcher=/usr/local/libexec/autopilot-launch
+runs_this_copy() {
+    systemctl show -p ExecStart --value autopilot-gate.service 2>/dev/null | grep -qF " $dest run --config "
+}
+busy_rooms() {
+    local role
+    for role in $(python3 -I -c 'import json; print(" ".join(r for r in json.load(open("/etc/autopilot/launcher.json"))["roles"] if r != "custodian"))'); do
+        "$launcher" list "$role" | sed "s/^/$role /"
+    done
+}
+if [[ "${FORCE:-}" != 1 && -x "$launcher" ]] && runs_this_copy && systemctl is-active --quiet autopilot-gate.service; then
+    deadline=$((SECONDS + ${IDLE_WAIT:-3600}))
+    while busy="$(busy_rooms)" && [[ -n "$busy" ]]; do
+        if ((SECONDS >= deadline)); then
+            echo "rooms still busy after ${IDLE_WAIT:-3600}s; nothing installed (FORCE=1 to restart anyway):" >&2
+            echo "$busy" >&2
+            exit 3
+        fi
+        sleep 10
+    done
+fi
 tmp="$(mktemp -d "$(dirname "$dest")/.autopilot-new.XXXXXX")"
 cp -R --no-preserve=ownership "$here/autopilot" "$tmp/autopilot"
 find "$tmp" -name __pycache__ -prune -exec rm -rf {} +
@@ -26,7 +51,7 @@ rm -rf "$dest.old"
 echo "installed $dest"
 # A running gate keeps the code it started with: restart the service (service.sh) if it runs this copy,
 # and fail loudly if the new code does not stay up.
-if systemctl show -p ExecStart --value autopilot-gate.service 2>/dev/null | grep -qF " $dest run --config "; then
+if runs_this_copy; then
     if systemctl is-active --quiet autopilot-gate.service; then
         systemctl restart autopilot-gate.service
         /usr/local/libexec/autopilot-gate-started

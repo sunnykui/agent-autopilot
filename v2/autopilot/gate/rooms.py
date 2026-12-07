@@ -159,6 +159,12 @@ class _InTurn:
     def login(self, name: str, *, min_valid_seconds: int) -> None:
         self._sandbox.login(name, min_valid_seconds=min_valid_seconds)
 
+    def keep(self, key: str) -> None:
+        keep = getattr(self._sandbox, "keep", None)
+        if keep is None:
+            raise IsolationError("this backend keeps no dependency cache")
+        keep(key)
+
     def close(self) -> None:
         try:
             self._sandbox.close()

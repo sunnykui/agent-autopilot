@@ -16,9 +16,9 @@ from autopilot.gate import jsprojects
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.testcheck import TestChecker, TestRules, module_of, test_paths
-from autopilot.kernel.interfaces import Role
+from autopilot.kernel.interfaces import IsolationError, Role
 from autopilot.kernel.ledger import Ledger, Verdict
-from autopilot.plugins.isolation_local import LocalIsolation
+from autopilot.plugins.isolation_local import LocalIsolation, LocalSandbox
 
 # A test file holds lines "check NAME FILE TEXT": the case passes when FILE contains TEXT. A missing FILE
 # fails the whole file the way a missing import does. Related tests: the test files given, and the test
@@ -70,6 +70,30 @@ def project(**changes: object) -> TestProject:
     }  # fmt: skip
     values.update(changes)
     return TestProject(**values)  # type: ignore[arg-type]
+
+
+class KeepingIsolation(LocalIsolation):
+    """Local rooms whose ``keep`` does what the launcher's does: the prepared tree moves into the cache."""
+
+    def __init__(self, cache: Path) -> None:
+        super().__init__()
+        self.cache, self.refuse = cache, False
+        self.kept: list[str] = []
+
+    def open(self, role: Role) -> LocalSandbox:
+        room = super().open(role)
+        outer = self
+
+        class Keeping(LocalSandbox):
+            def keep(self, key: str) -> None:
+                if outer.refuse:
+                    raise IsolationError("refused: more than 1 bytes")
+                outer.kept.append(key)
+                (self.home / ".gate-deps" / key).rename(outer.cache / key)
+                for path in [outer.cache / key, *(outer.cache / key).rglob("*")]:  # read-only, like root's copy
+                    path.chmod(path.stat().st_mode & 0o555)
+
+        return Keeping(**{f: getattr(room, f) for f in room.__dataclass_fields__})
 
 
 class DeclaredProjectTest(unittest.TestCase):
@@ -202,6 +226,75 @@ class DeclaredProjectTest(unittest.TestCase):
             self.assertNotIn("calc.js", later.split())
             self.assertIn("add.test.js", later.split())
 
+    def test_dependencies_come_from_the_cache_filled_from_the_base_only(self) -> None:
+        log, cache = self.work.parent / "runs.log", self.work.parent / "cache"
+        cache.mkdir()
+        install = (f"echo install >> {log}", "mkdir -p node_modules/.bin && echo $PWD > node_modules/where")
+        rooms = KeepingIsolation(cache)
+        # The test run writes into node_modules, as vite and eslint do: the room's copy must be writable.
+        command = "echo run > node_modules/.bin/cache-of-the-tool && python3 tool.py"
+        cached = project(install=install, command=command, cache_inputs=("package.json", "patches/*"))
+        rules = TestRules(timeout_seconds=60, python=False, projects=(cached,), deps_cache=str(cache))
+        self.checker = TestChecker(self.mirror, self.ledger, rooms, rules)
+        fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
+        verdict, why, _ = self.check(fixed)
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertEqual(log.read_text().splitlines(), ["install"])  # once, in the base's install-only room
+        self.assertEqual(len(rooms.kept), 1)
+        self.assertTrue((cache / rooms.kept[0] / "node_modules" / "where").is_file())
+        verdict, why, _ = self.check(fixed)  # a second look: nothing installed at all
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertEqual(log.read_text().splitlines(), ["install"])
+        # A candidate that changes what the install reads gets its own install, and the cache stays the base's.
+        changed = {**fixed, "web/patches/x.patch": "+1\n"}
+        verdict, why, _ = self.check(changed)
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertEqual(log.read_text().splitlines(), ["install"] * 2)
+        self.assertEqual(len(rooms.kept), 1)
+        # A broken cache tree is not fatal: the room installs.
+        (cache / rooms.kept[0] / "node_modules" / "where").chmod(0)
+        verdict, why, _ = self.check(fixed)
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertGreater(len(log.read_text().splitlines()), 2)
+
+    def test_a_tree_that_could_not_be_kept_is_not_tried_on_every_check(self) -> None:
+        log, cache = self.work.parent / "runs.log", self.work.parent / "cache"
+        cache.mkdir()
+        rooms = KeepingIsolation(cache)
+        rooms.refuse = True
+        install = (f"echo install >> {log}", "mkdir -p node_modules")
+        rules = TestRules(timeout_seconds=60, python=False, deps_cache=str(cache),
+                          projects=(project(install=install, cache_inputs=("package.json",)),))  # fmt: skip
+        self.checker = TestChecker(self.mirror, self.ledger, rooms, rules)
+        fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
+        for _ in range(2):
+            verdict, why, _ = self.check(fixed)
+            self.assertIs(verdict, Verdict.PASS, why)
+        # The first check: the warm-up room, the candidate's and the base's; the second: no warm-up.
+        self.assertEqual(log.read_text().splitlines(), ["install"] * 5)
+
+    def test_a_workspace_with_more_than_one_node_modules_is_not_cached(self) -> None:
+        cache = self.work.parent / "cache"
+        cache.mkdir()
+        rooms = KeepingIsolation(cache)
+        install = ("mkdir -p node_modules packages/a/node_modules",)
+        rules = TestRules(timeout_seconds=60, python=False, deps_cache=str(cache),
+                          projects=(project(install=install, cache_inputs=("package.json",)),))  # fmt: skip
+        self.checker = TestChecker(self.mirror, self.ledger, rooms, rules)
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n",
+                                      "web/add.test.js": "check adds calc.js a + b\n"})  # fmt: skip
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertEqual(rooms.kept, [])
+
+    def test_the_cache_key_follows_the_inputs_only(self) -> None:
+        cached = project(cache_inputs=("package.json", "patches/*"))
+        files = {"web/package.json": "a", "web/src/x.js": "b", "web/patches/p/q.patch": "c", "other/package.json": "d"}
+        key = cached.deps_key(files)
+        self.assertEqual(key, cached.deps_key({**files, "web/src/x.js": "changed", "other/package.json": "e"}))
+        self.assertNotEqual(key, cached.deps_key({**files, "web/patches/p/q.patch": "changed"}))
+        self.assertNotEqual(key, project(cache_inputs=("package.json", "patches/*"), node="26").deps_key(files))
+        self.assertEqual(project().deps_key(files), "")
+
     def test_deleting_a_file_its_tests_use_is_caught(self) -> None:
         # On the candidate nothing relates to a deleted file; the base finds its tests and they are lost.
         head, paths = self.candidate({"web/calc.js": None, "web/README.txt": "gone\n"})
@@ -281,7 +374,9 @@ class ProjectRulesTest(unittest.TestCase):
         python, (web,) = jsprojects.parse({"python": False, "projects": [ok]}, "t")
         self.assertEqual((python, web.dir, web.tool), (False, "apps/web", "vitest"))
         bad_ones = [{**ok, "dir": "../x"}, {**ok, "dir": "./x"}, {**ok, "dir": "apps/./web"}, {**ok, "tool": "mocha"},
-                    {**ok, "node": "latest"}, {**ok, "extra": 1}, {**ok, "install": "npm ci"}, {**ok, "command": " "}]
+                    {**ok, "node": "latest"}, {**ok, "extra": 1}, {**ok, "install": "npm ci"}, {**ok, "command": " "},
+                    {**ok, "cache_inputs": ["package.json"]}, {**ok, "install": ["i"], "cache_inputs": ["../x"]},
+                    {**ok, "install": ["i"], "cache_inputs": "package.json"}]
         for bad in bad_ones:
             with self.subTest(bad=bad), self.assertRaises(ProjectError):
                 jsprojects.parse({"projects": [bad]}, "t")
