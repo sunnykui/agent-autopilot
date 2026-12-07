@@ -12,10 +12,10 @@ from autopilot.gate.acceptance import Acceptance, AcceptSpec
 from autopilot.gate.acceptance import parse as parse_acceptance
 from autopilot.gate.routines import Routine, Routines
 from autopilot.gate.routines import parse as parse_routines
-from autopilot.kernel.interfaces import OwnerRunError, RunState
+from autopilot.kernel.interfaces import Comment, IssueView, OwnerRunError, RunState
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeNotifier
+from autopilot.plugins.fakes import FakeForge, FakeNotifier
 
 
 class FakeOwner:
@@ -169,14 +169,26 @@ class AcceptanceTest(Base):
     def merged(self, number: int) -> str:
         ticket = f"o/r#{number}"
         self.ledger.create_ticket(ticket, "o/r")
-        self.ledger.record(EventKind.FACT, ticket, {"issue": number})
+        self.ledger.record(EventKind.FACT, ticket, {"issue": number, "merge_sha": f"{number}c0ffee" * 3,
+                                                    "head": "old-head", "base": "old-base", "pull": 40 + number})
         for target in (State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED, State.MERGED):
             self.ledger.move_ticket(ticket, target, reason="test", slot_limit=99)
         return ticket
 
-    def acceptance(self) -> Acceptance:
-        return Acceptance(self.ledger, self.owner, {"o/r": AcceptSpec("accept", interval=600, max_failures=2)},
-                          self.notifier, clock=lambda: self.now[0])  # fmt: skip
+    def acceptance(self, forge: FakeForge | None = None, **more: object) -> Acceptance:
+        spec = AcceptSpec("accept", interval=600, max_failures=2, **({"max_fix_forwards": 0} | more))  # type: ignore[arg-type]
+        return Acceptance(self.ledger, self.owner, {"o/r": spec}, self.notifier, clock=lambda: self.now[0],
+                          forge=forge, slots=2)  # fmt: skip
+
+    def round(self, acceptance: Acceptance, **summary: object) -> str:
+        """Start a round, let the owner's command finish with ``summary`` and settle it."""
+        self.now[0] += 601
+        acceptance.run_once()
+        self.owner.results["accept"] = 1
+        self.owner.files["accept"] = {"summary.json": json.dumps(summary)}
+        notes = " ".join(acceptance.run_once())
+        self.owner.results.pop("accept")
+        return notes
 
     def test_passed_closes_deferred_waits_failed_goes_to_the_owner_in_the_end(self) -> None:
         for n in (1, 2, 3):
@@ -248,3 +260,112 @@ class AcceptanceTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FixForwardTest(AcceptanceTest):
+    """A failed acceptance goes back to work from the new base, bounded; fixture faults, receipts."""
+
+    def spec_notes(self) -> list[str]:
+        return [n.title for n in self.notifier.sent]
+
+    def test_a_failure_with_a_reason_sends_the_ticket_back_to_work_with_the_failure_as_feedback(self) -> None:
+        ticket = self.merged(1)
+        acceptance = self.acceptance(max_fix_forwards=2)
+        self.assertIn("sent back to work (1/2)", self.round(acceptance, failedIssues={"1": "help button not found"}))
+        self.assertIs(self.ledger.ticket(ticket).state, State.RUNNING)
+        facts = self.ledger.facts(ticket)
+        self.assertIn("help button not found", str(facts["feedback"]))
+        self.assertIn("1c0ffee1c0ff", str(facts["feedback"]))  # the merge that failed, by its short id
+        self.assertEqual((facts["head"], facts["base"], facts["pull"], facts["merge_sha"]), ("", "", "", ""))
+        self.assertEqual(facts["fix_forwards"], 1)
+        self.assertEqual(self.ledger.slots_in_use(), 1)
+        self.assertEqual(self.spec_notes(), [])  # no owner involved yet
+
+    def test_the_fixes_are_bounded_then_the_owner_decides(self) -> None:
+        ticket = self.merged(1)
+        acceptance = self.acceptance(max_fix_forwards=1)
+        self.round(acceptance, failedIssues={"1": "still broken"})
+        # The fix merged again (the flow's own moves, as in test_flow), and the next acceptance fails too.
+        for target in (State.PUBLISHED, State.ENQUEUED, State.MERGED):
+            self.ledger.move_ticket(ticket, target, reason="the fix", slot_limit=9)
+        self.assertIn("the owner decides", self.round(acceptance, failedIssues={"1": "still broken 2"}))
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertEqual(self.spec_notes(), [f"{ticket}: acceptance"])
+
+    def test_no_slot_free_waits_without_counting_and_the_fix_starts_when_one_frees(self) -> None:
+        for number in (7, 8):
+            other = f"o/r#{number}"
+            self.ledger.create_ticket(other, "o/r")
+            self.ledger.move_ticket(other, State.CLAIMED, reason="busy", slot_limit=9)
+        ticket = self.merged(1)
+        acceptance = self.acceptance(max_fix_forwards=2)
+        self.assertIn("waits for a free slot", self.round(acceptance, failedIssues={"1": "broken"}))
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+        self.ledger.move_ticket("o/r#7", State.RUNNING, reason="x")
+        self.ledger.move_ticket("o/r#7", State.RELEASED, reason="done")
+        self.now[0] += 601
+        acceptance.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.RUNNING)
+        self.assertEqual(self.ledger.facts(ticket)["fix_forwards"], 1)
+        self.assertEqual(len(self.owner.started), 1)  # no second acceptance round was started meanwhile
+
+    def test_a_closed_issue_is_never_worked_on_again(self) -> None:
+        forge = FakeForge()
+        forge.threads[("o/r", 1)] = IssueView(1, "t", "b", "closed")
+        ticket = self.merged(1)
+        acceptance = self.acceptance(forge, max_fix_forwards=2)
+        self.assertIn("its issue is closed", self.round(acceptance, failedIssues={"1": "broken"}))
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertEqual(self.ledger.facts(ticket).get("fix_forwards"), None)
+
+    def test_a_crash_after_the_move_does_not_send_it_back_twice(self) -> None:
+        ticket = self.merged(1)
+        acceptance = self.acceptance(max_fix_forwards=2)
+        acceptance.run_once()
+        self.owner.results["accept"] = 1
+        summary = json.dumps({"failedIssues": {"1": "broken"}})
+        self.owner.files["accept"] = {"summary.json": summary}
+        state = acceptance._state("o/r")
+        acceptance._settle("o/r", acceptance.specs["o/r"], state, [1], self.owner.files["accept"], "")
+        acceptance.run_once()  # the round is still recorded: settled again
+        self.assertIs(self.ledger.ticket(ticket).state, State.RUNNING)
+        self.assertEqual(self.ledger.facts(ticket)["fix_forwards"], 1)
+
+    def test_a_fixture_fault_counts_nothing_and_tells_the_owner_once(self) -> None:
+        ticket = self.merged(1)
+        acceptance = self.acceptance(max_fix_forwards=2, fixture_patterns=("credits? exhausted", "account locked"))
+        for _ in range(3):
+            self.assertIn("deferred", self.round(acceptance, failedIssues={"1": "Credits exhausted for the account"}))
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+        self.assertIsNone(self.ledger.facts(ticket).get("fix_forwards"))
+        self.assertIsNone(self.ledger.facts(ticket).get("acceptance_failures"))
+        self.assertEqual(self.spec_notes(), [f"{ticket}: acceptance fixture"])  # once, however often it recurs
+        self.assertIn("sent back to work", self.round(acceptance, failedIssues={"1": "button missing"}))
+
+    def test_a_pass_without_a_receipt_comment_closes_nothing(self) -> None:
+        forge = FakeForge()
+        ticket = self.merged(1)
+        acceptance = self.acceptance(forge)
+        self.assertIn("no receipt comment (1)", self.round(acceptance, passedIssues=[1]))
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+        forge.talk[("o/r", 1)] = [Comment("someone", "accepted, merge 1c0ffee1c0ff done")]
+        self.assertIn("#1 accepted", self.round(acceptance, passedIssues=[1]))
+        self.assertIs(self.ledger.ticket(ticket).state, State.CLOSED)
+
+    def test_rounds_in_a_row_without_a_receipt_are_news_once(self) -> None:
+        self.merged(1)
+        acceptance = self.acceptance(FakeForge())
+        for _ in range(3):
+            self.round(acceptance, passedIssues=[1])
+        self.assertEqual(self.spec_notes(), ["o/r#1: acceptance receipt"])
+
+    def test_parse_accepts_the_new_keys_and_refuses_bad_ones(self) -> None:
+        spec = parse_acceptance({"command": "x", "max_fix_forwards": 3, "fixture_patterns": ["a+"],
+                                 "e2e_specs": ["e2e/**/*.spec.ts"], "e2e_examples": ["e2e/a.spec.ts"],
+                                 "e2e_note": "n", "e2e_strip_prefix": "web/"}, "w")  # fmt: skip
+        self.assertEqual((spec.max_fix_forwards, spec.fixture_patterns, spec.e2e_strip_prefix), (3, ("a+",), "web/"))
+        self.assertEqual(parse_acceptance({"command": "x"}, "w").max_fix_forwards, 2)
+        for bad in ({"max_fix_forwards": -1}, {"fixture_patterns": ["("]}, {"e2e_specs": "x"}, {"e2e_note": 3},
+                    {"fixture_patterns": [""]}):  # fmt: skip
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_acceptance({"command": "x", **bad}, "w")

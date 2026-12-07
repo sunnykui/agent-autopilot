@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.review import extract_final_json
-from autopilot.gate.rooms import stage_snapshot
+from autopilot.gate.rooms import stage_snapshot, stage_ticket_files
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     Budget,
@@ -61,6 +61,8 @@ Acceptance cases: 2 to 8, each one a concrete check a person or a test can run: 
 account, data), what the user does, and what must happen. Say for each how it is checked: "test" (a unit
 or component test the writer adds), "browser" (only a real browser on the deployed site shows it) or
 "review" (read in the code). Cover every acceptance criterion of the ticket and nothing it does not ask.
+When the reference material lists images attached to the ticket, open them: they often show the exact
+situation the ticket is about.
 
 The reference material may also hold the comments on the ticket and what it links to, as the gate read
 them; a section "NOT READ" lists what it could not read. The comments are part of the ticket. If something
@@ -163,7 +165,8 @@ class Analyst:
     snapshot_bytes: int = 200_000_000
 
     def analyse(
-        self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str, context: str = ""
+        self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str, context: str = "",
+        files: Mapping[str, bytes] | None = None,
     ) -> Analysis | None:  # fmt: skip
         """The first agent that answers; ``None`` when none could (the work goes on without an analysis).
         Raises ``LoginUnavailable`` when no agent answered and a login was out: the strongest model may be
@@ -173,6 +176,7 @@ class Analyst:
             room = self.rooms.open(Role.REVIEW)
             try:
                 stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(base), max_bytes=self.snapshot_bytes))
+                stage_ticket_files(room, files or {})  # the ticket's images, next to the repository
                 hints = (f"The ticket as filed:\n{body}", *((context,) if context else ()))
                 task = TaskPackage(ticket, PROMPT.format(title=title.replace("\n", " ")[:300]),
                                    hints=hints, read_only=True)  # fmt: skip

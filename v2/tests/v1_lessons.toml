@@ -606,9 +606,9 @@ tests = ["tests/test_flow.py::test_a_resume_approval_waits_for_a_free_slot_and_i
 [[lesson]]
 id = "pause-merged-ticket-never-reimplemented"
 source = "v1 tests/test_agent_autopilot.py::test_resume_of_merged_unit_returns_to_acceptance_not_to_the_work_queue; test_h1_awaiting_dev_acceptance_blocks_reprobe_and_reclaim"
-lesson = "A ticket that is already merged is never sent back to the writer; a failed acceptance resumes into acceptance."
+lesson = "A merged ticket is never put back to the writer by a side door (waiting is not one). The only way back is the gate's bounded fix-forward after a failed acceptance: a new change on the new base with the failure as feedback; a closed issue is never reopened."
 status = "covered"
-tests = ["tests/test_states.py::test_waiting_is_not_a_side_door_out_of_a_merged_ticket", "tests/test_states.py::test_owner_outcomes_only_after_merge_and_only_by_owner"]
+tests = ["tests/test_states.py::test_waiting_is_not_a_side_door_out_of_a_merged_ticket", "tests/test_states.py::test_owner_outcomes_only_after_merge_and_only_by_owner", "tests/test_states.py::test_a_merged_ticket_that_failed_acceptance_goes_back_to_work_but_later_states_do_not", "tests/test_routines.py::test_a_closed_issue_is_never_worked_on_again"]
 
 [[lesson]]
 id = "pause-open-issue-with-merged-pr-not-reclaimed"
@@ -758,9 +758,44 @@ tests = ["tests/test_flow.py::test_an_edited_ticket_reaches_the_writer_and_the_r
 # ---- acceptance and delivery ---------------------------------------------
 
 [[lesson]]
+id = "acceptance-failure-is-fixed-forward-bounded"
+source = "ticket #322 (help button): acceptance ran only generic specs and a failed acceptance only retried the same code; owner requirement 2026-12-07 (failed acceptance fixes forward)"
+lesson = "A failed acceptance with a reason sends the ticket back to work on a new pull request from the new base with the failure text as feedback, through tests, review, merge and acceptance again; the number of fixes is bounded, then the owner decides."
+status = "covered"
+tests = ["tests/test_routines.py::test_a_failure_with_a_reason_sends_the_ticket_back_to_work_with_the_failure_as_feedback", "tests/test_routines.py::test_the_fixes_are_bounded_then_the_owner_decides", "tests/test_routines.py::test_no_slot_free_waits_without_counting_and_the_fix_starts_when_one_frees", "tests/test_routines.py::test_a_crash_after_the_move_does_not_send_it_back_twice", "tests/test_e2e_specs.py::test_a_failed_acceptance_is_fixed_in_a_new_pull_request_and_accepted_again"]
+
+[[lesson]]
+id = "acceptance-fixture-fault-is-not-the-changes-fault"
+source = "memory dev-e2e-account-upkeep (credits exhausted, language pollution on the shared test accounts); owner requirement 2026-12-07"
+lesson = "A failure whose reason matches the configured fixture patterns (credits exhausted, account locked, language mismatch) blames the test account, not the change: nothing is counted, no fix is started, the owner is told once."
+status = "covered"
+tests = ["tests/test_routines.py::test_a_fixture_fault_counts_nothing_and_tells_the_owner_once"]
+
+[[lesson]]
+id = "acceptance-pass-needs-a-receipt-comment"
+source = "~/.codex/AGENTS.md 'two-phase closing: leave a persistent receipt before closing'; owner requirement 2026-12-07"
+lesson = "A pass closes the ticket only when the issue has a comment naming the merge commit (its first 12 characters); without one the round decides nothing for it, and rounds in a row like that are news."
+status = "covered"
+tests = ["tests/test_routines.py::test_a_pass_without_a_receipt_comment_closes_nothing", "tests/test_routines.py::test_rounds_in_a_row_without_a_receipt_are_news_once"]
+
+[[lesson]]
+id = "browser-cases-need-an-end-to-end-spec"
+source = "ticket #322 (help button) closed after Dev acceptance ran only generic specs: the writer added unit tests but no e2e spec, so the new button was never clicked on the live site; owner requirement 2026-12-07"
+lesson = "Where a repository names its end-to-end spec files, every browser case of the analysis needs a spec added or changed by the change, driving the deployed site end to end with the existing test accounts; a candidate without one goes back before tests and reviews (no round), the pull request names the specs for the acceptance command, and reviewers check each browser case maps to steps in them."
+status = "covered"
+tests = ["tests/test_e2e_specs.py::test_the_writer_must_add_an_end_to_end_spec_for_browser_cases", "tests/test_e2e_specs.py::test_a_spec_that_is_there_passes_and_the_pull_request_names_it", "tests/test_e2e_specs.py::test_a_candidate_without_a_spec_goes_back_before_tests_and_reviews", "tests/test_e2e_specs.py::test_a_writer_that_never_adds_one_is_bounded_like_any_other_retry", "tests/test_e2e_specs.py::test_no_browser_case_or_no_configuration_means_no_requirement", "tests/test_settings.py::test_show_check_describe"]
+
+[[lesson]]
+id = "intake-images-reach-the-models"
+source = "ticket screenshots were listed as 'not read' so analysis and review never saw what the ticket showed; owner requirement 2026-12-07"
+lesson = "Image attachments (a few, small, known types) are saved by the gate and staged as files next to the repository (never in it) in the analysis and review rooms, and listed by path in the reference material; the writer room gets them outside the repository tree so they never enter a patch."
+status = "covered"
+tests = ["tests/test_e2e_specs.py::test_images_are_saved_listed_and_never_listed_as_unread", "tests/test_e2e_specs.py::test_only_a_few_small_images_of_known_types_are_taken", "tests/test_e2e_specs.py::test_an_oversized_image_is_not_saved", "tests/test_e2e_specs.py::test_the_analysis_room_and_the_review_room_get_the_files_and_the_writer_room_outside_the_repo", "tests/test_e2e_specs.py::test_staging_puts_files_next_to_the_repo_and_refuses_odd_names"]
+
+[[lesson]]
 id = "acceptance-per-ticket-settlement-and-missing-summary"
 source = "v1 tests/test_agent_autopilot.py::test_h4_accept_dev_per_unit_settlement_and_missing_summary_guard; test_accept_batch_defers_fresh_lookup_race_but_settles_old_or_real_failures; test_acceptance_failure_retries_then_is_recorded_without_a_human"
-lesson = "A batch acceptance settles each ticket on its own (passed closes, failed retries then goes to the owner, deferred waits), and a run that wrote no summary decides nothing."
+lesson = "A batch acceptance settles each ticket on its own (passed closes, failed is retried or fixed forward and then goes to the owner, deferred waits), and a run that wrote no summary decides nothing."
 status = "covered"
 tests = ["tests/test_routines.py::test_passed_closes_deferred_waits_failed_goes_to_the_owner_in_the_end", "tests/test_routines.py::test_no_summary_decides_nothing_and_in_the_end_is_news", "tests/test_routines.py::test_settling_again_after_a_crash_finishes_the_job"]
 

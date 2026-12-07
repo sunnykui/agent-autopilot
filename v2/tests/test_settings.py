@@ -126,6 +126,14 @@ class CommandTest(unittest.TestCase):
             code, text = self.run_cli("config", "check", "--host", str(bad))
             self.assertEqual(code, 1)
             self.assertIn("cache_inputs", text)
+            # The acceptance table (end-to-end specs, fix-forward bound, fixture patterns) is checked the same way.
+            bad.write_text('[repos."o/r".acceptance]\ncommand = "accept"\ne2e_specs = ["e2e/**/*.spec.ts"]\n'
+                           'max_fix_forwards = 1\nfixture_patterns = ["credits exhausted"]\n')
+            self.assertEqual(self.run_cli("config", "check", "--host", str(bad))[0], 0)
+            bad.write_text('[repos."o/r".acceptance]\ncommand = "accept"\nfixture_patterns = ["("]\n')
+            code, text = self.run_cli("config", "check", "--host", str(bad))
+            self.assertEqual(code, 1)
+            self.assertIn("fixture_patterns", text)
         code, text = self.run_cli("config", "describe")
         self.assertEqual(code, 0)
         self.assertIn("slots.max (int) default=1", text)

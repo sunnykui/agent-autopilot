@@ -1,0 +1,259 @@
+"""End-to-end specs for browser cases, and the ticket's images reaching the models (SPEC §4.0, §4.3)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+import unittest
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from autopilot.gate import e2e
+from autopilot.gate.acceptance import Acceptance, AcceptSpec
+from autopilot.gate.flow import RepoConfig, Step, TicketFlow
+from autopilot.gate.references import MAX_IMAGES, TicketContext, collect, load_images
+from autopilot.gate.rooms import stage_ticket_files
+from autopilot.kernel.interfaces import (
+    AgentResult,
+    Budget,
+    CheckState,
+    Comment,
+    Download,
+    IsolationError,
+    Issue,
+    Role,
+    Sandbox,
+    TaskPackage,
+)
+from autopilot.kernel.ledger import EventKind
+from autopilot.kernel.states import State
+from autopilot.plugins.fakes import FakeForge
+from tests import test_flow
+from tests.test_flow import FIX, REPO, ScriptedReviewer
+from tests.test_routines import FakeOwner
+
+TICKET = "o/r#1"
+BROWSER = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "add the button",
+                      "files": ["calc.py"],
+                      "cases": [{"case": "the user clicks the help button on the home page", "check": "browser"},
+                                {"case": "add(2, 3) returns 5", "check": "test"}]})  # fmt: skip
+UNIT_ONLY = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "p", "files": [],
+                        "cases": [{"case": "add(2, 3) returns 5", "check": "test"}]})  # fmt: skip
+RULES = e2e.E2eConfig(("e2e/**/*.spec.ts",), ("e2e/example.spec.ts",), "Log in with the fixture accounts.", "")
+SPEC = "mkdir -p e2e && echo 'test(1)' > e2e/help.spec.ts"
+
+
+@dataclass
+class Peeking(ScriptedReviewer):
+    """A scripted model that also looks at what is staged next to the repository in its room."""
+
+    listings: list[str] = field(default_factory=list)
+
+    def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+        out = sandbox.run(["sh", "-c", "ls ticket-files 2>/dev/null"], timeout_seconds=10)
+        self.listings.append(out.stdout.decode().strip())
+        return super().run(sandbox, task, budget)
+
+
+class Harness(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = test_flow.FlowTest("test_issue_to_merge")
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+        self.ledger = self.h.ledger
+        self.forge: FakeForge = self.h.forge
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def flow(self, answer: str, rules: e2e.E2eConfig = RULES) -> tuple[TicketFlow, ScriptedReviewer]:
+        flow, analyst = self.h.analysed([answer])
+        flow.repos = {REPO: RepoConfig(REPO, assignee="me", e2e_rules=rules)}
+        flow.ticket_files = self.tmp / "files"
+        return flow, analyst
+
+    def pull_body(self) -> str:
+        pull = self.forge.find_pull_request(REPO, str(self.ledger.facts(TICKET)["branch"]))
+        assert pull is not None
+        return self.forge.bodies[(REPO, pull.number)]
+
+
+class WriterAndGateTest(Harness):
+    def test_the_writer_must_add_an_end_to_end_spec_for_browser_cases(self) -> None:
+        self.h.writer.script = f"{FIX} && {SPEC}"
+        flow, _ = self.flow(BROWSER)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        said = self.h.writer.started[0].instructions
+        self.assertIn("End-to-end tests are required", said)
+        self.assertIn("e2e/**/*.spec.ts", said)
+        self.assertIn("e2e/example.spec.ts", said)
+        self.assertIn("Log in with the fixture accounts.", said)
+        self.assertIn("DEPLOYED site", said)
+        self.assertIn("Every feature your change touches must keep its existing tests passing", said)
+
+    def test_a_spec_that_is_there_passes_and_the_pull_request_names_it(self) -> None:
+        self.h.writer.script = f"{FIX} && {SPEC}"
+        flow, _ = self.flow(BROWSER)
+        flow.run_once()
+        self.assertEqual(len(self.h.writer.started), 1)
+        self.assertIn("\nVerify-E2E-Spec: e2e/help.spec.ts\n", self.pull_body())
+        reviewed = "\n".join(self.h.review_agent.seen[0].hints)
+        self.assertIn("each [browser] case must map to steps in an end-to-end spec", reviewed)
+
+    def test_the_verify_line_leaves_out_the_prefix_the_script_does_not_want(self) -> None:
+        self.h.writer.script = f"{FIX} && mkdir -p web/e2e && echo x > web/e2e/a.spec.ts"
+        flow, _ = self.flow(BROWSER, e2e.E2eConfig(("web/e2e/**/*.spec.ts",), strip_prefix="web/"))
+        flow.run_once()
+        self.assertIn("\nVerify-E2E-Spec: e2e/a.spec.ts\n", self.pull_body())
+
+    def test_a_candidate_without_a_spec_goes_back_before_tests_and_reviews(self) -> None:
+        marker = self.tmp / "ran-once"
+        self.h.writer.script = f"{FIX}; if [ -e {marker} ]; then {SPEC}; fi; touch {marker}"
+        flow, _ = self.flow(BROWSER)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        again = self.h.writer.started[1].instructions
+        self.assertIn("adds or modifies no end-to-end spec", again)
+        self.assertIn("the user clicks the help button on the home page", again)
+        self.assertEqual(len(self.h.review_agent.seen), 1)  # reviewed once: the first candidate cost no round
+        rounds = [e for e in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=TICKET)
+                  if e.payload.get("kind") == "review"]  # fmt: skip
+        self.assertEqual(len(rounds), 1)
+
+    def test_a_writer_that_never_adds_one_is_bounded_like_any_other_retry(self) -> None:
+        flow, _ = self.flow(BROWSER)
+        flow.run_once()
+        self.assertEqual(self.h.review_agent.seen, [])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.EXHAUSTED)  # the writer-run budget
+
+    def test_no_browser_case_or_no_configuration_means_no_requirement(self) -> None:
+        for answer, rules in ((UNIT_ONLY, RULES), (BROWSER, e2e.E2eConfig())):
+            with self.subTest(answer=answer[:30], rules=rules.on):
+                self.setUp()
+                flow, _ = self.flow(answer, rules)
+                self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+                self.assertNotIn("End-to-end", self.h.writer.started[0].instructions)
+                self.assertNotIn("Verify-E2E-Spec", self.pull_body())
+                self.assertNotIn("end-to-end spec", "\n".join(self.h.review_agent.seen[0].hints))
+
+    def test_globs_cross_directories_only_with_two_stars(self) -> None:
+        self.assertEqual(e2e.matching(["e2e/a.spec.ts", "src/x.ts"], ("e2e/**/*.spec.ts",)), ["e2e/a.spec.ts"])
+        both = ["a/b/c.spec.ts", "a.spec.ts"]
+        self.assertEqual(e2e.matching(both, ("**/*.spec.ts",)), both)
+        self.assertEqual(e2e.matching(["e2e/sub/a.spec.tsx"], ("e2e/**/*.spec.ts",)), [])
+
+
+class FixForwardThroughTheFlowTest(Harness):
+    def test_a_failed_acceptance_is_fixed_in_a_new_pull_request_and_accepted_again(self) -> None:
+        flow, analyst = self.flow(UNIT_ONLY)
+        flow.run_once()
+        first = self.ledger.facts(TICKET)
+        self.forge.checks[(REPO, str(first["head"]))] = CheckState.PASSED
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.MERGED)
+        owner = FakeOwner()
+        accept = Acceptance(self.ledger, owner, {REPO: AcceptSpec("accept", max_fix_forwards=1)}, self.h.notifier,
+                            clock=lambda: self.h.now[0], forge=self.forge, slots=1)  # fmt: skip
+
+        def round_(**summary: object) -> None:
+            self.h.now[0] += 700
+            accept.run_once()
+            owner.results["accept"] = 1
+            owner.files["accept"] = {"summary.json": json.dumps(summary)}
+            accept.run_once()
+            owner.results.pop("accept")
+
+        round_(failedIssues={"1": "e2e/help.spec.ts: the help button was not found"})
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RUNNING)
+        self.h.writer.script = FIX + "; echo '# fix' >> calc.py"
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertIn("the help button was not found", self.h.writer.started[-1].instructions)
+        self.assertEqual(len(analyst.seen), 1)  # the analysis is reused, not asked again
+        second = self.ledger.facts(TICKET)
+        self.assertNotEqual(second["pull"], first["pull"])  # a new pull request
+        self.assertNotEqual(second["head"], first["head"])
+        self.forge.checks[(REPO, str(second["head"]))] = CheckState.PASSED
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.MERGED)
+        sha = str(self.ledger.facts(TICKET)["merge_sha"])
+        self.forge.talk[(REPO, 1)] = [Comment("owner", f"accepted: {sha[:12]}")]
+        round_(passedIssues=[1])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.CLOSED)
+
+
+class ImagesTest(Harness):
+    SHOT = "https://github.com/" "user-attachments/assets/11111111-2222-3333-4444-555555555555"
+    PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 40
+
+    def test_images_are_saved_listed_and_never_listed_as_unread(self) -> None:
+        self.forge.uploads[self.SHOT] = Download("image/png", self.PNG)
+        found = collect(self.forge, REPO, 1, f"![shot]({self.SHOT})", pages=None, now=1.0, image_dir=self.tmp / "i")
+        (ref,) = found.images
+        self.assertEqual((self.tmp / "i" / ref.name).read_bytes(), self.PNG)
+        text = found.render()
+        self.assertIn(f"../ticket-files/{ref.name}", text)
+        self.assertNotIn("NOT READ", text)
+        self.assertEqual(TicketContext.from_fact(found.to_fact()), found)
+        self.assertEqual(load_images(self.tmp / "i", found), {ref.name: self.PNG})
+
+    def test_without_a_place_to_save_they_are_listed_as_not_read(self) -> None:
+        self.forge.uploads[self.SHOT] = Download("image/png", self.PNG)
+        found = collect(self.forge, REPO, 1, f"![shot]({self.SHOT})", pages=None, now=1.0)
+        self.assertEqual(found.images, ())
+        self.assertIn("the models are not given images", found.render())
+
+    def test_only_a_few_small_images_of_known_types_are_taken(self) -> None:
+        urls = [f"https://github.com/user-attachments/assets/{n:08d}-2222-3333-4444-555555555555" for n in range(8)]
+        for n, url in enumerate(urls):
+            self.forge.uploads[url] = Download("image/png", self.PNG + bytes([n]))
+        svg = "https://github.com/user-attachments/assets/99999999-2222-3333-4444-555555555555"
+        self.forge.uploads[svg] = Download("image/svg+xml", b"<svg/>")
+        found = collect(self.forge, REPO, 1, " ".join([*urls, svg]), pages=None, now=1.0, image_dir=self.tmp / "i")
+        self.assertEqual(len(found.images), MAX_IMAGES)
+        self.assertEqual(len(list((self.tmp / "i").iterdir())), MAX_IMAGES)
+        self.assertIn("not given to the models", found.render())
+
+    def test_an_oversized_image_is_not_saved(self) -> None:
+        self.forge.uploads[self.SHOT] = Download("image/png", b"x" * 3_500_000)
+        found = collect(self.forge, REPO, 1, self.SHOT, pages=None, now=1.0, image_dir=self.tmp / "i")
+        self.assertEqual(found.images, ())
+        self.assertIn("larger than", found.render())
+
+    def test_the_analysis_room_and_the_review_room_get_the_files_and_the_writer_room_outside_the_repo(self) -> None:
+        self.forge.uploads[self.SHOT] = Download("image/png", self.PNG)
+        self.forge.open_issues[REPO][0] = Issue(1, "add() subtracts", f"see ![shot]({self.SHOT})", frozenset(),
+                                                frozenset({"me"}))  # fmt: skip
+        name = hashlib.sha256(self.PNG).hexdigest()[:16] + ".png"
+        # The writer's own room: if the file is not next to the repo, the script leaves a marker in the patch.
+        self.h.writer.script = f"{FIX}; test -s ../ticket-files/{name} || echo missing > missing-image.txt"
+        flow, _ = self.flow(UNIT_ONLY)
+        analyst = Peeking("analyst-family", [UNIT_ONLY], name="analyst")
+        reviewer = Peeking("other-family", [test_flow.PASS])
+        flow.analysts, flow.review_agents = [analyst], [reviewer]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(analyst.listings, [name])
+        self.assertEqual(reviewer.listings, [name])
+        for who, hints in (("analyst", analyst.seen[0].hints), ("reviewer", reviewer.seen[0].hints),
+                           ("writer", self.h.writer.started[0].hints)):  # fmt: skip
+            with self.subTest(who):
+                self.assertIn(f"../ticket-files/{name}", "\n".join(hints))
+        # The writer's patch holds neither the images nor a marker: only the repository directory is collected.
+        head, base = str(self.ledger.facts(TICKET)["head"]), str(self.ledger.facts(TICKET)["base"])
+        paths = {c.path for c in self.h.mirror.changes(self.h.mirror.tree_of(base), self.h.mirror.tree_of(head))}
+        self.assertEqual(paths, {"calc.py", "test_calc.py"})
+
+    def test_staging_puts_files_next_to_the_repo_and_refuses_odd_names(self) -> None:
+        room = self.h.rooms.open(Role.REVIEW)
+        try:
+            stage_ticket_files(room, {"0123456789abcdef.png": self.PNG})
+            out = room.run(["sh", "-c", "cat ticket-files/0123456789abcdef.png | wc -c; ls"], timeout_seconds=10)
+            self.assertEqual(out.exit_code, 0)
+            self.assertIn(str(len(self.PNG)), out.stdout.decode())
+            with self.assertRaises(IsolationError):
+                stage_ticket_files(room, {"../escape.png": b"x"})
+        finally:
+            room.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
