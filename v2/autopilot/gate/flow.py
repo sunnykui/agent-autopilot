@@ -35,6 +35,7 @@ from autopilot.kernel.interfaces import (
     Forge,
     ForgeRejected,
     ForgeTemporaryError,
+    Interrupted,
     IsolationBackend,
     IsolationError,
     Issue,
@@ -506,11 +507,23 @@ class TicketFlow:
             ),
             hints=(f"The ticket as filed:\n{facts.get('body', '')}", *hints),
         )
-        # Counted before the run (a crash during it still counts); handed back when it never started.
+        # Counted before the run (a crash during it still counts); handed back when it never started or the
+        # gate was stopped during it (a restart is not the writer's doing).
         runs = _int(facts.get("writer_runs"))
         self._fact(ticket, writer_runs=runs + 1)
         # The writer, then each backup in turn when its login or quota is out: a missing login is no reason
         # to wait while another family can write (reviews then come from a family other than the one that wrote).
+        try:
+            return self._write_with(ticket, cfg, facts, task, mirror, start, runs)
+        except Interrupted:  # the gate is restarting: this run was cut short, not the writer's doing
+            self._fact(ticket, writer_runs=runs)
+            raise
+
+    def _write_with(
+        self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object], task: TaskPackage, mirror: Mirror,
+        start: str, runs: int,
+    ) -> Step | None:  # fmt: skip
+        """The rest of :meth:`_write`: the writers in turn, then the candidate."""
         missing: list[tuple[str, str]] = []  # (agent, why) whose login was out
         out_of_quota = ""
         for writer in (self.writer, *self.backup_writers):

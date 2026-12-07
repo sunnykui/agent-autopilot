@@ -297,6 +297,11 @@ class SandboxBusy(IsolationError):
     """The role allows one run at a time and one exists. Record as waiting for a resource."""
 
 
+class Interrupted(BaseException):  # noqa: N818 - it is not an error: the gate is being stopped
+    """The gate is stopping (its service restarts) while this process works. Not a failure of what ran:
+    whatever was counted for the interrupted step is handed back, and the step runs again after the restart."""
+
+
 class LoginUnavailable(Exception):
     """The model login is missing or does not stay valid long enough. Record as waiting for a resource."""
 

@@ -38,6 +38,7 @@ from autopilot.kernel.interfaces import (
     CheckState,
     EndReason,
     ForgeRejected,
+    Interrupted,
     Issue,
     LoginUnavailable,
     PullRequest,
@@ -719,6 +720,19 @@ class FlowTest(unittest.TestCase):
         self.assertIn(facts.get("writer_runs"), (0, None))  # the login ran out, not the writer
         self.assertIn(facts.get("writer_failures"), (0, None))
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+
+    def test_a_run_cut_short_by_a_restart_is_not_counted(self) -> None:
+        def stopped(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            raise Interrupted("signal 15")
+
+        self.writer.run = stopped  # type: ignore[method-assign]
+        flow = self.flow()
+        with self.assertRaises(Interrupted):
+            flow.run_once()
+        self.assertIn(self.ledger.facts("o/r#1").get("writer_runs"), (0, None))
+        del self.writer.run  # after the restart the same ticket goes on
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(self.ledger.facts("o/r#1").get("writer_runs"), 1)
 
     def test_a_backup_writer_writes_while_the_writers_login_is_out(self) -> None:
         self.writer.end_reason = EndReason.NOT_LOGGED_IN

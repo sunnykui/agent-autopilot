@@ -374,8 +374,15 @@ def _workers(config: Path, gate: Gate) -> Workers:
 def _work_ticket(config: Path, ticket: str, code_version: str = "") -> int:
     """One ticket's work, by a worker the scheduler started: with the policies read as the scheduler does.
     A failure here exits non-zero, which the scheduler counts against the worker."""
+    import signal
+
+    from autopilot.kernel.interfaces import Interrupted
     from autopilot.wiring import build
 
+    def stopping(signum: int, frame: object) -> None:
+        raise Interrupted(f"signal {signum}")
+
+    signal.signal(signal.SIGTERM, stopping)  # the gate is stopping: hand back what this run counted
     gate = build(config)
     gate.flow.code_version = code_version
     print(f"{ticket} {gate.flow.work_owned(ticket, gate.refresh).value}", flush=True)
