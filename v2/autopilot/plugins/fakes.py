@@ -31,6 +31,7 @@ from autopilot.kernel.interfaces import (
     Outcome,
     PreconditionFailed,
     PullRequest,
+    ReviewNote,
     Role,
     RunOutcome,
     Sandbox,
@@ -239,6 +240,7 @@ class FakeForge:
     sources: dict[str, Path] = field(default_factory=dict)  # repo -> a local git dir standing in for the remote
     closed_issues: set[tuple[str, int]] = field(default_factory=set)
     talk: dict[tuple[str, int], list[Comment]] = field(default_factory=dict)  # comments people wrote
+    reviews: dict[tuple[str, int], list[ReviewNote]] = field(default_factory=dict)  # reviews and inline comments
     threads: dict[tuple[str, int], IssueView] = field(default_factory=dict)  # issues and pull requests read by number
     files: dict[tuple[str, str, str], str] = field(default_factory=dict)  # (repo, path, ref) -> text
     uploads: dict[str, Download] = field(default_factory=dict)  # attachment url -> file
@@ -341,6 +343,11 @@ class FakeForge:
             raise self.read_error
         own = [Comment("owner", body) for body in self.notes.get((repo, number), ())]  # the gate writes as the owner
         return (*self.talk.get((repo, number), ()), *own)
+
+    def review_notes(self, repo: str, number: int) -> Sequence[ReviewNote]:
+        if self.read_error is not None:
+            raise self.read_error
+        return tuple(n for n in self.reviews.get((repo, number), ()) if n.author not in self.readers)
 
     def issue_view(self, repo: str, number: int) -> IssueView | None:
         if self.read_error is not None:

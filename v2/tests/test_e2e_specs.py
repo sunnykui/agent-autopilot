@@ -203,10 +203,10 @@ class ImagesTest(Harness):
         self.assertIn("the models are not given images", found.render())
 
     def test_only_a_few_small_images_of_known_types_are_taken(self) -> None:
-        urls = [f"https://github.com/user-attachments/assets/{n:08d}-2222-3333-4444-555555555555" for n in range(8)]
+        urls = ["https://github.com/" f"user-attachments/assets/{n:08d}-2222-3333-4444-555555555555" for n in range(8)]
         for n, url in enumerate(urls):
             self.forge.uploads[url] = Download("image/png", self.PNG + bytes([n]))
-        svg = "https://github.com/user-attachments/assets/99999999-2222-3333-4444-555555555555"
+        svg = "https://github.com/" "user-attachments/assets/99999999-2222-3333-4444-555555555555"
         self.forge.uploads[svg] = Download("image/svg+xml", b"<svg/>")
         found = collect(self.forge, REPO, 1, " ".join([*urls, svg]), pages=None, now=1.0, image_dir=self.tmp / "i")
         self.assertEqual(len(found.images), MAX_IMAGES)

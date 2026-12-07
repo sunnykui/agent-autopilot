@@ -46,6 +46,7 @@ from tests.test_flow import REPO, ScriptedReviewer
 READY = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "p", "files": [],
                     "cases": [{"case": "add(2, 3) returns 5", "check": "test"}]})  # fmt: skip
 TICKET = "o/r#1"
+HELLO = "hello " + " ".join(["word"] * 50)  # a page needs some text to count as read (pagefetch.MIN_TEXT)
 
 
 @dataclass
@@ -249,7 +250,8 @@ class PageGuardTest(unittest.TestCase):
             calls.append((scheme, host, str(port), ip, path, str(limit)))
             if answers is not None:
                 return answers.pop(0)  # type: ignore[no-any-return]
-            return Reply(200, {"content-type": "text/html; charset=utf-8"}, b"<html><body><p>hello</p></body></html>")
+            page = f"<html><body><p>{HELLO}</p></body></html>"
+            return Reply(200, {"content-type": "text/html; charset=utf-8"}, page.encode())
 
         return PageFetcher(self.HOSTS, resolve=lambda host, port: [address], send=send), calls
 
@@ -274,7 +276,7 @@ class PageGuardTest(unittest.TestCase):
 
     def test_the_connection_goes_to_the_address_that_was_checked(self) -> None:
         fetcher, calls = self.fetcher()
-        self.assertEqual(fetcher.read("https://example.org/a?b=1"), "hello")
+        self.assertEqual(fetcher.read("https://example.org/a?b=1"), HELLO)
         self.assertEqual(calls, [("https", "example.org", "443", "93.184.216.34", "/a?b=1", "200000")])
 
     def test_a_redirect_to_another_host_is_refused(self) -> None:
@@ -320,7 +322,7 @@ class PageGuardTest(unittest.TestCase):
             with self.subTest(url), self.assertRaisesRegex(PageRefused, why):
                 fetcher.read(url)
         self.assertEqual(calls, [])
-        self.assertEqual(fetcher.read("https://a.docs.example.org/x"), "hello")
+        self.assertEqual(fetcher.read("https://a.docs.example.org/x"), HELLO)
 
     def test_the_host_list_and_its_spelling(self) -> None:
         self.assertTrue(host_listed("a.example.org", ["*.example.org"]))
@@ -356,7 +358,7 @@ class PageGuardTest(unittest.TestCase):
         forge = FakeForge()
         fetcher, _ = self.fetcher()
         found = collect(forge, REPO, 1, "https://example.org/spec and https://other.test/x", pages=fetcher, now=1.0)
-        self.assertEqual([(s.label, s.text) for s in found.sources], [("https://example.org/spec", "hello")])
+        self.assertEqual([(s.label, s.text) for s in found.sources], [("https://example.org/spec", HELLO)])
         self.assertIn("https://other.test/x", [m.label for m in found.missing])
         self.assertIn("read_hosts", found.missing[0].why)
 

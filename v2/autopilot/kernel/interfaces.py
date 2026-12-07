@@ -25,7 +25,8 @@ INTERFACE_VERSIONS: Mapping[str, int] = {
     "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
-    "Forge": 4,  # 3: merge_sha, close_issue. 4: context, not-mergeable, failed_checks (2: fetch, issues, check_state)
+    # 3: merge_sha, close_issue. 4: context, not-mergeable, failed_checks. 5: review_notes. (2: fetch, issues, checks)
+    "Forge": 5,
     "Pipeline": 1,
 }
 
@@ -407,6 +408,18 @@ class Comment:
 
 
 @dataclass(frozen=True)
+class ReviewNote:
+    """A review (its text) or an inline comment a person left on a pull request. ``body`` is untrusted text (SPEC §3).
+    ``key`` is stable and unique per note on the pull request; ``head_sha`` is the commit it was left on (or "")."""
+
+    key: str
+    author: str
+    body: str
+    head_sha: str = ""
+    path: str = ""  # the file an inline comment is about
+
+
+@dataclass(frozen=True)
 class IssueView:
     """An issue or pull request as read by number (any state). ``body`` is untrusted text (SPEC §3)."""
 
@@ -528,6 +541,12 @@ class Forge(Protocol):
 
     def issue_comments(self, repo: str, number: int) -> Sequence[Comment]:
         """Every comment on an issue or pull request, oldest first, with its author. Raises when it cannot tell."""
+        ...
+
+    def review_notes(self, repo: str, number: int) -> Sequence[ReviewNote]:
+        """The reviews with a text and the inline comments on pull request ``number``, only from
+        accounts with write access to ``repo`` (SPEC §3: the same people who may tighten). Raises when it cannot
+        tell."""
         ...
 
     def issue_view(self, repo: str, number: int) -> IssueView | None:
