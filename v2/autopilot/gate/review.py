@@ -120,11 +120,8 @@ def parse_verdict(text: str) -> tuple[str, tuple[Finding, ...]] | None:
 Answers = dict[str, dict[str, object]]
 
 
-def parse_answer(text: str, required: Mapping[str, str]) -> tuple[str, tuple[Finding, ...], Answers] | None:
-    """As ``parse_verdict``; when checklist questions were asked (``required``: id -> category), the verdict
-    must answer every one of them under "checklist", and nothing else, and an answer that reports a problem
-    needs a high or medium finding of that category (so the review fails): otherwise it is a reviewer fault,
-    never a pass."""
+def extract_final_json(text: str) -> object | None:
+    """The JSON value the answer ends with (a closing code fence allowed), or ``None``."""
     tail = text.rstrip()
     if tail.endswith("```"):
         tail = tail[:-3].rstrip()
@@ -133,8 +130,18 @@ def parse_answer(text: str, required: Mapping[str, str]) -> tuple[str, tuple[Fin
             value, end = json.JSONDecoder().raw_decode(tail, start)
         except json.JSONDecodeError:
             continue
-        if end != len(tail):
-            continue
+        if end == len(tail):
+            return value  # type: ignore[no-any-return]
+    return None
+
+
+def parse_answer(text: str, required: Mapping[str, str]) -> tuple[str, tuple[Finding, ...], Answers] | None:
+    """As ``parse_verdict``; when checklist questions were asked (``required``: id -> category), the verdict
+    must answer every one of them under "checklist", and nothing else, and an answer that reports a problem
+    needs a high or medium finding of that category (so the review fails): otherwise it is a reviewer fault,
+    never a pass."""
+    value = extract_final_json(text)
+    if value is not None:
         if not isinstance(value, dict):
             return None
         answers = _answers_of(value.pop("checklist", None), required)

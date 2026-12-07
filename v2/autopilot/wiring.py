@@ -38,6 +38,7 @@ from typing import Any
 
 from autopilot.gate.acceptance import Acceptance
 from autopilot.gate.acceptance import parse as parse_acceptance
+from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import Approvals
 from autopilot.gate.broker import Broker
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
@@ -141,6 +142,10 @@ def build(path: Path) -> Gate:
     if not isinstance(backups, list):
         raise ConfigError("team.backup_writers: a list of agent names")
     backup_writers = [agent(str(name)) for name in backups]
+    named_analysts = team.get("analysts", [])  # analysis before work, strongest first (none: off)
+    if not isinstance(named_analysts, list):
+        raise ConfigError("team.analysts: a list of agent names")
+    analysts = [agent(str(name)) for name in named_analysts]
 
     ledger = Ledger(Path(str(gate["ledger"])))
     mirrors_dir = Path(str(gate["mirrors"]))
@@ -285,7 +290,10 @@ def build(path: Path) -> Gate:
         repos=repos,
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
-        code_version=code_version(),
+        code_version=code_version(), analysts=analysts,
+        analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
+                                     "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
+                                     "snapshot.max_bytes")),
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
     delivery = None

@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
 from autopilot.gate import checklist, irreversible, ramp
+from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import APPROVAL, Candidate, PatchRejected, WriteExecutor, is_protected
@@ -209,6 +210,9 @@ class TicketFlow:
     merge_hold: Callable[[str], str] = lambda repo: ""  # why merges in a repository wait (set by delivery)
     workers: Workers | None = None  # None: tickets are worked in this process, one after another
     code_version: str = ""  # the gate's own code; a fault pause is retried once this changes ("": never)
+    # Analysis before work (gate/analysis.py): the strongest models first; none: the writer starts at once.
+    analysts: Sequence[AgentAdapter] = ()
+    analyst: Callable[[str], Analyst] | None = None
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
     _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
 
@@ -468,6 +472,9 @@ class TicketFlow:
             except ForgeTemporaryError as error:
                 return self._wait_resource(ticket, f"could not fetch: {error}")
             self._fact(ticket, base=base)
+        step = self._analyse(ticket, cfg)
+        if step is not None:
+            return step
         while True:
             facts = self.ledger.facts(ticket)
             limits = self._lim(cfg)
@@ -492,6 +499,43 @@ class TicketFlow:
             if step is not None and step is not Step.AGAIN:
                 return step
 
+    def _analyse(self, ticket: str, cfg: RepoConfig) -> Step | None:
+        """Analysis before work, once per text of the ticket (an edited issue is analysed again). A blocked
+        ticket waits for the owner before any writer time is spent; resuming it unedited goes on as it is."""
+        if not self.analysts or self.analyst is None:
+            return None
+        facts = self.ledger.facts(ticket)
+        title, body = str(facts.get("title", "")), str(facts.get("body", ""))
+        key = text_key(title, body)
+        if facts.get("analysis_of") == key:
+            return None
+        if not facts.get("analysis_of") and facts.get("head"):
+            return None  # work that began before there was an analysis goes on as it began
+        try:
+            found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body)
+        except LoginUnavailable as error:
+            return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
+        except SandboxBusy as error:
+            return self._wait_resource(ticket, f"analysis: {error}", seconds=300)
+        except IsolationError as error:
+            found = None  # the work goes on without it, as it would without analysts
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "room_failed",
+                                                                 "note": str(error)[:300]})  # fmt: skip
+        self._fact(ticket, analysis_of=key, analysis=found.to_fact() if found else None)
+        if found is None or found.verdict != BLOCKED:
+            return None
+        why = "the analysis before work found that the ticket cannot be done as written: " + "; ".join(found.reasons)
+        if found.suggestion:
+            why += f". Suggested rewrite: {found.suggestion}"
+        return self._wait_human(ticket, why[:3000] + ". Edit the issue and resume it, or resume it as it is")
+
+    def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:
+        """The analysis of the ticket's current text, if it is ready."""
+        if facts.get("analysis_of") != text_key(str(facts.get("title", "")), str(facts.get("body", ""))):
+            return None
+        found = Analysis.from_fact(facts.get("analysis"))
+        return found if found is not None and found.verdict != BLOCKED else None
+
     def _write(self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object]) -> Step | None:
         """Run the writer once and turn its edits into a candidate. ``None`` means: go on to judging."""
         start = str(facts.get("head") or facts["base"])
@@ -507,6 +551,13 @@ class TicketFlow:
         learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in earlier]
         if learned:
             hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
+        analysis = self._analysis(facts)
+        if analysis is not None:
+            instructions += (
+                "\nFollow the analysis in the reference material and make every acceptance case in it hold;"
+                " for each case checked by a test, add or extend a test that fails without the change."
+            )
+            hints = (analysis.for_writer(), *hints)
         task = TaskPackage(
             ticket,
             WRITER_PROMPT.format(
@@ -641,6 +692,9 @@ class TicketFlow:
                 continue
             reviewer = self.reviewers(cfg.repo)
             title, body = str(facts.get("title", "")), str(facts.get("body", ""))
+            analysis = self._analysis(facts)
+            if analysis is not None:
+                body = f"{body}\n\n{analysis.for_review()}"
             try:
                 result = reviewer.review(agent, ticket, base, head, title, body, asked)
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autopilot.gate import checklist
+from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import ApprovalError, Approvals, Request, approve_hint
 from autopilot.gate.approve import apply, ask, give
 from autopilot.gate.broker import Broker, Refused, ReviewPolicy, branch_of
@@ -635,6 +636,71 @@ class FlowTest(unittest.TestCase):
         flow.intake(flow.repos[REPO])  # every pass that lists the issues brings edits to running tickets too
         self.assertEqual((self.ledger.facts("o/r#1")["title"], self.ledger.facts("o/r#1")["body"]),
                          ("new title", "edited again"))  # fmt: skip
+
+    def analysed(self, answers: list[str]) -> tuple[TicketFlow, ScriptedReviewer]:
+        analyst = ScriptedReviewer("analyst-family", answers, name="analyst")
+        flow = self.flow()
+        flow.analysts = [analyst]
+        flow.analyst = lambda repo: Analyst(self.mirror, self.ledger, self.rooms, timeout_seconds=60)
+        return flow, analyst
+
+    def test_the_analysis_before_work_guides_the_writer_and_the_reviewers(self) -> None:
+        ready = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "fix add() in calc.py",
+                            "files": ["calc.py"], "cases": [{"case": "add(2, 3) returns 5", "check": "test"}]})
+        flow, analyst = self.analysed([ready])
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(analyst.seen), 1)
+        self.assertTrue(analyst.seen[0].read_only)
+        writer_material = "\n".join(self.writer.started[0].hints)
+        self.assertIn("fix add() in calc.py", writer_material)
+        self.assertIn("[test] add(2, 3) returns 5", writer_material)
+        self.assertIn("make every acceptance case in it hold", self.writer.started[0].instructions)
+        self.assertIn("Acceptance cases agreed before work:\n- [test] add(2, 3) returns 5",
+                      "\n".join(self.review_agent.seen[0].hints))  # fmt: skip
+
+    def test_a_ticket_that_cannot_be_done_waits_for_the_owner_before_any_writer_runs(self) -> None:
+        blocked = json.dumps({"verdict": "blocked", "reasons": ["half of it is built in another repository"],
+                              "suggestion": "move the other site to its own ticket", "plan": "", "files": [],
+                              "cases": []})  # fmt: skip
+        ready = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "p", "files": [],
+                            "cases": [{"case": "add(2, 3) returns 5", "check": "test"}]})
+        flow, analyst = self.analysed([blocked, ready])
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertEqual(self.writer.started, [])
+        self.assertIn("another repository", self.notifier.sent[-1].body)
+        self.assertIn("move the other site to its own ticket", self.notifier.sent[-1].body)
+        # The owner edits the issue and resumes: the new text is analysed again, and the work starts.
+        old = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = Issue(old.number, old.title, "only this repository", old.labels,
+                                                old.assignees)  # fmt: skip
+        flow.resume("o/r#1")
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(analyst.seen), 2)
+
+    def test_resuming_a_blocked_ticket_unedited_goes_on_without_a_new_analysis(self) -> None:
+        blocked = json.dumps({"verdict": "blocked", "reasons": ["unclear"], "suggestion": "", "plan": "",
+                              "files": [], "cases": []})  # fmt: skip
+        flow, analyst = self.analysed([blocked])
+        flow.run_once()
+        flow.resume("o/r#1")
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(analyst.seen), 1)
+
+    def test_work_that_began_before_the_analysis_goes_on_as_it_began(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && echo junk > junk.txt"
+        self.flow().run_once()  # no analysts yet: a candidate, then a pause
+        self.writer.script = FIX
+        flow, analyst = self.analysed(["no json here"])
+        flow.resume("o/r#1")
+        flow.run_once()
+        self.assertEqual(analyst.seen, [])
+
+    def test_a_broken_analysis_never_stops_the_work(self) -> None:
+        flow, analyst = self.analysed(["no json here"])
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(analyst.seen), 1)
+        self.assertNotIn("acceptance case", self.writer.started[0].instructions)
 
     def test_a_merge_whose_answer_was_lost_is_found_and_recorded(self) -> None:
         # Found in review: an enqueued ticket was never looked at again.
