@@ -34,7 +34,8 @@ import json
 import posixpath
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from typing import NamedTuple
 
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
@@ -64,8 +65,23 @@ _STEERING = re.compile(
 )
 
 
+class Lines(NamedTuple):
+    """The lines a change adds to and takes out of one file: what a pattern trigger looks at."""
+
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+
+
+Features = Mapping[str, Lines]  # path -> its changed lines
+
+
 @dataclass(frozen=True)
 class Entry:
+    """One check. Its trigger is read from the change itself, never from model text: a folder (``scope``), folder
+    names anywhere on the path (``dir_names``, e.g. the repository's declared high-risk directories), a path
+    pattern, and a pattern the change's added lines must match (``pattern``; with ``modifies`` a line matching
+    it must also have been taken out of the same file, i.e. an existing one was changed, not just added)."""
+
     id: str
     repo: str
     category: str
@@ -74,12 +90,43 @@ class Entry:
     sources: tuple[str, ...]
     status: str = REPORT
     question: str = ""  # the signed question (blocking entries); never taken from the current templates
+    dir_names: tuple[str, ...] = ()
+    path_pattern: str = ""
+    pattern: str = ""
+    modifies: bool = False
+    check: str = ""  # a seeded entry's own question, instead of the category's template
 
-    def triggered_by(self, paths: Iterable[str]) -> bool:
-        return any(not self.scope or p == self.scope or p.startswith(self.scope + "/") for p in paths)
+    def covers(self, path: str) -> bool:
+        """The path lies where the entry looks (folder, folder names, path pattern), whatever its lines say."""
+        if self.scope and not (path == self.scope or path.startswith(self.scope + "/")):
+            return False
+        if self.dir_names and not {f.lower() for f in path.split("/")[:-1]} & {d.lower() for d in self.dir_names}:
+            return False
+        return not self.path_pattern or re.search(self.path_pattern, path) is not None
+
+    def triggered_by(self, paths: Iterable[str], features: Features | None = None) -> bool:
+        """Without ``features`` a pattern entry is triggered by where it looks alone: asking a question too often
+        is the safe way to be wrong (``observe`` never counts a hit without them)."""
+        covered = [p for p in paths if self.covers(p)]
+        if not self.pattern or features is None:
+            return bool(covered)
+        rx = re.compile(self.pattern)
+        for path in covered:
+            lines = features.get(path)
+            if lines is None or not any(rx.search(x) for x in lines.added):
+                continue
+            if not self.modifies or any(rx.search(x) for x in lines.removed):
+                return True
+        return False
 
     def where(self) -> str:
+        if self.dir_names:
+            return f"folders named {', '.join(self.dir_names)}"
         return f"{self.scope}/" if self.scope else "anywhere in the repository"
+
+    def asked(self) -> str:
+        """The question the entry puts to a reviewer once it blocks."""
+        return self.check or QUESTIONS[self.category]
 
 
 Reviews = Mapping[str, Sequence[tuple[int, Mapping[str, object]]]]  # ticket -> (seq, review evidence), in order
@@ -126,6 +173,9 @@ def entries(ledger: Ledger, repo: str | None = None) -> list[Entry]:
             entry = Entry(
                 str(raw["id"]), str(raw["repo"]), str(raw["category"]), str(raw["scope"]),
                 tuple(raw.get("examples", ())), tuple(raw["sources"]),
+                dir_names=tuple(raw.get("dir_names", ())), path_pattern=str(raw.get("path_pattern", "")),
+                pattern=str(raw.get("pattern", "")), modifies=bool(raw.get("modifies", False)),
+                check=str(raw.get("check", "")),
             )  # fmt: skip
             found[entry.id] = entry
     for change in _applied_changes(ledger):
@@ -133,7 +183,7 @@ def entries(ledger: Ledger, repo: str | None = None) -> list[Entry]:
         if old is not None:
             to = str(change["to"])
             question = str(change.get("question") or "") if to == BLOCK else old.question
-            found[old.id] = Entry(old.id, old.repo, old.category, old.scope, old.examples, old.sources, to, question)
+            found[old.id] = replace(old, status=to, question=question)
     return sorted(found.values(), key=lambda e: (e.repo, e.category))
 
 
@@ -187,23 +237,27 @@ def propose(ledger: Ledger, repo: str, lessons: Sequence[Mapping[str, str]]) -> 
     return new
 
 
-def observe(ledger: Ledger, ticket: str, repo: str, paths: Sequence[str], head: str) -> None:
+def observe(
+    ledger: Ledger, ticket: str, repo: str, paths: Sequence[str], head: str, features: Features | None = None
+) -> None:
     """Record a hit on every live entry the finished ticket's change (``paths`` at ``head``) triggers, its
     own sources excepted. Only reviews of that final head count: one that never got reviewed says nothing
     about whether a check there would have caught something, and a finding on an older head was fixed.
+    ``features``: the lines the change added and took out; an entry with a line pattern cannot be judged without
+    them and records nothing.
     """
     reviews = [r for r in _reviews(ledger, ticket) if r.get("head_sha") == head]
     if not paths or not reviews:
         return
     findings = [f for review in reviews for f in _findings(review)]
     for entry in entries(ledger, repo):
-        if entry.status == RETIRED or ticket in entry.sources or not entry.triggered_by(paths):
+        if entry.status == RETIRED or ticket in entry.sources or (entry.pattern and features is None):
             continue
-        if any(h.get("ticket") == ticket for h in _hits(ledger, entry.id)):
+        if not entry.triggered_by(paths, features) or any(h.get("ticket") == ticket for h in _hits(ledger, entry.id)):
             continue
         relevant = any(
             f.get("category") == entry.category and f.get("severity") in BLOCKING
-            and entry.triggered_by([str(f.get("path", ""))])
+            and entry.covers(str(f.get("path", "")))
             for f in findings
         )  # fmt: skip
         hit = {"ticket": ticket, "relevant": relevant, "status": entry.status, "scope": entry.scope}
@@ -250,7 +304,7 @@ def _blocked(review: Mapping[str, object], entry: Entry) -> bool:
     return (
         isinstance(answer, dict) and answer.get("problem") is True and review.get("verdict") == Verdict.FAIL.value
         and any(f.get("category") == entry.category and f.get("severity") in BLOCKING
-                and entry.triggered_by([str(f.get("path", ""))]) for f in _findings(review))
+                and entry.covers(str(f.get("path", ""))) for f in _findings(review))
     )  # fmt: skip
 
 
@@ -314,7 +368,7 @@ def batch(ledger: Ledger, repo: str) -> list[dict[str, object]]:
             continue
         out.append({"id": entry.id, "category": entry.category, "scope": entry.scope,
                     "examples": list(entry.examples), "from": entry.status, "to": to,
-                    "question": QUESTIONS[entry.category] if to == BLOCK else "", "hits": s.hits,
+                    "question": entry.asked() if to == BLOCK else "", "hits": s.hits,
                     "relevant": s.relevant, "blocks": s.blocks, "overturned": s.overturned})  # fmt: skip
     return out
 

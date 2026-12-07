@@ -36,6 +36,11 @@ def _load() -> list[dict[str, Any]]:
     return rows
 
 
+def _tests_of(row: dict[str, object]) -> list[str]:
+    raw = row.get("tests")
+    return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
 def _test_names(path: Path) -> set[str]:
     """Names of the test functions in a file: module functions and methods of any class."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

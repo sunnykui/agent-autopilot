@@ -1028,7 +1028,7 @@ class FlowTest(unittest.TestCase):
         self.assertIn('"review_rounds": 2', teacher.seen[0].instructions)
         self.assertNotIn("wrong", teacher.seen[0].instructions)  # the reviewer's own words never reach it
         # Two tickets taught the same kind of lesson: a report-only check now watches, and the owner hears of it.
-        (entry,) = checklist.entries(self.ledger, REPO)
+        (entry,) = [e for e in checklist.entries(self.ledger, REPO) if e.sources == ("o/r#1", "o/r#77")]  # not a seed
         self.assertEqual((entry.category, entry.status, entry.sources), ("correctness", "report", ("o/r#1", "o/r#77")))
         self.assertEqual(checklist.required(self.ledger, REPO, ["calc.py"]), [])  # it blocks nothing
         notice = [n for n in self.notifier.sent if n.title.startswith(f"{ticket}: checklist")]
