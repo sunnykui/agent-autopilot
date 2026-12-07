@@ -165,6 +165,7 @@ class Ledger:
         self.path = Path(path)
         self._clock = clock
         self._new_id = new_id
+        self._readonly = False
         # Several processes share the file (the scheduler and its ticket workers): wait for a busy
         # database instead of failing at once.
         self._db = sqlite3.connect(str(path), isolation_level=None, timeout=60)
@@ -173,6 +174,20 @@ class Ledger:
         self._db.execute("PRAGMA synchronous = FULL")
         self._db.executescript(_SCHEMA)
         self._db.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('generation', '1')")
+
+    @classmethod
+    def open_readonly(cls, path: Path | str, *, clock: Callable[[], float] = time.time) -> Ledger:
+        """Open an existing ledger for reading only (status, comparison): nothing is created (not the file, not its
+        schema) and every write is refused. A missing file is an error, never an empty ledger."""
+        found = Path(path)
+        if not found.is_file():
+            raise LedgerError(f"no ledger at {found}")
+        self = cls.__new__(cls)
+        self.path, self._clock, self._readonly = found, clock, True
+        self._new_id = lambda: uuid.uuid4().hex
+        self._db = sqlite3.connect(f"{found.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=60)
+        self._db.execute("PRAGMA query_only = ON")
+        return self
 
     def close(self) -> None:
         self._db.close()
@@ -185,6 +200,8 @@ class Ledger:
 
     @contextlib.contextmanager
     def _tx(self) -> Iterator[None]:
+        if self._readonly:
+            raise LedgerError("the ledger was opened read-only")
         self._db.execute("BEGIN IMMEDIATE")
         try:
             yield

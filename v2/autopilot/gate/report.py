@@ -39,6 +39,18 @@ DAY = 86400
 EXPECTED_GAIN = 0.25  # a proposal says it cuts its number by a quarter; below that it did not help
 MIN_TICKETS = 3  # fewer finished tickets than this: no conclusion either way
 STREAK = 10
+NORMAL_REWORK = 1  # a ticket sent back this often or less did what review is for: it says nothing
+LONG_WAIT_HOURS = 4  # a wait for a resource (a login, a tool) longer than this is news in the daily report
+COST_FACTOR, COST_MIN_TICKETS = 5.0, 5  # a ticket costing this many times its repository's median is flagged,
+# once the repository has this many other priced tickets to take a median of
+COST_FLOOR_USD = 1.0  # ... and only above this much: a cheap ticket doubling its price is no finding
+# Reasons the gate itself gives when it asks the owner because something broke, not because a decision is
+# the owner's. Anchored at the start (the reasons are the gate's own words), never searched in free text.
+_FAULT_PREFIXES = (
+    "unexpected ", "code host", "could not publish", "the outcome of merging", "the code host refused",
+    "merge refused", "work room failed", "test runs failed", "reviewer ", "cannot be withdrawn", "needs ",
+    "pull request #",
+)  # fmt: skip
 
 
 @dataclass
@@ -126,6 +138,10 @@ class Reports:
         stopped = self._intake_stopped()
         if stopped:
             lines += ["", "== Not taking new tickets"] + stopped
+        long_waits = self._long_resource_waits(now)
+        if long_waits:
+            lines += ["", f"== Waiting for a resource more than {LONG_WAIT_HOURS} h (not yours to approve)"]
+            lines += long_waits
         lines += ["", "== Finished since the last report"] + (self._finished(window) or ["- nothing"])
         lines += ["", "== Notices since the last report"] + (self._notices_since(window) or ["- none"])
         lines += ["", "== The last 7 days"] + self._numbers(now)
@@ -149,6 +165,8 @@ class Reports:
         waiting: list[str] = []
         for ticket in self.ledger.tickets(State.WAITING_HUMAN, State.EXHAUSTED):
             current = self.ledger.ticket(ticket)
+            if self.flow.issue_gone(ticket):
+                continue  # its issue was closed or taken from the owner: nothing here is the owner's to do
             moved = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[-1]
             why = str(moved.payload.get("reason", ""))[:300]
             wants = self.ledger.facts(ticket).get("needs_approval")
@@ -208,14 +226,87 @@ class Reports:
     def _numbers(self, now: float) -> list[str]:
         durations = [d for _, d in self._closed_within(now - WEEK, now)]
         actions = self._owner_actions(now - WEEK)
-        cost = sum(_number(e.payload.get("usd")) for e in self.ledger.events(kind=EventKind.COST) if e.ts >= now - WEEK)
+        costs = [e.payload.get("usd") for e in self.ledger.events(kind=EventKind.COST) if e.ts >= now - WEEK]
+        cost = sum(_number(usd) for usd in costs)
+        unpriced = sum(1 for usd in costs if usd is None)
         lines = [f"- tickets closed: {len(durations)}"]
         if durations:
             lines.append(f"- issue to production verified: median {_age(statistics.median(durations))}, "
                          f"P90 {_age(_p90(durations))}")  # fmt: skip
         lines.append(f"- owner actions: {actions} (goal: at most 2 a week)")
-        lines.append(f"- model cost: {cost:.2f} USD")
+        asks = self._owner_asks(now - WEEK)
+        if asks:
+            parts = ", ".join(f"{name} {asks[name]}" for name in ASK_CAUSES if asks.get(name))
+            lines.append(f"- owner asked {sum(asks.values())} times: {parts}"
+                         " (system faults are the gate's to fix, they are not approvals)")  # fmt: skip
+        # A cost that leaves out calls whose price the CLI did not report is a lower bound, and says so.
+        partial = f" (at least: {unpriced} model call(s) reported no cost)" if unpriced else ""
+        lines.append(f"- model cost: {cost:.2f} USD{partial}")
+        lines += self._burning(now)
         return lines
+
+    def _owner_asks(self, start: float) -> Counter[str]:
+        """Every time in the window that the owner was called in, by cause (SPEC §2: the measure of autonomy)."""
+        out: Counter[str] = Counter()
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            if event.ts >= start and event.payload.get("to") in ("waiting_human", "exhausted"):
+                out[ask_cause(str(event.payload.get("wake") or ""), str(event.payload.get("reason", "")),
+                              str(event.payload.get("to")))] += 1  # fmt: skip
+        return out
+
+    def _slot_seconds(self, start: float, end: float) -> dict[str, float]:
+        """Seconds each ticket held an execution slot (claimed or running) inside the window."""
+        out: dict[str, float] = defaultdict(float)
+        held: dict[str, float] = {}
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            ticket, ts = str(event.ticket_id), event.ts
+            if ticket in held:
+                out[ticket] += max(0.0, min(ts, end) - max(held.pop(ticket), start))
+            if event.payload.get("to") in ("claimed", "running"):
+                held[ticket] = ts
+        for ticket, since in held.items():
+            out[ticket] += max(0.0, end - max(since, start))
+        return out
+
+    def _burning(self, now: float) -> list[str]:
+        """Slot hours spent against what came out, and money spent on tickets that never made a candidate."""
+        start = now - WEEK
+        hours = sum(self._slot_seconds(start, now).values()) / 3600
+        delivered = len(self._closed_within(start, now))
+        spent: defaultdict[str, float] = defaultdict(float)
+        for event in self.ledger.events(kind=EventKind.COST):
+            if event.ts >= start and event.ticket_id is not None:
+                spent[event.ticket_id] += _number(event.payload.get("usd"))
+        wasted = {t: usd for t, usd in spent.items() if usd > 0 and not self._made_candidate(t)}
+        out = [f"- slot hours used: {hours:.1f} h, tickets delivered: {delivered}"]
+        if hours >= 1 and delivered == 0:
+            out[0] += "  <- burning without output"
+        if wasted:
+            out.append(f"- model cost on {len(wasted)} ticket(s) that never made a candidate: "
+                       f"{sum(wasted.values()):.2f} USD  <- burning without output")  # fmt: skip
+        return out
+
+    def _made_candidate(self, ticket: str) -> bool:
+        return any(e.payload.get("to") in ("published", "merged") for e in
+                   self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket))  # fmt: skip
+
+    def _long_resource_waits(self, now: float) -> list[str]:
+        """Tickets that have waited for a resource for hours on one cause. A short wait is a normal refresh."""
+        out = []
+        for ticket in self.ledger.tickets(State.WAITING_RESOURCE):
+            events = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)
+            last = events[-1]
+            cause = _cause(str(last.payload.get("reason", "")))
+            since = last.ts
+            for event in reversed(events[:-1]):
+                target = event.payload.get("to")
+                if target == "waiting_resource" and _cause(str(event.payload.get("reason", ""))) == cause:
+                    since = event.ts
+                elif target not in ("claimed", "running", "waiting_resource"):
+                    break
+            if now - since > LONG_WAIT_HOURS * 3600:
+                out.append(f"- {ticket} [{_age(now - since)}]: {str(last.payload.get('reason', ''))[:300]}")
+        return out
 
     def _closed_within(self, start: float, end: float) -> list[tuple[str, float]]:
         out = []
@@ -261,9 +352,13 @@ class Reports:
             causes = self._causes(set(tickets), now - WEEK)
             lines += ["", "== Recurring causes"] + (causes or ["- none recorded"])
             proposal = self._propose(biggest[0], tickets, now, causes)
-            lines += ["", "== Proposal (the largest segment only)", f"- {proposal['text']}",
-                      f"  measured by: median {proposal['segment']} time per ticket, now "
-                      f"{_age(proposal['baseline'])}; expected: down {EXPECTED_GAIN:.0%} or more"]  # fmt: skip
+            if proposal is not None:
+                lines += ["", "== Proposal (the largest segment only)", f"- {proposal['text']}",
+                          f"  measured by: median {proposal['segment']} time per ticket, now "
+                          f"{_age(proposal['baseline'])}; expected: down {EXPECTED_GAIN:.0%} or more"]  # fmt: skip
+        costly = self._costly(now)
+        if costly:
+            lines += ["", "== Tickets far more expensive than their repository's usual"] + costly
         checked = self._recheck(now)
         if checked:
             lines += ["", "== Earlier proposals, same measure"] + checked
@@ -310,8 +405,10 @@ class Reports:
                     waits[_cause(str(event.payload.get("reason", "")))] += 1
             retro = self.ledger.facts(ticket).get(RETRO)
             if isinstance(retro, dict):
-                rework.update({str(k): int(v) for k, v in (retro.get("rework") or {}).items() if int(v) > 0})
-                defects.update({str(k): int(v) for k, v in (retro.get("defect_categories") or {}).items()})
+                sent_back = {str(k): int(v) for k, v in (retro.get("rework") or {}).items() if int(v) > 0}
+                if sum(sent_back.values()) > NORMAL_REWORK:  # one rework and then approval is not a finding
+                    rework.update(sent_back)
+                    defects.update({str(k): int(v) for k, v in (retro.get("defect_categories") or {}).items()})
         out = [f"- waited on: {reason} ({n}x)" for reason, n in waits.most_common(3) if n > 1]
         out += [f"- sent back by: {reason} ({n}x)" for reason, n in rework.most_common(3) if n > 1]
         out += [f"- review findings: {category} ({n}x)" for category, n in defects.most_common(3) if n > 1]
@@ -319,8 +416,12 @@ class Reports:
 
     def _propose(
         self, segment: str, tickets: Mapping[str, Mapping[str, float]], now: float, causes: Sequence[str]
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
+        """One improvement for the largest segment, or none: time spent writing or reviewing with no cause that
+        came back is the normal cost of the work (one rework and then approval is how review is meant to go)."""
         values = [t.get(segment, 0.0) for t in tickets.values()]
+        if segment in ("write", "review") and not causes:
+            return None
         cause = next((c[2:] for c in causes), "no single cause stood out")
         text = {
             "waiting": f"cut the most common wait ({cause}): make the resource it waits for available sooner",
@@ -332,6 +433,28 @@ class Reports:
         }.get(segment, f"look at {segment}")
         return {"segment": segment, "text": text, "baseline": statistics.median(values) if values else 0.0,
                 "made_at": now, "tickets": len(values)}  # fmt: skip
+
+    def _costly(self, now: float) -> list[str]:
+        """Tickets finished this week that cost far more than the median of their own repository's other tickets."""
+        priced: dict[str, dict[str, float]] = defaultdict(dict)
+        for event in self.ledger.events(kind=EventKind.FACT):
+            retro = event.payload.get(RETRO)
+            if isinstance(retro, dict) and event.ticket_id is not None and _number(retro.get("cost_usd")) > 0:
+                priced[str(retro.get("repo") or self.ledger.ticket_repo(event.ticket_id))][event.ticket_id] = _number(
+                    retro["cost_usd"]
+                )
+        week = {t for t, _ in self._week_segments(now - WEEK, now).items()}
+        out = []
+        for repo, costs in sorted(priced.items()):
+            for ticket in sorted(week & set(costs)):
+                others = [c for t, c in costs.items() if t != ticket]
+                if len(others) < COST_MIN_TICKETS:
+                    continue
+                usual = statistics.median(others)
+                if costs[ticket] >= COST_FLOOR_USD and costs[ticket] >= COST_FACTOR * usual:
+                    out.append(f"- {ticket}: {costs[ticket]:.2f} USD, {costs[ticket] / usual:.1f}x the median"
+                               f" {usual:.2f} USD of the {len(others)} other tickets of {repo}")  # fmt: skip
+        return out
 
     def _recheck(self, now: float) -> list[str]:
         earlier = self.ledger.facts("patrol").get("proposals")
@@ -368,6 +491,20 @@ class Reports:
                 kind = "passed" if last[0] == "pass" else "rejected"
                 out.append(f"- {family}: the last {STREAK} reviews all {kind}; check whether it still judges")
         return out
+
+
+ASK_CAUSES = ("approval", "system fault", "stuck work")
+
+
+def ask_cause(wake: str, reason: str, to: str) -> str:
+    """Why the owner was called in: a real approval (the gate asked for a signature or a hand merge), a fault of the
+    system's own (a host, a reviewer, a tool, a bug), or work that did not converge. Decided from the wake the
+    gate set and the start of the gate's own reason, never from free text."""
+    if wake.startswith(("approval:", "owner-merge:")):
+        return "approval"
+    if to != "exhausted" and (reason.startswith(_FAULT_PREFIXES) or reason.endswith("configure more reviewers")):
+        return "system fault"
+    return "stuck work"
 
 
 def _cause(reason: str) -> str:

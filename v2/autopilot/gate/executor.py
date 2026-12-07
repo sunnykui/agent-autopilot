@@ -86,6 +86,32 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_KEY_END = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+_KEY_LINES = 80  # a key block with no end marker is read this far
+
+
+def _suspicious(text: str) -> dict[int, tuple[str, str]]:
+    """Every line that looks like a credential: start of the line -> (label, unit). The unit is the line without its
+    carriage return; for a private key it is the block from the header to the end marker (or ``_KEY_LINES`` lines)."""
+    found: dict[int, tuple[str, str]] = {}
+    for label, pattern in _SECRET_PATTERNS:
+        for match in pattern.finditer(text):
+            start = text.rfind("\n", 0, match.start()) + 1
+            if start in found:
+                continue
+            if label == "private key":
+                end = _KEY_END.search(text, match.end())
+                if end is not None:
+                    stop = end.end()
+                else:  # no end marker: the next lines are the body
+                    stop = match.end() + len("\n".join(text[match.end() :].split("\n")[:_KEY_LINES]))
+                found[start] = (label, "\n".join(x.rstrip("\r") for x in text[start:stop].split("\n")))
+            else:
+                end_of_line = text.find("\n", start)
+                found[start] = (label, text[start : end_of_line if end_of_line != -1 else len(text)].rstrip("\r"))
+    return found
+
+
 def is_protected(path: str, patterns: Sequence[str]) -> bool:
     folded = path.casefold()
     for pattern in patterns:
@@ -280,20 +306,19 @@ class WriteExecutor:
         hits: dict[str, str] = {}
         for change in present:
             text = blobs[change.new_blob].decode("utf-8", "replace")
-            suspicious: dict[int, str] = {}  # start of the line -> what it looks like
-            for label, pattern in _SECRET_PATTERNS:
-                for found in pattern.finditer(text):
-                    suspicious.setdefault(text.rfind("\n", 0, found.start()) + 1, label)
+            suspicious = _suspicious(text)  # start of the line -> (what it looks like, the unit that must be new)
             if not suspicious:
                 continue
-            # Lines the previous version already had are not this patch's doing — once per copy it had.
+            # Units the previous version already had are not this patch's doing: once per copy it had. A line is
+            # the unit, except for a private key, whose unit is the whole block: swapping the body under an
+            # unchanged header line is a new key, not an old one.
             previous = blobs[change.old_blob].decode("utf-8", "replace") if change.status != "A" else ""
-            allowance = Counter(item.rstrip("\r") for item in previous.split("\n"))
-            for start, label in sorted(suspicious.items()):
-                end = text.find("\n", start)
-                line = text[start : end if end != -1 else len(text)].rstrip("\r")
-                if allowance[line] > 0:
-                    allowance[line] -= 1
+            lines = Counter(item.rstrip("\r") for item in previous.split("\n"))
+            blocks = Counter(unit for label, unit in _suspicious(previous).values() if label == "private key")
+            for label, unit in (suspicious[start] for start in sorted(suspicious)):
+                allowance = blocks if label == "private key" else lines
+                if allowance[unit] > 0:
+                    allowance[unit] -= 1
                 else:
                     hits.setdefault(change.path, label)
                     break

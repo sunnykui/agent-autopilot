@@ -35,6 +35,11 @@ def _load() -> list[dict[str, object]]:
     return rows
 
 
+def _tests_of(row: dict[str, object]) -> list[str]:
+    raw = row.get("tests")
+    return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
 def _test_names(path: Path) -> set[str]:
     """Names of the test functions in a file: module functions and methods of any class."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -94,7 +99,7 @@ class LessonTable(unittest.TestCase):
     def test_every_named_test_exists(self) -> None:
         cache: dict[Path, set[str]] = {}
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in _tests_of(row):
                 with self.subTest(f"{row['id']}: {ref}"):
                     self.assertIsInstance(ref, str)
                     path_text, sep, name = str(ref).partition("::")
@@ -105,12 +110,12 @@ class LessonTable(unittest.TestCase):
                     if path not in cache:
                         cache[path] = _test_names(path)
                     self.assertIn(name, cache[path], f"{path_text} has no test named {name}")
-            tests = row.get("tests") or []
-            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")  # type: ignore[arg-type]
+            tests = _tests_of(row)
+            self.assertEqual(len(tests), len(set(tests)), f"{row['id']}: a test is listed twice")
 
     def test_this_file_does_not_cite_itself(self) -> None:
         for row in self.rows:
-            for ref in row.get("tests", []) or []:  # type: ignore[union-attr]
+            for ref in _tests_of(row):
                 self.assertNotIn("test_v1_lessons", str(ref), f"{row['id']} cites the table's own test")
 
     def test_report_how_many_lessons_are_still_planned(self) -> None:

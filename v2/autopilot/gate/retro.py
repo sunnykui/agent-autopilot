@@ -32,6 +32,7 @@ RETRO = "retro"
 LESSON = "lesson"
 MAX_LESSONS = 3
 LESSON_CHARS = 200
+LESSON_DAYS = 30  # a lesson nobody found again for this long is no longer handed to a writer (SPEC §7)
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class Numbers:
     cost_usd: float
     tokens: int
     paths: tuple[str, ...] = field(default=())
+    unpriced_calls: int = 0  # model calls whose cost the CLI did not report: ``cost_usd`` is then a lower bound
 
     @property
     def needed_rework(self) -> bool:
@@ -62,7 +64,7 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
     rework: Counter[str] = Counter()
     categories: Counter[str] = Counter()
     heads: set[object] = set()
-    writer_runs = owner_actions = tokens = 0
+    writer_runs = owner_actions = tokens = unpriced = 0
     cost = 0.0
     outcome, repo = "open", ""
     waiting_since: float | None = None
@@ -90,6 +92,7 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
             writer_runs += stage == "write"
             usd, used = payload.get("usd"), payload.get("tokens")
             cost += float(usd) if isinstance(usd, (int, float)) else 0.0
+            unpriced += not isinstance(usd, (int, float))
             tokens += used if isinstance(used, int) else 0
         elif event.kind is EventKind.EVIDENCE:
             _evidence(event, previous, published_at, seconds, rework, categories, heads)
@@ -103,6 +106,7 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
         review_rounds=len(heads), rework=dict(sorted(rework.items())),
         defect_categories=dict(sorted(categories.items())),
         owner_actions=owner_actions, cost_usd=round(cost, 4), tokens=tokens, paths=tuple(paths),
+        unpriced_calls=unpriced,
     )  # fmt: skip
 
 
@@ -138,6 +142,13 @@ _SAFE_SCOPE = re.compile(r"[A-Za-z0-9._/-]{1,120}")
 # Lessons are plain sentences: no markup, links or line breaks that could pass for instructions or data.
 _PLAIN = re.compile(r"[^\x00-\x1f`<>{}\[\]\\|]*")
 _LINK = re.compile(r"(?i)https?://|www\.")
+# A tool or environment fault is not something the project learned (v1 stored reviewer rate limits and script stack
+# traces as experience): a sentence that is about one is dropped, whatever category the model gave it.
+_TOOL_FAULT = re.compile(
+    r"(?i)rate[- ]?limit|usage limit|traceback|stack ?trace|not logged in|disk (full|quota)|no space left"
+    r"|connection (reset|refused)|out of memory|\breviewer (was|is|hit|failed|crashed)\b|\bsandbox\b"
+    r"|\bnot (yet )?deployed\b"
+)
 
 
 def scope_of(paths: Sequence[str]) -> str:
@@ -154,6 +165,8 @@ def plain_sentence(text: str) -> str:
     """The lesson text if it is one plain sentence within the limit, else ""."""
     words = " ".join(text.split())
     if not words or len(words) > LESSON_CHARS or not _PLAIN.fullmatch(words) or _LINK.search(words):
+        return ""
+    if _TOOL_FAULT.search(words):
         return ""
     return words
 
@@ -246,12 +259,24 @@ def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
     return out
 
 
-def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS) -> list[Lesson]:
-    """The newest lessons learned in ``repo``."""
+def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float | None = None) -> list[Lesson]:
+    """The newest lessons learned in ``repo``, and only that repository's.
+
+    With ``now``: a lesson whose kind (category and scope) has not come up again for ``LESSON_DAYS`` days is left
+    out, so the list stays short. A new lesson of the same kind is the recurrence that keeps the older ones alive.
+    """
     found: list[Lesson] = []
+    latest: dict[tuple[str, str], float] = {}
+    for event in ledger.events(kind=EventKind.FACT):
+        raw = event.payload.get(LESSON)
+        if isinstance(raw, dict) and raw.get("repo") == repo:
+            latest[(str(raw["category"]), str(raw["scope"]))] = event.ts
     for event in reversed(ledger.events(kind=EventKind.FACT)):
         raw = event.payload.get(LESSON)
         if isinstance(raw, dict) and raw.get("repo") == repo:
+            kind = (str(raw["category"]), str(raw["scope"]))
+            if now is not None and now - latest[kind] > LESSON_DAYS * 86400:
+                continue
             found.append(Lesson(str(raw["category"]), str(raw["scope"]), str(raw["text"]), str(raw["source"])))
             if len(found) >= limit:
                 break

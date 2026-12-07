@@ -77,6 +77,10 @@ def parser() -> argparse.ArgumentParser:
     )
     checks_list = checks.add_parser("list", help="every entry: trigger, status, hits; and what waits to be signed")
     checks_list.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    checks_seed = checks.add_parser("seed", help="install a repository's own report-only checks from a seed file")
+    checks_seed.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    checks_seed.add_argument("repo", help="repository, for example owner/name")
+    checks_seed.add_argument("file", type=Path, help="seed file, see install/checklist.seeds.example.toml")
     approve = commands.add_parser("approve", help="the owner's signed approvals (SPEC §3)").add_subparsers(
         dest="action", required=True
     )
@@ -125,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "approve":
         return _approve(args)
     if args.command == "checklist":
-        return _checklist(args.config)
+        return _checklist_seed(args.config, args.repo, args.file) if args.action == "seed" else _checklist(args.config)
     if args.command == "shadow":
         return _shadow(args)
     if args.command == "report":
@@ -264,6 +268,21 @@ def _checklist(config: Path) -> int:
         if changes:
             print(f"waiting for your signature ({repo}): {checklist.describe(changes)}")
             print(f"  autopilot approve ask --config {config} checklist {repo}")
+    return 0
+
+
+def _checklist_seed(config: Path, repo: str, file: Path) -> int:
+    from autopilot.gate import seeds
+    from autopilot.wiring import build
+
+    try:
+        extra = seeds.load_file(file)
+    except (OSError, ValueError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    gate = build(config)
+    new = seeds.install(gate.ledger, repo, extra=extra)  # the built-in seeds follow with the repository's tickets
+    print(f"{len(new)} report-only check(s) written for {repo}")
     return 0
 
 

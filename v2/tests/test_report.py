@@ -41,7 +41,8 @@ class ReportTest(unittest.TestCase):
         self.ledger = Ledger(Path(tmp.name) / "ledger.db", clock=lambda: self.now[0])
         self.addCleanup(self.ledger.close)
         self.channel = FakeNotifier()
-        self.flow = SimpleNamespace(repos={REPO: RepoConfig(REPO, assignee="me")}, limits=Limits(max_published_open=1))
+        self.flow = SimpleNamespace(repos={REPO: RepoConfig(REPO, assignee="me")}, limits=Limits(max_published_open=1),
+                                    issue_gone=lambda ticket: "")
         self.reports = Reports(self.ledger, self.flow, self.channel, clock=lambda: self.now[0])  # type: ignore[arg-type]
 
     def ticket(self, number: int, *path: State, reason: str = "") -> str:

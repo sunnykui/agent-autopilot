@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 
-from autopilot.gate import checklist, irreversible, quota, ramp
+from autopilot.gate import checklist, irreversible, quota, ramp, seeds
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
@@ -364,13 +364,22 @@ class TicketFlow:
                 continue  # its login ran out; tried again once it may be renewed
             try:
                 paths: list[str] = []
+                features: checklist.Features | None = None
                 if facts.get("head") and facts.get("base"):
                     mirror = self.mirrors(self.ledger.ticket_repo(ticket))
-                    paths = [c.path for c in mirror.changes(str(facts["base"]), mirror.tree_of(str(facts["head"])))]
+                    changes = mirror.changes(str(facts["base"]), mirror.tree_of(str(facts["head"])))
+                    paths = [c.path for c in changes]
+                    try:
+                        features = seeds.diff_features(mirror, changes)
+                    except Exception:  # noqa: BLE001 - without the lines only the checks that need none are counted
+                        features = None
                 figures = retro_numbers(self.ledger, ticket, paths)
                 repo = self.ledger.ticket_repo(ticket)
+                cfg = self.repos.get(repo)
+                if cfg is not None:  # v1's seven rules and candidates, report-only (written once)
+                    seeds.install(self.ledger, repo, high_risk_dirs=cfg.high_risk_dirs)
                 if paths:  # before this ticket's own lessons count; only reviews of its final head
-                    checklist.observe(self.ledger, ticket, repo, paths, str(facts["head"]))
+                    checklist.observe(self.ledger, ticket, repo, paths, str(facts["head"]), features)
                 if self.retro_agent is None:
                     self._fact(ticket, **{RETRO: asdict(figures)})
                 else:
@@ -617,7 +626,7 @@ class TicketFlow:
             instructions = "Your previous attempt was not accepted. Fix all of this, every instance:\n- " + "\n- ".join(
                 feedback
             )
-        earlier = lessons_for(self.ledger, cfg.repo)
+        earlier = lessons_for(self.ledger, cfg.repo, now=self.clock())
         learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in earlier]
         if learned:
             hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
@@ -1003,7 +1012,10 @@ class TicketFlow:
                 "migration in each environment; automatic deployment waits until each environment records it."
             ), urgent=False)  # fmt: skip
             return Step.WAITING
-        irreversible_lines = _irreversible(mirror, changes)
+        try:
+            irreversible_lines = _irreversible(mirror, changes)
+        except (GitError, OSError) as error:  # a scan that could not look is no verdict: wait, nothing is stored
+            return self._wait_resource(ticket, f"could not scan the change for irreversible lines: {error}"[:300])
         if irreversible_lines:
             # SPEC §2, class one: a line that deletes data, cloud resources, history or a release is merged by
             # the owner, like a migration (but deployment does not wait for a migration record).
@@ -1599,9 +1611,16 @@ class TicketFlow:
                 continue
             self._owned(ticket, self._release_if_gone)
 
-    def _release_if_gone(self, ticket: str) -> Step:
+    def issue_gone(self, ticket: str) -> str:
+        """Why a ticket whose change is not merged yet has no issue asking for it any more (closed, or taken from the
+        owner); "" when it still does, cannot be told, or the change is merged. The report leaves such a ticket out."""
         cfg = self.repos.get(self.ledger.ticket_repo(ticket))
-        why = self._gone(cfg, ticket, fresh=False) if cfg is not None else ""
+        if cfg is None or self.ledger.ticket(ticket).position not in _BEFORE_MERGE | {State.EXHAUSTED}:
+            return ""
+        return self._gone(cfg, ticket, fresh=False)
+
+    def _release_if_gone(self, ticket: str) -> Step:
+        why = self.issue_gone(ticket)
         return self._release(ticket, why) if why else Step.IDLE
 
     def _release(self, ticket: str, why: str) -> Step:
