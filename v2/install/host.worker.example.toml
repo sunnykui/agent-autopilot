@@ -1,0 +1,50 @@
+# A second gate that shares the repositories with the first one (SPEC §4.5; install/provision_peer_worker.sh).
+# Everything it does not need is left out: no [routines.*] (deployments and live end-to-end runs stay on the first
+# host), no acceptance command (handoff), no investigation tools.
+
+[gate]
+host_id = "worker-2"   # unique per host; the first host has its own (for example "primary")
+ledger = "/var/lib/ap2/gate/ledger.db"
+mirrors = "/var/lib/ap2/gate/mirrors"
+author = { name = "autopilot", email = "autopilot@users.noreply.github.com" }
+forge = { plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "/var/lib/ap2/gate/github-token" }
+isolation = { plugin = "autopilot.plugins.isolation_launcher:LauncherIsolation", command = ["sudo", "-n", "/usr/local/libexec/autopilot-launch"], exec_lanes = ["exec"] }
+notifier = { plugin = "autopilot.plugins.notify_log:LogNotifier", path = "/var/lib/ap2/gate/notices.log" }
+approvals = { signers = "/etc/autopilot/owner_signers" }   # the same owner keys as the first host
+
+[team]
+writer = "claude"
+backup_writers = ["codex"]
+analysts = ["claude", "codex"]   # strongest first; the first host may name stronger model entries of its agents file
+reviewers = ["codex", "claude"]
+agents = "/etc/autopilot/agents.toml"
+
+[options]
+"slots.max" = 2
+"slots.ramp" = false
+"autonomy.decide_ambiguities" = true
+"autonomy.release_outside_repo" = true
+
+[repos."example/app".options]
+"intake.assignee" = "owner"
+"intake.hold_labels" = ["needs-decision"]
+"repo.max_published_open" = 6   # counted over both hosts: the other host's live claims count here too
+
+[repos."example/app".acceptance]
+handoff = true   # the first host runs the acceptance and closes the issues; this one hands merged tickets to it
+e2e_specs = ["web/tests/e2e/**/*.spec.ts"]
+e2e_examples = ["web/tests/e2e/login.spec.ts"]
+e2e_note = "Live specs use the shared test account through the fixture; never write an account or a password into a spec."
+e2e_strip_prefix = "web/"
+
+[repos."example/app".tests]
+python = false
+
+[[repos."example/app".tests.projects]]
+dir = "web"
+node = "26"
+tool = "vitest"
+install = ["npm ci --ignore-scripts"]
+cache_inputs = ["package.json", "package-lock.json"]
+command = "node_modules/.bin/vitest"
+verify = "node_modules/.bin/tsc --noEmit"
