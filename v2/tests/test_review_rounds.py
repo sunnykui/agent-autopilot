@@ -90,8 +90,8 @@ class LaterRoundTest(Rounds):
         self.assertNotIn("later round", first)
         self.assertIn("This is a later round", second)
         self.assertIn("other-family, high, calc.py: wrong", second)  # the earlier finding, with its family
-        self.assertIn("+# tidy", second.split("This is a later round")[1])  # the delta: only what changed since
-        self.assertIn("+# tidy", second.split("This is a later round")[0])  # and the whole change as before
+        self.assertIn("+# tidy", second.split("This is a later round")[0])  # the delta: only what changed since
+        self.assertIn("follow-up round", second)  # the whole change is not sent again (see test_writer_dispute)
 
     def test_findings_of_the_other_family_reach_the_next_round_too(self) -> None:
         flow = self.t.flow(review_families=2)
@@ -106,7 +106,7 @@ class LaterRoundTest(Rounds):
         self.assertIn("other-family, high, calc.py: wrong", other.seen[1].instructions)
 
     def test_a_new_medium_finding_outside_the_change_is_lowered_and_passes(self) -> None:
-        self.t.review_agent.answers = [FAIL, verdict("medium", "calc.py:200", "something else entirely")]
+        self.t.review_agent.answers = [FAIL, verdict("medium", "calc.py:200", "something else entirely", "edge_cases")]
         self.writer_scripts(FIX, self.TIDY)
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
@@ -135,9 +135,9 @@ class LaterRoundTest(Rounds):
         earlier = [Prior("f", Finding("medium", "old.py:1", "m", "tests"))]
         found = [
             Finding("medium", "a.py:12", "near the change", "correctness"),  # inside, with the margin
-            Finding("medium", "a.py:40", "far away", "correctness"),  # outside
+            Finding("medium", "a.py:40", "far away", "edge_cases"),  # outside
             Finding("high", "a.py:40", "far away but high", "correctness"),
-            Finding("medium", "b.py", "another file", "correctness"),
+            Finding("medium", "b.py", "another file", "edge_cases"),
             Finding("medium", "gone.py:7", "the file was deleted", "correctness"),
             Finding("medium", "old.py:300", "the earlier one again", "tests"),  # same file and category as before
             Finding("medium", "a.py:40", "a checklist answer", "security"),
@@ -455,7 +455,7 @@ class DeltaTest(unittest.TestCase):
             Finding("medium", "", "dropped coverage", "tests"),
             Finding("medium", "b.py", "scope creep", "scope"),
             Finding("medium", "", "something global", "correctness"),
-            Finding("medium", "b.py:50", "old code", "correctness"),
+            Finding("medium", "b.py:50", "old code", "edge_cases"),
         ]
         out, lowered = limit_to_delta(findings, delta, [])
         self.assertEqual([f.severity for f in out], ["medium", "medium", "medium", "low"])

@@ -9,8 +9,9 @@ text without any model and says two things about it:
 * its signature: the last meaningful line with the parts that change between runs (numbers, hashes, paths,
   temporary names) taken out, so the same error recognises itself the next time.
 
-It also reads the two lines a writer may end its final message with (``NEEDS_HUMAN_DECISION: ...`` and
-``ENVIRONMENT: ...``). Nothing here acts on anything; the flow decides what to do with the answer.
+It also reads the lines a writer may end its final message with (``NEEDS_HUMAN_DECISION: ...``,
+``ENVIRONMENT: ...``, and ``DISPUTE: ...`` once per point of its feedback it says is wrong).
+Nothing here acts on anything; the flow decides what to do with the answer.
 """
 
 from __future__ import annotations
@@ -23,6 +24,9 @@ from dataclasses import dataclass
 EVIDENCE_CHARS = 600  # how much of a failure's end goes to the owner as evidence
 SIGNAL_LINES = 3  # a writer's signal must be among the last this many non-empty lines of its message
 SIGNAL_CHARS = 500  # the longest question or note taken from a signal line
+DISPUTE_LINES = 12  # a writer's DISPUTE lines must be among the last this many non-empty lines of its message
+DISPUTE_CHARS = 500  # the longest dispute taken from one line
+MAX_DISPUTES = 5  # disputes taken from one message
 # How long a ticket waits for the environment, by how many times it has waited for the same class already;
 # after the last entry every wait is the last one. Seconds.
 ENVIRONMENT_WAITS = (300, 600, 1200, 2400, 3600)
@@ -74,6 +78,7 @@ _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
         r"cannot allocate memory|\bpanic: runtime error|bus error|illegal instruction", re.I)),
 )
 
+_DISPUTE = re.compile(r"^DISPUTE:[ \t]*(\S.*)$")
 _FRAME = re.compile(r'^\s*(?:File ".*", line \d+|Traceback \(most recent call last\)|\^+\s*$|~+\^*~*\s*$)')
 _SIGNAL = re.compile(r"^(NEEDS_HUMAN_DECISION|ENVIRONMENT):[ \t]*(\S.*)$")
 
@@ -148,3 +153,11 @@ def environment_class(note: str) -> FailureClass:
     found = classify(note)
     return found if found.environment else FailureClass.ROOM
 
+
+
+def writer_disputes(final_text: str) -> list[str]:
+    """The points of its feedback the writer says are wrong: each a line of its own (``DISPUTE: <point> - <why>``)
+    among the last ``DISPUTE_LINES`` lines of its message, in the order written; at most ``MAX_DISPUTES``."""
+    lines = [line.strip() for line in str(final_text or "").splitlines() if line.strip()]
+    found = [m.group(1).strip()[:DISPUTE_CHARS] for m in map(_DISPUTE.match, lines[-DISPUTE_LINES:]) if m]
+    return found[:MAX_DISPUTES]

@@ -124,6 +124,8 @@ PR_NOTE_CHARS = 2000
 PR_NOTES_KEPT = 500  # how many comment ids are remembered as handed over
 PR_NOTES_BACKLOG = 200  # how many comments that did not fit in a batch are kept for the next one
 STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
+REVIEW_NOTE = "Reviewers found problems; they are listed in the reference material."
+NOTICE_CHARS = 1500  # how much of the open feedback and findings an owner notice carries
 OPEN_FINDINGS_NOTE = (
     "Reviewers found problems earlier; they are listed in the reference material and still have to be fixed."
 )
@@ -163,6 +165,11 @@ Rules:
 - If you could not edit the files at all because of the room itself (no disk space, the files cannot be written),
   change nothing and end your message with one line: ENVIRONMENT: <what was missing>. Tests or tools that cannot
   run here are never a reason for this line.
+- If a piece of the feedback you were given (a reviewer's finding) is wrong, because it is not a real defect, the code
+  already handles it, or it contradicts the ticket or another rule: change nothing for that point, and end your
+  message with one line per disputed point: DISPUTE: <short quote of the feedback> - <why it is wrong, with
+  evidence: file, line, command output>. Fix the points that are right as usual. A second reader checks every
+  dispute against the code. Failing tests and CI results are facts: do not dispute them, make them pass.
   Use these lines only when true; each must be one of the last lines of your message, spelled exactly.
 """
 
@@ -599,7 +606,9 @@ class TicketFlow:
                 or _int(facts.get("writer_runs")) >= limits.max_writer_runs + 2 * extra
             ):
                 self.ledger.move_ticket(ticket, State.EXHAUSTED, reason="review rounds or writer runs used up")
-                self._notify(ticket, "exhausted", f"used up its review rounds or writer runs. {resume_hint(ticket)}",
+                told = self._owner_context(ticket)
+                self._notify(ticket, "exhausted",
+                             f"used up its review rounds or writer runs.{told} {resume_hint(ticket)}",
                              urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
             step = None if pending else self._write(ticket, cfg, facts)
@@ -856,9 +865,21 @@ class TicketFlow:
                     ticket, facts, f"writer ended with {result.end_reason.value}: {result.detail[-600:]}", runs=runs
                 )
         if not patch.strip():
+            said = _one_line_long(result.final_text, 600) if ended else ""
+            self._fact(ticket, writer_said=said)  # for the owner's notice if it comes to that
             if facts.get("head"):
-                return self._retry_or_human(ticket, facts, "the writer changed nothing in response to the feedback")
-            return self._wait_human(ticket, "the writer found nothing to change")
+                disputes = diagnosis.writer_disputes(result.final_text) if ended else []
+                if disputes:
+                    step = self._adjudicate(ticket, cfg, facts, writer, disputes)
+                    if step is not None:
+                        return step
+                if str(facts["head"]) in _texts(self.ledger.facts(ticket).get("adjudicated_heads")):
+                    # The adjudicator spoke and the writer still changed nothing: the owner decides, with all of it.
+                    return self._wait_human(ticket, "the writer changed nothing in response to the feedback, even "
+                                                    "after the adjudicator upheld it" + self._owner_context(ticket))
+                return self._retry_or_human(ticket, facts, "the writer changed nothing in response to the feedback",
+                                            detail=self._owner_context(ticket))
+            return self._wait_human(ticket, "the writer found nothing to change" + self._owner_context(ticket))
         executor = self.executors(cfg.repo)
         number = int(str(facts["issue"]))
         try:
@@ -890,7 +911,7 @@ class TicketFlow:
         # A new candidate is progress: earlier failures of the writer no longer count against it.
         family = writer.capabilities().family
         self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, ci_base_waits=0,
-                   **_env_reset(),
+                   writer_said=None, adjudication=None, **_env_reset(),
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}))  # fmt: skip
         return None
@@ -980,20 +1001,23 @@ class TicketFlow:
             if risks:
                 body = f"{body}\n\n{supplychain.for_review(risks)}"
             delta = self._sync_delta(ticket, head, agent.capabilities().family)
+            # A rework round of a family that reviewed this ticket's earlier head on the same base looks at what
+            # the writer changed since, plus the open findings; the whole change is shown again otherwise.
+            rework = not delta and self._rework_only(ticket, since, agent.capabilities().family, base)
             try:
                 try:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             **files)  # fmt: skip
+                                             rework_only=rework, **files)  # fmt: skip
                 except TooLarge:
                     delta = None  # the update is too large to show alone: a full review, counted as one
                     result = reviewer.review(agent, ticket, base, head, title, body, asked,
-                                             previous=previous, since=since, **files)  # fmt: skip
+                                             previous=previous, since=since, rework_only=rework, **files)  # fmt: skip
                 incremental = incremental or delta is not None
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             **files)  # fmt: skip
+                                             rework_only=rework, **files)  # fmt: skip
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
@@ -1018,7 +1042,7 @@ class TicketFlow:
             stuck = "" if incremental else self._stuck(ticket)
             if stuck:
                 return self._wait_human(ticket, stuck)
-            note = "Reviewers found problems; they are listed in the reference material."
+            note = REVIEW_NOTE
             theirs = sorted({locate(f.path)[0] for f in blocked if writer_cannot_fix(f, cfg.protected, paths)})
             again = sorted((flagged & {locate(p.finding.path)[0] for p in everyone}) - {""})
             if again:
@@ -1042,6 +1066,112 @@ class TicketFlow:
         got = ", ".join(sorted(passed)) or "none"
         why = f"needs {required} review families, one not the writer's; passed: {got}"
         return self._wait_human(ticket, why + ": configure more reviewers")
+
+    def _rework_only(self, ticket: str, since: str, family: str, base: str) -> bool:
+        """Whether ``family`` may be shown just the change since ``since`` (the head it last reviewed): it did
+        review that head, on this same base. A review that did not record its base (or any other base) is a full one."""
+        if not since:
+            return False
+        for event in reversed(self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket)):
+            payload = event.payload
+            if (payload.get("kind") == "review" and payload.get("head_sha") == since and payload.get("family") == family
+                    and not payload.get("incremental")):  # fmt: skip
+                return bool(base) and payload.get("base") == base
+        return False
+
+    def _adjudicate(
+        self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object], writer: AgentAdapter, disputes: Sequence[str]
+    ) -> Step | None:  # fmt: skip
+        """The writer changed nothing and says the reviewers' findings are wrong: one read-only run of a family that
+        wrote none of the head decides per finding (UPHELD / WITHDRAWN); once per head. Only reviewers' findings are
+        judgements a model may withdraw: failing tests, CI, the main-flow run, a refused patch and the gate's own
+        rules are facts and rules, and go to the owner as before. ``None``: nothing was decided (the caller goes on
+        as if the writer had given no dispute); otherwise the step to take: all withdrawn -> on with the head,
+        else back to the writer once more with the reasoning."""
+        head, feedback = str(facts["head"]), _texts(facts.get("feedback"))
+        done = _texts(facts.get("adjudicated_heads"))
+        if head in done or not feedback or not feedback[0].startswith(REVIEW_NOTE):
+            return None
+        rounds = self._review_rounds(ticket, after=self._resume_seq(ticket, fresh=True))
+        mine = next((r for r in rounds if r.head == head), None)
+        priors = list(mine.findings)[:40] if mine is not None else []
+        wrote = self._wrote_all(facts) | {writer.capabilities().family}
+        agent = next((a for a in self.review_agents
+                      if a.capabilities().family not in wrote and not self._quota_back(a.capabilities().family)), None)
+        if not priors or agent is None:
+            return None
+        texts = [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message}" for p in priors]
+        self._fact(ticket, adjudicated_heads=[*done, head])  # before the run: never twice for one head
+        try:
+            outcome = self.reviewers(cfg.repo).adjudicate(
+                agent, ticket, str(facts["base"]), head, str(facts.get("title", "")), str(facts.get("body", "")),
+                texts, disputes, **self._files_arg(ticket, facts))  # fmt: skip
+        except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError):
+            outcome = None
+        if outcome is None or not outcome.ran:
+            self._fact(ticket, adjudicated_heads=done)  # nobody answered: that is no adjudication
+            return None
+        gone = [priors[n - 1] for n in sorted(outcome.withdrawn)]
+        left = [t for n, t in enumerate(texts, 1) if n not in outcome.withdrawn]
+        verdict = " | ".join(f"F{n} {texts[n - 1][:120]}: {why}" for n, why in sorted(outcome.reasons.items()))
+        verdict = (f"{agent.name} ({agent.capabilities().family}) on {len(disputes)} dispute(s): "
+                   f"{verdict or 'no readable answer, so every finding stands'}")[:600]  # fmt: skip
+        self._fact(ticket, adjudication=verdict)
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {
+            "gate": "review", "decision": "adjudicated", "family": agent.capabilities().family,
+            "withdrawn": len(gone), "upheld": len(left), "note": verdict[:300]})  # fmt: skip
+        if gone:
+            self._withdraw(ticket, head, gone)
+        if not left:
+            self._fact(ticket, feedback=[], hints=[])  # nothing is open: the head goes on to the reviews it still lacks
+            return Step.AGAIN
+        self._fact(ticket, feedback=[
+            f"{REVIEW_NOTE} A second reader checked your objection against the code and kept the findings below "
+            "(its reasons are first in the reference material). Fix them; if you still think they are wrong, say so "
+            "with DISPUTE lines and the owner will decide."],
+            hints=[f"The adjudicator's answer: {verdict}", *left])  # fmt: skip
+        return Step.AGAIN
+
+    def _withdraw(self, ticket: str, head: str, gone: Sequence[Prior]) -> None:
+        """The adjudicator withdrew these findings of ``head``: each family's verdict on the head is recorded again
+        without them (a pass when no blocking finding is left), so they neither block the head again nor reach the
+        next round as open findings."""
+        keys = {(p.family, p.finding.severity, p.finding.path, p.finding.message) for p in gone}
+        latest: dict[str, Mapping[str, object]] = {}
+        for event in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+            payload, family = event.payload, event.payload.get("family")
+            if payload.get("kind") == "review" and payload.get("head_sha") == head and isinstance(family, str):
+                latest[family] = payload
+        for family, old in latest.items():
+            items = old.get("findings")
+            if not isinstance(items, list):
+                continue
+            kept = [i for i in items if not (isinstance(i, dict)
+                    and (family, i.get("severity"), i.get("path"), i.get("message")) in keys)]  # fmt: skip
+            if len(kept) == len(items):
+                continue
+            blocking = any(isinstance(i, dict) and i.get("severity") in BLOCKING for i in kept)
+            rest = {k: v for k, v in old.items() if k not in ("kind", "head_sha", "verdict", "family", "findings")}
+            self.ledger.record_evidence(ticket, "review", head, Verdict.FAIL if blocking else Verdict.PASS,
+                                        family=family, detail={**rest, "findings": kept,
+                                                               "withdrawn": len(items) - len(kept)})  # fmt: skip
+
+    def _owner_context(self, ticket: str) -> str:
+        """What the owner needs when asked to step in over the rework: the open feedback and findings (cut), what the
+        writer last said, and the adjudicator's verdict if there was one. Starts with ". "; "" when empty."""
+        facts = self.ledger.facts(ticket)
+        head = str(facts.get("head") or "")
+        open_ = [_one_line_long(t, 300) for t in _texts(facts.get("feedback"))]
+        open_ += [t for t in (_one_line_long(t, 300) for t in (self._open_findings(ticket, head) if head else []))
+                  if t not in open_]  # fmt: skip
+        parts = []
+        if open_:
+            parts.append("Open feedback: " + " | ".join(open_)[:NOTICE_CHARS])
+        if facts.get("writer_said"):
+            parts.append("The writer said: " + _one_line_long(str(facts["writer_said"]), 500))
+        if facts.get("adjudication"):
+            parts.append("Adjudicator: " + _one_line_long(str(facts["adjudication"]), 500))
+        return ". " + ". ".join(parts) if parts else ""
 
     def _wait_unfixable(self, ticket: str, cfg: RepoConfig, blocked: Sequence[Finding], paths: Sequence[str]) -> Step:
         """Every blocking finding asks for a change the writer may not make (a protected file the change does not
@@ -1746,7 +1876,9 @@ class TicketFlow:
             return self._wait_human(ticket, why[:300])
         return self._wait_resource(ticket, why[:300])
 
-    def _retry_or_human(self, ticket: str, facts: Mapping[str, object], why: str, *, runs: int | None = None) -> Step:
+    def _retry_or_human(
+        self, ticket: str, facts: Mapping[str, object], why: str, *, runs: int | None = None, detail: str = ""
+    ) -> Step:  # fmt: skip
         """A failure of the writer's run (or of a room): the environment's trouble is waited out without blaming
         the writer (``runs``: the writer-run count to hand back); anything else is tried once more, then the owner
         hears it with the end of the failure."""
@@ -1758,7 +1890,7 @@ class TicketFlow:
         failures = int(str(facts.get("writer_failures", 0))) + 1
         self._fact(ticket, writer_failures=failures)
         if failures > 1:
-            return self._wait_human(ticket, _with_evidence(why))
+            return self._wait_human(ticket, _with_evidence(why) + detail)
         return Step.AGAIN
 
     def _wait_environment(self, ticket: str, kind: diagnosis.FailureClass, why: str) -> Step:
@@ -2326,6 +2458,10 @@ def _with_evidence(why: str) -> str:
     """``why`` with the end of the failure, unless that is all ``why`` is."""
     shown = diagnosis.evidence(why)
     return why if shown == why.strip() else f"{why[:300]}. The end of the failure: {shown}"
+
+
+def _one_line_long(text: str, limit: int) -> str:
+    return " ".join(str(text).split())[:limit]
 
 
 def _one_line(text: str) -> str:
