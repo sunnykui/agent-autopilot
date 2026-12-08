@@ -68,7 +68,10 @@ family = "google"
 login = "agy"
 login_min = 600
 write = ["ap2-agy", "--output-format", "json", "--model", "gemini-4-carbon-high", "--dangerously-skip-permissions"]
-read_only = ["ap2-agy", "--output-format", "json", "--model", "gemini-4-carbon-high", "--mode", "plan"]
+# Read-only runs: plan mode, and every tool allowed. Without it agy, run headless, stops with no answer at the
+# first shell command it wants to read the code with (it cannot ask); the room is thrown away after the run and
+# only the answer's text is used, so nothing it could change there survives.
+read_only = ["ap2-agy", "--output-format", "json", "--model", "gemini-4-carbon-high", "--mode", "plan", "--dangerously-skip-permissions"]
 output = "json"
 final_text = "response"
 failed = "error"

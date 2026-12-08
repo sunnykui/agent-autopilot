@@ -13,6 +13,7 @@ The prompt comes on stdin (as for every agent); agy takes it as the value of ``-
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -23,6 +24,7 @@ LOGIN = os.path.expanduser("~/.ap2/agy-login.json")
 ENTRY = ["service", "gemini", "username", "antigravity"]  # where agy looks for its login
 LABEL = "Password for 'antigravity' on 'gemini'"
 ARG_LIMIT = 100_000  # one argument may hold at most 128 KiB on Linux
+TASK_FILE = ".ap2-task.md"
 
 
 def outer():
@@ -68,14 +70,54 @@ def inner():
             daemon.kill()
 
 
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+PLAN_MAX = 200_000
+
+
+def with_plan(raw, home=None):
+    """agy's JSON answer, with the plan it wrote added to its response when the response is empty or only points
+    at the plan. In plan mode agy often writes its answer to ``implementation_plan.md`` in its own data directory
+    and replies "see the plan": the caller reads only the response, so that answer would be lost."""
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(answer, dict) or not UUID.fullmatch(str(answer.get("conversation_id", ""))):
+        return raw
+    response = answer.get("response") if isinstance(answer.get("response"), str) else ""
+    if response.strip() and "implementation_plan" not in response:
+        return raw
+    plan = os.path.join(home or os.path.expanduser("~"), ".gemini", "antigravity-cli", "brain",
+                        answer["conversation_id"], "implementation_plan.md")  # fmt: skip
+    try:
+        with open(plan, encoding="utf-8", errors="replace") as handle:
+            text = handle.read(PLAN_MAX)
+    except OSError:
+        return raw
+    answer["response"] = f"{response}\n\n{text}".strip()
+    return json.dumps(answer, ensure_ascii=False).encode()
+
+
 def run_agy():
     prompt = sys.stdin.read()
+    task = None
     if len(prompt.encode()) > ARG_LIMIT:
-        task = os.path.expanduser("~/.ap2/task.md")
+        # In the working directory: agy in plan mode may not read files outside it. Removed after the run, so it
+        # never becomes part of a change.
+        task = os.path.join(os.getcwd(), TASK_FILE)
         with open(task, "w", encoding="utf-8") as handle:
             handle.write(prompt)
-        prompt = f"Your whole task is in the file {task}. Read all of it first, then do exactly what it says."
-    return subprocess.run([AGY, *sys.argv[1:], "-p=" + prompt], stdin=subprocess.DEVNULL, check=False).returncode
+        prompt = (f"Your whole task is in the file {TASK_FILE} in your working directory. Read all of it first, "
+                  "then do exactly what it says. Do not change or delete that file.")  # fmt: skip
+    try:
+        done = subprocess.run([AGY, *sys.argv[1:], "-p=" + prompt], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, check=False)  # fmt: skip
+    finally:
+        if task is not None and os.path.lexists(task):
+            os.remove(task)
+    sys.stdout.buffer.write(with_plan(done.stdout))
+    sys.stdout.flush()
+    return done.returncode
 
 
 if __name__ == "__main__":
