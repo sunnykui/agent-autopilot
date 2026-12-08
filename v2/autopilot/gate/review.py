@@ -86,9 +86,12 @@ This is a later round. The earlier round found these blocking problems (family, 
 The writer has changed the code since then ({since} -> {head}).{delta_note}
 {delta}Do this first: for each earlier problem, check whether the candidate fixes it, and report it again (same
 path and category) if it does not. Do not push an earlier finding to a more extreme case: a problem that is fixed as
-it was reported is fixed. Then review what changed since the last round. A new high or medium finding must be about
+it was reported is fixed: do not invent narrower boundary cases for it (a smaller viewport, another size or
+constant, one more input shape) unless the writer's change made something worse or misses an explicit acceptance
+criterion of the ticket. Then review what changed since the last round. A new high or medium finding must be about
 code changed since then, unless it is high severity; a new finding about code that did not change since the last
-round is at most low (the gate lowers it itself).
+round is at most low (the gate lowers it itself). A new medium finding that is not about correctness or security
+does not send the change back any more: the gate lists it on the pull request as a follow-up.
 """
 
 
@@ -276,7 +279,7 @@ def locate(path: str) -> tuple[str, int | None]:
 
 
 FOLLOW_UP = "[follow-up: first raised in a late review round] "  # a lowered late finding; listed in the PR body
-LATE_ROUND = 3  # from this review round on, a new medium finding (not correctness or security) no longer blocks
+LATE_ROUND = 2  # from this review round on, a new medium finding (not correctness or security) no longer blocks
 STILL_BLOCKING = frozenset({"correctness", "security"})  # a medium finding of these is never a late follow-up
 
 

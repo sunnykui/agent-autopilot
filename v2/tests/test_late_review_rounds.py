@@ -1,5 +1,6 @@
-"""From review round 3, a new medium finding (not about correctness) is a follow-up on the pull request, not another
-rework round (review.limit_to_delta ``late``; 2026-12-08: tickets took 10 and 12 rounds of ever new findings)."""
+"""From review round 2, a new medium finding (not about correctness or security) is a follow-up on the
+pull request, not another rework round (review.limit_to_delta ``late``; 2026-12-08: tickets took 10 and 12 rounds
+of ever new findings)."""
 
 from __future__ import annotations
 
@@ -30,7 +31,7 @@ class LateLimitTest(unittest.TestCase):
         self.assertEqual(lowered, 2)
         self.assertTrue(out[0].message.startswith(FOLLOW_UP))
         early, _ = limit_to_delta(found, delta, earlier, frozenset({"security"}))
-        self.assertEqual([f.severity for f in early][:2], ["medium", "medium"])  # before round 3: as before
+        self.assertEqual([f.severity for f in early][:2], ["medium", "medium"])  # before the late rounds: as before
 
     def test_security_is_never_a_follow_up_and_a_defect_back_from_an_older_round_still_blocks(self) -> None:
         delta = Delta({"a.py": frozenset({1})})
@@ -56,34 +57,53 @@ class InertTest(unittest.TestCase):
 
 
 class LateRoundFlowTest(Rounds):
-    def test_ever_new_medium_findings_stop_blocking_at_round_three_and_reach_the_pull_request(self) -> None:
-        self.assertEqual(LATE_ROUND, 3)
+    def test_new_medium_findings_stop_blocking_at_round_two_and_reach_the_pull_request(self) -> None:
+        # 2026-12-08: with round 3 two tickets still took 6 and 10 rounds of ever narrower test viewports.
+        self.assertEqual(LATE_ROUND, 2)
         self.t.review_agent.answers = [
             FAIL,
-            verdict("medium", "test_calc.py", "the test would also pass on the base", "tests"),
             verdict("medium", "calc.py", "another viewport @someone did not try; fixes #12 only half", "edge_cases"),
         ]
         self.writer_scripts(FIX, TIDY)
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
-        self.assertEqual(len(self.t.review_agent.seen), 3)
+        self.assertEqual(len(self.t.review_agent.seen), 2)
+        self.assertIn("do not invent narrower boundary cases", self.t.review_agent.seen[1].instructions)
         body = self.forge.bodies[(REPO, 1)]
         self.assertIn("Follow-ups the review raised late", body)
-        self.assertIn("calc.py: another viewport @​someone did not try", body)  # nobody is notified
-        self.assertNotIn("the test would also pass on the base", body)  # fixed in round 3: no follow-up
+        self.assertIn("calc.py: another viewport @\u200bsomeone did not try", body)  # nobody is notified
+        self.assertNotIn("fixes #12", body)  # the code host would refuse the body
+
+    def test_a_tests_finding_in_round_two_is_a_follow_up_too(self) -> None:
+        self.t.review_agent.answers = [
+            FAIL, verdict("medium", "test_calc.py", "the test would also pass on the base", "tests"),
+        ]
+        self.writer_scripts(FIX, TIDY)
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.review_agent.seen), 2)
+        self.assertIn("the test would also pass on the base", self.forge.bodies[(REPO, 1)])
 
     def test_a_new_correctness_finding_still_blocks_a_late_round(self) -> None:
         self.t.review_agent.answers = [
             FAIL,
-            verdict("medium", "test_calc.py", "the test would also pass on the base", "tests"),
             verdict("medium", "calc.py", "wrong for negative numbers", "correctness"),
             PASS,
         ]
         self.writer_scripts(FIX, TIDY)
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
-        self.assertEqual(len(self.t.review_agent.seen), 4)
+        self.assertEqual(len(self.t.review_agent.seen), 3)
         self.assertNotIn("Follow-ups", self.forge.bodies[(REPO, 1)])
+
+    def test_the_first_round_still_blocks_on_medium_findings(self) -> None:
+        self.t.review_agent.answers = [
+            verdict("medium", "calc.py", "misses the empty input", "edge_cases"), PASS,
+        ]
+        self.writer_scripts(FIX, TIDY)
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.review_agent.seen), 2)
 
 
 if __name__ == "__main__":
