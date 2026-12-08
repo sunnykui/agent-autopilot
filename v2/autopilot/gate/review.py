@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from autopilot.gate import quota
 from autopilot.gate.checklist import Entry, questions
 from autopilot.gate.mirror import GitError, Mirror, TooLarge
-from autopilot.gate.rooms import stage_snapshot, stage_ticket_files
+from autopilot.gate.rooms import precheck_login, stage_snapshot, stage_ticket_files
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     Budget,
@@ -27,6 +27,7 @@ from autopilot.kernel.interfaces import (
     LoginUnavailable,
     Role,
     TaskPackage,
+    cost_fields,
 )
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
@@ -451,6 +452,7 @@ class Reviewer:
             categories=" | ".join(f'"{c}"' for c in CATEGORIES),
             questions=questions(checklist),
         )
+        precheck_login(self.rooms, Role.REVIEW, agent, Budget(self.timeout_seconds))  # before anything is staged
         room = self.rooms.open(Role.REVIEW)
         try:
             stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
@@ -465,7 +467,7 @@ class Reviewer:
         self.ledger.record(
             EventKind.COST,
             ticket_id,
-            {"stage": REVIEW, "agent": agent.name, "tokens": result.usage.total_tokens, "usd": result.usage.cost_usd},
+            {"stage": REVIEW, "agent": agent.name, **cost_fields(result.usage)},
         )
         if result.end_reason is EndReason.NOT_LOGGED_IN:
             # The login ran out during the review: a wait for the renewed login, not a fault of the reviewer.

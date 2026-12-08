@@ -41,7 +41,7 @@ from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import BLOCKING, Finding, Prior, Reviewer, fence_for, locate
 from autopilot.gate.review import Outcome as ReviewOutcome
-from autopilot.gate.rooms import apply_seed, collect_patch, stage_ticket_files, stage_workspace
+from autopilot.gate.rooms import apply_seed, collect_patch, precheck_login, stage_ticket_files, stage_workspace
 from autopilot.gate.testcheck import TestChecker
 from autopilot.gate.text import closing_keyword
 from autopilot.gate.workers import Workers, ticket_lock
@@ -68,6 +68,7 @@ from autopilot.kernel.interfaces import (
     Sandbox,
     SandboxBusy,
     TaskPackage,
+    cost_fields,
 )
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, LedgerError, SlotsFull, Verdict
 from autopilot.kernel.options import HIGH_RISK_DIRS
@@ -789,6 +790,11 @@ class TicketFlow:
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(known)}"
                 back.append(known)
                 continue
+            try:  # a login that is out turns the room away anyway: find out before anything is staged
+                precheck_login(self.rooms, Role.WORK, writer, Budget(self._lim(cfg).work_timeout))
+            except LoginUnavailable as error:
+                missing.append((writer.name, f"model login: {error}"))
+                continue
             try:
                 room = self.rooms.open(Role.WORK)
             except SandboxBusy:
@@ -818,8 +824,7 @@ class TicketFlow:
                 {
                     "stage": "write",
                     "agent": writer.name,
-                    "tokens": result.usage.total_tokens,
-                    "usd": result.usage.cost_usd,
+                    **cost_fields(result.usage),
                 },
             )
             if result.end_reason is EndReason.NOT_LOGGED_IN:  # the login ran out, not the writer

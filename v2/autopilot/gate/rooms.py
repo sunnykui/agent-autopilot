@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.kernel import locks
-from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
+from autopilot.kernel.interfaces import Budget, IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 
 REPO_DIR = "repo"
 # Inside the repository directory, where a read-only agent CLI may read (plan mode, read-only sandboxes and agy
@@ -134,6 +134,17 @@ def collect_patch(sandbox: Sandbox, baseline: str) -> bytes:
     if outcome.exit_code != 0:
         raise IsolationError(f"could not collect the patch ({outcome.exit_code}): {outcome.stderr[-300:]!r}")
     return outcome.stdout
+
+
+def precheck_login(rooms: object, role: Role, agent: object, budget: Budget) -> None:
+    """Ask, before a room is opened and staged, whether the agent's login will be there. The launcher still
+    decides when the room is asked for the login (it may change in between); this only spares the staging of a
+    room that would be turned away. Backends or agents that cannot say are not asked. Raises ``LoginUnavailable``."""
+    need = getattr(agent, "login_need", None)
+    check = getattr(rooms, "check_login", None)
+    wanted = need(budget) if need is not None else None
+    if check is not None and wanted is not None:
+        check(role, wanted[0], min_valid_seconds=wanted[1])
 
 
 class QueuedRooms:

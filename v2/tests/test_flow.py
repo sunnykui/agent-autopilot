@@ -823,6 +823,25 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.ledger.ticket("o/r#1").wake, f"at:{self.now[0] + LOGIN_WAIT_SECONDS:.0f}")
         self.assertEqual(self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 1)
 
+    def test_a_login_that_is_out_is_found_before_any_room_is_opened_or_staged(self) -> None:
+        asked: list[tuple[str, int]] = []
+
+        def refuse(role: Role, name: str, *, min_valid_seconds: int) -> None:
+            asked.append((name, min_valid_seconds))
+            raise LoginUnavailable(f"login {name!r} stays valid for 5s, {min_valid_seconds}s needed")
+
+        opened: list[Role] = []
+        real_open = self.rooms.open
+        self.rooms.open = lambda role: (opened.append(role), real_open(role))[1]  # type: ignore[method-assign,assignment]
+        self.rooms.check_login = refuse  # type: ignore[attr-defined]
+        self.writer.login_need = lambda budget: ("claude", 1260)  # type: ignore[attr-defined]
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertEqual(asked, [("claude", 1260)])
+        self.assertEqual(opened, [])  # no run home, no snapshot, no dependencies
+        self.assertEqual(self.ledger.facts("o/r#1").get(f"login_waits.{self.writer.name}"), 1)
+        self.assertIn(self.ledger.facts("o/r#1").get("writer_runs", 0), (0, None))
+
     def test_a_login_that_runs_out_mid_run_is_a_wait_not_a_failure(self) -> None:
         self.writer.end_reason = EndReason.NOT_LOGGED_IN
         flow = self.flow()

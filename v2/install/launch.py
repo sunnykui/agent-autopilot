@@ -11,6 +11,7 @@ anything as root or as the gate, and it reads no file the caller names.
     launch destroy ROLE RUN_ID
     launch list ROLE                           -> prints existing run ids
     launch login ROLE RUN_ID NAME --min-valid SEC   -> puts a model login into the run home
+    launch login-check ROLE NAME --min-valid SEC    -> exit 0 when `login` would succeed; 75 and the reason when not
     launch keep ROLE RUN_ID KEY                -> moves the run's .gate-deps/KEY into the dependency cache
 
 ``run`` passes stdin, stdout and stderr through, so files go in and out as
@@ -444,19 +445,9 @@ def open_seed(cfg, name):
     return fd
 
 
-def cmd_login(cfg, args):
-    """Hand a model login to a run: the custodian's seed goes straight into the run home.
-
-    The caller names a login, never a file. The content does not pass through
-    the caller. Refused with a temporary failure when the login is missing or
-    does not stay valid for the requested time (the gate records "waiting for a
-    resource"; the launcher never renews anything).
-    """
-    if len(args) != 5 or args[3] != "--min-valid":
-        raise Refused("usage: login ROLE RUN_ID NAME --min-valid SEC")
-    role, run_id, name, _, wanted = args
-    user = role_user(cfg, role)
-    home = run_home(cfg, role, run_id, user)
+def valid_seed(cfg, role, name, wanted):
+    """The login's content when it is available to ``role`` and stays valid for ``wanted`` seconds, else None
+    (after saying why on stderr: the caller answers with a temporary failure). Reads only; prints no secret."""
     login = cfg["logins"].get(name)
     if login is None or role not in login["roles"]:
         raise Refused(f"login {name!r} is not available to role {role!r}")
@@ -467,7 +458,7 @@ def cmd_login(cfg, args):
     seed_fd = open_seed(cfg, f"{name}.json")
     if seed_fd is None:
         print(f"login {name!r} has no seed", file=sys.stderr)
-        return EX_TEMPFAIL
+        return None, login
     with os.fdopen(seed_fd, encoding="utf-8") as handle:
         seed = json.loads(handle.read(SEED_MAX_BYTES + 1))
     expires_at, content = (seed.get("expires_at"), seed.get("login")) if isinstance(seed, dict) else (None, None)
@@ -481,6 +472,36 @@ def cmd_login(cfg, args):
     remaining = expires_at - time.time()
     if remaining < int(wanted):
         print(f"login {name!r} stays valid for {max(0, int(remaining))}s, {wanted}s needed", file=sys.stderr)
+        return None, login
+    return content, login
+
+
+def cmd_login_check(cfg, args):
+    """Say whether a login would be handed over, without handing it over: the gate asks before it stages a room,
+    so a login that is missing or too near its end costs no staging. Same refusals as ``login``."""
+    if len(args) != 4 or args[2] != "--min-valid":
+        raise Refused("usage: login-check ROLE NAME --min-valid SEC")
+    role, name, _, wanted = args
+    role_user(cfg, role)
+    content, _ = valid_seed(cfg, role, name, wanted)
+    return EX_TEMPFAIL if content is None else 0
+
+
+def cmd_login(cfg, args):
+    """Hand a model login to a run: the custodian's seed goes straight into the run home.
+
+    The caller names a login, never a file. The content does not pass through
+    the caller. Refused with a temporary failure when the login is missing or
+    does not stay valid for the requested time (the gate records "waiting for a
+    resource"; the launcher never renews anything).
+    """
+    if len(args) != 5 or args[3] != "--min-valid":
+        raise Refused("usage: login ROLE RUN_ID NAME --min-valid SEC")
+    role, run_id, name, _, wanted = args
+    user = role_user(cfg, role)
+    home = run_home(cfg, role, run_id, user)
+    content, login = valid_seed(cfg, role, name, wanted)
+    if content is None:
         return EX_TEMPFAIL
     dest = login["dest"]
     # Written next to the destination and renamed, so a run never sees half a login.
@@ -657,10 +678,10 @@ def main(argv):
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
     os.umask(0o077)
     commands = {"create": cmd_create, "run": cmd_run, "destroy": cmd_destroy, "list": cmd_list, "login": cmd_login,
-                "keep": cmd_keep}
+                "login-check": cmd_login_check, "keep": cmd_keep}
     try:
         if len(argv) < 2 or argv[1] not in commands:
-            raise Refused("usage: launch create|run|destroy|list|login|keep ...")
+            raise Refused("usage: launch create|run|destroy|list|login|login-check|keep ...")
         return commands[argv[1]](load_config(), list(argv[2:]))
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)

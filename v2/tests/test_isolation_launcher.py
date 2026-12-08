@@ -39,6 +39,14 @@ elif cmd == "list":
     print("\n".join(["0123456789abcdef"] if os.path.exists(state + "/" + args[0]) else []))
 elif cmd == "destroy":
     os.remove(state + "/" + args[0])
+elif cmd == "login-check":
+    open(state + "/checked", "a").write(" ".join(args) + "\n")
+    if args[1] == "short":
+        print("login 'short' stays valid for 5s, 9s needed", file=sys.stderr); sys.exit(75)
+    if args[1] == "nope":
+        print("refused: login 'nope' is not available", file=sys.stderr); sys.exit(64)
+    if args[1] == "broken":
+        print("launcher failure", file=sys.stderr); sys.exit(70)
 elif cmd == "keep":
     if args[2] == "bad":
         print("refused: bad key", file=sys.stderr); sys.exit(64)
@@ -63,6 +71,17 @@ class LauncherBackendTest(unittest.TestCase):
         with self.assertRaisesRegex(api.IsolationError, "bad key"):
             sandbox.keep("bad")
         sandbox.close()
+
+    def test_login_check_asks_before_any_room_exists(self) -> None:
+        self.backend.check_login(api.Role.WORK, "good", min_valid_seconds=60)
+        self.assertEqual((self.state / "checked").read_text(), "work good --min-valid 60\n")
+        self.assertFalse((self.state / "work").exists())  # no run was created
+        with self.assertRaisesRegex(api.LoginUnavailable, "stays valid for 5s"):
+            self.backend.check_login(api.Role.REVIEW, "short", min_valid_seconds=9)
+        with self.assertRaises(api.LoginUnavailable):
+            self.backend.check_login(api.Role.WORK, "nope", min_valid_seconds=9)
+        with self.assertRaises(api.IsolationError):
+            self.backend.check_login(api.Role.WORK, "broken", min_valid_seconds=9)
 
     def test_backend_conforms(self) -> None:
         self.assertIsInstance(self.backend, api.IsolationBackend)

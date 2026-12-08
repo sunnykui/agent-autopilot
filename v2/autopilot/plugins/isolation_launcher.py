@@ -227,6 +227,16 @@ class LauncherIsolation:
         owner = next((name for name in names if len(names) == 1 or run_id in self._list(name)), names[0])
         return LauncherSandbox(self.command, owner, run_id, self.max_output_bytes)
 
+    def check_login(self, role: Role, name: str, *, min_valid_seconds: int) -> None:
+        """Ask whether ``login`` would succeed, before any room exists (read-only on the host: nothing is placed).
+        Raises ``LoginUnavailable`` exactly when :meth:`LauncherSandbox.login` would."""
+        call = [*self.command, "login-check", _ROLE_NAMES[role], name, "--min-valid", str(min_valid_seconds)]
+        done = subprocess.run(call, capture_output=True, check=False, stdin=subprocess.DEVNULL)
+        if done.returncode in (_EX_TEMPFAIL, _EX_USAGE):
+            raise LoginUnavailable(_tail(done.stderr) or name)
+        if done.returncode != 0:
+            raise IsolationError(f"could not check login {name!r}: {_tail(done.stderr)}")
+
     def open(self, role: Role) -> LauncherSandbox:
         for role_name in self._names(role):
             done = subprocess.run([*self.command, "create", role_name], capture_output=True, check=False)
