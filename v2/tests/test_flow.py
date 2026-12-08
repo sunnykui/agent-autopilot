@@ -178,6 +178,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertIn("could not publish: GET /repos/o/r/pulls", self.notifier.sent[-1].body)
+        self.assertTrue(self.notifier.sent[-1].urgent)  # a ticket that waits for the owner is told at once
 
     def test_review_defects_go_back_to_the_writer_then_pass(self) -> None:
         self.review_agent.answers = [FAIL, PASS]
@@ -197,6 +198,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.forge.writes, [])
         self.assertEqual(len(self.notifier.sent), 1)
         self.assertIn("autopilot approve ask --config <host file> merge 'o/r#1'", self.notifier.sent[0].body)
+        self.assertTrue(self.notifier.sent[0].urgent)  # an approval the owner must give is not left for the report
 
     def rule_change(self) -> tuple[TicketFlow, str]:
         """A change to the rules, tested and reviewed by two families, waiting for the owner's approval."""

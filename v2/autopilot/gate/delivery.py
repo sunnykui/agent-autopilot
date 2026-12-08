@@ -1146,7 +1146,7 @@ class Delivery:
             f"{cfg.repo}:{target.name}:freeze:{reason}:{int(_float(entry.get('since')))}",
             f"{cfg.repo}: {target.name} frozen ({reason})",
             f"{entry.get('why', '')}\n{release}",
-            reason != "migration",
+            True,  # every freeze waits for someone: a migration for the owner to apply, the rest for a look
         )
 
     def _unfreeze(

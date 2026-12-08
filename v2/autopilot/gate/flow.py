@@ -610,7 +610,7 @@ class TicketFlow:
                 told = self._owner_context(ticket)
                 self._notify(ticket, "exhausted",
                              f"used up its review rounds or writer runs.{told} {resume_hint(ticket)}",
-                             urgent=False)  # fmt: skip
+                             urgent=True)  # fmt: skip
                 return Step.EXHAUSTED
             step = None if pending else self._write(ticket, cfg, facts)
             if step is Step.AGAIN:
@@ -1365,7 +1365,7 @@ class TicketFlow:
                 f"pull request #{number} changes the database migrations {', '.join(migrations[:5])}: it passed "
                 "every check, but migrations are merged and applied by the owner. Merge it and apply the "
                 "migration in each environment; automatic deployment waits until each environment records it."
-            ), urgent=False)  # fmt: skip
+            ), urgent=True)  # fmt: skip
             return Step.WAITING
         try:
             irreversible_lines = _irreversible(mirror, changes)
@@ -1385,7 +1385,7 @@ class TicketFlow:
                 f"pull request #{number} adds lines that cannot be undone ({'; '.join(irreversible_lines[:5])}):"
                 " it passed every check, but such a change is merged by the owner. Read those lines and merge it"
                 " if they are meant; it is then deployed like any other."
-            ), urgent=False)  # fmt: skip
+            ), urgent=True)  # fmt: skip
             return Step.WAITING
         if cfg.owner_merges:
             self._fact(ticket, owner_merge=["merge.by_owner"], needs_approval=None)
@@ -1394,7 +1394,7 @@ class TicketFlow:
             self._notify(ticket, "owner-merge", (
                 f"pull request #{number} passed every check; in this repository the owner merges. Review and merge"
                 " it when it suits you (or close it to drop the change)."
-            ), urgent=False)  # fmt: skip
+            ), urgent=True)  # fmt: skip
             return Step.WAITING
         if facts.get("owner_merge") or facts.get("migration"):
             self._fact(ticket, owner_merge=None, migration=None)  # a rework took the line out: no longer the owner's
@@ -1929,7 +1929,7 @@ class TicketFlow:
         if waits == LOGIN_QUICK_TRIES + 1:
             hours = LOGIN_QUICK_TRIES * LOGIN_WAIT_SECONDS / 3600
             self._notify(ticket, f"login {agent}", f"has waited {hours:g} h for a model login and keeps waiting: {why}",
-                         urgent=False)  # fmt: skip
+                         urgent=True)  # fmt: skip
         return self._wait_resource(ticket, why)
 
     def _login_ok(self, ticket: str, agent: str) -> None:
@@ -2199,7 +2199,7 @@ class TicketFlow:
         self._fact(ticket, needs_approval={"category": category, "head": head})
         self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"approval:{ticket}")
         self._notify(ticket, f"approval:{category}:{head[:12]}", f"{why.rstrip('.')}. {approve_hint('merge', ticket)}",
-                     urgent=False)  # fmt: skip
+                     urgent=True)  # fmt: skip
         return Step.WAITING
 
     def merge_subject(self, ticket: str) -> tuple[str, str, str, str]:
@@ -2252,7 +2252,7 @@ class TicketFlow:
         if self.ledger.facts(ticket).get("needs_approval") is not None:
             self._fact(ticket, needs_approval=None)  # this pause is not the approval wait: no approval resumes it
         self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}", along=along)
-        self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=False)
+        self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=True)
         return Step.WAITING
 
     def _epoch(self, ticket: str) -> int:
