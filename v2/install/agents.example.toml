@@ -66,7 +66,10 @@ errors = [
 # a run starts with at least login_min + login_margin seconds of it left.
 family = "google"
 login = "agy"
-login_min = 600
+# A Gemini analysis or review takes one to two minutes; the token cannot be renewed early, so asking for more
+# turned Gemini away for a quarter of every hour. A run the token outlives ends "not logged in" and waits.
+login_min = 300
+login_margin = 120
 write = ["ap2-agy", "--output-format", "json", "--model", "gemini-4-carbon-high", "--dangerously-skip-permissions"]
 # Read-only runs: plan mode, and every tool allowed. Without it agy, run headless, stops with no answer at the
 # first shell command it wants to read the code with (it cannot ask); the room is thrown away after the run and
