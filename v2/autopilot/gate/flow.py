@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import enum
 import fnmatch
 import hashlib
@@ -953,7 +954,11 @@ class TicketFlow:
                 stage_ticket_files(room, self._images(ticket, facts))  # next to the repository, never in a patch
                 if seed and not apply_seed(room, seed):
                     seed = b""  # does not apply here: this run starts from the plain snapshot
-                result = writer.run(room, task, Budget(self._lim(cfg).work_timeout))
+                # The base's cached dependencies, so the writer type-checks and runs related tests itself before it
+                # hands the patch back (2026-12-08: rounds were spent on type errors the writer could not see).
+                ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(start))
+                run_task = dataclasses.replace(task, instructions=task.instructions + ready) if ready else task
+                result = writer.run(room, run_task, Budget(self._lim(cfg).work_timeout))
                 patch = _collect(room, baseline, result)
             except LoginUnavailable as error:
                 missing.append((writer.name, f"model login: {error}"))

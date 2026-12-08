@@ -346,3 +346,67 @@ for project in projects:
             failed = "could not copy node_modules for the cache"
     print(f"failed {failed[-300:]}" if failed else f"kept {project['keep']}", flush=True)
 """
+
+# Runs in the writer's room with ``python3 -I``: argv = repo dir, JSON spec (writer_spec). Copies each project's
+# cached dependencies (the base's, from the read-only cache) so the writer can type-check and run related tests
+# before it hands its patch back. Nothing is installed here: a project without a cache tree is left as it is, and
+# one whose node_modules the snapshot already has is not touched. Each ready project's node_modules is added to
+# .git/info/exclude, so the copy is never part of the writer's patch. Prints "ready DIR" per project.
+WORK_DEPS = r"""
+import json, os, shutil, subprocess, sys
+root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
+exclude = os.path.join(root, ".git", "info", "exclude")
+for project in projects:
+    where = os.path.join(root, project["dir"])
+    cached = os.path.join(project["cache"], "node_modules")
+    target = os.path.join(where, "node_modules")
+    if not os.path.isfile(os.path.join(where, "package.json")) or not os.path.isdir(cached):
+        continue
+    if os.path.lexists(target):
+        continue  # the repository has one of its own: never overwritten
+    done = subprocess.run(["cp", "-R", "--preserve=mode,timestamps,links", cached, target],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if done.returncode == 0:
+        done = subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if done.returncode != 0:
+        subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+        shutil.rmtree(target, ignore_errors=True)
+        continue
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    with open(exclude, "a", encoding="utf-8") as handle:
+        handle.write("/" + (project["dir"].strip("/") + "/" if project["dir"] != "." else "") + "node_modules/\n")
+    print("ready " + project["dir"], flush=True)
+"""
+
+
+def writer_spec(
+    projects: Sequence[TestProject], node_root: str, cached: Mapping[str, str]
+) -> list[dict[str, Any]]:
+    """For WORK_DEPS: every project that has a cache tree for the tree the writer starts from."""
+    return [
+        {"dir": p.dir, "cache": cached[p.dir], "path": posixpath.join(node_root, p.node, "bin") if p.node else "",
+         "verify": p.verify, "command": p.command, "tool": p.tool}  # fmt: skip
+        for p in projects
+        if cached.get(p.dir)
+    ]
+
+
+def writer_note(ready: Sequence[Mapping[str, Any]]) -> str:
+    """What the writer is told about the dependencies in its room ("" when none are)."""
+    if not ready:
+        return ""
+    lines = []
+    for p in ready:
+        path = f"PATH={p['path']}:$PATH " if p["path"] else ""
+        checks = [f"`cd {p['dir']} && {path}{p['verify']}`"] if p["verify"] else []
+        related = "vitest related --run FILES" if p["tool"] == "vitest" else "jest --findRelatedTests FILES"
+        checks.append(f"the unit tests related to your files (`cd {p['dir']} && {path}node_modules/.bin/{related}`)")
+        lines.append(f"- {p['dir']}: " + "; ".join(checks))
+    return (
+        "\n\nThis room has the dependencies installed (copied from the base branch, no network needed) for:\n"
+        + "\n".join(lines)
+        + "\nBefore you finish, run these for each project you changed and fix what they report. The node_modules "
+        "folders are not part of your change; do not edit them."
+    )

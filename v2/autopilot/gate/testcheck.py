@@ -37,6 +37,7 @@ from autopilot.kernel import locks
 from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
+WORK_DEPS_SECONDS = 300  # copying the cached dependencies into a writer's room
 log = logging.getLogger(__name__)
 
 TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
@@ -363,6 +364,25 @@ class TestChecker:
             if os.path.isdir(path):
                 out[directory] = path
         return out
+
+    def stage_writer_deps(self, room: Sandbox, tree: str) -> str:
+        """Copy the cached dependencies of ``tree`` (what the writer starts from) into the writer's room, and say
+        what the writer may run with them ("" when there is nothing to copy or the copy failed). Never raises
+        for the copy itself: without it the writer works as before and the gate's own runs decide."""
+        if not self.rules.projects or not self.rules.deps_cache:
+            return ""
+        wanted = jsprojects.writer_spec(self.rules.projects, self.rules.node_root, self._cached(tree))
+        if not wanted:
+            return ""
+        argv = ["python3", "-I", "-c", jsprojects.WORK_DEPS, REPO_DIR, json.dumps(wanted)]
+        try:
+            outcome = room.run(argv, timeout_seconds=WORK_DEPS_SECONDS)
+        except IsolationError as error:
+            log.warning("writer dependencies: %s", error)
+            return ""
+        done = {line.removeprefix("ready ") for line in outcome.stdout.decode("utf-8", "replace").splitlines()
+                if line.startswith("ready ")}  # fmt: skip
+        return jsprojects.writer_note([p for p in wanted if p["dir"] in done])
 
     def _missing(self, keys: Mapping[str, str], touched: set[str], now: float) -> dict[str, str]:
         return {
