@@ -289,8 +289,11 @@ class TicketFlow:
     analysts: Sequence[AgentAdapter] = ()
     analyst: Callable[[str], Analyst] | None = None
     pages: Callable[[tuple[str, ...]], PageFetcher] = PageFetcher  # reads the web pages a ticket links to
-    # Why a heavy room should not start now (host load, steal, disk; gate/pressure.py), "" when it may.
+    # Why a CPU-heavy room (a writer) should not start now (host load, steal, disk, an install; gate/pressure.py),
+    # "" when it may; ``light_pressure`` the same for analysis, review and test rooms (disk and an install only:
+    # they mostly wait on a remote model, and test runs are already limited by their execution lanes).
     pressure: Callable[[], str] = lambda: ""
+    light_pressure: Callable[[], str] = lambda: ""
     pressure_wait_seconds: int = 300
     ticket_files: Path | None = None  # where the images attached to tickets are saved (None: they are not fetched)
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
@@ -681,10 +684,12 @@ class TicketFlow:
             halted = self._halt(ticket, cfg)  # the issue may have been closed or held while the last step ran
             if halted is not None:
                 return halted
-            step = self._host_busy(ticket)  # each turn starts a writer or the judging rooms
+            facts = self.ledger.facts(ticket)
+            # Each turn starts a writer (heavy: it builds and tests in its room) or, for a candidate nobody has
+            # objected to yet, the judging rooms (light: remote models, and tests that wait for their lane).
+            step = self._host_busy(ticket, heavy=not (bool(facts.get("head")) and not _texts(facts.get("feedback"))))
             if step is not None:
                 return step
-            facts = self.ledger.facts(ticket)
             limits = self._lim(cfg)
             extra = (_int(facts.get("owner_resumes")) + _int(facts.get("fix_forwards"))) * limits.rounds_on_resume
             extra += _int(facts.get("reopens")) * limits.max_rounds  # a reopened issue: the full allowance again
@@ -711,18 +716,19 @@ class TicketFlow:
             if step is not None and step is not Step.AGAIN:
                 return step
 
-    def _pressure_why(self) -> str:
-        """Why a heavy room should not start now (host load, steal, disk), "" when it may. A host that cannot
-        be measured is not busy: measuring never stops the work."""
+    def _pressure_why(self, heavy: bool = False) -> str:
+        """Why a room should not start now, "" when it may: for a heavy one (a writer) host load, steal, disk
+        and an install; for the others disk and an install. A host that cannot be measured is not busy:
+        measuring never stops the work."""
         try:
-            return self.pressure()
+            return self.pressure() if heavy else self.light_pressure()
         except Exception:  # noqa: BLE001 - see above
             return ""
 
-    def _host_busy(self, ticket: str) -> Step | None:
-        """A heavy room (analysis, writer, tests, review) is not started on a host that is overloaded or short of
-        disk: the ticket waits a few minutes like for any resource."""
-        why = self._pressure_why()
+    def _host_busy(self, ticket: str, heavy: bool = False) -> Step | None:
+        """A room is not started on a host that is short of disk or being updated, and a writer not on one that
+        is overloaded: the ticket waits a short while like for any resource."""
+        why = self._pressure_why(heavy)
         return self._wait_resource(ticket, why, seconds=self.pressure_wait_seconds) if why else None
 
     def _analyse(self, ticket: str, cfg: RepoConfig) -> Step | None:

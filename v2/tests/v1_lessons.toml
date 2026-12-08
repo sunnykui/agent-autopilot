@@ -1080,7 +1080,7 @@ id = "host-pressure-steal-load-disk"
 source = "v1 tests/test_agent_autopilot.py::test_steal_and_load_backoff_thresholds; test_dispatch_gate_holds_heavy_projects_as_ordinary_wait; test_global_limits_malformed_values_fall_back_to_safe_defaults; STATUS.md 3 (CPU steal over 15 percent or load over 4 is an ordinary wait); ~/.codex/AGENTS.md (/tmp quota)"
 lesson = "Before starting heavy work the gate samples CPU steal and load (and disk) at zero token cost and waits as an ordinary wait when the host is under pressure; unreadable metrics fail open."
 status = "covered"
-tests = ["tests/test_host_pressure.py::test_load_per_cpu_over_the_limit_waits", "tests/test_host_pressure.py::test_cpu_stolen_by_neighbours_over_the_limit_waits", "tests/test_host_pressure.py::test_too_little_free_disk_waits", "tests/test_host_pressure.py::test_a_host_that_cannot_be_read_is_not_busy", "tests/test_host_pressure.py::test_a_busy_host_keeps_the_writer_from_starting", "tests/test_host_pressure.py::test_a_published_ticket_waits_for_a_quiet_host_before_its_test_room_and_merge", "tests/test_host_pressure.py::test_values_are_checked"]
+tests = ["tests/test_host_pressure.py::test_load_per_cpu_over_the_limit_waits", "tests/test_host_pressure.py::test_cpu_stolen_by_neighbours_over_the_limit_waits", "tests/test_host_pressure.py::test_too_little_free_disk_waits", "tests/test_host_pressure.py::test_a_host_that_cannot_be_read_is_not_busy", "tests/test_host_pressure.py::test_a_busy_host_keeps_the_writer_from_starting", "tests/test_host_pressure.py::test_a_published_ticket_waits_only_for_disk_or_an_install_before_its_test_room_and_merge", "tests/test_host_pressure.py::test_values_are_checked"]
 
 [[lesson]]
 id = "host-niced-slice-and-fanout-caps"

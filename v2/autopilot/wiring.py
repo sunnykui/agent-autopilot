@@ -64,7 +64,7 @@ from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.jsprojects import parse as parse_tests
 from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.pagefetch import valid_pattern
-from autopilot.gate.pressure import HostPressure, PressureLimits
+from autopilot.gate.pressure import DRAIN_FILE, HostPressure, PressureLimits
 from autopilot.gate.report import Digest, Fanout, Reports
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
@@ -326,6 +326,7 @@ def build(path: Path) -> Gate:
             min_free_gb=float(host["host.min_free_disk_gb"]),  # type: ignore[arg-type]
         ),
         disk_paths=tuple(Path(d) for d in disks),
+        drain=Path(str(gate["ledger"])).parent / DRAIN_FILE,
     )
     broker = Broker(
         forge, ledger,
@@ -343,7 +344,7 @@ def build(path: Path) -> Gate:
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
         code_version=code_version(), analysts=analysts, ticket_files=Path(f"{ledger.path}.ticket-files"),
-        pressure=pressure.busy, pressure_wait_seconds=number(host, "host.wait_seconds"),
+        pressure=pressure.busy, light_pressure=pressure.light, pressure_wait_seconds=number(host, "host.wait_seconds"),
         analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
                                      "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
                                      "snapshot.max_bytes"),

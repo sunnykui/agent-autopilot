@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from autopilot.gate.flow import Step
-from autopilot.gate.pressure import HostPressure, PressureLimits
+from autopilot.gate.pressure import DRAIN_FILE, DRAIN_SECONDS, HostPressure, PressureLimits
 from autopilot.kernel.config import ConfigError, Layer, LayerInput
 from autopilot.kernel.interfaces import CheckState
 from autopilot.kernel.options import BUILTIN
@@ -153,17 +153,42 @@ class FlowWaitsTest(FlowFixture):
         flow.run_once()
         self.assertGreaterEqual(len(self.writer.started), 1)
 
-    def test_a_published_ticket_waits_for_a_quiet_host_before_its_test_room_and_merge(self) -> None:
+    def test_a_published_ticket_waits_only_for_disk_or_an_install_before_its_test_room_and_merge(self) -> None:
         self.writer.script = FIX
         flow = self.flow()
         self.assertEqual([step for _, step in flow.run_once()], [Step.PUBLISHED])
         head = str(self.ledger.facts(TICKET)["head"])
         self.forge.checks[(REPO, head)] = CheckState.PASSED
-        flow.pressure = lambda: "the host is busy: load 9.0 on 2 CPUs"
+        flow.light_pressure = lambda: "a new version of the gate is being installed"
         self.assertEqual(flow.settle(TICKET), Step.PENDING)
         self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)  # stays where it is, nothing merged
-        flow.pressure = lambda: ""
+        flow.light_pressure = lambda: ""
+        flow.pressure = lambda: "the host is busy: load 9.0 on 2 CPUs"  # load alone does not hold judging back
         self.assertNotEqual(flow.settle(TICKET), Step.PENDING)  # the room ran: merged or sent back
+
+
+class LightAndDrainTest(PressureTest):
+    def test_a_light_room_ignores_the_load_but_not_the_disk(self) -> None:
+        self.host.set(total=1000, steal=0, load=9.0)
+        pressure = self.pressure(cpus=2, disks=(self.root,), min_free_gb=0.0)
+        self.assertIn("the host is busy", pressure.busy())
+        self.assertEqual(pressure.light(), "")
+        self.assertIn("short of disk", self.pressure(cpus=2, disks=(self.root,), min_free_gb=10**9).light())
+
+    def test_a_fresh_install_mark_stops_every_room_and_an_old_one_is_ignored(self) -> None:
+        import os
+
+        mark = self.root / DRAIN_FILE
+        mark.touch()
+        pressure = self.pressure(disks=(self.root,), min_free_gb=0.0)
+        pressure.drain = mark
+        self.assertIn("being installed", pressure.light())
+        self.assertIn("being installed", pressure.busy())
+        old = mark.stat().st_mtime - DRAIN_SECONDS - 60
+        os.utime(mark, (old, old))
+        self.assertEqual(pressure.light(), "")
+        mark.unlink()
+        self.assertEqual(pressure.light(), "")
 
 
 if __name__ == "__main__":

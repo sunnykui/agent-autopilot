@@ -17,6 +17,8 @@ from pathlib import Path
 GIB = 1024**3
 SAMPLE_SECONDS = 1.0  # between the two reads of /proc/stat when there is no earlier read to compare with
 FRESH_SECONDS = 600.0  # an earlier read older than this is not a sample of "now"
+DRAIN_FILE = "installing"  # in the gate's state directory, next to the ledger; written by install/app.sh
+DRAIN_SECONDS = 2 * 3600.0  # an install waits at most this long for the rooms (install/app.sh IDLE_WAIT)
 
 
 @dataclass(frozen=True)
@@ -38,8 +40,11 @@ def _cpu_ticks(stat: Path) -> tuple[int, int] | None:
 
 @dataclass
 class HostPressure:
-    """``busy()``: why a heavy room should not start now, or ``""``. Samples are shared for ``cache_seconds``
-    (one process looks at the host once however many tickets ask)."""
+    """``busy()``: why a CPU-heavy room (a writer) should not start now, or ``""``. ``light()``: the same for a
+    room that mostly waits on a remote model or is already limited by its own lane (analysis, review, test
+    runs): only a short disk stops it. Samples are shared for ``cache_seconds`` (one process looks at the host
+    once however many tickets ask). ``drain`` names a file whose presence (fresher than ``DRAIN_SECONDS``)
+    means a new version is being installed: no room of either kind starts until it is gone."""
 
     limits: PressureLimits = field(default_factory=PressureLimits)
     disk_paths: Sequence[Path] = ()
@@ -51,8 +56,27 @@ class HostPressure:
     cache_seconds: float = 20.0
     _last: tuple[float, tuple[int, int]] | None = field(default=None, repr=False)  # when, ticks at that time
     _cached: tuple[float, str] | None = field(default=None, repr=False)
+    drain: Path | None = None
+    wall: Callable[[], float] = time.time
+
+    def draining(self) -> str:
+        """A new version waits to be installed (install/app.sh): the rooms that run finish, no new one starts.
+        A mark older than DRAIN_SECONDS is a leftover of an install that died, not a reason to stop."""
+        if self.drain is None:
+            return ""
+        try:
+            age = self.wall() - self.drain.stat().st_mtime
+        except OSError:
+            return ""
+        return "a new version of the gate is being installed" if age < DRAIN_SECONDS else ""
+
+    def light(self) -> str:
+        return self.draining() or self._disk()
 
     def busy(self) -> str:
+        drained = self.draining()
+        if drained:
+            return drained
         now = self.clock()
         if self._cached is not None and now - self._cached[0] < self.cache_seconds:
             return self._cached[1]

@@ -72,8 +72,25 @@ busy_now() {
     busy_workers || return 1
 }
 gate_runs=0
+# While it waits, a mark next to the ledger tells the gate a new version is coming: rooms that run finish, no new
+# one starts (gate/pressure.py), so the host becomes idle instead of staying busy as long as tickets keep coming.
+# The mark goes when this script ends, however it ends; the gate ignores a mark older than two hours.
+drain_mark=""
+clear_drain() { [[ -n "$drain_mark" ]] && rm -f "$drain_mark"; return 0; }
+trap clear_drain EXIT
+gate_state_dir() {
+    local cfg
+    cfg="$(systemctl show -p ExecStart --value autopilot-gate.service 2>/dev/null | grep -o -- '--config [^ ;]*' | head -1 | cut -d' ' -f2)"
+    [[ -n "$cfg" && -r "$cfg" ]] || return 1
+    python3 -I -c 'import os, sys, tomllib; print(os.path.dirname(tomllib.load(open(sys.argv[1], "rb"))["gate"]["ledger"]))' "$cfg"
+}
 if [[ "${FORCE:-}" != 1 && -x "$launcher" ]] && runs_this_copy && systemctl is-active --quiet autopilot-gate.service; then
     gate_runs=1
+    if state_dir="$(gate_state_dir)" && [[ -d "$state_dir" ]]; then
+        drain_mark="$state_dir/installing"
+        install -m 0644 /dev/null "$drain_mark"
+        echo "draining: no new room starts until the install is done"
+    fi
     deadline=$((SECONDS + ${IDLE_WAIT:-3600}))
     while :; do
         busy="$(busy_now)" || { echo "could not read the rooms; nothing installed (FORCE=1 to restart anyway)" >&2; exit 5; }
@@ -83,6 +100,7 @@ if [[ "${FORCE:-}" != 1 && -x "$launcher" ]] && runs_this_copy && systemctl is-a
             echo "$busy" >&2
             exit 3
         fi
+        [[ -n "$drain_mark" ]] && touch "$drain_mark"  # a long wait keeps the mark fresh (pressure.DRAIN_SECONDS)
         sleep 10
     done
 fi
@@ -106,6 +124,7 @@ if ((gate_runs)); then
     fi
     systemctl stop autopilot-gate.service
 fi
+clear_drain  # the gate that starts after the swap begins work at once
 [[ -e "$dest" ]] && mv "$dest" "$dest.old"
 mv "$tmp" "$dest"
 rm -rf "$dest.old"
