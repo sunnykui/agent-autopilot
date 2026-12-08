@@ -484,6 +484,10 @@ class TestChecker:
                                         detail={"reasons": [uncovered], "proving": [], "ticket_kind": kind,
                                                 "deferred": True})  # fmt: skip
             return Judgement(Verdict.PASS, (uncovered,))
+        # The end-to-end specs run only at acceptance: a project is staged and unit-tested for what else changed in
+        # it (2026-12-09: one live spec beside an API change installed and ran the whole web project, twice).
+        paths = self._unit_paths(paths)
+        changed = [p for p in changed if p in set(paths)]
         try:
             support = test_support_paths(paths, self.rules.pattern)
             early: RunOutcome | None = None
@@ -551,6 +555,14 @@ class TestChecker:
         return (f"no configured test project covers the changed paths ({what}): deferred to the acceptance run "
                 "and the required CI checks")
 
+    def _unit_paths(self, paths: Sequence[str]) -> list[str]:
+        """``paths`` without the end-to-end specs that run only at acceptance (tests.live_specs): what the unit runs
+        and the projects' verify commands are chosen by. Python runs are not affected (their pattern decides)."""
+        if not self.rules.live_specs or self.rules.python:
+            return list(paths)
+        live = set(e2e.matching(paths, self.rules.live_specs))
+        return [p for p in paths if p not in live]
+
     def _uncollected(self, head: str, changed: Sequence[str], run: TestRun) -> list[str]:
         """Changed JavaScript test files of a declared project, present on the candidate, with no result."""
         ran = {module_of(test) for test in run.results}
@@ -572,7 +584,7 @@ class TestChecker:
         declared: list[dict[str, Any]] = []
         paths: list[str] = []
         if script is None and self.rules.projects:
-            paths = [c.path for c in self.mirror.changes(base, self.mirror.tree_of(head))]
+            paths = self._unit_paths([c.path for c in self.mirror.changes(base, self.mirror.tree_of(head))])
             declared = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root,
                                               self._cached(self.mirror.tree_of(head)))
         inherited = False

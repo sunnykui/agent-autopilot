@@ -236,6 +236,23 @@ class DeclaredProjectTest(unittest.TestCase):
         verdict, why, _ = self.check(fixed)
         self.assertIs(verdict, Verdict.PASS, why)
 
+    def test_a_live_spec_beside_other_changes_stages_and_runs_nothing_of_its_project(self) -> None:
+        # 2026-12-09: an API change with a live Playwright spec under the web app copied the web app's 55,972
+        # dependency files twice and ran its unit runner on a spec it never runs. Only the API project runs.
+        log = self.work.parent / "site.log"
+        site = project(dir="site", install=(f"echo installed >> {log}",), command=f"echo ran >> {log}; exit 1",
+                       verify=f"echo verified >> {log}")  # fmt: skip
+        self.use(project(), site)
+        self.checker.rules = replace(self.checker.rules, live_specs=("site/e2e/**/*.spec.js",))
+        fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n",
+                 "site/e2e/flow.spec.js": "live only\n"}  # fmt: skip
+        head, paths = self.candidate(fixed)
+        judgement = self.checker.check("t1", self.base, head, paths, "fix")
+        self.assertIs(judgement.verdict, Verdict.PASS, judgement.reasons)
+        self.assertEqual(judgement.proving, ("web/add.test.js::adds",))
+        self.assertIs(self.checker.run_record("t1", self.base, head), Verdict.PASS)
+        self.assertFalse(log.exists())  # the site project was never installed, run or type-checked
+
     def test_a_change_no_project_covers_is_deferred_not_failed(self) -> None:
         # app #303 (2026-12-08): the candidate changed only an end-to-end spec; the unit run collected nothing and
         # the ticket went to the owner as "no tests were collected on the candidate".
