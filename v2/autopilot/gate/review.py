@@ -275,27 +275,41 @@ def locate(path: str) -> tuple[str, int | None]:
     return m.group("file"), int(m.group("line")) if m.group("line") else None
 
 
+FOLLOW_UP = "[follow-up: first raised in a late review round] "  # a lowered late finding; listed in the PR body
+LATE_ROUND = 3  # from this review round on, a new medium finding (not correctness or security) no longer blocks
+STILL_BLOCKING = frozenset({"correctness", "security"})  # a medium finding of these is never a late follow-up
+
+
 def limit_to_delta(
-    findings: Sequence[Finding], delta: Delta, previous: Sequence[Prior], keep: frozenset[str] = frozenset()
+    findings: Sequence[Finding], delta: Delta, previous: Sequence[Prior], keep: frozenset[str] = frozenset(),
+    *, late: bool = False, raised: Sequence[Prior] = (),
 ) -> tuple[tuple[Finding, ...], int]:  # fmt: skip
     """After the first round: a new medium finding about code the delta did not change is low (SPEC §5.3: the
     reviewer does not move the goalposts). Kept as they are: high findings, correctness findings (a wrong result
     stays wrong wherever the delta is: 2026-12-07), a finding that repeats an earlier one (same file and category),
     and the categories in ``keep`` (a checklist answer needs its blocking finding).
+
+    ``late`` (round ``LATE_ROUND`` or later): a new medium finding is low wherever it is, unless it is about
+    correctness or security, repeats one of any earlier round (``raised``: a defect fixed once and back again is no
+    new finding) or is kept: rounds that each find something new do not converge (2026-12-08: 10 and 12 rounds on
+    two tickets), so it becomes a follow-up listed on the pull request.
     Returns the findings and how many were lowered."""
-    earlier = {(locate(p.finding.path)[0], p.finding.category) for p in previous}
+    earlier = {(locate(p.finding.path)[0], p.finding.category) for p in (*previous, *(raised if late else ()))}
     out: list[Finding] = []
     lowered = 0
     for f in findings:
         file, line = locate(f.path)
-        if (
-            f.severity != "medium" or f.category in keep or (file, f.category) in earlier or delta.covers(file, line)
-            or not file or f.category in CROSS_CUTTING
-            or f.category == "correctness"
-        ):  # fmt: skip
+        if f.severity != "medium" or f.category in keep or (file, f.category) in earlier or f.category == "correctness":
             out.append(f)
             continue
-        out.append(Finding("low", f.path, f"[not in code changed since the last round] {f.message}"[:2000], f.category))
+        if late and f.category not in STILL_BLOCKING:  # security: the delta rule below, as in any later round
+            out.append(Finding("low", f.path, f"{FOLLOW_UP}{f.message}"[:2000], f.category))
+        elif delta.covers(file, line) or not file or f.category in CROSS_CUTTING:
+            out.append(f)
+            continue
+        else:
+            out.append(Finding("low", f.path, f"[not in code changed since the last round] {f.message}"[:2000],
+                               f.category))  # fmt: skip
         lowered += 1
     return tuple(out), lowered
 
@@ -418,7 +432,7 @@ class Reviewer:
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
         checklist: Sequence[Entry] = (), delta: tuple[str, str] | None = None, *,
         previous: Sequence[Prior] = (), since: str = "", files: Mapping[str, bytes] | None = None,
-        rework_only: bool = False,
+        rework_only: bool = False, late: bool = False, raised: Sequence[Prior] = (),
     ) -> ReviewResult:  # fmt: skip
         """``delta`` (two tree-ish ids): an incremental review of just what changed between them (SPEC §5.1,
         keeping up with the base); the evidence is marked so that it does not count as a review round.
@@ -429,7 +443,11 @@ class Reviewer:
 
         ``rework_only``: the reviewer already reviewed ``since`` on this base: the prompt shows just the change
         since then (and the open findings), not the whole change again. Needs the delta to be readable; else the
-        whole change is shown."""
+        whole change is shown.
+
+        ``late``: this is review round ``LATE_ROUND`` or later of the ticket (``limit_to_delta``), with ``raised``
+        the blocking findings of all its earlier rounds. It applies without a readable delta too (a family that
+        missed the earlier rounds, a delta too large to show): the late rule does not look at the delta."""
         family = agent.capabilities().family
         since_text, since_delta = "", None
         if since and since != head and delta is None:
@@ -488,9 +506,10 @@ class Reviewer:
             return ReviewResult(Outcome.REVIEWER_FAULT, family, note=note)
         verdict, findings, answers = parsed
         lowered = 0
-        if since_delta is not None:
+        if since_delta is not None or (late and delta is None):
             keep = frozenset(asked[key] for key, a in answers.items() if a["problem"])
-            findings, lowered = limit_to_delta(findings, since_delta, previous, keep)
+            findings, lowered = limit_to_delta(findings, since_delta or Delta({}), previous, keep, late=late,
+                                               raised=raised)  # fmt: skip
         blocking = [f for f in findings if f.severity in BLOCKING]
         passed = (verdict == "pass" or lowered > 0) and not blocking
         self.ledger.record_evidence(

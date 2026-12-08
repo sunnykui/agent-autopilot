@@ -40,7 +40,7 @@ from autopilot.gate.pagefetch import PageFetcher
 from autopilot.gate.references import TicketContext, collect, load_images
 from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
-from autopilot.gate.review import BLOCKING, Finding, Prior, Reviewer, fence_for, locate
+from autopilot.gate.review import BLOCKING, FOLLOW_UP, LATE_ROUND, Finding, Prior, Reviewer, fence_for, locate
 from autopilot.gate.review import Outcome as ReviewOutcome
 from autopilot.gate.rooms import apply_seed, collect_patch, precheck_login, stage_ticket_files, stage_workspace
 from autopilot.gate.testcheck import TestChecker
@@ -1092,6 +1092,9 @@ class TicketFlow:
         everyone = self._earlier_round(ticket, head)[1]  # what any family found in the round before
         out_until: list[float] = []  # when each reviewer family that is out of quota is back
         incremental = False  # a review of just what a base sync changed: no round, so nothing for ``_stuck``
+        earlier_rounds = [r for r in self._review_rounds(ticket, after=self._resume_seq(ticket)) if r.head != head]
+        late = len(earlier_rounds) + 1 >= LATE_ROUND  # this head is that round: new medium findings become follow-ups
+        raised = tuple(p for r in earlier_rounds for p in r.findings)
         for agent in self._agents_to_ask(ticket, head, required, family, asked, findings):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
                 continue
@@ -1123,16 +1126,17 @@ class TicketFlow:
                 try:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             rework_only=rework, **files)  # fmt: skip
+                                             rework_only=rework, late=late, raised=raised, **files)  # fmt: skip
                 except TooLarge:
                     delta = None  # the update is too large to show alone: a full review, counted as one
-                    result = reviewer.review(agent, ticket, base, head, title, body, asked,
-                                             previous=previous, since=since, rework_only=rework, **files)  # fmt: skip
+                    result = reviewer.review(agent, ticket, base, head, title, body, asked, previous=previous,
+                                             since=since, rework_only=rework, late=late, raised=raised,
+                                             **files)  # fmt: skip
                 incremental = incremental or delta is not None
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             rework_only=rework, **files)  # fmt: skip
+                                             rework_only=rework, late=late, raised=raised, **files)  # fmt: skip
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
@@ -1368,9 +1372,15 @@ class TicketFlow:
             specs = self._verify_specs(cfg, candidate)  # read by the owner's acceptance command
             if specs:
                 summary += "\n\n" + "\n".join(specs)
+            later = self._follow_ups(ticket, candidate.head_sha)
+            if later:
+                summary += "\n\nFollow-ups the review raised late (not blocking; worth a later ticket):\n" + "\n".join(
+                    f"- {line}" for line in later
+                )
             # A pull request that is already open (a rework pushed to it) has the body of the first candidate: it is
-            # written again when the specs listed in it are not those of this head.
-            stale = _texts(self.ledger.facts(ticket).get("verify_specs")) != specs
+            # written again when the specs or follow-ups listed in it are not those of this head.
+            earlier = self.ledger.facts(ticket)
+            stale = _texts(earlier.get("verify_specs")) != specs or _texts(earlier.get("follow_ups")) != later
             pull = self.broker.open_pull_request(
                 cfg.repo, branch, cfg.base_branch, ticket_id=ticket, issue=number,
                 title=f"autopilot: {title}"[:200], summary=summary, generation=generation, refresh_body=stale,
@@ -1380,7 +1390,7 @@ class TicketFlow:
         except (Refused, ForgeTemporaryError, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
         self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family,
-                   verify_specs=specs)  # fmt: skip
+                   verify_specs=specs, follow_ups=later)  # fmt: skip
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason=f"pull request #{pull.number}")
         return Step.PUBLISHED
 
@@ -1841,6 +1851,23 @@ class TicketFlow:
             heads.setdefault(str(payload["head_sha"]), {})[family] = found
         return [ReviewRound(head, tuple(p for found in by_family.values() for p in found), frozenset(by_family))
                 for head, by_family in heads.items()]  # fmt: skip
+
+    def _follow_ups(self, ticket: str, head: str) -> list[str]:
+        """The medium findings a late review round of ``head`` lowered (``review.limit_to_delta``), one line each."""
+        lines: list[str] = []
+        for event in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+            payload = event.payload
+            if payload.get("kind") != "review" or payload.get("head_sha") != head:
+                continue
+            items = payload.get("findings")
+            for i in items if isinstance(items, list) else []:
+                if isinstance(i, dict) and str(i.get("message", "")).startswith(FOLLOW_UP):
+                    line = _inert(f"{i.get('path', '')}: {str(i['message'])[len(FOLLOW_UP):]}")[:300]
+                    if closing_keyword(line):
+                        line = _inert(str(i.get("path", "")))[:200] + ": (the reviewer's words are in the ledger)"
+                    if line not in lines:
+                        lines.append(line)
+        return lines[:10]
 
     def _resume_seq(self, ticket: str, *, fresh: bool = False) -> int:
         """The last time the owner resumed the ticket (``fresh``: and dropped the candidate); 0 if never."""
@@ -2585,6 +2612,16 @@ def _list_of_dicts(value: object) -> list[Mapping[str, object]]:
 
 def _int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _inert(text: str) -> str:
+    """A reviewer's words made safe for a pull request body: one line, no mention, issue reference, link or markup
+    (an ``@name`` would notify, ``fixes #12`` would make the code host refuse the body: broker.open_pull_request)."""
+    text = " ".join(text.split())
+    for raw, safe in (("@", "@\u200b"), ("#", "#\u200b"), ("://", ":/\u200b/"), ("`", "'"), ("[", "("), ("]", ")"),
+                      ("<", "\u2039"), (">", "\u203a"), ("GH-", "GH\u200b-")):  # fmt: skip
+        text = text.replace(raw, safe)
+    return text
 
 
 def _texts(value: object) -> list[str]:
