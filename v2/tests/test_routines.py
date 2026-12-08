@@ -413,6 +413,34 @@ class FixForwardTest(AcceptanceTest):
         self.assertIn("#1 accepted", self.round(acceptance, passedIssues=[1]))
         self.assertIs(self.ledger.ticket(ticket).state, State.CLOSED)
 
+    def test_a_receipt_naming_an_earlier_merge_of_the_ticket_counts(self) -> None:
+        # 2026-12-08: the product change merged first, a fix-forward that only touched the live spec merged later;
+        # the owner's command names the change of the product it verified, the gate held only the latest merge.
+        forge = FakeForge()
+        ticket = self.merged(1)  # first merge: 1c0ffee...
+        self.ledger.record(EventKind.FACT, ticket, {"merge_sha": "2d0d0" * 8})  # the later, spec-only merge
+        forge.talk[("o/r", 1)] = [Comment("owner", "Receipt (PASSED): verified merge commit 1c0ffee1c0ff")]
+        forge.closed_issues.add(("o/r", 1))
+        self.assertIn("#1 accepted", self.round(self.acceptance(forge), passedIssues=[1]))
+        self.assertIs(self.ledger.ticket(ticket).state, State.CLOSED)
+
+    def test_a_receipt_of_a_merge_from_before_a_reopen_does_not_count(self) -> None:
+        forge = FakeForge()
+        ticket = self.merged(1)  # merged once (1c0ffee...), then its issue was reopened and the work merged again
+        self.ledger.record(EventKind.FACT, ticket, {"reopens": 1, "merge_sha": ""})
+        self.ledger.record(EventKind.FACT, ticket, {"merge_sha": "3e0e0" * 8})
+        forge.talk[("o/r", 1)] = [Comment("owner", "Receipt (PASSED): verified merge commit 1c0ffee1c0ff")]
+        forge.closed_issues.add(("o/r", 1))
+        self.assertIn("no receipt comment (1)", self.round(self.acceptance(forge), passedIssues=[1]))
+
+    def test_a_receipt_naming_a_commit_of_no_merge_of_the_ticket_does_not_count(self) -> None:
+        forge = FakeForge()
+        ticket = self.merged(1)
+        forge.talk[("o/r", 1)] = [Comment("owner", "Receipt (PASSED): verified merge commit 9abcdef01234")]
+        forge.closed_issues.add(("o/r", 1))
+        self.assertIn("no receipt comment (1)", self.round(self.acceptance(forge), passedIssues=[1]))
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+
     def test_a_round_that_hands_the_ticket_to_the_owner_is_one_transaction_with_the_move(self) -> None:
         ticket = self.merged(1)
         acceptance = self.acceptance(max_fix_forwards=0)

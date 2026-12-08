@@ -286,18 +286,32 @@ class Acceptance:
         if self.forge is None:
             return True
         facts = self.ledger.facts(ticket)
-        sha = str(facts.get("merge_sha") or "")
+        shas = self._merges(ticket)
         try:
-            if not sha and facts.get("pull"):
+            if not shas and facts.get("pull"):
                 pull = self.forge.pull_request(repo, int(str(facts["pull"])))
-                sha = pull.merge_sha if pull is not None and pull.merged and pull.merge_sha else ""
-            if not sha:
+                shas = [pull.merge_sha] if pull is not None and pull.merged and pull.merge_sha else []
+            if not shas:
                 return False
-            if not any(sha[:12] in c.body for c in self.forge.issue_comments(repo, issue)):
+            bodies = [c.body for c in self.forge.issue_comments(repo, issue)]
+            if not any(sha[:12] in body for sha in shas for body in bodies):
                 return False
             return self.forge.issue_closed(repo, issue)  # a mention in a discussion is no receipt
         except (ForgeTemporaryError, ForgeRejected):
             return False  # not confirmed: the next round looks again
+
+    def _merges(self, ticket: str) -> list[str]:
+        """Every commit a merge of the ticket put on the base branch since it was last reopened. A fix-forward that
+        only changes the live spec merges after the change of the product, and the owner's command names the change
+        it verified: either is the ticket's own. A merge from before a reopen is another piece of work."""
+        shas: list[str] = []
+        for event in self.ledger.events(kind=EventKind.FACT, ticket_id=ticket):
+            if "reopens" in event.payload:
+                shas = []
+            sha = event.payload.get("merge_sha")
+            if isinstance(sha, str) and len(sha) >= 12 and sha not in shas:
+                shas.append(sha)
+        return shas
 
     def _without_receipt(self, ticket: str, spec: AcceptSpec, run_id: str) -> str:
         """A pass without its receipt closes nothing; rounds in a row like that are news for the owner (once)."""
