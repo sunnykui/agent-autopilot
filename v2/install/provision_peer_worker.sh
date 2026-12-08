@@ -18,7 +18,8 @@
 # Two secrets are never copied, read or printed by this script. Put them in place before (or after, then run this
 # again) as the commands at the end say: the code host token (the file HOST_TOML's forge setting names, the gate
 # user's, mode 600) and the owner's approval keys (/etc/autopilot/owner_signers). Only the gate itself reads the
-# token: the service starts once the gate's own doctor reaches the code host with it.
+# token: the service starts once the gate's own doctor reaches the code host with it (a check it passes there).
+# A FAIL of the doctor is a repository's own state (its branch rules) and blocks merging there, not the start.
 #
 # What it does, in order: identities.sh (EXEC_LANES, default 1), node.sh, the model CLIs into /opt/ap2/bin
 # (root-owned copies of the installing user's claude and codex), launcher.sh, the configuration into
@@ -110,7 +111,12 @@ signers=/etc/autopilot/owner_signers
 step "doctor: the code host, as the gate reaches it"
 ready=1
 [[ -s "$signers" ]] || { echo "missing $signers"; ready=0; }
-if ((ready)) && ! gate doctor --config /etc/autopilot/host.toml; then ready=0; fi
+if ((ready)); then
+    said=$(gate doctor --config /etc/autopilot/host.toml 2>&1) || true
+    printf '%s\n' "$said" | grep -E 'PASS|FAIL|WARN|rror' | head -n 40
+    # A check of a repository passed: only the code host, reached with the token, can say that.
+    grep -Eq 'PASS  [^ /]+/[^ :]+: ' <<<"$said" || { echo "the doctor did not reach the code host"; ready=0; }
+fi
 if ((!ready)); then
     step "not started"
     cat <<EOF
@@ -118,7 +124,6 @@ Copy the two secrets from the first host (piped, never printed), then run this s
 the forge setting of $host_toml names (the same path on both hosts):
   ssh FIRST_HOST "sudo cat TOKEN" | sudo install -o $PREFIX-gate -g $PREFIX-gate -m 600 /dev/stdin TOKEN
   ssh FIRST_HOST 'sudo cat $signers' | sudo install -o root -g root -m 644 /dev/stdin $signers
-A doctor FAIL with both in place is the code host's own state (branch rules, checks): the first host shows the same.
 EOF
     exit 3
 fi
