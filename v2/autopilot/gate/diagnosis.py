@@ -81,6 +81,8 @@ _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
 _DISPUTE = re.compile(r"^DISPUTE:[ \t]*(\S.*)$")
 _FRAME = re.compile(r'^\s*(?:File ".*", line \d+|Traceback \(most recent call last\)|\^+\s*$|~+\^*~*\s*$)')
 _SIGNAL = re.compile(r"^(NEEDS_HUMAN_DECISION|ENVIRONMENT):[ \t]*(\S.*)$")
+# A signal line whose text says there is none (a writer that fills in the form anyway).
+_NO_SIGNAL = re.compile(r"(?i)^[`*_\s]*(none|no|nothing|n/?a|无|没有)[`*_\s]*([.。,，:;—–-]|$)")
 
 
 def tail_lines(text: str, limit: int = 6) -> list[str]:
@@ -144,7 +146,10 @@ def writer_signal(final_text: str) -> Signal | None:
     for line in reversed(lines[-SIGNAL_LINES:]):
         found = _SIGNAL.match(line)
         if found:
-            return Signal(found.group(1), found.group(2).strip()[:SIGNAL_CHARS])
+            text = found.group(2).strip()
+            if _NO_SIGNAL.match(text):
+                return None  # "NEEDS_HUMAN_DECISION: none." says there is nothing to ask
+            return Signal(found.group(1), text[:SIGNAL_CHARS])
     return None
 
 

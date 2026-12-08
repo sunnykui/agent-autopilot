@@ -951,8 +951,10 @@ class TicketFlow:
                 return self._wait_resource(ticket, out_of_quota or missing[0][1])
         ended = not salvage and result.end_reason is EndReason.COMPLETED
         signal = diagnosis.writer_signal(result.final_text) if ended else None
-        if signal is not None and signal.kind == "NEEDS_HUMAN_DECISION":
+        if signal is not None and signal.kind == "NEEDS_HUMAN_DECISION" and not patch.strip():
             # The writer asks the owner a question: one notice, and no failure of anybody's (the run is handed back).
+            # Only when it changed nothing, as it is told: a writer that made the change and still wrote the line
+            # did the work; the change goes on to the tests and reviews like any other.
             self._fact(ticket, writer_runs=runs)
             return self._wait_human(ticket, f"the writer needs a decision only you can make: {signal.text}")
         if signal is not None and signal.kind == "ENVIRONMENT" and not patch.strip():

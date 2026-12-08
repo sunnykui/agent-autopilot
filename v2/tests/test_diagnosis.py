@@ -82,6 +82,15 @@ class WriterSignalTest(unittest.TestCase):
         assert env is not None
         self.assertEqual(env.kind, "ENVIRONMENT")
 
+    def test_a_signal_that_says_there_is_none_is_no_signal(self) -> None:
+        for text in ("NEEDS_HUMAN_DECISION: none. The PR should state the finding.", "NEEDS_HUMAN_DECISION: None",
+                     "NEEDS_HUMAN_DECISION: **none** - nothing to ask", "NEEDS_HUMAN_DECISION: 无。",
+                     "ENVIRONMENT: n/a"):  # fmt: skip
+            with self.subTest(text):
+                self.assertIsNone(writer_signal(text))
+        self.assertIsNotNone(writer_signal("ENVIRONMENT: no network access to the registry"))
+        self.assertIsNotNone(writer_signal("NEEDS_HUMAN_DECISION: Nonetheless, which market should X use?"))
+
     def test_anything_looser_is_no_signal(self) -> None:
         for text in (
             "",
