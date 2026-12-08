@@ -26,6 +26,7 @@ from autopilot.gate import checklist, diagnosis, e2e, irreversible, quota, ramp,
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, MergeHeld, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
+from autopilot.gate.claims import CLAIMED, MERGED, Claim, ClaimBook
 from autopilot.gate.executor import (
     APPROVAL,
     BUILT_IN_PROTECTED,
@@ -75,7 +76,7 @@ from autopilot.kernel.interfaces import (
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, LedgerError, SlotsFull, Verdict
 from autopilot.kernel.options import HIGH_RISK_DIRS
 from autopilot.kernel.redact import redact
-from autopilot.kernel.states import TERMINAL, State, TransitionError
+from autopilot.kernel.states import TERMINAL, WAITING, State, TransitionError
 
 CHECKS = "checks"
 PYTHON_TESTS = "Python unittest, a file named test_*.py"
@@ -228,6 +229,7 @@ class RepoConfig:
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
     owner_comments: bool = False  # option notify.issue_comments: a ticket waiting for the owner says so on its issue
     e2e_rules: e2e.E2eConfig = field(default_factory=lambda: e2e.E2eConfig())  # end-to-end specs for browser cases
+    handoff: bool = False  # another host accepts its merged tickets ([repos."x".acceptance] handoff = true)
     decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
     release_outside_repo: bool = False  # option autonomy.release_outside_repo
 
@@ -308,6 +310,7 @@ class TicketFlow:
     pressure: Callable[[], str] = lambda: ""
     light_pressure: Callable[[], str] = lambda: ""
     pressure_wait_seconds: int = 300
+    claims: ClaimBook | None = None  # several hosts share the repositories (gate/claims.py); None: this host alone
     ticket_files: Path | None = None  # where the images attached to tickets are saved (None: they are not fetched)
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
     _context_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # ticket -> last refresh
@@ -325,6 +328,8 @@ class TicketFlow:
         done: list[tuple[str, Step]] = []
         self._holds = {}  # hold labels are read afresh each pass
         self._views = {}  # so are the issues themselves (closed, unassigned)
+        if self.claims is not None:
+            self.claims.new_pass()  # and so are the claims of the other hosts
         done += self.reap_workers()
         self._ramp()
         self.broker.reconcile()
@@ -352,6 +357,7 @@ class TicketFlow:
             else:
                 done.append((ticket, self._begin(ticket)))
         self._finish_merged()
+        self._sync_claims()
         self._retrospect_one()
         for repo in self.repos.values():
             try:
@@ -441,6 +447,8 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             if RETRO in facts or _int(facts.get("retro_failures")) >= MAX_RETRO_TRIES:
                 continue
+            if facts.get("adopted") and not _int(facts.get("fix_forwards")):
+                continue  # merged by another host, which learns from its own work; nothing of it was done here
             if float(str(facts.get("retro_login_wait") or 0)) > self.clock():
                 continue  # its login ran out; tried again once it may be renewed
             try:
@@ -555,7 +563,7 @@ class TicketFlow:
             return None
         if cfg.paused or cfg.hold:
             return None
-        if self.ledger.published_open(cfg.repo) >= self._lim(cfg).max_published_open:
+        if self.ledger.published_open(cfg.repo) + self._peer_claims(cfg) >= self._lim(cfg).max_published_open:
             self._refresh_running(cfg)  # nothing new is claimed, but edits to the tickets in work still count
             return None
         try:
@@ -575,12 +583,15 @@ class TicketFlow:
                 known = self.ledger.ticket(ticket).state
             except LedgerError:
                 known = None
-            if known in TERMINAL and self._reopened(cfg, ticket, issue):
-                self._reopen(ticket, issue)
-                known = State.ELIGIBLE
-            if known is not None and known is not State.ELIGIBLE:
+            reopening = known in TERMINAL and self._reopened(cfg, ticket, issue)
+            if known is not None and known is not State.ELIGIBLE and not reopening:
                 self._refresh_text(ticket, issue)
                 continue  # already being handled (or finished, and its issue not reopened)
+            if self.claims is not None and not self._claim_remote(cfg, issue.number):
+                continue  # another host works it (or the claims cannot be read this pass)
+            if reopening:
+                self._reopen(ticket, issue)
+                known = State.ELIGIBLE
             if known is None:
                 self.ledger.create_ticket(ticket, cfg.repo)
             # Recorded (again) even for a known eligible ticket: a crash may have come between the two writes.
@@ -646,8 +657,166 @@ class TicketFlow:
         """A merged ticket of a repository with no delivery has nothing after the merge to wait for: the gate says so
         on its issue, closes it and finishes the ticket (delivering repositories close after verification)."""
         for ticket in self.ledger.tickets(State.MERGED, State.DEPLOYED, State.VERIFIED):
-            if self.ledger.ticket_repo(ticket) in self.repos and not self._delivers(ticket):
+            cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+            if cfg is not None and cfg.handoff and self.claims is not None:
+                self._owned(ticket, self._hand_off)  # another host accepts it and closes its issue
+            elif cfg is not None and not self._delivers(ticket):
                 self._owned(ticket, self._finish_undelivered)
+
+    # -- several hosts (gate/claims.py) ------------------------------------------------------------------------
+
+    def _peer_claims(self, cfg: RepoConfig) -> int:
+        """Tickets of ``cfg`` other hosts work: they count against the repository's allowance of open work."""
+        if self.claims is None:
+            return 0
+        try:
+            found = self.claims.of(cfg.repo)
+        except (ForgeTemporaryError, ForgeRejected):
+            return 0
+        return sum(1 for c in found.values() if c.state == CLAIMED and not self.claims.mine(c) and self.claims.fresh(c))
+
+    def _claim_remote(self, cfg: RepoConfig, number: int) -> bool:
+        """Before this host claims issue ``number``: its claim on the code host, won by compare-and-swap. False when
+        another host has it (or had it, and left a pull request open), or the claims cannot be read or written."""
+        assert self.claims is not None
+        try:
+            claim = self.claims.of(cfg.repo).get(number)
+            if claim is None:
+                return self.claims.take(cfg.repo, number) is not None
+            if self.claims.mine(claim):
+                return claim.state == CLAIMED  # merged and handed off: the accepting host has it now
+            if claim.state == MERGED or self.claims.fresh(claim):
+                return False
+            # A host stopped renewing its claim long ago: taken over, unless a pull request of the ticket is open
+            # (someone may still be at it; the owner decides then).
+            if self.forge.find_pull_request(cfg.repo, branch_of(f"{cfg.repo}#{number}")) is not None:
+                return False
+            taken = self.claims.take(cfg.repo, number, expected=claim)
+        except (ForgeTemporaryError, ForgeRejected):
+            return False
+        if taken is not None:
+            self.ledger.record(EventKind.GATE_DECISION, f"{cfg.repo}#{number}", {
+                "gate": "claims", "decision": "taken_over", "from": claim.host, "heartbeat_at": claim.heartbeat_at})
+        return taken is not None
+
+    def _sync_claims(self) -> None:
+        """Once a pass, per repository: renew the claims of the tickets this host works (and claim those it worked
+        before claims were on), remove its claims of finished tickets, notice a ticket another host claimed as
+        well, and adopt the tickets another host merged for this host to accept. One repository's trouble with the
+        code host stops nothing else."""
+        if self.claims is None:
+            return
+        for cfg in self.repos.values():
+            try:
+                self._sync_repo_claims(cfg)
+            except (ForgeTemporaryError, LedgerError, TransitionError):
+                continue
+
+    def _sync_repo_claims(self, cfg: RepoConfig) -> None:
+        book = self.claims
+        assert book is not None
+        remote = dict(book.of(cfg.repo))
+        accepts = cfg.delivers and not cfg.handoff  # this host accepts the repository's merged tickets
+        prefix = f"{cfg.repo}#"
+        local = {int(t[len(prefix):]): t for t in self.ledger.tickets() if t.startswith(prefix)
+                 and t[len(prefix):].isdigit() and self.ledger.ticket_repo(t) == cfg.repo}  # fmt: skip
+        for number, ticket in local.items():
+            state = self.ledger.ticket(ticket).state
+            claim = remote.get(number)
+            adopted = claim is not None and self.ledger.facts(ticket).get("adopted_claim") == claim.oid
+            if state in TERMINAL:
+                if claim is not None and ((book.mine(claim) and claim.state == CLAIMED)
+                                          or (claim.state == MERGED and accepts and adopted)):  # fmt: skip
+                    book.drop(claim)  # finished here: the claim goes
+                continue
+            if state is State.ELIGIBLE or (cfg.handoff and state in _FINISH_WALK):
+                continue  # not claimed here yet / being handed off (_hand_off)
+            if claim is None:
+                book.take(cfg.repo, number)  # worked here from before claims, or the claim was lost: claimed now
+            elif book.mine(claim) and claim.state == CLAIMED:
+                book.beat(claim)
+            elif claim.state == MERGED and accepts and adopted:
+                if state not in _FINISH_WALK:  # its acceptance failed and it is fixed here: this host works it now
+                    book.take(cfg.repo, number, expected=claim)
+                continue
+            else:
+                self._claimed_elsewhere(ticket, claim, state)
+        if accepts:
+            for number, claim in remote.items():
+                known = local.get(number)
+                if claim.state != MERGED or book.mine(claim):
+                    continue
+                if known is not None and (self.ledger.ticket(known).state not in TERMINAL
+                                          or self.ledger.facts(known).get("adopted_claim") == claim.oid):  # fmt: skip
+                    continue
+                self._adopt_merged(cfg, number, claim)
+
+    def _claimed_elsewhere(self, ticket: str, claim: Claim, state: State) -> None:
+        """Another host holds the claim of a ticket this host works (it took over a claim this host could not renew
+        for hours): two hosts must not both write. Work stops here; the owner decides which host goes on."""
+        if self.ledger.facts(ticket).get("claimed_elsewhere") == claim.oid:
+            return
+        self._fact(ticket, claimed_elsewhere=claim.oid)
+        why = (f"host {claim.host} claims this ticket too (since {claim.claimed_at}); this host stopped working it so "
+               "that two hosts never write for one ticket. Resume it here only if the other host no longer works it")
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "claims", "decision": "claimed_elsewhere",
+                                                             "host": claim.host})  # fmt: skip
+        if state in WAITING or state in _FINISH_WALK:
+            self._notify(ticket, "claimed elsewhere", why, urgent=True)
+            return
+        self._owned(ticket, lambda t: self._try_wait(t, lambda: self._wait_human(t, why)))
+
+    def _adopt_merged(self, cfg: RepoConfig, number: int, claim: Claim) -> None:
+        """A ticket another host merged (and does not accept): it starts here at merged, and the acceptance runs."""
+        ticket = f"{cfg.repo}#{number}"
+        try:
+            view = self.forge.issue_view(cfg.repo, number)
+        except (ForgeTemporaryError, ForgeRejected):
+            return  # read again next pass
+        if view is None:
+            return
+        issue = Issue(number, view.title, view.body, view.labels, view.assignees, view.author)
+        facts: dict[str, object] = {
+            "issue": number, "title": view.title, "body": view.body, "kind": _kind(issue), "pull": claim.pull or "",
+            "merge_sha": claim.merge_sha, "branch": branch_of(ticket), "head": "", "base": "", "feedback": [],
+            "hints": [], "fix_forwards": 0, "fix_forward_wait": "", "adopted": True, "adopted_claim": claim.oid,
+            "adopted_from": claim.host, "claimed_elsewhere": None,
+        }  # fmt: skip
+        self.ledger.adopt_merged(
+            ticket, cfg.repo, reason=f"merged by host {claim.host} in #{claim.pull}: accepted here",
+            along=[(EventKind.FACT, facts),
+                   (EventKind.GATE_DECISION, {"gate": "claims", "decision": "adopted_merged", "from": claim.host,
+                                              "pull": claim.pull, "merge_sha": claim.merge_sha})],
+        )  # fmt: skip
+
+    def _hand_off(self, ticket: str) -> Step:
+        """Merged on a host that does not accept this repository: the claim says so, for the host that does; the
+        issue stays open (that host closes it after the acceptance) and the ticket is finished here."""
+        current = self.ledger.ticket(ticket).state
+        if current not in _FINISH_WALK or self.claims is None:
+            return Step.IDLE
+        cfg = self.repos[self.ledger.ticket_repo(ticket)]
+        if cfg.paused or cfg.hold or self._held(ticket):
+            return Step.IDLE
+        facts = self.ledger.facts(ticket)
+        number = _int(facts.get("issue"))
+        merge_sha = str(facts.get("merge_sha") or "")
+        pull = _int(facts.get("pull")) or None
+        try:
+            claim = self.claims.of(cfg.repo).get(number)
+            if claim is not None and not self.claims.mine(claim):
+                self._claimed_elsewhere(ticket, claim, current)
+                return Step.IDLE
+            done = claim is not None and claim.state == MERGED and claim.merge_sha == merge_sha  # after a restart
+            if not done and self.claims.hand_off(claim, cfg.repo, number, pull, merge_sha) is None:
+                return Step.IDLE  # changed meanwhile: read again next pass
+        except (ForgeTemporaryError, ForgeRejected):
+            return Step.IDLE
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "claims", "decision": "handed_off_to_acceptance",
+                                                             "pull": pull, "merge_sha": merge_sha})  # fmt: skip
+        for target in _FINISH_WALK[_FINISH_WALK.index(current) + 1 :]:
+            self.ledger.move_ticket(ticket, target, reason="merged; handed to the host that runs the acceptance")
+        return Step.MERGED
 
     def _finish_undelivered(self, ticket: str) -> Step:
         """Comment (once: its tag shows an earlier one), close the issue, then walk the ticket to its end. Every step

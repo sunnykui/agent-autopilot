@@ -1,0 +1,307 @@
+"""Two hosts watch one repository (gate/claims.py, SPEC §4.6): each ticket is worked by one of them, a merge on the
+host without the acceptance is handed to the host with it, and finished tickets leave no claim behind.
+
+Two independent flows and ledgers share one code host (a FakeForge): ``vps1`` runs the acceptance, ``vps2`` hands
+its merged tickets off."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import unittest
+
+from autopilot.gate.acceptance import Acceptance, AcceptSpec
+from autopilot.gate.claims import CLAIMED, HEARTBEAT_SECONDS, LEASE_SECONDS, MERGED, Claim, ClaimBook, decode
+from autopilot.gate.flow import Limits, Step, TicketFlow
+from autopilot.kernel.interfaces import CheckState, ClaimRef, IssueView
+from autopilot.kernel.ledger import EventKind, LedgerError
+from autopilot.kernel.states import State
+from autopilot.plugins.fakes import FakeNotifier
+from tests import test_flow
+from tests.test_flow import REPO
+from tests.test_routines import FakeOwner
+
+TICKET = f"{REPO}#1"
+
+
+class TwoHosts(unittest.TestCase):
+    def setUp(self) -> None:
+        self.one = self.host()
+        self.two = self.host()
+        self.forge = self.one.forge
+        self.two.forge = self.forge  # one code host for both
+        self.flow1 = self.flow(self.one, "vps1", delivers=True)
+        self.flow2 = self.flow(self.two, "vps2", handoff=True)
+
+    def host(self) -> test_flow.FlowTest:
+        h = test_flow.FlowTest("test_issue_to_merge")
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        return h
+
+    def flow(self, h: test_flow.FlowTest, name: str, *, delivers: bool = False, handoff: bool = False) -> TicketFlow:
+        flow = h.flow()
+        flow.claims = ClaimBook(self.forge, name, clock=lambda: h.now[0])
+        flow.repos = {REPO: dataclasses.replace(flow.repos[REPO], delivers=delivers, handoff=handoff)}
+        return flow
+
+    def later(self, seconds: float) -> None:
+        self.one.now[0] += seconds
+        self.two.now[0] += seconds
+
+    def claim(self, number: int = 1) -> Claim | None:
+        ref = self.forge.claims.get((REPO, number))
+        return decode(REPO, number, ref) if ref is not None else None
+
+    def merge_on(self, h: test_flow.FlowTest, flow: TicketFlow) -> None:
+        self.forge.checks[(REPO, h.head_of(TICKET))] = CheckState.PASSED
+        flow.run_once()
+
+    def acceptance(self, **more: object) -> tuple[Acceptance, FakeOwner]:
+        owner = FakeOwner()
+        spec = AcceptSpec("accept", interval=600, max_failures=2, **more)  # type: ignore[arg-type]
+        return Acceptance(self.one.ledger, owner, {REPO: spec}, FakeNotifier(), clock=lambda: self.one.now[0],
+                          slots=2), owner  # fmt: skip
+
+    def accept_round(self, acceptance: Acceptance, owner: FakeOwner, **summary: object) -> str:
+        self.later(601)
+        acceptance.run_once()
+        owner.results["accept"] = 0
+        owner.files["accept"] = {"summary.json": json.dumps(summary)}
+        notes = " ".join(acceptance.run_once())
+        owner.results.pop("accept")
+        return notes
+
+
+class OneHostPerTicketTest(TwoHosts):
+    def test_the_first_host_to_claim_works_it_and_the_other_never_touches_it(self) -> None:
+        self.assertEqual(self.flow1.run_once(), [(TICKET, Step.PUBLISHED)])
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual((claim.host, claim.state), ("vps1", CLAIMED))
+        self.assertEqual(self.flow2.run_once(), [])
+        with self.assertRaises(LedgerError):
+            self.two.ledger.ticket(TICKET)  # vps2 never even made a ticket of it
+        self.assertEqual(self.two.writer.started, [])
+
+    def test_a_claim_race_has_one_winner_and_the_loser_turns_away_cleanly(self) -> None:
+        cfg = self.flow1.repos[REPO]
+        assert self.flow1.claims is not None and self.flow2.claims is not None
+        self.flow1.claims.new_pass()
+        self.flow1.claims.of(REPO)  # vps1 read the claims: none yet
+        self.flow2.claims.new_pass()
+        self.assertTrue(self.flow2._claim_remote(cfg, 1))  # vps2 wins meanwhile
+        self.assertFalse(self.flow1._claim_remote(cfg, 1))  # vps1's compare-and-swap fails: it turns away
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual(claim.host, "vps2")
+
+    def test_tickets_worked_before_claims_are_claimed_and_kept(self) -> None:
+        book = self.flow1.claims
+        self.flow1.claims = None
+        self.flow1.run_once()  # one host, as before
+        self.assertIsNone(self.claim())
+        self.flow1.claims = book
+        self.flow1.run_once()  # the claims are on: its ticket in work is claimed for it
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual(claim.host, "vps1")
+        self.flow2.run_once()
+        self.assertEqual(self.two.writer.started, [])
+
+    def test_the_heartbeat_keeps_a_waiting_ticket_from_being_taken(self) -> None:
+        self.flow1.run_once()
+        first = self.claim()
+        assert first is not None
+        for _ in range(int(LEASE_SECONDS / HEARTBEAT_SECONDS) + 2):
+            self.later(HEARTBEAT_SECONDS)
+            self.flow1.run_once()
+            self.flow2.run_once()
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual(claim.host, "vps1")
+        self.assertGreater(claim.heartbeat_at, first.heartbeat_at)
+        self.assertEqual(self.two.writer.started, [])
+
+    def test_open_work_of_the_other_host_counts_against_the_repository_allowance(self) -> None:
+        self.one.issue(2, "mul() adds")
+        self.flow2.repos = {REPO: dataclasses.replace(self.flow2.repos[REPO], limits=Limits(
+            max_published_open=1, max_writer_runs=4))}  # fmt: skip
+        self.flow1.run_once()  # vps1 has #1
+        self.flow2.run_once()  # vps2 would take #2, but vps1's open work fills the allowance of one
+        self.assertIsNone(self.claim(2))
+
+
+class HandOffTest(TwoHosts):
+    def test_a_merge_on_the_worker_is_accepted_and_closed_by_the_acceptance_host(self) -> None:
+        self.assertEqual(self.flow2.run_once(), [(TICKET, Step.PUBLISHED)])  # vps2 claims and works it
+        self.merge_on(self.two, self.flow2)
+        self.assertIs(self.two.ledger.ticket(TICKET).state, State.CLOSED)  # finished there ...
+        self.assertNotIn((REPO, 1), self.forge.closed_issues)  # ... without closing the issue
+        decisions = [e.payload.get("decision") for e in self.two.ledger.events(kind=EventKind.GATE_DECISION)]
+        self.assertIn("handed_off_to_acceptance", decisions)
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual((claim.host, claim.state), ("vps2", MERGED))
+        self.assertTrue(claim.merge_sha.startswith("merge-of-"))
+        self.flow1.run_once()  # vps1 adopts it as merged
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.MERGED)
+        facts = self.one.ledger.facts(TICKET)
+        self.assertEqual((facts["merge_sha"], facts["issue"], facts["adopted_from"]), (claim.merge_sha, 1, "vps2"))
+        self.assertEqual(self.one.writer.started, [])
+        acceptance, owner = self.acceptance()
+        self.assertIn("#1 accepted", self.accept_round(acceptance, owner, passedIssues=[1]))
+        self.forge.closed_issues.add((REPO, 1))  # the owner's acceptance command closed it (its receipt)
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.CLOSED)
+        self.flow1.run_once()
+        self.assertIsNone(self.claim())  # finished: no claim is left behind
+        self.later(10_000)
+        self.flow1.run_once()
+        self.flow2.run_once()  # the issue is still open in the fake's listing: neither host takes it again
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.CLOSED)
+
+    def test_a_failed_acceptance_is_fixed_on_the_acceptance_host_which_takes_the_claim(self) -> None:
+        self.flow2.run_once()
+        self.merge_on(self.two, self.flow2)
+        self.flow1.run_once()
+        acceptance, owner = self.acceptance(max_fix_forwards=1)
+        notes = self.accept_round(acceptance, owner, passedIssues=[], failedIssues={"1": "the total is wrong"})
+        self.assertIn("sent back to work", notes)
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.RUNNING)
+        self.flow1.run_once()  # the claim becomes vps1's, and vps1 works the fix
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual((claim.host, claim.state), ("vps1", CLAIMED))
+        self.assertEqual(len(self.one.writer.started), 1)
+        self.later(10_000)
+        self.flow2.run_once()
+        self.assertIs(self.two.ledger.ticket(TICKET).state, State.CLOSED)  # vps2 stays out of it
+        self.assertEqual(len(self.two.writer.started), 1)
+
+    def test_a_restart_between_the_claim_and_the_finish_hands_off_once(self) -> None:
+        self.flow2.run_once()
+        real = self.flow2._hand_off
+        moves: list[str] = []
+
+        def crash_after_claim(ticket: str) -> Step:
+            assert self.flow2.claims is not None
+            claim = self.flow2.claims.of(REPO).get(1)
+            facts = self.two.ledger.facts(ticket)
+            self.flow2.claims.hand_off(claim, REPO, 1, int(str(facts["pull"])), str(facts["merge_sha"]))
+            moves.append("claimed")
+            return Step.IDLE  # the gate stopped here: the claim says merged, the ticket was not walked to the end
+
+        self.flow2._hand_off = crash_after_claim  # type: ignore[method-assign]
+        self.merge_on(self.two, self.flow2)
+        self.assertEqual(moves, ["claimed"])
+        self.assertIs(self.two.ledger.ticket(TICKET).state, State.MERGED)
+        self.flow2._hand_off = real  # type: ignore[method-assign]
+        before = self.claim()
+        self.flow2.run_once()
+        self.assertIs(self.two.ledger.ticket(TICKET).state, State.CLOSED)
+        after = self.claim()
+        assert before is not None and after is not None
+        self.assertEqual(before.oid, after.oid)  # not written again
+
+
+class LeaseTest(TwoHosts):
+    def test_a_host_that_stopped_long_ago_is_taken_over(self) -> None:
+        now = int(self.one.now[0])
+        dead = Claim("vps2", REPO, 1, CLAIMED, now - LEASE_SECONDS - 60, now - LEASE_SECONDS - 60)
+        self.forge.claims[(REPO, 1)] = ClaimRef("f" * 40, dead.text())
+        self.assertEqual(self.flow1.run_once(), [(TICKET, Step.PUBLISHED)])
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual(claim.host, "vps1")
+        decisions = [e.payload.get("decision") for e in self.one.ledger.events(kind=EventKind.GATE_DECISION)]
+        self.assertIn("taken_over", decisions)
+
+    def test_a_fresh_claim_or_a_stale_one_with_an_open_pull_request_is_left_alone(self) -> None:
+        self.flow2.run_once()  # vps2 works #1 and opens its pull request
+        assert self.flow2.claims is not None
+        self.later(LEASE_SECONDS + 60)  # then vps2 stops renewing
+        self.flow1.run_once()
+        claim = self.claim()
+        assert claim is not None
+        self.assertEqual(claim.host, "vps2")  # its pull request is open: not taken over
+        self.assertEqual(self.one.writer.started, [])
+
+    def test_a_released_ticket_leaves_no_claim(self) -> None:
+        self.flow1.run_once()
+        self.assertIsNotNone(self.claim())
+        self.forge.threads[(REPO, 1)] = IssueView(1, "t", "b", "closed")  # its issue was closed
+        self.flow1.run_once()
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.RELEASED)
+        self.assertIsNone(self.claim())
+
+    def test_a_host_whose_claim_was_taken_stops_and_asks_the_owner(self) -> None:
+        self.flow1.run_once()
+        now = int(self.one.now[0])
+        other = Claim("vps2", REPO, 1, CLAIMED, now, now)
+        self.forge.claims[(REPO, 1)] = ClaimRef("e" * 40, other.text())  # vps2 took it while vps1 was cut off
+        self.forge.checks.pop((REPO, self.one.head_of(TICKET)), None)
+        self.flow1.run_once()
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        reasons = [str(e.payload.get("reason", "")) for e in self.one.ledger.events(kind=EventKind.TICKET)]
+        self.assertIn("host vps2 claims this ticket too", reasons[-1])
+
+
+class SingleHostTest(unittest.TestCase):
+    def test_without_a_host_id_no_claim_is_read_or_written(self) -> None:
+        h = test_flow.FlowTest("test_issue_to_merge")
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        h.forge.claim_error = AssertionError("claims read in single-host mode")
+        self.assertEqual(h.flow().run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(h.forge.claims, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class ConfigTest(unittest.TestCase):
+    def build(self, gate_extra: str, repo_extra: str) -> object:
+        import tempfile
+        from pathlib import Path
+
+        from autopilot import wiring
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        v2 = Path(__file__).resolve().parent.parent
+        host = root / "host.toml"
+        host.write_text(
+            "[gate]\n"
+            f'ledger = "{root}/ledger.db"\nmirrors = "{root}/mirrors"\n{gate_extra}'
+            f'forge = {{ plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "{root}/t" }}\n'
+            'isolation = { plugin = "autopilot.plugins.isolation_local:LocalIsolation" }\n'
+            f'notifier = {{ plugin = "autopilot.plugins.notify_log:LogNotifier", path = "{root}/notices.log" }}\n'
+            '[team]\nwriter = "claude"\nreviewers = ["codex"]\n'
+            f'agents = "{v2 / "install" / "agents.example.toml"}"\n'
+            '[repos."o/r".options]\n"intake.assignee" = "me"\n' + repo_extra
+        )
+        return wiring.build(host)
+
+    def test_a_handoff_host_hands_acceptance_off_and_runs_none_itself(self) -> None:
+        from autopilot.kernel.config import ConfigError
+
+        handoff = '[repos."o/r".acceptance]\nhandoff = true\ne2e_specs = ["web/e2e/**/*.spec.ts"]\n'
+        gate = self.build('host_id = "vps2"\n', handoff)
+        flow = gate.flow  # type: ignore[attr-defined]
+        self.assertEqual(flow.claims.host, "vps2")
+        cfg = flow.repos[REPO]
+        self.assertTrue(cfg.handoff)
+        self.assertFalse(cfg.delivers)
+        self.assertTrue(cfg.e2e_rules.on)  # the writers still add the specs the acceptance host runs
+        self.assertIsNone(gate.acceptance)  # type: ignore[attr-defined]
+        self.assertIsNone(self.build("", "").flow.claims)  # type: ignore[attr-defined]
+        with self.assertRaises(ConfigError):
+            self.build("", handoff)  # nobody would accept: a host id (shared claims) is needed
+        with self.assertRaises(ConfigError):
+            self.build('host_id = "VPS 2"\n', "")
+        with self.assertRaises(ValueError):
+            from autopilot.gate.acceptance import parse
+
+            parse({"handoff": True, "command": "accept"}, "x")

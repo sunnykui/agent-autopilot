@@ -79,10 +79,13 @@ class AcceptSpec:
     e2e_examples: tuple[str, ...] = ()  # existing specs the writer follows
     e2e_note: str = ""  # how the test accounts and fixtures are used
     e2e_strip_prefix: str = ""  # taken off a spec's path in its Verify-E2E-Spec line (the script wants it so)
+    # Another host runs this repository's acceptance (gate/claims.py): merged tickets are handed to it through
+    # their claim and never accepted, or their issues closed, here. The e2e_* keys still guide the writers.
+    handoff: bool = False
 
 
 _KEYS = {"command", "interval", "max_failures", "max_fix_forwards", "fixture_patterns", "e2e_specs", "e2e_examples",
-         "e2e_note", "e2e_strip_prefix"}  # fmt: skip
+         "e2e_note", "e2e_strip_prefix", "handoff"}  # fmt: skip
 
 
 def _strings(raw: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
@@ -93,9 +96,14 @@ def _strings(raw: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
 
 
 def parse(raw: Mapping[str, Any], where: str) -> AcceptSpec:
-    if set(raw) - _KEYS or not isinstance(raw.get("command"), str):
+    handoff = raw.get("handoff", False)
+    if not isinstance(handoff, bool):
+        raise ValueError(f"{where}.handoff: true or false")
+    if handoff and "command" in raw:
+        raise ValueError(f"{where}: handoff = true hands the acceptance to another host; it takes no command")
+    if set(raw) - _KEYS or not isinstance(raw.get("command", "" if handoff else None), str):
         raise ValueError(f"{where}: command (an owner command), interval, max_failures, max_fix_forwards, "
-                         "fixture_patterns, e2e_specs, e2e_examples, e2e_note, e2e_strip_prefix")  # fmt: skip
+                         "fixture_patterns, e2e_specs, e2e_examples, e2e_note, e2e_strip_prefix, handoff")  # fmt: skip
     interval, failures = raw.get("interval", 600), raw.get("max_failures", 3)
     for key, value in (("interval", interval), ("max_failures", failures)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -112,8 +120,9 @@ def parse(raw: Mapping[str, Any], where: str) -> AcceptSpec:
     note, strip = raw.get("e2e_note", ""), raw.get("e2e_strip_prefix", "")
     if not isinstance(note, str) or not isinstance(strip, str):
         raise ValueError(f"{where}: e2e_note and e2e_strip_prefix are text")
-    return AcceptSpec(str(raw["command"]), int(interval), int(failures), forwards, patterns,
-                      _strings(raw, "e2e_specs", where), _strings(raw, "e2e_examples", where), note, strip)  # fmt: skip
+    return AcceptSpec(str(raw.get("command", "")), int(interval), int(failures), forwards, patterns,
+                      _strings(raw, "e2e_specs", where), _strings(raw, "e2e_examples", where), note, strip,
+                      handoff)  # fmt: skip
 
 
 def is_fixture_fault(reason: str, patterns: Sequence[str]) -> bool:

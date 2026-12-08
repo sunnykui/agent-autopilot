@@ -53,6 +53,7 @@ from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import Approvals
 from autopilot.gate.brake import Brake, Rules, reverted_tickets
 from autopilot.gate.broker import Broker
+from autopilot.gate.claims import HOST_ID, ClaimBook
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
 from autopilot.gate.doctor import Doctor, RepoSpec, read_mounts
 from autopilot.gate.e2e import E2eConfig
@@ -241,7 +242,8 @@ def build(path: Path) -> Gate:
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,
             hold=hold,
-            delivers=name in delivery_raw or name in accept_raw,
+            delivers=name in delivery_raw or (name in accept_raw and not accept_raw[name].handoff),
+            handoff=name in accept_raw and accept_raw[name].handoff,
             e2e_rules=_e2e_of(accept_raw.get(name)),
             migration_dirs=_strings(tuple(delivery_raw.get(name, {}).get("migration_dirs", ())))
             + migrations_raw.get(name, ()),
@@ -271,6 +273,12 @@ def build(path: Path) -> Gate:
             raise ConfigError(f'repos."{name}".migration_dirs: a list of directories')
         migrations_raw[name] = tuple(dirs)
     tests, no_tests = tests_config(raw)
+    host_id = str(gate.get("host_id", ""))
+    if host_id and not HOST_ID.match(host_id):
+        raise ConfigError(f"gate.host_id: {host_id!r} is not a host name (lower case, digits, . _ -; 40 at most)")
+    for name, spec in accept_raw.items():
+        if spec.handoff and not host_id:
+            raise ConfigError(f'repos."{name}".acceptance: handoff = true needs gate.host_id (the hosts share claims)')
     deps_cache = str(gate.get("deps_cache", LIVE_DEPS_CACHE))
     if not deps_cache.startswith("/"):
         raise ConfigError("gate.deps_cache: an absolute path (the folder the launcher keeps the dependency cache in)")
@@ -351,6 +359,7 @@ def build(path: Path) -> Gate:
                                      "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
                                      "snapshot.max_bytes"),
                                      investigate=investigate_raw.get(repo), owner=owner),
+        claims=ClaimBook(forge, host_id, _now) if host_id else None,
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
     delivery = None
@@ -374,6 +383,7 @@ def build(path: Path) -> Gate:
             held=lambda repo: repos[repo].hold if repo in repos else "unknown repository",
         )
 
+    runs_here = {name: spec for name, spec in accept_raw.items() if not spec.handoff}  # the rest: another host's
     brake = Brake(
         ledger,
         rules=lambda repo: _brake_rules(per_repo[repo]),
@@ -439,9 +449,9 @@ def build(path: Path) -> Gate:
     return Gate(
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
-        acceptance=Acceptance(ledger, owner, accept_raw, notifier, _now, forge, number(host, "slots.max"),
+        acceptance=Acceptance(ledger, owner, runs_here, notifier, _now, forge, number(host, "slots.max"),
                               **({"landed": delivery.landed} if delivery is not None else {}))  # fmt: skip
-        if accept_raw
+        if runs_here
         else None,
         brake=brake, doctor=doctor,
     )  # fmt: skip

@@ -25,9 +25,9 @@ INTERFACE_VERSIONS: Mapping[str, int] = {
     "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
-    # 3: merge_sha, close_issue. 4: context, not-mergeable, failed_checks. 5: review_notes. 6: add_label.
+    # 3: merge_sha, close_issue. 4: context, not-mergeable, failed_checks. 5: review_notes. 6: add_label. 7: claim refs.
     # (2: fetch, issues, checks)
-    "Forge": 6,
+    "Forge": 7,
     "Pipeline": 1,
 }
 
@@ -462,6 +462,14 @@ class IssueView:
 
 
 @dataclass(frozen=True)
+class ClaimRef:
+    """A ref under ``refs/autopilot/claims/``: the commit it points at and that commit's message (gate/claims.py)."""
+
+    oid: str
+    text: str
+
+
+@dataclass(frozen=True)
 class Download:
     """A file read from the code host: its media type and its bytes (at most the limit asked for)."""
 
@@ -617,6 +625,19 @@ class Forge(Protocol):
 
     def add_label(self, repo: str, number: int, label: str) -> None:
         """Put ``label`` on issue ``number`` (created on the repository if it has none of that name). Idempotent."""
+        ...
+
+    def claim_refs(self, repo: str) -> Mapping[int, ClaimRef]:
+        """Every ``refs/autopilot/claims/<issue>`` of ``repo``: issue -> ref. Raises when it cannot tell."""
+        ...
+
+    def put_claim(self, repo: str, issue: int, text: str, *, expected: str | None) -> str:
+        """Point the claim ref of ``issue`` at a new commit with message ``text`` if the ref is at ``expected``
+        (``None``: absent); returns the new commit. ``ForgeRejected`` when the ref is elsewhere."""
+        ...
+
+    def drop_claim(self, repo: str, issue: int, *, expected: str) -> None:
+        """Delete the claim ref of ``issue`` if it is at ``expected``. ``ForgeRejected`` when it is elsewhere."""
         ...
 
     def issue_closed(self, repo: str, number: int) -> bool: ...

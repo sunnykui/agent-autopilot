@@ -388,6 +388,41 @@ class Ledger:
                 self._append(kind, ticket_id, payload)
         return after
 
+    def adopt_merged(
+        self, ticket_id: str, repo: str, *, reason: str, along: Sequence[tuple[EventKind, Payload]] = ()
+    ) -> TicketState:
+        """Take over a ticket another host merged, to accept it here (gate/claims.py): new, or finished here
+        before, it starts at ``merged``. Like :meth:`reopen_ticket`, the one explicit way in; the change is on the
+        main branch already, so the ticket counts as pushed, and ``along`` (plain events) goes in the same
+        transaction."""
+        if any(kind in _OWN_METHOD_KINDS for kind, _ in along):
+            raise LedgerError("only plain events go along with a move")
+        after = TicketState(State.MERGED, None, None)
+        with self._tx():
+            row = self._db.execute("SELECT state FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
+            if row is not None and State(row[0]) not in TERMINAL:
+                raise TransitionError(f"{ticket_id} is {row[0]} here: it is not taken over")
+            seq = self._append(
+                EventKind.TICKET,
+                ticket_id,
+                {"repo": repo, "from": row[0] if row else None, "to": after.state.value, "resume_to": None,
+                 "wake": None, "by_owner": False, "adopted": True, "reason": reason},
+            )  # fmt: skip
+            if row is None:
+                self._db.execute(
+                    "INSERT INTO tickets (ticket_id, repo, state, updated_seq, pushed) VALUES (?, ?, ?, ?, 1)",
+                    (ticket_id, repo, after.state.value, seq),
+                )
+            else:
+                self._db.execute(
+                    "UPDATE tickets SET state = ?, resume_to = NULL, wake = NULL, updated_seq = ?, pushed = 1"
+                    " WHERE ticket_id = ?",
+                    (after.state.value, seq, ticket_id),
+                )
+            for kind, payload in along:
+                self._append(kind, ticket_id, payload)
+        return after
+
     def slots_in_use(self) -> int:
         """Tickets holding an execution slot. Waiting tickets do not count."""
         return sum(1 for _, state in self._all_tickets() if occupies_slot(state))

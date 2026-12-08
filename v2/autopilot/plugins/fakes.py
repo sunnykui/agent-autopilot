@@ -15,6 +15,7 @@ from autopilot.kernel.interfaces import (
     ChangeSet,
     CheckResult,
     CheckState,
+    ClaimRef,
     Comment,
     DeliveryCapabilities,
     DeliveryUnavailable,
@@ -250,6 +251,9 @@ class FakeForge:
     read_error: Exception | None = None  # what reading comments, issues, files and uploads raises, when set
     behind: set[tuple[str, int]] = field(default_factory=set)  # pull requests the host will not merge (out of date)
     writes: list[str] = field(default_factory=list)
+    claims: dict[tuple[str, int], ClaimRef] = field(default_factory=dict)  # refs/autopilot/claims/<issue>
+    claim_error: Exception | None = None  # what reading the claims raises, when set
+    _claim_seq: int = 0
     _fail: tuple[bool, bool] = (False, False)
 
     def fail_next(self, *, after_effect: bool) -> None:
@@ -410,6 +414,26 @@ class FakeForge:
 
     def issue_closed(self, repo: str, number: int) -> bool:
         return (repo, number) in self.closed_issues
+
+    def claim_refs(self, repo: str) -> Mapping[int, ClaimRef]:
+        if self.claim_error is not None:
+            raise self.claim_error
+        return {n: ref for (r, n), ref in self.claims.items() if r == repo}
+
+    def put_claim(self, repo: str, issue: int, text: str, *, expected: str | None) -> str:
+        current = self.claims.get((repo, issue))
+        if (current.oid if current is not None else None) != expected:
+            raise ForgeRejected(f"refs/autopilot/claims/{issue} is not at {expected}")
+        self._claim_seq += 1
+        oid = f"{self._claim_seq:040x}"
+        self._write(f"claim {repo} #{issue}", lambda: self.claims.__setitem__((repo, issue), ClaimRef(oid, text)))
+        return oid
+
+    def drop_claim(self, repo: str, issue: int, *, expected: str) -> None:
+        current = self.claims.get((repo, issue))
+        if current is None or current.oid != expected:
+            raise ForgeRejected(f"refs/autopilot/claims/{issue} is not at {expected}")
+        self._write(f"unclaim {repo} #{issue}", lambda: self.claims.__delitem__((repo, issue)))
 
     def add_label(self, repo: str, number: int, label: str) -> None:
         def effect() -> None:

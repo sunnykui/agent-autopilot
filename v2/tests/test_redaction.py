@@ -140,7 +140,7 @@ NOTIFY_RECEIVERS = {
     "self.notifier", "notifier", "gate.flow.notifier", "self.channel", "channel", "self.inner",
 }  # fmt: skip
 # Where the code host is written to: only the broker, which masks every body it sends.
-FORGE_WRITES = {"comment", "open_pull_request", "close_issue"}
+FORGE_WRITES = {"comment", "open_pull_request", "close_issue", "add_label"}
 
 
 def calls(tree: ast.AST, names: set[str]) -> list[tuple[int, str, str]]:

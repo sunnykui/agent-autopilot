@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import subprocess
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -13,6 +14,7 @@ from pathlib import Path
 from autopilot.kernel.interfaces import (
     ChangedFile,
     CheckState,
+    ClaimRef,
     Forge,
     ForgeNotMergeable,
     ForgeRejected,
@@ -56,6 +58,31 @@ class GitHubTest(unittest.TestCase):
 
     def test_is_a_forge(self) -> None:
         self.assertIsInstance(self.forge({})[0], Forge)
+
+    def test_claim_refs_are_created_swapped_and_deleted_only_from_what_was_seen(self) -> None:
+        # gate/claims.py: a real git push --force-with-lease against a bare repository standing in for the code host.
+        remote = self.root / "o" / "r.git"
+        remote.parent.mkdir()
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(self.root / "mirror.git")], check=True)
+        forge = GitHubForge(self.token, lambda repo: self.root / "mirror.git", web=self.root.as_uri())
+        other = GitHubForge(self.token, lambda repo: self.root / "other.git", web=self.root.as_uri())
+        subprocess.run(["git", "init", "-q", "--bare", str(self.root / "other.git")], check=True)
+        self.assertEqual(forge.claim_refs("o/r"), {})
+        first = forge.put_claim("o/r", 7, '{"v":1,"host":"a"}', expected=None)
+        with self.assertRaises(ForgeRejected):  # another host claims the same issue: it already exists
+            other.put_claim("o/r", 7, '{"v":1,"host":"b"}', expected=None)
+        seen = other.claim_refs("o/r")  # read from another mirror: fetched once, message and all
+        self.assertEqual(seen, {7: ClaimRef(first, '{"v":1,"host":"a"}\n')})
+        second = forge.put_claim("o/r", 7, '{"v":1,"host":"a","beat":2}', expected=first)
+        with self.assertRaises(ForgeRejected):  # a swap from what is no longer there
+            other.put_claim("o/r", 7, '{"v":1,"host":"b"}', expected=first)
+        with self.assertRaises(ForgeRejected):
+            other.drop_claim("o/r", 7, expected=first)
+        forge.drop_claim("o/r", 7, expected=second)
+        self.assertEqual(other.claim_refs("o/r"), {})
+        heads = subprocess.run(["git", "--git-dir", str(remote), "for-each-ref"], capture_output=True, text=True)
+        self.assertEqual(heads.stdout, "")  # nothing left, and no branch or tag was ever made
 
     def test_a_pull_request_closed_without_merging_says_so(self) -> None:
         routes = {

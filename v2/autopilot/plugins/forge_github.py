@@ -25,13 +25,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from autopilot.kernel.interfaces import (
     BranchProtection,
     ChangedFile,
     CheckState,
+    ClaimRef,
     Comment,
     Download,
     FailedCheck,
@@ -46,6 +47,8 @@ from autopilot.kernel.interfaces import (
 
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+_CLAIMS = "refs/autopilot/claims/"
+_EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
 _TIMEOUT = 30
 _PAGES = 20
@@ -133,6 +136,7 @@ class GitHubForge:
     raw: RawTransport = urllib_raw
     git: str = "git"
     name: str = "github"
+    _claim_texts: dict[str, str] = field(default_factory=dict, repr=False)  # claim commit -> its message
 
     # -- plumbing ---------------------------------------------------------
 
@@ -208,7 +212,7 @@ class GitHubForge:
         message = reply.body.get("message", "") if isinstance(reply.body, dict) else ""
         raise ForgeRejected(f"{method} {path.split('?')[0]}: {reply.status} {message}"[:300])
 
-    def _run_git(self, git_dir: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    def _run_git(self, git_dir: Path, *args: str, identity: bool = False) -> subprocess.CompletedProcess[bytes]:
         basic = base64.b64encode(f"x-access-token:{self._token()}".encode()).decode()
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -222,9 +226,12 @@ class GitHubForge:
             "GIT_CONFIG_KEY_0": f"http.{self.web}/.extraheader",
             "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
         }
+        if identity:  # a claim commit (gate/claims.py): who made it is the gate, never a person
+            people = (("NAME", "autopilot"), ("EMAIL", "autopilot@example.invalid"))
+            env.update({f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in people})
         command = [self.git, "-c", f"core.hooksPath={os.devnull}", "-c", "credential.helper=", *args]
         try:
-            return subprocess.run(command, env=env, capture_output=True, timeout=300, check=False)
+            return subprocess.run(command, env=env, capture_output=True, input=b"", timeout=300, check=False)
         except subprocess.TimeoutExpired as error:
             raise ForgeTemporaryError(f"git {args[0]} timed out") from error
 
@@ -630,6 +637,63 @@ class GitHubForge:
 
     def close_issue(self, repo: str, number: int) -> None:
         self._write("PATCH", f"/repos/{_repo(repo)}/issues/{int(number)}", {"state": "closed"})
+
+    # -- claims (gate/claims.py): refs/autopilot/claims/<issue> -------------------------------------------------
+
+    def claim_refs(self, repo: str) -> Mapping[int, ClaimRef]:
+        git_dir = self.mirrors(repo)
+        listed = self._run_git(git_dir, "ls-remote", self._url(repo), f"{_CLAIMS}*")
+        if listed.returncode != 0:
+            raise ForgeTemporaryError(f"claims of {repo}: {_tail(listed.stderr)}")
+        refs: dict[int, str] = {}
+        for line in listed.stdout.decode("utf-8", "replace").splitlines():
+            oid, _, name = line.partition("\t")
+            number = name[len(_CLAIMS):]
+            if _SHA.match(oid) and name.startswith(_CLAIMS) and number.isdigit():
+                refs[int(number)] = oid
+        missing = [oid for oid in refs.values() if oid not in self._claim_texts]
+        if missing:  # one fetch brings every claim commit this host has not read yet
+            done = self._run_git(git_dir, "fetch", "--quiet", "--no-tags", self._url(repo),
+                                 f"+{_CLAIMS}*:{_CLAIMS}*")  # fmt: skip
+            if done.returncode != 0:
+                raise ForgeTemporaryError(f"claims of {repo}: {_tail(done.stderr)}")
+            for oid in missing:
+                shown = self._run_git(git_dir, "cat-file", "commit", oid)
+                if shown.returncode == 0:  # the message: after the header's blank line
+                    self._claim_texts[oid] = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:2000]
+        return {n: ClaimRef(oid, self._claim_texts.get(oid, "")) for n, oid in refs.items()}
+
+    def put_claim(self, repo: str, issue: int, text: str, *, expected: str | None) -> str:
+        if expected is not None and not _SHA.match(expected):
+            raise ValueError("bad commit id")
+        git_dir = self.mirrors(repo)
+        ref = f"{_CLAIMS}{int(issue)}"
+        made = self._run_git(git_dir, "commit-tree", _EMPTY_TREE, "-m", text, identity=True)
+        oid = made.stdout.decode().strip()
+        if made.returncode != 0 or not _SHA.match(oid):
+            self._run_git(git_dir, "hash-object", "-t", "tree", "-w", "--stdin")  # the empty tree, once per mirror
+            made = self._run_git(git_dir, "commit-tree", _EMPTY_TREE, "-m", text, identity=True)
+            oid = made.stdout.decode().strip()
+            if made.returncode != 0 or not _SHA.match(oid):
+                raise ForgeTemporaryError(f"claim {issue}: {_tail(made.stderr)}")
+        self._claim_ref_push(repo, git_dir, f"--force-with-lease={ref}:{expected or ''}", f"{oid}:{ref}")
+        self._claim_texts[oid] = text
+        return oid
+
+    def drop_claim(self, repo: str, issue: int, *, expected: str) -> None:
+        if not _SHA.match(expected):
+            raise ValueError("bad commit id")
+        ref = f"{_CLAIMS}{int(issue)}"
+        self._claim_ref_push(repo, self.mirrors(repo), f"--force-with-lease={ref}:{expected}", f":{ref}")
+
+    def _claim_ref_push(self, repo: str, git_dir: Path, lease: str, refspec: str) -> None:
+        done = self._run_git(git_dir, "push", "--quiet", "--no-verify", lease, self._url(repo), refspec)
+        if done.returncode == 0:
+            return
+        said = _tail(done.stderr)
+        if re.search(r"stale info|\[rejected\]|denied|403|already exists", said):
+            raise ForgeRejected(f"claim {refspec}: {said}")
+        raise ForgeTemporaryError(f"claim {refspec}: {said}")
 
     def add_label(self, repo: str, number: int, label: str) -> None:
         self._write("POST", f"/repos/{_repo(repo)}/issues/{int(number)}/labels", {"labels": [label]})
