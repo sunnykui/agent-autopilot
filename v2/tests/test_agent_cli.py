@@ -200,9 +200,80 @@ class SpecTest(unittest.TestCase):
             {"errors": [{"pattern": "x", "reason": "sleepy"}]},
             {"usage": {"tokens": "x"}},
             {"family": ""},
+            {"price": {"output": 1.0}},  # input missing
+            {"price": {"input": 1.0, "output": 1.0, "reasoning": 2.0}},
+            {"price": {"input": -1.0, "output": 1.0}},
+            {"price": {"input": True, "output": 1.0}},
+            {"price": {"input": float("nan"), "output": 1.0}},
+            {"price": [1, 2]},
+            {"input_includes_cache": "yes"},
         ):
             with self.subTest(change=change), self.assertRaises(SpecError):
                 spec_from_mapping("bad", {**SPEC, **change})
+
+
+class CostTest(unittest.TestCase):
+    """Subscription runs report no cost: tokens times configured list prices, marked as an estimate."""
+
+    PRICE = {"input": 2.0, "output": 10.0, "cache_read": 0.5, "cache_write": 4.0}
+    CLAUDE = {
+        "input": "usage.input_tokens", "output": "usage.output_tokens", "cost": "total_cost_usd",
+        "cache_read": "usage.cache_read_input_tokens", "cache_write": "usage.cache_creation_input_tokens",
+    }  # fmt: skip
+
+    def usage(self, event: object, **spec: object) -> object:
+        return CliAgent(spec_from_mapping("x", {**SPEC, **spec}))._usage([event])
+
+    def test_the_reported_cost_wins_and_cache_tokens_are_kept(self) -> None:
+        event = {"usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 100,
+                           "cache_creation_input_tokens": 20}, "total_cost_usd": 0.5}  # fmt: skip
+        usage = self.usage(event, usage=self.CLAUDE, price=self.PRICE)
+        self.assertEqual((usage.cost_usd, usage.cost_source), (0.5, "reported"))
+        self.assertEqual((usage.cache_read_tokens, usage.cache_write_tokens), (100, 20))
+
+    def test_a_missing_cost_is_estimated_from_list_prices(self) -> None:
+        event = {"usage": {"input_tokens": 1_000_000, "output_tokens": 100_000, "cache_read_input_tokens": 2_000_000,
+                           "cache_creation_input_tokens": 500_000}}  # fmt: skip
+        usage = self.usage(event, usage=self.CLAUDE, price=self.PRICE)
+        self.assertEqual(usage.cost_source, "list_price")
+        self.assertAlmostEqual(usage.cost_usd, 2.0 + 1.0 + 1.0 + 2.0)
+
+    def test_codex_input_already_contains_its_cache_reads(self) -> None:
+        event = {"type": "turn.completed", "usage": {"input_tokens": 1_000_000, "cached_input_tokens": 600_000,
+                                                      "output_tokens": 0}}  # fmt: skip
+        picks = {"input": "usage.input_tokens", "output": "usage.output_tokens", "cache_read": "usage.cached_input_tokens"}
+        usage = self.usage(event, usage=picks, price=self.PRICE, input_includes_cache=True)
+        self.assertAlmostEqual(usage.cost_usd, 0.4 * 2.0 + 0.6 * 0.5)
+
+    def test_an_unpriced_cache_kind_counts_as_input_and_no_price_means_no_estimate(self) -> None:
+        event = {"usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 1_000_000}}
+        usage = self.usage(event, usage=self.CLAUDE, price={"input": 3.0, "output": 15.0})
+        self.assertAlmostEqual(usage.cost_usd, 3.0)
+        usage = self.usage(event, usage=self.CLAUDE)
+        self.assertEqual((usage.cost_usd, usage.cost_source), (None, ""))
+
+    def test_the_example_config_prices_the_runs_that_report_no_cost(self) -> None:
+        agents = tomllib.loads(EXAMPLE.read_text())["agents"]
+        for name in ("claude", "codex"):
+            spec = spec_from_mapping(name, agents[name])
+            self.assertTrue({"input", "output"} <= set(spec.price), name)
+            self.assertIn("cache_read", spec.usage, name)
+        self.assertTrue(spec_from_mapping("codex", agents["codex"]).input_includes_cache)
+
+    def test_the_ledger_record_carries_the_source_and_cache(self) -> None:
+        from autopilot.kernel.interfaces import Usage, cost_fields
+
+        usage = Usage(known=True, total_tokens=9, cost_usd=1.5, cache_read_tokens=4, cost_source="list_price")
+        self.assertEqual(cost_fields(usage), {"tokens": 9, "usd": 1.5, "cost_source": "list_price",
+                                              "cache_read": 4, "cache_write": 0})  # fmt: skip
+        self.assertEqual(cost_fields(Usage(known=False)), {"tokens": 0, "usd": None})
+
+
+class LoginNeedTest(unittest.TestCase):
+    def test_the_need_is_what_the_room_would_be_asked_for(self) -> None:
+        agent = CliAgent(spec_from_mapping("fake", SPEC))
+        self.assertEqual(agent.login_need(Budget(3600)), ("fake-login", 1200 + 60))
+        self.assertIsNone(CliAgent(spec_from_mapping("fake", {**SPEC, "login": ""})).login_need(Budget(5)))
 
 
 if __name__ == "__main__":

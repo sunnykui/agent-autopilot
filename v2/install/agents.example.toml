@@ -1,5 +1,14 @@
 # Coding-agent CLIs, as host configuration (they are executed; never put these in a repository).
 # Adding another CLI = adding one more table like these; see autopilot/plugins/agent_cli.py.
+#
+# Cost of subscription runs: a CLI that reports no cost (Codex, agy) leaves the ledger without a price. An optional
+# `price` table (USD per million tokens: input and output required, cache_read and cache_write optional, an
+# unpriced cache kind is counted as input) lets the gate estimate the cost from the token counts; the ledger marks
+# such a cost as cost_source = "list_price". The CLI's own cost, when it reports one, always wins. The numbers
+# below are EXAMPLES, not current prices: the operator must keep them in line with the providers' public price
+# lists (a stale table makes every report wrong in the same direction).
+# `usage.cache_read` / `usage.cache_write` pick the cached-token counts; `input_includes_cache = true` says the
+# CLI's input count already contains its cache reads (Codex), so they are not charged twice.
 
 [agents.claude]
 family = "anthropic"
@@ -9,7 +18,9 @@ read_only = ["claude", "-p", "--output-format", "json", "--permission-mode", "pl
 output = "json"
 final_text = "result"
 failed = "is_error"
-usage = { input = "usage.input_tokens", output = "usage.output_tokens", cost = "total_cost_usd" }
+usage = { input = "usage.input_tokens", output = "usage.output_tokens", cost = "total_cost_usd", cache_read = "usage.cache_read_input_tokens", cache_write = "usage.cache_creation_input_tokens" }
+# Example list prices only (used if the CLI ever reports no cost). Keep current.
+price = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }
 errors = [
     { pattern = "(?i)usage limit|rate.?limit|credit balance|overloaded", reason = "quota" },
     { pattern = "(?i)not logged in|invalid api key|please run /login|authentication_error|OAuth token has expired", reason = "not_logged_in" },
@@ -24,7 +35,10 @@ read_only = ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "r
 output = "jsonl"
 final_text = { path = "item.text", where = { type = "item.completed", "item.type" = "agent_message" } }
 failed = { path = "error.message", where = { type = "turn.failed" } }
-usage = { input = "usage.input_tokens", output = "usage.output_tokens" }
+usage = { input = "usage.input_tokens", output = "usage.output_tokens", cache_read = "usage.cached_input_tokens" }
+input_includes_cache = true
+# Example list prices only (Codex reports no cost). Keep current.
+price = { input = 1.25, output = 10.0, cache_read = 0.125 }
 errors = [
     { pattern = "(?i)usage limit|rate.?limit|quota", reason = "quota" },
     { pattern = "(?i)401 Unauthorized|not logged in|refresh token", reason = "not_logged_in" },

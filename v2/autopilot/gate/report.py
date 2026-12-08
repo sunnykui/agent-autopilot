@@ -247,9 +247,12 @@ class Reports:
     def _numbers(self, now: float) -> list[str]:
         durations = [d for _, d in self._closed_within(now - WEEK, now)]
         actions = self._owner_actions(now - WEEK)
-        costs = [e.payload.get("usd") for e in self.ledger.events(kind=EventKind.COST) if e.ts >= now - WEEK]
+        recent = [e.payload for e in self.ledger.events(kind=EventKind.COST) if e.ts >= now - WEEK]
+        costs = [payload.get("usd") for payload in recent]
         cost = sum(_number(usd) for usd in costs)
         unpriced = sum(1 for usd in costs if usd is None)
+        # Subscription runs have no bill: their cost is the gate's estimate at the configured public list prices.
+        estimated = sum(_number(p.get("usd")) for p in recent if p.get("cost_source") == "list_price")
         lines = [f"- tickets closed: {len(durations)}"]
         if durations:
             lines.append(f"- issue to production verified: median {_age(statistics.median(durations))}, "
@@ -262,7 +265,8 @@ class Reports:
                          " (system faults are the gate's to fix, they are not approvals)")  # fmt: skip
         # A cost that leaves out calls whose price the CLI did not report is a lower bound, and says so.
         partial = f" (at least: {unpriced} model call(s) reported no cost)" if unpriced else ""
-        lines.append(f"- model cost: {cost:.2f} USD{partial}")
+        guess = f" (of which {estimated:.2f} USD estimated at list prices)" if estimated else ""
+        lines.append(f"- model cost: {cost:.2f} USD{guess}{partial}")
         lines += self._burning(now)
         return lines
 

@@ -25,6 +25,7 @@ from autopilot.kernel.interfaces import (
     LoginUnavailable,
     Role,
     TaskPackage,
+    cost_fields,
 )
 from autopilot.kernel.ledger import Event, EventKind, Ledger
 
@@ -236,7 +237,7 @@ def learn(
     finally:
         room.close()
     ledger.record(EventKind.COST, numbers_.ticket, {"stage": RETRO, "agent": agent.name,
-                  "tokens": result.usage.total_tokens, "usd": result.usage.cost_usd})  # fmt: skip
+                  **cost_fields(result.usage)})  # fmt: skip
     if result.end_reason is EndReason.NOT_LOGGED_IN:  # tried again on a later pass, with the renewed login
         raise LoginUnavailable(f"{agent.name}: the login ran out during the retrospective")
     lessons = []

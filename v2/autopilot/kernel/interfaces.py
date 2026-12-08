@@ -67,6 +67,21 @@ class Usage:
     cost_usd: float | None = None
     source: str = ""
     total_tokens: int = 0  # for CLIs that only report one number
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    # "reported": ``cost_usd`` is the CLI's own number; "list_price": the gate's estimate from tokens and the
+    # configured public list prices (subscription runs have no bill); "": none.
+    cost_source: str = ""
+
+
+def cost_fields(usage: Usage) -> dict[str, object]:
+    """What a ledger cost event records about one model call (one shape for every stage)."""
+    fields: dict[str, object] = {"tokens": usage.total_tokens, "usd": usage.cost_usd}
+    if usage.cost_source:
+        fields["cost_source"] = usage.cost_source
+    if usage.cache_read_tokens or usage.cache_write_tokens:
+        fields["cache_read"], fields["cache_write"] = usage.cache_read_tokens, usage.cache_write_tokens
+    return fields
 
 
 # -- coding-agent adapter ----------------------------------------------------

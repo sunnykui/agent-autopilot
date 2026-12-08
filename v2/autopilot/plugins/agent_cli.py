@@ -26,8 +26,9 @@ The spec is host configuration (it is executed), never repository policy.
 from __future__ import annotations
 
 import json
+import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from autopilot.kernel.interfaces import (
@@ -80,7 +81,11 @@ class CliSpec:
     final_text: Pick
     login: str = ""
     failed: Pick | None = None
-    usage: Mapping[str, Pick] = field(default_factory=dict)  # input, output, total, cost
+    usage: Mapping[str, Pick] = field(default_factory=dict)  # input, output, total, cost, cache_read, cache_write
+    # USD per million tokens (input, output, cache_read, cache_write): public list prices, kept current by the
+    # operator. Used only when the CLI reports no cost; the result is marked as an estimate.
+    price: Mapping[str, float] = field(default_factory=dict)
+    input_includes_cache: bool = False  # the CLI's input count already contains the cache reads (Codex does)
     errors: tuple[ErrorRule, ...] = ()
     login_margin_seconds: int = 300
     # How long the shared login must still be valid to start: one typical run, not the longest one allowed. The
@@ -91,9 +96,10 @@ class CliSpec:
 
 _KEYS = {
     "family", "login", "write", "read_only", "output", "final_text", "failed", "usage", "errors", "login_margin",
-    "login_min",
+    "login_min", "price", "input_includes_cache",
 }
-_USAGE_KEYS = {"input", "output", "total", "cost"}
+_USAGE_KEYS = {"input", "output", "total", "cost", "cache_read", "cache_write"}
+_PRICE_KEYS = ("input", "output", "cache_read", "cache_write")
 
 
 def spec_from_mapping(name: str, raw: Mapping[str, object]) -> CliSpec:
@@ -150,6 +156,21 @@ def spec_from_mapping(name: str, raw: Mapping[str, object]) -> CliSpec:
     least = raw.get("login_min", 1200)
     if isinstance(least, bool) or not isinstance(least, int) or least < 1:
         raise SpecError(f"{where}.login_min: expected seconds")
+    price_raw = raw.get("price", {})
+    if (
+        not isinstance(price_raw, dict)
+        or not set(price_raw) <= set(_PRICE_KEYS)
+        or ("price" in raw and not {"input", "output"} <= set(price_raw))
+        or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0
+            for v in price_raw.values()
+        )
+    ):
+        raise SpecError(f"{where}.price: USD per million tokens, input and output required, optionally "
+                        f"cache_read and cache_write (non-negative numbers)")  # fmt: skip
+    includes = raw.get("input_includes_cache", False)
+    if not isinstance(includes, bool):
+        raise SpecError(f"{where}.input_includes_cache: expected true or false")
     family = text("family")
     if not family:
         raise SpecError(f"{where}.family: missing")
@@ -166,6 +187,8 @@ def spec_from_mapping(name: str, raw: Mapping[str, object]) -> CliSpec:
         errors=tuple(rules),
         login_margin_seconds=margin,
         login_min_seconds=least,
+        price={key: float(value) for key, value in price_raw.items()},
+        input_includes_cache=includes,
     )
 
 
@@ -194,12 +217,20 @@ class CliAgent:
             family=self.spec.family, reports_usage=bool(self.spec.usage), read_only_mode=bool(self.spec.read_only)
         )
 
+    def login_need(self, budget: Budget) -> tuple[str, int] | None:
+        """The login this agent asks its room for and how long it must stay valid; ``None`` when it needs none."""
+        spec = self.spec
+        if not spec.login:
+            return None
+        seconds = max(1, int(budget.max_seconds))
+        return spec.login, min(seconds, spec.login_min_seconds) + spec.login_margin_seconds
+
     def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
         spec = self.spec
         seconds = max(1, int(budget.max_seconds))
-        if spec.login:
-            needed = min(seconds, spec.login_min_seconds) + spec.login_margin_seconds
-            sandbox.login(spec.login, min_valid_seconds=needed)
+        need = self.login_need(budget)
+        if need is not None:
+            sandbox.login(need[0], min_valid_seconds=need[1])
         argv = spec.read_only if task.read_only else spec.write
         outcome = sandbox.run(
             ["sh", "-c", _WRAPPER, "sh", task.workdir, *argv],
@@ -245,14 +276,35 @@ class CliAgent:
             return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
         cost = found.get("cost")
+        reported = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+        known = any(value is not None for value in found.values())
+        source = "reported" if reported is not None else ""
+        if reported is None and known and self.spec.price:
+            reported, source = self._list_price(count), "list_price"
         return Usage(
-            known=any(value is not None for value in found.values()),
+            known=known,
             input_tokens=count("input"),
             output_tokens=count("output"),
             total_tokens=count("total") or count("input") + count("output"),
-            cost_usd=float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None,
+            cost_usd=reported,
             source=self.spec.name,
+            cache_read_tokens=count("cache_read"),
+            cache_write_tokens=count("cache_write"),
+            cost_source=source,
         )
+
+    def _list_price(self, count: Callable[[str], int]) -> float:
+        """Tokens times the configured list prices (per million). An unpriced cache kind costs as input."""
+        price = self.spec.price
+        read, write = count("cache_read"), count("cache_write")
+        fresh = count("input") - (read if self.spec.input_includes_cache else 0)
+        per = (
+            max(0, fresh) * price["input"]
+            + count("output") * price["output"]
+            + read * price.get("cache_read", price["input"])
+            + write * price.get("cache_write", price["input"])
+        )
+        return round(per / 1_000_000, 6)
 
 
 def _events(stdout: bytes, kind: str) -> list[object]:
