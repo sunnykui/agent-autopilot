@@ -595,6 +595,11 @@ class Forge(Protocol):
         than ``max_bytes``. Raises when it cannot tell."""
         ...
 
+    def file_bytes(self, repo: str, path: str, ref: str, *, max_bytes: int) -> Download | None:
+        """Any file of ``repo`` at ``ref`` (an image a ticket links as ``.../blob/REF/PATH?raw=true``), by its
+        extension's media type; ``None`` when there is no such file or it is larger than ``max_bytes``."""
+        ...
+
     def download(self, url: str, *, max_bytes: int) -> Download | None:
         """A file attached to an issue (GitHub's upload hosts only), fetched with the token when it is private;
         ``None`` when it is not readable (missing, not allowed, a host the code host does not own)."""

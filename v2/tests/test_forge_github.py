@@ -396,6 +396,26 @@ class TicketContextReadsTest(GitHubTest):
         self.assertIsNone(forge.file_text("o/r", "../x", "main", max_bytes=1000))
         self.assertIsNone(forge.file_text("o/r", "none", "main", max_bytes=1000))
 
+    def test_file_bytes_reads_a_binary_file_by_its_extension(self) -> None:
+        import base64
+
+        png = b"\x89PNG\r\n\x00\xff"
+
+        def file(data: bytes, size: int | None = None) -> Response:
+            return Response(200, {"type": "file", "encoding": "base64", "size": size or len(data),
+                                  "content": base64.b64encode(data).decode()}, {})  # fmt: skip
+
+        forge, _ = self.forge({
+            ("GET", "/repos/o/r/contents/shots/a.png?ref=main"): file(png),
+            ("GET", "/repos/o/r/contents/big.png?ref=main"): file(b"x", size=5000),
+        })  # fmt: skip
+        got = forge.file_bytes("o/r", "shots/a.png", "main", max_bytes=1000)
+        assert got is not None
+        self.assertEqual((got.content_type, got.data), ("image/png", png))
+        self.assertIsNone(forge.file_bytes("o/r", "big.png", "main", max_bytes=1000))
+        self.assertIsNone(forge.file_bytes("o/r", "../a.png", "main", max_bytes=1000))
+        self.assertIsNone(forge.file_bytes("o/r", "none.png", "main", max_bytes=1000))
+
     def test_an_attachment_is_fetched_with_the_token_and_the_signed_address_without_it(self) -> None:
         forge, sent = self.raw_forge([(302, {"Location": self.SIGNED}, b""),
                                       (200, {"Content-Type": "text/plain; charset=utf-8"}, b"hello")])  # fmt: skip

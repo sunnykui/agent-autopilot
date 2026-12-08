@@ -33,7 +33,7 @@ from autopilot.gate.executor import BUILT_IN_PROTECTED, is_protected
 from autopilot.gate.pagefetch import PageFetcher, PageRefused
 from autopilot.gate.review import fence_for
 from autopilot.gate.rooms import FILES_DIR
-from autopilot.kernel.interfaces import Comment, Forge, ForgeRejected, ForgeTemporaryError
+from autopilot.kernel.interfaces import Comment, Download, Forge, ForgeRejected, ForgeTemporaryError
 from autopilot.kernel.redact import redact
 
 MAX_CHARS = 120_000  # everything the models are given about the discussion and the links
@@ -54,12 +54,13 @@ _TEXT_UPLOADS = ("text/", "application/json", "application/xml")
 
 _URL = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
 _ISSUE_URL = re.compile(r"^/([\w.-]+)/([\w.-]+)/(?:issues|pull)/(\d+)(?:/|$)")
-_BLOB_URL = re.compile(r"^/([\w.-]+)/([\w.-]+)/blob/(.+)$")
+_BLOB_URL = re.compile(r"^/([\w.-]+)/([\w.-]+)/(?:blob|raw)/(.+)$")
 _ASSET_URL = re.compile(r"^/(?:user-attachments/|[\w.-]+/[\w.-]+/assets/)")
 _UPLOAD_HOSTS = ("private-user-images.githubusercontent.com", "user-images.githubusercontent.com")
 _SHORT_REPO = re.compile(r"(?<![\w./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,7})(?![\w-])")
 _SHORT = re.compile(r"(?<![\w/&#.-])#(\d{1,7})(?![\w-])")
 _FENCED = re.compile(r"```.*?```", re.DOTALL)
+_IMAGE_PATH = re.compile(r"\.(?:png|jpe?g|gif|webp)$", re.IGNORECASE)
 _LINES = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
 
 
@@ -362,7 +363,7 @@ def _read(
     if link.kind == "issue":
         return _read_issue(forge, link)
     if link.kind == "file":
-        return _read_file(forge, link)
+        return _read_file(forge, link, image_dir, images if images is not None else [])
     if link.kind == "upload":
         return _read_upload(forge, link, image_dir, images if images is not None else [])
     if pages is None or not pages.hosts:
@@ -385,10 +386,13 @@ def _read_issue(forge: Forge, link: Link) -> Source | str:
     return Source(f"{link.repo}#{link.number}", text)
 
 
-def _read_file(forge: Forge, link: Link) -> Source | str:
+def _read_file(forge: Forge, link: Link, image_dir: Path | None = None,
+               images: list[ImageRef] | None = None) -> Source | str:  # fmt: skip
     place, _, fragment = link.rest.partition("#")
     segments = place.split("/")
     text, shown = None, ""
+    if _IMAGE_PATH.search(segments[-1]):
+        return _read_image_file(forge, link, segments, image_dir, images)
     # The reference may itself contain slashes (a branch such as feature/x): try the shortest first.
     for cut in range(1, min(4, len(segments))):
         ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])
@@ -408,6 +412,37 @@ def _read_file(forge: Forge, link: Link) -> Source | str:
     return Source(shown, redact(text)[:FILE_CHARS])
 
 
+def _read_image_file(forge: Forge, link: Link, segments: list[str], image_dir: Path | None,
+                     images: list[ImageRef]) -> Source | str:  # fmt: skip
+    """An image of a repository the token can read (``.../blob/REF/shot.png?raw=true``, also ``/raw/``): fetched
+    through the contents API (the raw address needs a login a model's room does not have) and passed on as an image."""
+    place = link.rest.partition("#")[0]
+    for cut in range(1, min(4, len(segments))):
+        ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])
+        if is_protected(path, BUILT_IN_PROTECTED):
+            return "not read: a protected path (credentials or agent configuration)"
+        got = forge.file_bytes(link.repo, path, ref, max_bytes=IMAGE_BYTES)
+        if got is not None:
+            kind = IMAGE_TYPES.get(got.content_type)
+            if image_dir is None or not kind:
+                return f"an image ({got.content_type}): the models are not given images, so what it shows is not known"
+            return _save_image(got, f"https://github.com/{link.repo}/blob/{place}", kind, image_dir, images)
+    return f"not found, or larger than {IMAGE_BYTES // 1_000_000} MB"
+
+
+def _save_image(got: Download, label: str, kind: str, image_dir: Path, images: list[ImageRef]) -> str:
+    if got.truncated:
+        return f"an image larger than {IMAGE_BYTES // 1_000_000} MB: not given to the models"
+    if len(images) >= MAX_IMAGES:
+        return f"an image: not given to the models (more than {MAX_IMAGES} images on this ticket)"
+    name = f"{hashlib.sha256(got.data).hexdigest()[:16]}.{kind}"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    (image_dir / name).write_bytes(got.data)
+    if all(i.name != name for i in images):
+        images.append(ImageRef(label[:300], name, got.content_type.split(";")[0].strip().lower()))
+    return ""
+
+
 def _read_upload(forge: Forge, link: Link, image_dir: Path | None, images: list[ImageRef]) -> Source | str:
     kind = ""
     if image_dir is not None:
@@ -420,16 +455,7 @@ def _read_upload(forge: Forge, link: Link, image_dir: Path | None, images: list[
     if got.content_type.startswith("image/"):
         if image_dir is None or not kind:
             return f"an image ({got.content_type}): the models are not given images, so what it shows is not known"
-        if got.truncated:
-            return f"an image larger than {IMAGE_BYTES // 1_000_000} MB: not given to the models"
-        if len(images) >= MAX_IMAGES:
-            return f"an image: not given to the models (more than {MAX_IMAGES} images on this ticket)"
-        name = f"{hashlib.sha256(got.data).hexdigest()[:16]}.{kind}"
-        image_dir.mkdir(parents=True, exist_ok=True)
-        (image_dir / name).write_bytes(got.data)
-        if all(i.name != name for i in images):
-            images.append(ImageRef(link.rest[:300], name, got.content_type.split(";")[0].strip().lower()))
-        return ""
+        return _save_image(got, link.rest, kind, image_dir, images)
     if not got.content_type.startswith(_TEXT_UPLOADS):
         return f"a file of type {got.content_type or 'unknown'}: only text files are read"
     text = got.data.decode("utf-8", "replace")[:UPLOAD_CHARS]

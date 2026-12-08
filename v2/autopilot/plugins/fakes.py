@@ -244,6 +244,7 @@ class FakeForge:
     reviews: dict[tuple[str, int], list[ReviewNote]] = field(default_factory=dict)  # reviews and inline comments
     threads: dict[tuple[str, int], IssueView] = field(default_factory=dict)  # issues and pull requests read by number
     files: dict[tuple[str, str, str], str] = field(default_factory=dict)  # (repo, path, ref) -> text
+    blobs: dict[tuple[str, str, str], Download] = field(default_factory=dict)  # (repo, path, ref) -> any file
     uploads: dict[str, Download] = field(default_factory=dict)  # attachment url -> file
     read_error: Exception | None = None  # what reading comments, issues, files and uploads raises, when set
     behind: set[tuple[str, int]] = field(default_factory=set)  # pull requests the host will not merge (out of date)
@@ -374,6 +375,12 @@ class FakeForge:
             raise self.read_error
         text = self.files.get((repo, path, ref))
         return text if text is not None and len(text.encode()) <= max_bytes else None
+
+    def file_bytes(self, repo: str, path: str, ref: str, *, max_bytes: int) -> Download | None:
+        if self.read_error is not None:
+            raise self.read_error
+        found = self.blobs.get((repo, path, ref))
+        return found if found is not None and len(found.data) <= max_bytes else None
 
     def download(self, url: str, *, max_bytes: int) -> Download | None:
         if self.read_error is not None:

@@ -177,6 +177,31 @@ class ContextReachesTheModelsTest(Harness):
         self.assertEqual([s.text for s in found.sources], ["the real requirement"])
         self.assertIn("an image (image/png): the models are not given images", found.render())
 
+    def test_images_linked_as_repository_files_are_read_as_images(self) -> None:
+        # A ticket's screenshots committed to a repository, linked as .../blob/REF/PATH?raw=true or /raw/REF/PATH:
+        # they were "NOT READ" (the text reader refuses binary files); now they are passed on as images.
+        import tempfile
+        from pathlib import Path
+
+        self.forge.blobs[(REPO, "shots/a b.png", "main")] = Download("image/png", b"\x89PNG-a")
+        self.forge.blobs[(REPO, "shots/c.jpg", "feature/x")] = Download("image/jpeg", b"jpeg-c")
+        body = ("![a](https://github.com/o/r/blob/main/shots/a%20b.png?raw=true) "
+                "![c](https://github.com/o/r/raw/feature/x/shots/c.jpg) "
+                "![gone](https://github.com/o/r/blob/main/shots/none.png?raw=true)")  # fmt: skip
+        with tempfile.TemporaryDirectory() as tmp:
+            found = collect(self.forge, REPO, 1, body, pages=None, now=1.0, image_dir=Path(tmp))
+            self.assertEqual({i.content_type for i in found.images}, {"image/png", "image/jpeg"})
+            saved = {p.read_bytes() for p in Path(tmp).iterdir()}
+        self.assertEqual(saved, {b"\x89PNG-a", b"jpeg-c"})
+        self.assertEqual([m.label for m in found.missing], ["https://github.com/o/r/blob/main/shots/none.png"])
+        self.assertIn("NOT READ", found.render())
+
+    def test_an_image_file_of_a_repository_not_listed_for_reading_is_not_read(self) -> None:
+        self.forge.blobs[("o/other", "a.png", "main")] = Download("image/png", b"x")
+        found = collect(self.forge, REPO, 1, "https://github.com/o/other/blob/main/a.png?raw=true", pages=None, now=1.0)
+        self.assertEqual(found.images, ())
+        self.assertIn("intake.read_repos", found.missing[0].why)
+
 
 class CollectAndLimitsTest(Harness):
     def test_links_are_found_once_in_the_body_and_the_comments(self) -> None:

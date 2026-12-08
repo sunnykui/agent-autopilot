@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import base64
+import mimetypes
 import json
 import os
 import re
@@ -325,6 +326,22 @@ class GitHubForge:
             return base64.b64decode(str(content or "")).decode("utf-8")
         except (ValueError, UnicodeDecodeError):
             return None  # binary
+
+    def file_bytes(self, repo: str, path: str, ref: str, *, max_bytes: int) -> Download | None:
+        if not path or ".." in path.split("/") or not ref or ref.startswith("-"):
+            return None
+        body = self._get(f"/repos/{_repo(repo)}/contents/{_quote(path)}?ref={urllib.parse.quote(ref, safe='')}")
+        if not isinstance(body, dict) or body.get("type") != "file":
+            return None
+        size = body.get("size")
+        if not isinstance(size, int) or size > max_bytes or body.get("encoding") != "base64":
+            return None  # over a megabyte GitHub sends no content here: not read, and said so by the caller
+        try:
+            data = base64.b64decode(str(body.get("content") or ""))
+        except ValueError:
+            return None
+        kind = mimetypes.guess_type(path)[0] or "application/octet-stream"
+        return Download(kind, data, False)
 
     def download(self, url: str, *, max_bytes: int) -> Download | None:
         parts = urllib.parse.urlsplit(url)
