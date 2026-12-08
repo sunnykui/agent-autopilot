@@ -23,8 +23,10 @@ class PeerWorkerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             text = (INSTALL / "host.worker.example.toml").read_text()
-            text = text.replace("/var/lib/ap2/gate", str(root)).replace("/etc/autopilot/agents.toml",
-                                                                        str(INSTALL / "agents.example.toml"))
+            # Every file the example names, by its setting, moved into the temporary folder.
+            for key in ("ledger", "mirrors", "token_file", "path", "signers"):
+                text = re.sub(rf'(\b{key} = )"[^"]*"', rf'\1"{root}/{key}"', text)
+            text = re.sub(r'^agents = "[^"]*"', f'agents = "{INSTALL / "agents.example.toml"}"', text, flags=re.M)
             # Rooms of this machine instead of the launcher's (not installed where the tests run).
             text = re.sub(r"^isolation = .*$", 'isolation = { plugin = "autopilot.plugins.isolation_local:'
                           'LocalIsolation" }', text, flags=re.M)  # fmt: skip

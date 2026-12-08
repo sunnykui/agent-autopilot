@@ -237,7 +237,7 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIs(verdict, Verdict.PASS, why)
 
     def test_a_live_spec_beside_other_changes_stages_and_runs_nothing_of_its_project(self) -> None:
-        # 2026-12-09: an API change with a live Playwright spec under the web app copied the web app's 55,972
+        # 2026-12-08: an API change with a live Playwright spec under the web app copied the web app's 55,972
         # dependency files twice and ran its unit runner on a spec it never runs. Only the API project runs.
         log = self.work.parent / "site.log"
         site = project(dir="site", install=(f"echo installed >> {log}",), command=f"echo ran >> {log}; exit 1",

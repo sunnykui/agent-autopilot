@@ -315,7 +315,7 @@ class ConfigTest(unittest.TestCase):
 
 
 class ReviewFixesTest(TwoHosts):
-    """What an outside review of the claims found (2026-12-09), each pinned."""
+    """What an outside review of the claims found (2026-12-08), each pinned."""
 
     def take_away(self, host: str = "vps2") -> Claim:
         now = int(self.one.now[0])

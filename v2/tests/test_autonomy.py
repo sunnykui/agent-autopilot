@@ -1,4 +1,4 @@
-"""Options autonomy.decide_ambiguities and autonomy.release_outside_repo (2026-12-09): the gate settles reversible
+"""Options autonomy.decide_ambiguities and autonomy.release_outside_repo (2026-12-08): the gate settles reversible
 details itself and lets go of tickets whose cause is outside the repository, instead of stopping for the owner.
 Both are off by default and host-only; the signed stops of SPEC §3 stay as they are."""
 

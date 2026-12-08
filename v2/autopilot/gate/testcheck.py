@@ -485,7 +485,7 @@ class TestChecker:
                                                 "deferred": True})  # fmt: skip
             return Judgement(Verdict.PASS, (uncovered,))
         # The end-to-end specs run only at acceptance: a project is staged and unit-tested for what else changed in
-        # it (2026-12-09: one live spec beside an API change installed and ran the whole web project, twice).
+        # it (2026-12-08: one live spec beside an API change installed and ran the whole web project, twice).
         paths = self._unit_paths(paths)
         changed = [p for p in changed if p in set(paths)]
         try:

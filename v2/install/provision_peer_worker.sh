@@ -15,10 +15,10 @@
 #   LOGINS_SPEC  which logins the rooms get (install/logins.example.json)
 #   INTERVAL     seconds between passes (default 15)
 #
-# Two secrets are never copied by this script and never printed. Put them in place before (or after, then run
-# this again) as the commands at the end say: the code host token (/var/lib/ap2/gate/github-token, the gate
-# user's, mode 600) and the owner's approval keys (/etc/autopilot/owner_signers). Without them the gate is
-# installed and checked but not started.
+# Two secrets are never copied, read or printed by this script. Put them in place before (or after, then run this
+# again) as the commands at the end say: the code host token (the file HOST_TOML's forge setting names, the gate
+# user's, mode 600) and the owner's approval keys (/etc/autopilot/owner_signers). Only the gate itself reads the
+# token: the service starts once the gate's own doctor reaches the code host with it.
 #
 # What it does, in order: identities.sh (EXEC_LANES, default 1), node.sh, the model CLIs into /opt/ap2/bin
 # (root-owned copies of the installing user's claude and codex), launcher.sh, the configuration into
@@ -106,20 +106,22 @@ gate config check --host /etc/autopilot/host.toml
 step "launcher probe: the dependency cache"
 sudo -u "$PREFIX-gate" python3 -I - "$PREFIX" < "$here/probe_deps_cache.py"
 
-token=$BASE/gate/github-token signers=/etc/autopilot/owner_signers
-missing=()
-[[ -s "$token" ]] || missing+=("$token")
-[[ -s "$signers" ]] || missing+=("$signers")
-if ((${#missing[@]})); then
-    step "not started: missing ${missing[*]}"
+signers=/etc/autopilot/owner_signers
+step "doctor: the code host, as the gate reaches it"
+ready=1
+[[ -s "$signers" ]] || { echo "missing $signers"; ready=0; }
+if ((ready)) && ! gate doctor --config /etc/autopilot/host.toml; then ready=0; fi
+if ((!ready)); then
+    step "not started"
     cat <<EOF
-Copy them from the first host (they are never printed), then run this script again:
-  ssh FIRST_HOST 'sudo cat $token' | sudo install -o $PREFIX-gate -g $PREFIX-gate -m 600 /dev/stdin $token
+Copy the two secrets from the first host (piped, never printed), then run this script again. TOKEN is the file
+the forge setting of $host_toml names (the same path on both hosts):
+  ssh FIRST_HOST "sudo cat TOKEN" | sudo install -o $PREFIX-gate -g $PREFIX-gate -m 600 /dev/stdin TOKEN
   ssh FIRST_HOST 'sudo cat $signers' | sudo install -o root -g root -m 644 /dev/stdin $signers
+A doctor FAIL with both in place is the code host's own state (branch rules, checks): the first host shows the same.
 EOF
     exit 3
 fi
-chown "$PREFIX-gate:$PREFIX-gate" "$token" && chmod 600 "$token"
 
 step "service (a pass every ${interval}s)"
 "$here/service.sh" install "$PREFIX-gate" "$APP" /etc/autopilot/host.toml "$interval"
