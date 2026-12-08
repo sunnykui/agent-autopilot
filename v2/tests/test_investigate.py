@@ -113,6 +113,13 @@ class ConfigAndRequestsTest(unittest.TestCase):
         old = line(tool="old") + "\n" + "\n".join(f"filler {n}" for n in range(30))
         self.assertEqual(requests_of(old, 5), [])  # only among the last lines
 
+    def test_a_short_list_of_texts_is_a_value_the_guide_may_ask_for(self) -> None:
+        text = "\n".join([
+            line(tool="logs", env="prod", match=["thread_1", "cm2"]), line(tool="a", match=[1, 2]),
+            line(tool="b", match=[]), line(tool="c", match=["x"] * 6),
+        ])  # fmt: skip
+        self.assertEqual(requests_of(text, 5), [{"tool": "logs", "env": "prod", "match": ["thread_1", "cm2"]}])
+
     def test_a_request_travels_as_base64url_the_helper_accepts(self) -> None:
         import re
 
@@ -137,6 +144,19 @@ class ConfigAndRequestsTest(unittest.TestCase):
         self.assertIn("[cut: longer than the limit]", shown)
 
 
+    def test_the_request_is_shown_inside_the_fence_redacted(self) -> None:
+        shown = render([{"request": {"tool": "t", "why": "@someone ![x](https://e.example/p.png) password=hunter22"},
+                         "ok": True, "text": "fine"}])  # fmt: skip
+        outside = [part for n, part in enumerate(shown.split("```")) if n % 2 == 0]
+        self.assertNotIn("@someone", "".join(outside))
+        self.assertNotIn("hunter22", shown)
+        self.assertIn("fine", shown)
+
+    def test_a_cut_result_keeps_its_end(self) -> None:
+        shown = render([{"request": {"tool": "t"}, "ok": True, "text": "head " + "x" * 2000 + " the cause"}], 600)
+        self.assertIn("the cause", shown)
+        self.assertIn("head", shown)
+
 class InvestigatorTest(unittest.TestCase):
     def run_it(self, owner: FakeOwner, timeout: int = 600) -> list[dict[str, object]]:
         clock = Clock()
@@ -159,6 +179,18 @@ class InvestigatorTest(unittest.TestCase):
         self.assertEqual(len(owner.stopped), 1)
         self.assertTrue(all(not r["ok"] and "did not finish" in str(r["text"]) for r in got))
         self.assertEqual(len(got), 2)
+
+    def test_a_command_stopped_for_time_gives_what_it_wrote_so_far(self) -> None:
+        class Partial(FakeOwner):
+            def status(self, name: str, run_id: str) -> RunState:
+                if self.stopped:
+                    return RunState("done", -9, "tail", dict(self.files))
+                return RunState("running", None, "working")
+
+        owner = Partial(files=results_file(({"tool": "logs"}, True, "found"), ({"tool": "db"}, False, "skipped")))
+        got = self.run_it(owner, timeout=20)
+        self.assertEqual(len(owner.stopped), 1)
+        self.assertEqual([r["text"] for r in got], ["found", "skipped"])
 
     def test_a_command_that_fails_or_cannot_start_is_the_result(self) -> None:
         for owner in (FakeOwner(exit=1), FakeOwner(state="lost", exit=None),
@@ -226,6 +258,18 @@ class AnalystLoopTest(unittest.TestCase):
         self.assertIsNone(none)
         self.assertEqual(len(agent.seen), 1)
         self.assertNotIn("INVESTIGATE:", agent.seen[0].instructions)
+
+    def test_the_last_rounds_findings_are_kept_with_the_analysis(self) -> None:
+        class Rounds(FakeOwner):
+            def status(self, name: str, run_id: str) -> RunState:
+                text = ("first " + "a" * 9000) if len(self.started) == 1 else "the deciding step 7"
+                return RunState("done", 0, "tail", results_file(({"tool": "logs"}, True, text)))
+
+        _, found = self.ask([line(tool="logs", n=1), line(tool="logs", n=2), verdict()], Rounds())
+        assert found is not None
+        self.assertIn("Round 2", found.evidence)
+        self.assertIn("the deciding step 7", found.evidence)
+        self.assertEqual(found.evidence.count("```") % 2, 0)
 
     def test_after_the_last_round_more_lines_are_no_answer(self) -> None:
         owner = FakeOwner(files=results_file(({"tool": "logs"}, True, "x")))

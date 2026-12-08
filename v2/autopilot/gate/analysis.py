@@ -269,7 +269,10 @@ class Analyst:
                         "ok": sum(1 for r in results if r["ok"]),
                     })  # fmt: skip
                     shown = render(results)
-                    evidence.append(f"Round {rounds}:\n{shown}")
+                    # Each round its own share of what is kept, so the last (deciding) round is never cut away,
+                    # rendered on its own so every fence stays closed.
+                    kept = render(results, EVIDENCE_CHARS // spec.max_rounds - 20)
+                    evidence.append(f"Round {rounds}:\n{kept}")
                     extra.append(_results_note(rounds, spec.max_rounds, shown))
                     continue
                 self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": STAGE, "decision": "no_answer",
