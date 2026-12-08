@@ -46,7 +46,7 @@ class AnalysisTest(unittest.TestCase):
         self.assertNotEqual(text_key("a", "bc"), text_key("ab", "c"))
 
     def test_the_prompt_asks_the_two_questions_that_cost_a_day(self) -> None:
-        # videoclaw #322 asked for a site built in another repository; #321's criteria could not hold for every
+        # app #322 asked for a site built in another repository; #321's criteria could not hold for every
         # window size. Both went round after round of review instead of to the owner before any work.
         text = " ".join(PROMPT.split())
         self.assertIn("Can it be done completely in THIS repository?", text)

@@ -4,7 +4,9 @@
   must use a placeholder owner: real ones belong in host configuration, outside the repository.
 * Words in the file ``PRIVATE_WORDS`` names (one per line, ``#`` comments; kept outside the repository,
   since the list itself is private) must not appear anywhere in the tracked files, case-insensitively.
-  Without ``PRIVATE_WORDS`` only the first rule runs.
+  Without ``PRIVATE_WORDS`` only the first and the last rule run.
+* No personal mail address anywhere, prose included: an address at a personal mail service, or at a domain
+  that contains a private word. Examples use example.com, *.invalid and the like.
 
 Exit code 1 and one line per finding.
 """
@@ -23,6 +25,16 @@ SLUG = re.compile(
     r"|(?:github\.com/([A-Za-z0-9-]+)/[A-Za-z0-9._-]+)"
     r"|(?:\brepos/([A-Za-z0-9-]+)/[A-Za-z0-9._-]+)"
 )
+
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
+PERSONAL_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com", "yahoo.com", "icloud.com",
+                 "me.com", "privaterelay.appleid.com", "qq.com", "163.com", "126.com", "foxmail.com", "proton.me",
+                 "protonmail.com", "aol.com", "sina.com", "yeah.net"}  # fmt: skip
+
+
+def personal_mail(domain: str, words: list[str]) -> bool:
+    domain = domain.lower()
+    return domain in PERSONAL_MAIL or any(w in domain for w in words)
 
 
 def tracked(root: Path) -> list[Path]:
@@ -50,6 +62,10 @@ def findings(files: list[Path], root: Path, words: list[str]) -> list[str]:
             if word in lower:
                 at = lower[: lower.index(word)].count("\n") + 1
                 found.append(f"{name}: a private word from PRIVATE_WORDS (line {at})")
+        for n, line in enumerate(text.splitlines(), 1):
+            for match in EMAIL.finditer(line):
+                if personal_mail(match.group(1), words):
+                    found.append(f"{name}:{n}: a personal mail address: use an example.com or .invalid one")
         if path.suffix == ".md":
             continue  # prose may name example repositories; code may not
         for n, line in enumerate(text.splitlines(), 1):

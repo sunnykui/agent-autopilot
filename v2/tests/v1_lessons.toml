@@ -377,7 +377,7 @@ tests = ["tests/test_review_rounds.py::test_the_second_round_gets_the_earlier_fi
 
 [[lesson]]
 id = "review-non-convergence-stop"
-source = "docs/v2/RETRO-2026-12-07.md step 5 (videoclaw #321 reviewer pushed every round to a smaller viewport); V1_LESSONS_TRIAGE.md 'review scope drifts every round'"
+source = "docs/v2/RETRO-2026-12-07.md step 5 (the app repository #321 reviewer pushed every round to a smaller viewport); V1_LESSONS_TRIAGE.md 'review scope drifts every round'"
 lesson = "A round that only pushes the previous finding to a more extreme case, with no new class of problem, stops the loop and goes to the owner instead of another rework."
 status = "covered"
 tests = ["tests/test_review_rounds.py::test_three_rounds_on_the_same_place_wait_for_the_owner", "tests/test_review_rounds.py::test_two_rounds_on_the_same_place_do_not", "tests/test_review_rounds.py::test_rounds_on_different_places_do_not", "tests/test_review_rounds.py::test_after_the_owner_resumes_three_more_rounds_are_needed"]
@@ -712,7 +712,7 @@ tests = ["tests/test_states.py::test_skipping_a_gate_is_refused", "tests/test_le
 
 [[lesson]]
 id = "intake-own-issues-and-opt-in-label"
-source = "memory videoclaw-own-issues-only (only issues assigned to the owner); v1 tests/test_agent_autopilot.py::test_universal_require_labels_toolchains_and_verify_env (require_labels); docs/v2/V1_LESSONS_TRIAGE.md '18 hand-written rules' row 1"
+source = "memory owner-own-issues-only (only issues assigned to the owner); v1 tests/test_agent_autopilot.py::test_universal_require_labels_toolchains_and_verify_env (require_labels); docs/v2/V1_LESSONS_TRIAGE.md '18 hand-written rules' row 1"
 lesson = "Only tickets assigned to the owner (and carrying the opt-in label where configured) are taken; a held ticket or one given to a colleague is left alone."
 status = "covered"
 tests = ["tests/test_flow.py::test_intake_honours_labels_and_slots", "tests/test_flow.py::test_a_held_issue_is_not_taken", "tests/test_flow.py::test_a_held_ticket_given_to_someone_else_stays_held"]
@@ -733,7 +733,7 @@ tests = ["tests/test_references.py::test_a_link_that_could_not_be_read_is_listed
 
 [[lesson]]
 id = "intake-private-attachment-token-scope"
-source = "v1 tests/test_agent_autopilot.py::test_user_attachment_uses_credential_and_never_leaks_it_to_signed_hop; test_plain_http_or_odd_attachment_urls_never_receive_the_github_token; test_user_attachment_anonymous_404_without_redirect_fails_closed; memory dev-echoai-admin-login (private attachments need the local token, signed hop without it)"
+source = "v1 tests/test_agent_autopilot.py::test_user_attachment_uses_credential_and_never_leaks_it_to_signed_hop; test_plain_http_or_odd_attachment_urls_never_receive_the_github_token; test_user_attachment_anonymous_404_without_redirect_fails_closed; memory dev-app-admin-login (private attachments need the local token, signed hop without it)"
 lesson = "Private attachments are fetched with the GitHub token only on the GitHub address, the signed redirect hop never carries it, and plain-http or foreign addresses never get it."
 status = "covered"
 tests = ["tests/test_forge_github.py::test_an_attachment_is_fetched_with_the_token_and_the_signed_address_without_it", "tests/test_forge_github.py::test_the_token_goes_only_to_github_and_only_for_uploads", "tests/test_forge_github.py::test_a_redirect_to_somewhere_else_is_not_followed", "tests/test_forge_github.py::test_attachment_errors", "tests/test_forge_github.py::test_an_attachment_is_cut_at_the_limit"]
@@ -747,7 +747,7 @@ tests = ["tests/test_references.py::test_addresses_that_are_not_public_are_refus
 
 [[lesson]]
 id = "intake-login-gated-page-read-with-host-credentials"
-source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetcher_only_for_configured_host_and_fails_closed_when_misconfigured; test_login_script_never_echoes_credentials_in_errors; memory dev-echoai-admin-login; STATUS.md 10; V1_LESSONS_TRIAGE.md row 27 and SPEC §5.4 rule 13"
+source = "v1 tests/test_agent_autopilot.py::test_authenticated_fetcher_only_for_configured_host_and_fails_closed_when_misconfigured; test_login_script_never_echoes_credentials_in_errors; memory dev-app-admin-login; STATUS.md 10; V1_LESSONS_TRIAGE.md row 27 and SPEC §5.4 rule 13"
 lesson = "A Dev page that needs a login is read by the gate with a host-side login (password never on a command line or in an error), restricted to allow-listed paths and links vouched for by trusted authors."
 status = "dropped"
 reason = "v2 never reads pages with credentials: the gate holds no browser login, and adding one would put a credential behind text written by anyone who can comment. A needed page that could not be read is listed as NOT READ and the pre-work analysis then blocks and asks the owner; the live behaviour itself is checked on the deployed Dev site by the e2e acceptance with the test accounts (SPEC section 4.3)."
@@ -1704,7 +1704,7 @@ reason = "This is a setting of the repository's own acceptance script (its Playw
 
 [[lesson]]
 id = "ops-live-only-host-routines-are-not-in-any-repository"
-source = "LIVE-ONLY files ~/.local/share/agent-autopilot/routines/ (jp-dev-autopin.py, jp-prod-autopromote.py with its bridge _v2_merges_in_range_accepted that accepts a v2 pull request when its issue is closed, one2x-prep.py, videoclaw-e2e-heal.sh, videoclaw-workspace-sync.sh, notify-needs-human-mail.py, notify-digest-mail.py): none of them is in the repository on master, PR #16 or the v2 branch"
+source = "LIVE-ONLY files ~/.local/share/agent-autopilot/routines/ (jp-dev-autopin.py, jp-prod-autopromote.py with its bridge _v2_merges_in_range_accepted that accepts a v2 pull request when its issue is closed, app-prep.py, app-e2e-heal.sh, app-workspace-sync.sh, notify-needs-human-mail.py, notify-digest-mail.py): none of them is in the repository on master, PR #16 or the v2 branch"
 lesson = "Host scripts that are edited in place and exist nowhere in version control, such as the Dev pin, the production promoter, the prep, the account healer and the mail senders, can lose hand-made fixes at the next reinstall."
 status = "dropped"
 reason = "Owner confirmed 2026-12-07: the host routines live in a private repository of their project (scripts/autopilot-routines/), reviewed and versioned there. Which of these survive the cutover is the owner's call: v2 replaces production promotion and acceptance with gate/delivery.py and gate/acceptance.py and takes routines as plugins (SPEC section 4.3), while the Dev image pin (jp-dev-autopin), the workspace sync, the e2e account healer (row lessons-seed-checks-from-v1-triage names its credit and language check) and the prep script have no v2 owner. Until decided they should be copied into a repository so a reinstall cannot drop their patches."

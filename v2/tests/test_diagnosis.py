@@ -274,7 +274,7 @@ class WriterSignalFlowTest(Harness):
 
 class WriterPromptTest(unittest.TestCase):
     def test_tests_that_cannot_run_in_the_room_are_no_reason_to_stop(self) -> None:
-        # videoclaw#327 (2026-12-07): a writer whose sandbox had no network for npm changed nothing and answered
+        # app #327 (2026-12-07): a writer whose sandbox had no network for npm changed nothing and answered
         # ENVIRONMENT, so the ticket only waited; the gate runs the tests itself in a room with the dependencies.
         from autopilot.gate.flow import WRITER_PROMPT
 

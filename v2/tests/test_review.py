@@ -46,7 +46,7 @@ class VerdictTest(unittest.TestCase):
         self.assertGreater(text.index("other writing systems"), low)
 
     def test_acceptance_criteria_bound_the_review_and_unrun_tool_claims_are_low(self) -> None:
-        # Found on the real machine (videoclaw #321): the criteria allowed scrolling below 700 px, and a reviewer
+        # Found on the real machine (app #321): the criteria allowed scrolling below 700 px, and a reviewer
         # still failed every round on ever smaller viewports (667x375, 568x270, 1024x400), and twice claimed a
         # type error that the gate's own type check (same commit) did not find. The ticket never converged.
         text = " ".join(PROMPT.split())
@@ -56,7 +56,7 @@ class VerdictTest(unittest.TestCase):
         self.assertIn("is at most low unless you ran it here", text)
 
     def test_a_later_round_checks_the_earlier_findings_and_does_not_move_the_goalposts(self) -> None:
-        # Found on the real machine (videoclaw #321, #322): five or six rounds, each re-reading the whole change and
+        # Found on the real machine (app #321, #322): five or six rounds, each re-reading the whole change and
         # pushing an earlier finding to a more extreme case. The gate also lowers such findings itself (flow tests).
         text = " ".join(EARLIER.split())
         self.assertIn("for each earlier problem, check whether the candidate fixes it", text)

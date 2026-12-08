@@ -624,7 +624,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(paths, {"calc.py", "test_calc.py"})
 
     def test_an_edited_ticket_reaches_the_writer_and_the_reviewers(self) -> None:
-        # Found on the real machine (videoclaw #321): the owner narrowed the acceptance criteria and resumed the
+        # Found on the real machine (app #321): the owner narrowed the acceptance criteria and resumed the
         # ticket, but the text was read once at claim time, so every later round was judged by the old criteria.
         self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py && echo junk > junk.txt"
         flow = self.flow()
