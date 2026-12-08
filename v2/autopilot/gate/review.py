@@ -288,7 +288,7 @@ STILL_BLOCKING = frozenset({"correctness", "security"})  # a medium finding of t
 
 
 def limit_to_delta(
-    findings: Sequence[Finding], delta: Delta, previous: Sequence[Prior], keep: frozenset[str] = frozenset(),
+    findings: Sequence[Finding], delta: Delta | None, previous: Sequence[Prior], keep: frozenset[str] = frozenset(),
     *, late: bool = False, raised: Sequence[Prior] = (),
 ) -> tuple[tuple[Finding, ...], int]:  # fmt: skip
     """After the first round: a new medium finding about code the delta did not change is low (SPEC §5.3: the
@@ -300,6 +300,7 @@ def limit_to_delta(
     correctness or security, repeats one of any earlier round (``raised``: a defect fixed once and back again is no
     new finding) or is kept: rounds that each find something new do not converge (2026-12-08: 10 and 12 rounds on
     two tickets), so it becomes a follow-up listed on the pull request.
+    ``delta`` None (a late round with no reviewed head before it): nothing is lowered for where it is.
     Returns the findings and how many were lowered."""
     earlier = {(locate(p.finding.path)[0], p.finding.category) for p in (*previous, *(raised if late else ()))}
     out: list[Finding] = []
@@ -311,7 +312,7 @@ def limit_to_delta(
             continue
         if late and f.category not in STILL_BLOCKING:  # security: the delta rule below, as in any later round
             out.append(Finding("low", f.path, f"{FOLLOW_UP}{f.message}"[:2000], f.category))
-        elif delta.covers(file, line) or not file or f.category in CROSS_CUTTING:
+        elif delta is None or delta.covers(file, line) or not file or f.category in CROSS_CUTTING:
             out.append(f)
             continue
         else:
@@ -515,7 +516,7 @@ class Reviewer:
         lowered = 0
         if since_delta is not None or (late and delta is None):
             keep = frozenset(asked[key] for key, a in answers.items() if a["problem"])
-            findings, lowered = limit_to_delta(findings, since_delta or Delta({}), previous, keep, late=late,
+            findings, lowered = limit_to_delta(findings, since_delta, previous, keep, late=late,
                                                raised=raised)  # fmt: skip
         blocking = [f for f in findings if f.severity in BLOCKING]
         passed = (verdict == "pass" or lowered > 0) and not blocking
@@ -531,7 +532,8 @@ class Reviewer:
                     **({"incremental": True} if delta else {}),
                     **({"checklist": answers} if answers else {}),
                     "base": base,
-                    **({"since": since, "lowered": lowered} if later else {})},  # fmt: skip
+                    **({"since": since, "lowered": lowered} if later else
+                       {"lowered": lowered} if lowered else {})},  # fmt: skip
         )
         return ReviewResult(Outcome.PASSED if passed else Outcome.DEFECTS, family, findings)
 

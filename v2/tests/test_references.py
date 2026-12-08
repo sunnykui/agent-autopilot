@@ -519,6 +519,84 @@ class BlockedThenEditedTest(Harness):
         self.assertEqual(len(self.h.writer.started), 0)  # an edit never starts the work by itself
         self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
 
+    def test_an_edit_taken_back_is_analysed_again_and_never_starts_the_writer(self) -> None:
+        # Blocked on text K1, edited to K2 (its analysis gives no answer twice), edited back to K1: the block of K1
+        # is no approval of K1, so the analyst decides again and blocks again (third-round review, 2026-12-08).
+        flow, analyst = self.h.analysed([self.BLOCKED, "no verdict", "no verdict either", self.BLOCKED])
+        original = self.forge.open_issues[REPO][0].body
+        flow.run_once()
+        self.set_issue("Fix add(): edited")
+        self.later()
+        for _ in range(4):
+            self.h.now[0] += 600
+            flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.set_issue(original)
+        self.later()
+        for _ in range(3):
+            self.h.now[0] += 600
+            flow.run_once()
+        self.assertEqual(len(analyst.seen), 4)
+        self.assertEqual(len(self.h.writer.started), 0)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+
+    def test_an_edit_taken_back_while_its_analysis_waits_is_analysed_again(self) -> None:
+        from autopilot.kernel.interfaces import SandboxBusy
+
+        flow, analyst = self.h.analysed([self.BLOCKED, self.BLOCKED])
+        original = self.forge.open_issues[REPO][0].body
+        flow.run_once()
+        real = flow.analyst
+
+        class Busy:
+            def analyse(self, *args: object, **kwargs: object) -> None:
+                raise SandboxBusy("another run holds the room")
+
+        flow.analyst = lambda repo: Busy()  # type: ignore[assignment,return-value]
+        self.set_issue("Fix add(): edited")
+        self.later()
+        flow.run_once()  # intake reads the edit
+        flow.run_once()  # the edit wakes it; its analysis waits for the room
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.set_issue(original)  # taken back before the analysis of the edit ran
+        flow.analyst = real
+        self.later()
+        for _ in range(3):
+            self.h.now[0] += 600
+            flow.run_once()
+        self.assertGreaterEqual(len(analyst.seen), 2)  # the analyst decided again (once more if it read K2 first)
+        self.assertEqual(len(self.h.writer.started), 0)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+
+    def test_an_edit_taken_back_during_its_analysis_never_starts_the_writer(self) -> None:
+        # Independent review of the fix above: K2's analysis is running when the text goes back to K1; its "ready"
+        # is of K2 and must not start K1.
+        flow, analyst = self.h.analysed([self.BLOCKED, READY, self.BLOCKED])
+        flow.run_once()
+        original = str(self.ledger.facts(TICKET)["body"])
+        real = flow.analyst
+
+        class TakenBack:
+            def analyse(inner, *args: object, **kwargs: object) -> object:  # noqa: N805
+                found = real("r").analyse(*args, **kwargs)  # type: ignore[arg-type,misc]
+                flow._fact(TICKET, body=original)  # the edit is taken back while the analysis runs
+                self.set_issue(original)
+                return found
+
+        flow.analyst = lambda repo: TakenBack()  # type: ignore[assignment,return-value]
+        self.set_issue("Fix add(): edited")
+        self.later()
+        flow.run_once()  # intake reads the edit
+        flow.run_once()  # woken: the analysis of the edit runs, and the text goes back meanwhile
+        flow.analyst = real
+        for _ in range(3):
+            self.h.now[0] += 600
+            flow.run_once()
+        self.assertEqual(len(self.h.writer.started), 0)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        decisions = [e.payload.get("decision") for e in self.ledger.events(kind=EventKind.GATE_DECISION)]
+        self.assertIn("text_changed", decisions)
+
     def test_an_edit_while_waiting_for_something_else_wakes_nothing(self) -> None:
         flow, analyst = self.h.analysed([READY])
         flow.run_once()

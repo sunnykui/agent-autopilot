@@ -42,6 +42,26 @@ class LateLimitTest(unittest.TestCase):
         self.assertEqual([f.severity for f in out], ["medium", "medium"])
         self.assertEqual(lowered, 0)
 
+    def test_with_no_reviewed_head_before_a_late_round_security_still_blocks(self) -> None:
+        # Third-round review, 2026-12-08: an empty delta lowered a new medium security finding "for where it is".
+        found = [Finding("medium", "a.py:1", "token in the log", "security"),
+                 Finding("medium", "b.py", "misses the empty input", "edge_cases"),
+                 Finding("medium", "c.py", "would pass on the base", "tests")]  # fmt: skip
+        out, lowered = limit_to_delta(found, None, [], late=True)
+        self.assertEqual([f.severity for f in out], ["medium", "low", "low"])
+        self.assertEqual(lowered, 2)
+        self.assertTrue(all(f.message.startswith(FOLLOW_UP) for f in out[1:]))
+
+
+class ApprovalTextTest(unittest.TestCase):
+    def test_control_and_format_characters_never_reach_a_signed_request(self) -> None:
+        from autopilot.gate.approvals import ApprovalError, _clean
+
+        for trick in ("a\rb", "a\x1b[2Kb", "a\x9bb", "a\u202eb", "a\u200bb", "a\u2028b", "a\x00b"):
+            with self.assertRaises(ApprovalError, msg=repr(trick)):
+                _clean(trick, "what")
+        self.assertEqual(_clean("resume o/r#7: 修复登录", "what"), "resume o/r#7: 修复登录")
+
 
 class InertTest(unittest.TestCase):
     def test_reviewer_words_cannot_close_mention_or_link_on_the_pull_request(self) -> None:

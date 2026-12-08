@@ -545,6 +545,7 @@ class TicketFlow:
         if cfg.paused or cfg.hold:
             return None
         if self.ledger.published_open(cfg.repo) >= self._lim(cfg).max_published_open:
+            self._refresh_running(cfg)  # nothing new is claimed, but edits to the tickets in work still count
             return None
         try:
             issues = sorted(self.forge.issues(cfg.repo, assignee=cfg.assignee), key=lambda i: i.number)
@@ -617,7 +618,8 @@ class TicketFlow:
             "acceptance_failures": 0, "seed_patch": None, "seed_start": None, "seed_families": None,
             "verify_specs": [], "migration": None, "owner_merge": None, "needs_approval": None, "ci_pending": None,
             "merged_by_owner": None, "analysis_of": None, "analysis": None, "analysis_failed_of": None,
-            "analysis_failures": 0, "pr_notes_seen": [], "pr_notes_backlog": [], "comment_pending": None,
+            "analysis_failures": 0, "analysis_blocked_of": None, "edit_woken": None, "pr_notes_seen": [],
+            "pr_notes_backlog": [], "comment_pending": None,
             "fault_retries": 0, "fault_code": None, "adjudicated_heads": [], "adjudication": None,
             "adjudicators_failed": [], "writer_said": None, "retro_failures": 0, **_env_reset(),
         }  # fmt: skip
@@ -765,6 +767,12 @@ class TicketFlow:
             found = None
             self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "room_failed",
                                                                  "note": str(error)[:300]})  # fmt: skip
+        if not began and self._key(self.ledger.facts(ticket)) != key:
+            # The issue changed while it was analysed (an edit, or an edit taken back): this verdict is of text the
+            # ticket no longer has, and must not let the current text start (SPEC §3). The current text is analysed.
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "text_changed",
+                                                                 "key": key})  # fmt: skip
+            return self._wait_resource(ticket, "the issue changed during its analysis: analysed again", seconds=60)
         if found is None:  # only a real verdict counts as analysed; a passing fault is tried again
             self._fact(ticket, analysis_failed_of=key, analysis_failures=failures + 1)
             if failures + 1 < ANALYSIS_TRIES:  # before any work: a short wait, then once more
@@ -823,7 +831,7 @@ class TicketFlow:
             self.ledger.move_ticket(
                 ticket, target, reason="its issue was edited: analysed again", slot_limit=self.limits.slots,
                 along=[(EventKind.GATE_DECISION, {"gate": "analysis", "decision": "edited_after_block"}),
-                       (EventKind.FACT, {"analysis_blocked_of": None, "edit_woken": True,
+                       (EventKind.FACT, {"analysis_blocked_of": None, "analysis_of": None, "edit_woken": True,
                                          "edit_wakes": _int(self.ledger.facts(ticket).get("edit_wakes")) + 1})],
             )  # fmt: skip
         except SlotsFull:

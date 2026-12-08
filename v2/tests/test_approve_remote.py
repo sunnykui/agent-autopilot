@@ -76,6 +76,27 @@ class ApproveRemoteTest(unittest.TestCase):
         self.assertEqual(done.returncode, 65)
         self.assertFalse((self.root / "given.sig").exists())
 
+    def test_a_request_with_control_characters_is_neither_shown_nor_signed(self) -> None:
+        for trick in ("\\r", "\\033[2K", "\\302\\233", "\\342\\200\\256", "\\377"):  # CR, ESC, C1 CSI, RLO, bad UTF-8
+            self.gate.write_text(textwrap.dedent(f"""\
+                #!/usr/bin/env bash
+                if [[ "$2" == ask ]]; then
+                    printf 'autopilot approval\\nid: 0123abcd4567\\nwhat: merge{trick}resume\\n'; exit 0
+                fi
+                cat > {self.root}/given.sig
+                """))
+            done = self.run_script("y\n", "resume", "o/r#7")
+            self.assertEqual(done.returncode, 65, trick)
+            self.assertNotIn("what:", done.stdout)
+            self.assertFalse((self.root / "given.sig").exists())
+
+    def test_the_host_command_cannot_eat_the_answer(self) -> None:
+        # A real ssh client reads ahead on its standard input: the y/N answer must still reach the question.
+        self.gate.write_text(self.gate.read_text().replace("then printf", "then cat > /dev/null; printf"))
+        done = self.run_script("y\n", "resume", "o/r#7")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((self.root / "given.sig").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,7 +44,7 @@ gate() {  # the gate's own command line on the host, as its user; arguments quot
     ssh -o BatchMode=yes -- "$host" "$prefix$(printf ' %q' "$@")"
 }
 
-gate approve ask --config "$config" "$@" > "$work/ask.out"
+gate approve ask --config "$config" "$@" < /dev/null > "$work/ask.out"  # ssh would read ahead the y/N answer
 sed -n '/^autopilot approval$/,$p' "$work/ask.out" > "$work/request"
 id="$(sed -n 's/^id: //p' "$work/request" | head -n 1)"
 if [[ ! -s "$work/request" || ! "$id" =~ ^[0-9a-f]{8,64}$ ]]; then
@@ -53,6 +53,14 @@ if [[ ! -s "$work/request" || ! "$id" =~ ^[0-9a-f]{8,64}$ ]]; then
     exit 65
 fi
 
+# What is shown is what is signed: a control or format character (carriage return, escape, C1, bidi override,
+# zero-width mark) could make the terminal show other text, so such a request is refused unread (perl: on macOS too;
+# the same classes as approvals._clean, never "unassigned", which differs between Unicode versions).
+if ! perl -e 'local $/; my $t = <STDIN>; utf8::decode($t) or exit 1;
+              exit($t =~ /(?!\n)[\p{Cc}\p{Cf}\p{Cs}\p{Co}\x{2028}\x{2029}]/ ? 1 : 0)' < "$work/request"; then
+    echo "the request holds control characters or is not UTF-8: not shown, not signed" >&2
+    exit 65
+fi
 echo "---- the text you are about to sign ----"
 cat "$work/request"
 echo "----------------------------------------"

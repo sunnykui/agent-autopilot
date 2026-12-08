@@ -17,6 +17,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -122,9 +123,16 @@ def _what(action: str, what: str) -> str:
     return text if action in WHAT_CHARS else text[:300]
 
 
+def _unshown(c: str) -> bool:
+    # Not "Cn" (unassigned): which code points are assigned depends on the Unicode version, and the owner's device
+    # (tools/approve_remote.sh) must refuse exactly what this refuses.
+    return unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp")
+
+
 def _clean(value: str, field: str, limit: int = 300) -> str:
-    """Refused, never cut: the owner signs exactly what they read."""
-    if not value or any(ord(c) < 0x20 or ord(c) == 0x7F for c in value) or len(value) > limit:
+    """Refused, never cut: the owner signs exactly what they read. No control or format character (C0, C1, DEL,
+    bidi overrides, zero-width marks) and no line or paragraph separator: none can make the text read otherwise."""
+    if not value or any(_unshown(c) for c in value) or len(value) > limit:
         raise ApprovalError(f"{field} cannot go into an approval ({len(value)} characters): {value[:60]!r}")
     return value
 
