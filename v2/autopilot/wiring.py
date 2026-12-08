@@ -58,6 +58,8 @@ from autopilot.gate.doctor import Doctor, RepoSpec, read_mounts
 from autopilot.gate.e2e import E2eConfig
 from autopilot.gate.executor import BUILT_IN_PROTECTED, PatchRules, WriteExecutor
 from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
+from autopilot.gate.investigate import InvestigateSpec
+from autopilot.gate.investigate import parse as parse_investigate
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.jsprojects import parse as parse_tests
 from autopilot.gate.mirror import GitError, Identity, Mirror
@@ -250,6 +252,7 @@ def build(path: Path) -> Gate:
 
     try:
         accept_raw = acceptance_config(raw)
+        investigate_raw = investigate_config(raw)
         routine_specs = parse_routines(_table(raw, "routines", ""))
     except ValueError as error:
         raise ConfigError(str(error)) from error
@@ -329,6 +332,10 @@ def build(path: Path) -> Gate:
         max_reconcile_tries=number(host, "reconcile.max_tries"),
         settle_seconds=number(host, "reconcile.settle_seconds"),
     )  # fmt: skip
+    owner_command = gate.get("owner_run", ["sudo", "-n", "/usr/local/libexec/autopilot-owner-run"])
+    if not isinstance(owner_command, list) or not owner_command or not all(isinstance(a, str) for a in owner_command):
+        raise ConfigError("gate.owner_run: the helper's command line, as a list")
+    owner = importlib.import_module(_OWNER_PLUGIN).OwnerRunner(tuple(owner_command))
     flow = TicketFlow(
         ledger=ledger, forge=forge, broker=broker, rooms=rooms, mirrors=mirror, executors=executor,
         checkers=checker, reviewers=reviewer, writer=writer, backup_writers=backup_writers, review_agents=reviewers,
@@ -339,7 +346,8 @@ def build(path: Path) -> Gate:
         pressure=pressure.busy, pressure_wait_seconds=number(host, "host.wait_seconds"),
         analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
                                      "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
-                                     "snapshot.max_bytes")),
+                                     "snapshot.max_bytes"),
+                                     investigate=investigate_raw.get(repo), owner=owner),
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
     delivery = None
@@ -425,10 +433,6 @@ def build(path: Path) -> Gate:
         pin_days=int(report.get("pin_days", 3)), hour=int(report.get("hour", 9)),
         weekday=int(report.get("weekday", 0)),
     )  # fmt: skip
-    owner_command = gate.get("owner_run", ["sudo", "-n", "/usr/local/libexec/autopilot-owner-run"])
-    if not isinstance(owner_command, list) or not owner_command or not all(isinstance(a, str) for a in owner_command):
-        raise ConfigError("gate.owner_run: the helper's command line, as a list")
-    owner = importlib.import_module(_OWNER_PLUGIN).OwnerRunner(tuple(owner_command))
     return Gate(
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
@@ -559,6 +563,18 @@ def acceptance_config(raw: Mapping[str, object]) -> dict[str, AcceptSpec]:
             name: parse_acceptance(_table(block, "acceptance", f'repos."{name}"'), f'repos."{name}".acceptance')
             for name, block in _table(raw, "repos", "").items()
             if "acceptance" in block
+        }
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+
+
+def investigate_config(raw: Mapping[str, object]) -> dict[str, InvestigateSpec]:
+    """Each repository's ``investigate`` table, validated (also what ``config check`` runs)."""
+    try:
+        return {
+            name: parse_investigate(_table(block, "investigate", f'repos."{name}"'), f'repos."{name}".investigate')
+            for name, block in _table(raw, "repos", "").items()
+            if "investigate" in block
         }
     except ValueError as error:
         raise ConfigError(str(error)) from error

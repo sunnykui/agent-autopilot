@@ -768,13 +768,16 @@ class TicketFlow:
         why = "the analysis before work found that the ticket cannot be done as written: " + "; ".join(found.reasons)
         if found.suggestion:
             why += f". Suggested rewrite: {found.suggestion}"
+        why = why[:3000]
+        if found.evidence:  # what the read-only investigation showed: whoever filed the ticket sees the findings
+            why += "\n\nFindings of the read-only investigation (data from the tools):\n" + found.evidence
         if began:  # an edit in the middle of the work: tell the owner, never stop work already under way
-            self._notify(ticket, f"analysis {key}", why[:3000] + ". The work goes on as it is; pause it to stop it",
+            self._notify(ticket, f"analysis {key}", why + ". The work goes on as it is; pause it to stop it",
                          urgent=False)
             return None
         # The block and the pause are one transaction: a crash between them would leave the ticket analysed and not
         # paused, and the writer would go on without the owner's say.
-        return self._wait_human(ticket, why[:3000] + ". Edit the issue and resume it, or resume it as it is",
+        return self._wait_human(ticket, why + ". Edit the issue and resume it, or resume it as it is",
                                 along=[(EventKind.FACT, verdict)])
 
     def _key(self, facts: Mapping[str, object]) -> str:

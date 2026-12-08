@@ -392,7 +392,7 @@ def _read_file(forge: Forge, link: Link, image_dir: Path | None = None,
     segments = place.split("/")
     text, shown = None, ""
     if _IMAGE_PATH.search(segments[-1]):
-        return _read_image_file(forge, link, segments, image_dir, images)
+        return _read_image_file(forge, link, segments, image_dir, images if images is not None else [])
     # The reference may itself contain slashes (a branch such as feature/x): try the shortest first.
     for cut in range(1, min(4, len(segments))):
         ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])
