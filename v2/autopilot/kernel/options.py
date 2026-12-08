@@ -113,6 +113,27 @@ BUILTIN = Schema(
             stricter=Stricter.LOWER,
             settable_in=ANY_LAYER,
         ),
+        # -- autonomy ---------------------------------------------------------
+        # Host-only: each one lets the gate decide where it would otherwise stop for the owner, so a repository's
+        # own policy (anyone who can push to it) cannot turn it on. The stops of SPEC §3 stay as they are.
+        Option(
+            "autonomy.decide_ambiguities",
+            Kind.BOOL,
+            False,
+            "The analyst and the writer settle reversible product, UI, wording and implementation details the ticket"
+            " leaves open the way the code around them does, and say so on the pull request, instead of stopping"
+            " for the owner. Data, money and access questions still stop.",
+            stricter=Stricter.FALSE,
+        ),
+        Option(
+            "autonomy.release_outside_repo",
+            Kind.BOOL,
+            False,
+            "When the analysis finds the cause outside the repository, the diagnosis is posted on the issue, the"
+            " issue gets the first hold label (intake.hold_labels, else autopilot-hold) and the ticket is let go,"
+            " instead of waiting for the owner. Removing the label lets it be picked up again.",
+            stricter=Stricter.FALSE,
+        ),
         # -- review -----------------------------------------------------------
         Option(
             "review.families",

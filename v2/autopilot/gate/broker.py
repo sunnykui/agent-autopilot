@@ -35,7 +35,7 @@ REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity",
 PURE_REVERT = "pure_revert"  # the gate checked mechanically that a commit only takes a merged change back out
 ABSENT = "absent"
 # The intent kinds this broker writes and reconciles; other kinds belong to other writers (delivery).
-KINDS = frozenset({"push", "open_pr", "comment", "merge", "close_issue"})
+KINDS = frozenset({"push", "open_pr", "comment", "merge", "close_issue", "add_label"})
 _SLUG_LENGTH = 60
 
 
@@ -423,6 +423,18 @@ class Broker:
         self._send(op_id, lambda: self._forge.close_issue(repo, number))
         self._ledger.complete_intent(op_id, {})
 
+    @_one_writer
+    def add_label(self, repo: str, number: int, label: str, *, ticket_id: str, generation: int) -> None:
+        """Put a hold label on the ticket's issue: a label only ever tightens (SPEC §3), and this one keeps the
+        intake from claiming the issue again (option autonomy.release_outside_repo)."""
+        self._require_repo(ticket_id, repo)
+        op_id = self._ledger.prepare_intent(
+            "add_label", f"{repo}#{number}", generation=generation, ticket_id=ticket_id,
+            detail={"repo": repo, "number": number, "label": label},
+        )  # fmt: skip
+        self._send(op_id, lambda: self._forge.add_label(repo, number, label))
+        self._ledger.complete_intent(op_id, {})
+
     def _happened(self, intent: Intent) -> bool | None:
         detail = self._ledger.intent_detail(intent.op_id)
         repo = str(detail["repo"])
@@ -456,4 +468,11 @@ class Broker:
             number = detail["number"]
             assert isinstance(number, int)
             return self._forge.issue_closed(repo, number)
+        if intent.kind == "add_label":
+            number = detail["number"]
+            assert isinstance(number, int)
+            view = self._forge.issue_view(repo, number)
+            if view is None:
+                return None
+            return str(detail["label"]).casefold() in {name.casefold() for name in view.labels}
         return None

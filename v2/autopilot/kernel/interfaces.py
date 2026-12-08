@@ -25,8 +25,9 @@ INTERFACE_VERSIONS: Mapping[str, int] = {
     "IsolationBackend": 2,  # 2: ``Sandbox.login``
     "Notifier": 1,
     "Routine": 1,
-    # 3: merge_sha, close_issue. 4: context, not-mergeable, failed_checks. 5: review_notes. (2: fetch, issues, checks)
-    "Forge": 5,
+    # 3: merge_sha, close_issue. 4: context, not-mergeable, failed_checks. 5: review_notes. 6: add_label.
+    # (2: fetch, issues, checks)
+    "Forge": 6,
     "Pipeline": 1,
 }
 
@@ -613,6 +614,10 @@ class Forge(Protocol):
         ...
 
     def close_issue(self, repo: str, number: int) -> None: ...
+
+    def add_label(self, repo: str, number: int, label: str) -> None:
+        """Put ``label`` on issue ``number`` (created on the repository if it has none of that name). Idempotent."""
+        ...
 
     def issue_closed(self, repo: str, number: int) -> bool: ...
 

@@ -631,6 +631,9 @@ class GitHubForge:
     def close_issue(self, repo: str, number: int) -> None:
         self._write("PATCH", f"/repos/{_repo(repo)}/issues/{int(number)}", {"state": "closed"})
 
+    def add_label(self, repo: str, number: int, label: str) -> None:
+        self._write("POST", f"/repos/{_repo(repo)}/issues/{int(number)}/labels", {"labels": [label]})
+
     def issue_closed(self, repo: str, number: int) -> bool:
         body = self._get(f"/repos/{_repo(repo)}/issues/{int(number)}")
         if not isinstance(body, dict) or body.get("state") not in ("open", "closed"):

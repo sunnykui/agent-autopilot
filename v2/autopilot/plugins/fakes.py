@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -409,3 +410,13 @@ class FakeForge:
 
     def issue_closed(self, repo: str, number: int) -> bool:
         return (repo, number) in self.closed_issues
+
+    def add_label(self, repo: str, number: int, label: str) -> None:
+        def effect() -> None:
+            issues = self.open_issues.get(repo, [])
+            for i, issue in enumerate(issues):
+                if issue.number == number:
+                    issues[i] = dataclasses.replace(issue, labels=issue.labels | {label})
+                    self.labelled_by[number] = "gate"  # the gate's own account has write access
+
+        self._write(f"label {repo} #{number} {label}", effect)

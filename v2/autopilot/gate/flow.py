@@ -179,6 +179,15 @@ Rules:
 """
 
 
+# Option autonomy.decide_ambiguities: added to the writer's instructions.
+WRITER_DECIDE = (
+    "The owner asked you to decide reversible details yourself: do NOT end with NEEDS_HUMAN_DECISION for an"
+    " implementation, UI or UX detail the ticket leaves open; follow the code around it. Keep that line for data,"
+    " money and access questions. When you make a notable product or design choice the ticket does not spell out,"
+    " end your message with up to 3 lines, each: ASSUMPTION: <the choice> - <one sentence why>"
+)
+
+
 class Step(enum.Enum):
     """What a call to the flow ended with (for the scheduler and the tests)."""
 
@@ -219,6 +228,8 @@ class RepoConfig:
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
     owner_comments: bool = False  # option notify.issue_comments: a ticket waiting for the owner says so on its issue
     e2e_rules: e2e.E2eConfig = field(default_factory=lambda: e2e.E2eConfig())  # end-to-end specs for browser cases
+    decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
+    release_outside_repo: bool = False  # option autonomy.release_outside_repo
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -622,6 +633,7 @@ class TicketFlow:
             "pr_notes_backlog": [], "comment_pending": None,
             "fault_retries": 0, "fault_code": None, "adjudicated_heads": [], "adjudication": None,
             "adjudicators_failed": [], "writer_said": None, "retro_failures": 0, **_env_reset(),
+            "assumptions": [], "published_assumptions": [], "outside_release_of": None, "outside_release_text": None,
         }  # fmt: skip
         self.ledger.reopen_ticket(
             ticket, reason=f"issue #{issue.number} is open and assigned again",
@@ -745,6 +757,8 @@ class TicketFlow:
         facts = self.ledger.facts(ticket)
         title, body = str(facts.get("title", "")), str(facts.get("body", ""))
         key = self._key(facts)
+        if cfg.release_outside_repo and facts.get("outside_release_of") == key and not facts.get("head"):
+            return self._release_outside(ticket, cfg, key, str(facts.get("outside_release_text", "")))  # unfinished
         if facts.get("analysis_of") == key:
             return None
         began = bool(facts.get("head"))
@@ -758,7 +772,8 @@ class TicketFlow:
         try:
             found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body,
                                                    self._context_text(facts), protected=cfg.protected,
-                                                   **self._files_arg(ticket, facts))  # fmt: skip
+                                                   **self._files_arg(ticket, facts),
+                                                   **self._decide_arg(cfg))  # fmt: skip
         except LoginUnavailable as error:
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
         except SandboxBusy as error:
@@ -805,6 +820,11 @@ class TicketFlow:
         why = why[:3000]
         if found.evidence:  # what the read-only investigation showed: whoever filed the ticket sees the findings
             why += "\n\nFindings of the read-only investigation (data from the tools):\n" + found.evidence
+        if outside and cfg.release_outside_repo and not began:
+            # Nothing here to change: the diagnosis goes on the issue, a hold label keeps the intake off it, and the
+            # ticket is let go (option autonomy.release_outside_repo). Recorded first, so a restart finishes it.
+            self._fact(ticket, outside_release_of=key, outside_release_text=why, analysis=found.to_fact())
+            return self._release_outside(ticket, cfg, key, why)
         if began:  # an edit in the middle of the work: tell the owner, never stop work already under way
             self._notify(ticket, f"analysis {key}", why + ". The work goes on as it is; pause it to stop it",
                          urgent=False)
@@ -815,6 +835,35 @@ class TicketFlow:
                 "close it; resume it as it is to work on it anyway") if outside else (
                 ". Edit the issue (it is analysed again by itself), or resume it as it is")
         return self._wait_human(ticket, why + then, along=[(EventKind.FACT, {**verdict, "analysis_blocked_of": key})])
+
+    def _release_outside(self, ticket: str, cfg: RepoConfig, key: str, why: str) -> Step:
+        """Post the diagnosis once (a hidden tag finds it again after a restart), put the hold label on the issue,
+        let the ticket go. Anything the code host refuses: the ticket waits for the owner, as without the option."""
+        number = _int(self.ledger.facts(ticket).get("issue"))
+        label = cfg.hold_labels[0] if cfg.hold_labels else HOLD_LABEL
+        tag = f"autopilot-outside:{key[:24]}"
+        if any(i.ticket_id == ticket for i in self.ledger.unresolved_intents()):
+            return self._wait_resource(ticket, "a write to the code host has an unknown outcome", seconds=300)
+        try:
+            if not any(tag in body for body in self.forge.comments(cfg.repo, number)):
+                text = (f"{why}\n\nNothing in this repository to change, so this ticket is let go. The label "
+                        f"{label} keeps it from being picked up again: narrow the issue to what this repository "
+                        f"should change and remove the label to have it worked.\n\n<!-- {tag} -->")
+                self.broker.comment(cfg.repo, number, text, ticket_id=ticket, generation=self.ledger.generation())
+            self.broker.add_label(cfg.repo, number, label, ticket_id=ticket, generation=self.ledger.generation())
+        except OutcomeUnknown:
+            return self._wait_resource(ticket, "a write to the code host has an unknown outcome", seconds=300)
+        except (Refused, ForgeTemporaryError, ForgeRejected, LedgerError) as error:
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "outside_not_posted",
+                                                                 "note": str(error)[:300]})  # fmt: skip
+            then = (f". It could not be posted on the issue ({str(error)[:200]}). Narrow the issue to what this "
+                    "repository should change (an edit is analysed again by itself), or close it; resume it as it is "
+                    "to work on it anyway")
+            return self._wait_human(ticket, why + then, along=[(EventKind.FACT, {
+                "analysis_of": key, "analysis_blocked_of": key, "outside_release_of": None})])  # fmt: skip
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "outside_released",
+                                                             "label": label, "key": key})  # fmt: skip
+        return self._release(ticket, "the cause is outside this repository; the diagnosis is on the issue")
 
     def _edited_since_block(self, ticket: str) -> bool:
         """The ticket waits because its analysis blocked it, and its text has changed since (an edit, or a comment
@@ -865,6 +914,9 @@ class TicketFlow:
         """The images attached to the ticket, as the gate saved them (name -> bytes)."""
         return load_images(self._image_dir(ticket), TicketContext.from_fact(facts.get("context")))
 
+    def _decide_arg(self, cfg: RepoConfig) -> dict[str, Any]:
+        return {"decide": True} if cfg.decide_ambiguities else {}  # only when on: analysts without it keep working
+
     def _files_arg(self, ticket: str, facts: Mapping[str, object]) -> dict[str, Any]:
         found = self._images(ticket, facts)
         return {"files": found} if found else {}
@@ -911,6 +963,8 @@ class TicketFlow:
         if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
             instructions += "\n" + e2e.writer_text(cfg.e2e_rules)
         instructions += "\n" + e2e.touched_features_text()
+        if cfg.decide_ambiguities:
+            instructions += "\n" + WRITER_DECIDE
         talk = self._context_text(facts)
         task = TaskPackage(
             ticket,
@@ -1086,8 +1140,13 @@ class TicketFlow:
             self.ledger.record(EventKind.GATE_DECISION, ticket, salvaged)
         # A new candidate is progress: earlier failures of the writer no longer count against it.
         family = writer.capabilities().family
+        assumed = _texts(facts.get("assumptions"))  # every run's choices count: a rework keeps the earlier ones
+        for line in diagnosis.writer_assumptions(result.final_text) if ended else []:
+            shown = _inert(redact(line))[:300]
+            if shown and not closing_keyword(shown) and shown not in assumed:
+                assumed.append(shown)
         self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, ci_base_waits=0,
-                   writer_said=None, adjudication=None, **_env_reset(),
+                   writer_said=None, adjudication=None, **_env_reset(), assumptions=assumed[-6:],
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}))  # fmt: skip
         return None
@@ -1440,10 +1499,16 @@ class TicketFlow:
                 summary += "\n\nFollow-ups the review raised late (not blocking; worth a later ticket):\n" + "\n".join(
                     f"- {line}" for line in later
                 )
-            # A pull request that is already open (a rework pushed to it) has the body of the first candidate: it is
-            # written again when the specs or follow-ups listed in it are not those of this head.
             earlier = self.ledger.facts(ticket)
-            stale = _texts(earlier.get("verify_specs")) != specs or _texts(earlier.get("follow_ups")) != later
+            decided = _texts(earlier.get("assumptions"))  # the writer's own choices (autonomy.decide_ambiguities)
+            if decided:
+                summary += "\n\nDecisions & Assumptions (made by the writer where the ticket left it open):\n" + (
+                    "\n".join(f"- {line}" for line in decided)
+                )
+            # A pull request that is already open (a rework pushed to it) has the body of the first candidate: it is
+            # written again when the specs, follow-ups or decisions listed in it are not those of this head.
+            stale = (_texts(earlier.get("verify_specs")) != specs or _texts(earlier.get("follow_ups")) != later
+                     or _texts(earlier.get("published_assumptions")) != decided)  # fmt: skip
             pull = self.broker.open_pull_request(
                 cfg.repo, branch, cfg.base_branch, ticket_id=ticket, issue=number,
                 title=f"autopilot: {title}"[:200], summary=summary, generation=generation, refresh_body=stale,
@@ -1453,7 +1518,7 @@ class TicketFlow:
         except (Refused, ForgeTemporaryError, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
         self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family,
-                   verify_specs=specs, follow_ups=later)  # fmt: skip
+                   verify_specs=specs, follow_ups=later, published_assumptions=decided)  # fmt: skip
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason=f"pull request #{pull.number}")
         return Step.PUBLISHED
 

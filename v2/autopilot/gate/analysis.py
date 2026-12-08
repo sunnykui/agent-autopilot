@@ -104,6 +104,21 @@ End your answer with exactly one JSON object and nothing after it:
 """
 
 
+# Option autonomy.decide_ambiguities: what the analyst settles itself instead of answering "blocked".
+DECIDE_POLICY = """
+AUTONOMOUS DECISION POLICY (the owner asked for it): do NOT answer "blocked" for a detail the ticket leaves open
+that can be changed back later: UI details, layout or wording, retry and timeout constants, how an edge case is
+shown, or a choice between several reasonable ways to build it. Pick the option most consistent with what the
+repository already does (least surprise), state it in the plan as "Decision: ..." and answer "ready". Answer
+"blocked" only for:
+(a) a cause proven to be outside this repository (start the reason with "not in this repository:"),
+(b) acceptance criteria that cannot hold together, or a ticket too large for one change ("too large: split into"),
+(c) an open question about irreversible data or schema changes, billing, pricing or credit formulas, or loosening
+    authentication or permissions, where a wrong guess loses data or money or lets someone in,
+(d) a link you need that was NOT READ and that none of your tools can read.
+"""
+
+
 @dataclass(frozen=True)
 class Case:
     case: str
@@ -226,14 +241,15 @@ class Analyst:
     def analyse(
         self, agents: Sequence[AgentAdapter], ticket: str, base: str, title: str, body: str, context: str = "",
         files: Mapping[str, bytes] | None = None,
-        protected: Sequence[str] = (),
+        protected: Sequence[str] = (), decide: bool = False,
     ) -> Analysis | None:  # fmt: skip
         """The first agent that answers; ``None`` when none could (the work goes on without an analysis).
         Raises ``LoginUnavailable`` when no agent answered and a login was out: the strongest model may be
         the one missing, so the ticket waits for it rather than going on without an analysis.
 
         An agent that asks for lookups (``INVESTIGATE:`` lines) gets the results and answers again, up to
-        ``investigate.max_rounds`` times; the same agent, so what it understood stays with it."""
+        ``investigate.max_rounds`` times; the same agent, so what it understood stays with it.
+        ``decide``: the prompt carries ``DECIDE_POLICY`` (option autonomy.decide_ambiguities)."""
         missing: list[str] = []
         spec = self.investigate if self.owner is not None else None
         for agent in agents:
@@ -249,7 +265,8 @@ class Analyst:
                 try:
                     if rounds:  # an investigation takes minutes: the login checked above may run out before this
                         precheck_login(self.rooms, Role.REVIEW, agent, Budget(self.timeout_seconds))
-                    result = self._run(agent, ticket, base, title, body, context, files, protected, spec, extra)
+                    result = self._run(agent, ticket, base, title, body, context, files, protected, spec, extra,
+                                       decide)  # fmt: skip
                 except LoginUnavailable as error:
                     missing.append(f"{agent.name}: {error}")
                     break
@@ -289,7 +306,7 @@ class Analyst:
     def _run(
         self, agent: AgentAdapter, ticket: str, base: str, title: str, body: str, context: str,
         files: Mapping[str, bytes] | None, protected: Sequence[str], spec: InvestigateSpec | None,
-        extra: Sequence[str],
+        extra: Sequence[str], decide: bool = False,
     ) -> AgentResult:  # fmt: skip
         room = self.rooms.open(Role.REVIEW)
         try:
@@ -299,7 +316,8 @@ class Analyst:
             note = protected_note(protected_named(f"{title}\n{body}\n{context}", protected))
             task = TaskPackage(
                 ticket, PROMPT.format(title=title.replace("\n", " ")[:300], protected=note,
-                                      investigate=prompt_section(spec) if spec is not None else ""),
+                                      investigate=(prompt_section(spec) if spec is not None else "")
+                                      + (DECIDE_POLICY if decide else "")),
                 hints=hints, read_only=True,
             )  # fmt: skip
             return agent.run(room, task, Budget(self.timeout_seconds))

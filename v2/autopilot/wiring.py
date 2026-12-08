@@ -235,6 +235,8 @@ def build(path: Path) -> Gate:
             snapshot_bytes=number(values, "snapshot.max_bytes"),
             owner_merges=bool(values["merge.by_owner"]),
             owner_comments=bool(values["notify.issue_comments"]),
+            decide_ambiguities=bool(values["autonomy.decide_ambiguities"]),
+            release_outside_repo=bool(values["autonomy.release_outside_repo"]),
             limits=limits_of(values),
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,

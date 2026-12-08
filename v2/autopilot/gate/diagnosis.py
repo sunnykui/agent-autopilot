@@ -171,6 +171,20 @@ def environment_class(note: str) -> FailureClass:
 
 
 
+ASSUMPTION_LINES = 12  # where they are looked for: the last lines of the writer's message
+MAX_ASSUMPTIONS = 3
+_ASSUMPTION = re.compile(r"^ASSUMPTION:[ \t]*(\S.*)$")
+
+
+def writer_assumptions(final_text: str) -> list[str]:
+    """The choices the writer says it made itself (``ASSUMPTION: <choice> - <why>``, option
+    autonomy.decide_ambiguities): lines of their own among the last ``ASSUMPTION_LINES``, at most
+    ``MAX_ASSUMPTIONS``, each cut to ``SIGNAL_CHARS``. Never a reason to stop; the gate makes them safe to show."""
+    lines = [line.strip() for line in str(final_text or "").splitlines() if line.strip()]
+    found = [m.group(1).strip()[:SIGNAL_CHARS] for m in map(_ASSUMPTION.match, lines[-ASSUMPTION_LINES:]) if m]
+    return found[:MAX_ASSUMPTIONS]
+
+
 def writer_disputes(final_text: str) -> list[str]:
     """The points of its feedback the writer says are wrong: each a line of its own (``DISPUTE: <point> - <why>``)
     among the last ``DISPUTE_LINES`` lines of its message, in the order written; at most ``MAX_DISPUTES``."""
