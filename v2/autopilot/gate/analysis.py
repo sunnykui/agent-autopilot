@@ -247,6 +247,8 @@ class Analyst:
             rounds = 0
             while True:
                 try:
+                    if rounds:  # an investigation takes minutes: the login checked above may run out before this
+                        precheck_login(self.rooms, Role.REVIEW, agent, Budget(self.timeout_seconds))
                     result = self._run(agent, ticket, base, title, body, context, files, protected, spec, extra)
                 except LoginUnavailable as error:
                     missing.append(f"{agent.name}: {error}")

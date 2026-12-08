@@ -20,7 +20,7 @@ from autopilot.gate.investigate import (
     render,
     requests_of,
 )
-from autopilot.kernel.interfaces import OwnerRunError, RunState
+from autopilot.kernel.interfaces import LoginUnavailable, OwnerRunError, RunState
 from autopilot.kernel.ledger import EventKind
 from tests import test_flow
 
@@ -270,6 +270,25 @@ class AnalystLoopTest(unittest.TestCase):
         self.assertIn("Round 2", found.evidence)
         self.assertIn("the deciding step 7", found.evidence)
         self.assertEqual(found.evidence.count("```") % 2, 0)
+
+    def test_the_login_is_checked_again_before_answering_after_an_investigation(self) -> None:
+        # Found on the real machine (app #307): Gemini's login was checked once, the two lookups took minutes,
+        # and its token ran out while it wrote the answer, which was lost as "no answer".
+        owner = FakeOwner(files=results_file(({"tool": "logs"}, True, "x")))
+        asked: list[int] = []
+
+        def check(role: object, name: str, min_valid_seconds: int) -> None:
+            asked.append(min_valid_seconds)
+            if len(asked) > 1:
+                raise LoginUnavailable(f"login {name!r} stays valid for 5s, {min_valid_seconds}s needed")
+
+        self.h.rooms.check_login = check  # type: ignore[attr-defined]
+        agent = test_flow.ScriptedReviewer("analyst-family", [line(tool="logs"), verdict()], name="analyst")
+        agent.login_need = lambda budget: ("agy", 600)  # type: ignore[attr-defined]
+        with self.assertRaises(LoginUnavailable):
+            self.analyst(owner, InvestigateSpec("look", "g")).analyse([agent], "o/r#1", self.base, "why", "find it")
+        self.assertEqual(len(asked), 2)
+        self.assertEqual(len(agent.seen), 1)  # the second answer was never started with a login about to run out
 
     def test_after_the_last_round_more_lines_are_no_answer(self) -> None:
         owner = FakeOwner(files=results_file(({"tool": "logs"}, True, "x")))
