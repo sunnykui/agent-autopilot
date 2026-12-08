@@ -458,6 +458,12 @@ class TestChecker:
             self.ledger.record_evidence(ticket_id, TEST_VALIDITY, head, Verdict.PASS,
                                         detail={"reasons": [why], "proving": [], "ticket_kind": kind})  # fmt: skip
             return Judgement(Verdict.PASS, (why,))
+        uncovered = self._nothing_to_run(paths)
+        if uncovered:
+            self.ledger.record_evidence(ticket_id, TEST_VALIDITY, head, Verdict.PASS,
+                                        detail={"reasons": [uncovered], "proving": [], "ticket_kind": kind,
+                                                "deferred": True})  # fmt: skip
+            return Judgement(Verdict.PASS, (uncovered,))
         try:
             support = test_support_paths(paths, self.rules.pattern)
             early: RunOutcome | None = None
@@ -507,6 +513,20 @@ class TestChecker:
             detail={"reasons": list(judgement.reasons), "proving": list(judgement.proving), "ticket_kind": kind},
         )
         return judgement
+
+    def _nothing_to_run(self, paths: Sequence[str]) -> str:
+        """Why no unit run applies, or "": a repository of declared projects only (no Python run), where no
+        changed path is in any project, leaving out the end-to-end specs that run only at acceptance. Running the
+        projects then collects nothing, which is no defect of the change (2026-12-08: a ticket that changed one
+        end-to-end spec went to the owner as "no tests were collected"); its acceptance and CI checks decide."""
+        if self.rules.python or not self.rules.projects:
+            return ""
+        live = set(e2e.matching(paths, self.rules.live_specs))
+        if any(project.owns(p) for p in paths if p not in live for project in self.rules.projects):
+            return ""
+        what = "only end-to-end specs that run at acceptance" if live else "only paths outside them"
+        return (f"no configured test project covers the changed paths ({what}): deferred to the acceptance run "
+                "and the required CI checks")
 
     def _uncollected(self, head: str, changed: Sequence[str], run: TestRun) -> list[str]:
         """Changed JavaScript test files of a declared project, present on the candidate, with no result."""

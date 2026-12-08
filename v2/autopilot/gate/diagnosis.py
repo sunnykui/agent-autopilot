@@ -82,7 +82,18 @@ _DISPUTE = re.compile(r"^DISPUTE:[ \t]*(\S.*)$")
 _FRAME = re.compile(r'^\s*(?:File ".*", line \d+|Traceback \(most recent call last\)|\^+\s*$|~+\^*~*\s*$)')
 _SIGNAL = re.compile(r"^(NEEDS_HUMAN_DECISION|ENVIRONMENT):[ \t]*(\S.*)$")
 # A signal line whose text says there is none (a writer that fills in the form anyway).
-_NO_SIGNAL = re.compile(r"(?i)^[`*_\s]*(none|no|nothing|n/?a|无|没有)[`*_\s]*([.。,，:;—–-]|$)")
+# "There is nothing to ask", however it is put: "none.", "None needed", "No human decision needed", "Not applicable",
+# "N/A — ...", "无需". Followed by an end, a punctuation mark or a dash; a real question is never only these words.
+_NEED = r"(needed|required|necessary|applicable|to\s+ask|to\s+report|here)"
+_NO_SIGNAL = re.compile(
+    r"(?i)^[`*_\s]*("
+    r"(none|nothing|n/?a)(\s+(is\s+|are\s+)?" + _NEED + r")?"
+    r"|not\s+" + _NEED +
+    r"|no(\s+(human|owner|product|further|other))?(\s+(decision|question|input|choice)s?)?"
+    r"(\s+(is|are))?(\s+" + _NEED + r")?"
+    r"|无需?|没有|不需要"
+    r")[`*_\s]*([.。,，:;!！—–-]|$)"
+)
 
 
 def tail_lines(text: str, limit: int = 6) -> list[str]:

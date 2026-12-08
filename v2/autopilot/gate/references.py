@@ -42,7 +42,7 @@ COMMENT_CHARS = 3_000
 MAX_OUTSIDE, OUTSIDE_CHARS = 10, 600  # comments of accounts without write access: how many, how long
 MAX_ISSUES, MAX_FILES, MAX_UPLOADS, MAX_PAGES = 8, 6, 6, 4
 ISSUE_CHARS, FILE_CHARS, UPLOAD_CHARS, PAGE_CHARS = 8_000, 12_000, 12_000, 12_000
-FILE_BYTES = 200_000
+FILE_BYTES = 1_000_000  # read in full, then redacted and cut to FILE_CHARS: a large source file is still read
 UPLOAD_BYTES = 300_000
 MAX_IMAGES = 5
 IMAGE_BYTES = 3_000_000
@@ -57,6 +57,7 @@ _ISSUE_URL = re.compile(r"^/([\w.-]+)/([\w.-]+)/(?:issues|pull)/(\d+)(?:/|$)")
 _BLOB_URL = re.compile(r"^/([\w.-]+)/([\w.-]+)/(?:blob|raw)/(.+)$")
 _ASSET_URL = re.compile(r"^/(?:user-attachments/|[\w.-]+/[\w.-]+/assets/)")
 _UPLOAD_HOSTS = ("private-user-images.githubusercontent.com", "user-images.githubusercontent.com")
+_RAW_URL = re.compile(r"^/([\w.-]+)/([\w.-]+)/(.+)$")  # raw.githubusercontent.com/OWNER/REPO/REF/PATH
 _SHORT_REPO = re.compile(r"(?<![\w./-])([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d{1,7})(?![\w-])")
 _SHORT = re.compile(r"(?<![\w/&#.-])#(\d{1,7})(?![\w-])")
 _FENCED = re.compile(r"```.*?```", re.DOTALL)
@@ -270,6 +271,10 @@ def _classify(url: str) -> Link | None:
             return Link("file", f"blob:{m[1]}/{m[2]}:{rest}".lower(), f"{m[1]}/{m[2]}", 0, rest)
         if _ASSET_URL.match(parts.path) is not None:
             return Link("upload", url.split("#")[0], rest=url.split("#")[0])
+    elif host == "raw.githubusercontent.com" and (m := _RAW_URL.match(parts.path)) is not None:
+        # The same file as .../blob/REF/PATH: read through the code host, with the same repository rules.
+        rest = urllib.parse.unquote(m[3])
+        return Link("file", f"blob:{m[1]}/{m[2]}:{rest}".lower(), f"{m[1]}/{m[2]}", 0, rest)
     elif host in _UPLOAD_HOSTS:
         return Link("upload", url.split("#")[0], rest=url.split("#")[0])
     if parts.scheme in ("http", "https") and host:

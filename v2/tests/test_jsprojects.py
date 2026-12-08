@@ -236,6 +236,26 @@ class DeclaredProjectTest(unittest.TestCase):
         verdict, why, _ = self.check(fixed)
         self.assertIs(verdict, Verdict.PASS, why)
 
+    def test_a_change_no_project_covers_is_deferred_not_failed(self) -> None:
+        # app #303 (2026-12-08): the candidate changed only an end-to-end spec; the unit run collected nothing and
+        # the ticket went to the owner as "no tests were collected on the candidate".
+        log = self.work.parent / "runs.log"
+        self.use(project(command=f"echo ran >> {log}; python3 tool.py"))
+        self.checker.rules = replace(self.checker.rules, live_specs=("web/e2e/**/*.spec.js",))
+        for files in ({"web/e2e/flow.spec.js": "live only\n"}, {"README.md": "app, documented\n"},
+                      {"skills/x/SKILL.md": "a skill\n", "web/e2e/flow.spec.js": "live only\n"}):  # fmt: skip
+            verdict, why, _ = self.check(files, kind="fix")
+            self.assertIs(verdict, Verdict.PASS, why)
+            self.assertIn("no configured test project covers the changed paths", why)
+        self.assertFalse(log.exists())  # no room ran anything
+        evidence = [e.payload for e in self.ledger.events() if e.payload.get("kind") == "test_validity"]
+        self.assertTrue(evidence and evidence[-1].get("deferred"))
+
+    def test_a_change_in_a_project_with_no_collected_tests_still_fails(self) -> None:
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n"}, kind="fix")
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertNotIn("no configured test project covers", why)
+
     def test_a_report_left_behind_by_the_candidate_is_not_taken(self) -> None:
         # An install step (candidate-controlled in real life) writes a fake passing report and the runner breaks.
         fake = '{"testResults": [{"name": "x", "status": "passed", "assertionResults": [{"fullName": "x"}]}]}'
@@ -353,8 +373,8 @@ class DeclaredProjectTest(unittest.TestCase):
 
     def test_a_change_outside_every_project_runs_no_tests(self) -> None:
         verdict, why, _ = self.check({"README.md": "the app\n"}, kind="refactor")
-        self.assertIs(verdict, Verdict.FAIL)
-        self.assertIn("no tests were collected", why)
+        self.assertIs(verdict, Verdict.PASS)  # none run, and none owed: acceptance and CI decide (2026-12-08)
+        self.assertIn("deferred to the acceptance run", why)
 
     def test_the_declared_verify_command_is_condition_four(self) -> None:
         self.use(project(verify="test -f .installed && grep -q 'a + b' calc.js"))

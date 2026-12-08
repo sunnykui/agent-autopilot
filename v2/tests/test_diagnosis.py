@@ -85,11 +85,20 @@ class WriterSignalTest(unittest.TestCase):
     def test_a_signal_that_says_there_is_none_is_no_signal(self) -> None:
         for text in ("NEEDS_HUMAN_DECISION: none. The PR should state the finding.", "NEEDS_HUMAN_DECISION: None",
                      "NEEDS_HUMAN_DECISION: **none** - nothing to ask", "NEEDS_HUMAN_DECISION: 无。",
-                     "ENVIRONMENT: n/a"):  # fmt: skip
+                     "ENVIRONMENT: n/a", "NEEDS_HUMAN_DECISION: None needed.",
+                     "NEEDS_HUMAN_DECISION: None needed — the PR states the finding",
+                     "NEEDS_HUMAN_DECISION: None required",
+                     "NEEDS_HUMAN_DECISION: No human decision needed.", "NEEDS_HUMAN_DECISION: Not needed",
+                     "NEEDS_HUMAN_DECISION: Not applicable", "NEEDS_HUMAN_DECISION: N/A — the change is complete",
+                     "NEEDS_HUMAN_DECISION: no decision is needed", "NEEDS_HUMAN_DECISION: 无需。"):  # fmt: skip
             with self.subTest(text):
                 self.assertIsNone(writer_signal(text))
         self.assertIsNotNone(writer_signal("ENVIRONMENT: no network access to the registry"))
         self.assertIsNotNone(writer_signal("NEEDS_HUMAN_DECISION: Nonetheless, which market should X use?"))
+        for real in ("NEEDS_HUMAN_DECISION: Not sure whether X or Y: which market?",
+                     "NEEDS_HUMAN_DECISION: No default exists: should it be 30 or 90 days?",
+                     "NEEDS_HUMAN_DECISION: Needed: which plan gets the feature?"):  # fmt: skip
+            self.assertIsNotNone(writer_signal(real), real)
 
     def test_anything_looser_is_no_signal(self) -> None:
         for text in (

@@ -11,7 +11,14 @@ from dataclasses import dataclass
 
 from autopilot.gate import references
 from autopilot.gate.analysis import PROMPT, text_key
-from autopilot.gate.flow import INTAKE_TROUBLE_PASSES, INTAKE_TROUBLE_SECONDS, RepoConfig, Step, TicketFlow
+from autopilot.gate.flow import (
+    INTAKE_TROUBLE_PASSES,
+    INTAKE_TROUBLE_SECONDS,
+    TEXT_REFRESH_SECONDS,
+    RepoConfig,
+    Step,
+    TicketFlow,
+)
 from autopilot.gate.pagefetch import (
     PageFetcher,
     PageRefused,
@@ -38,6 +45,7 @@ from autopilot.kernel.interfaces import (
     Sandbox,
     TaskPackage,
 )
+from autopilot.kernel.ledger import EventKind
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeForge
 from tests import test_flow
@@ -460,6 +468,59 @@ class BlockedAnalysisIsAtomicTest(Harness):
         self.assertEqual(self.ledger.facts(TICKET).get("analysis_of"), flow._key(self.ledger.facts(TICKET)))
 
 
+class BlockedThenEditedTest(Harness):
+    """A ticket the analysis blocked wakes by itself when its issue is edited (2026-12-08: the owner had to sign a
+    resume after every edit); the analysis, not the edit, decides whether work starts."""
+
+    BLOCKED = BlockedAnalysisIsAtomicTest.BLOCKED
+
+    def later(self) -> None:
+        self.h.now[0] += 10 * TEXT_REFRESH_SECONDS  # intake reads the issue again
+
+    def test_an_edit_runs_the_analysis_again_without_a_resume(self) -> None:
+        flow, analyst = self.h.analysed([self.BLOCKED, READY])
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.later()
+        flow.run_once()  # nothing edited: it keeps waiting, and the analyst is not asked again
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual(len(analyst.seen), 1)
+        self.set_issue("Fix add(): it must return a + b for every pair of numbers")
+        self.later()
+        flow.run_once()  # intake reads the edit
+        flow.run_once()  # the edited ticket wakes and is analysed again
+        self.assertEqual(len(analyst.seen), 2)
+        self.assertIsNot(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        decisions = [e.payload.get("decision") for e in self.ledger.events(kind=EventKind.GATE_DECISION)]
+        self.assertIn("edited_after_block", decisions)
+
+    def test_an_edit_while_waiting_for_something_else_wakes_nothing(self) -> None:
+        flow, analyst = self.h.analysed([READY])
+        flow.run_once()
+        flow._wait_human(TICKET, "the writer found nothing to change")
+        self.set_issue("Fix add(): edited")
+        self.later()
+        flow.run_once()
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+
+    def test_a_cause_outside_the_repository_is_reported_as_a_diagnosis(self) -> None:
+        outside = json.dumps({"verdict": "blocked", "reasons": ["not in this repository: the mail provider drops "
+                                                                "the messages", "the code sends them"],
+                              "suggestion": "", "plan": "", "files": [], "cases": []})  # fmt: skip
+        flow, _ = self.h.analysed([outside])
+        flow.run_once()
+        current = self.ledger.ticket(TICKET)
+        self.assertIs(current.state, State.WAITING_HUMAN)
+        reason = [str(e.payload.get("reason", "")) for e in self.ledger.events(kind=EventKind.TICKET)][-1]
+        self.assertIn("found the cause outside this repository: the mail provider drops the messages", reason)
+        self.assertNotIn("cannot be done as written", reason)
+        self.assertIn("Narrow the issue", reason)
+        decisions = [e.payload.get("decision") for e in self.ledger.events(kind=EventKind.GATE_DECISION)]
+        self.assertIn("outside_repository", decisions)
+        self.assertFalse(any(n.urgent for n in self.h.notifier.sent))
+
+
 class ReferenceTrustTest(unittest.TestCase):
     """Who steers a ticket, and where its links may lead (SPEC §3, §5.4 rule 13)."""
 
@@ -472,6 +533,19 @@ class ReferenceTrustTest(unittest.TestCase):
         self.assertTrue(all("read_repos" in m.why for m in found.missing), found.missing)
         found = collect(forge, REPO, 1, body, pages=None, now=1.0, readable=("Example/Private",))
         self.assertEqual([s.text for s in found.sources if "deploy" in s.label], ["mode: 1"])
+
+    def test_a_raw_file_link_is_read_like_a_blob_link_with_the_same_rules(self) -> None:
+        forge = FakeForge()
+        forge.files[(REPO, "docs/a b.md", "main")] = "the spec"
+        forge.files[("example/private", "deploy.yml", "main")] = "mode: 1"
+        forge.files[(REPO, ".env.prod", "main")] = "k=v"
+        raw = "https://raw.githubusercontent.com/"
+        body = f"{raw}{REPO}/main/docs/a%20b.md {raw}example/private/main/deploy.yml {raw}{REPO}/main/.env.prod"
+        found = collect(forge, REPO, 1, body, pages=None, now=1.0)
+        self.assertEqual([s.text for s in found.sources], ["the spec"])
+        whys = " | ".join(m.why for m in found.missing)
+        self.assertIn("read_repos", whys)  # another repository: only when listed
+        self.assertNotIn("k=v", found.render())  # a protected path is never read
 
     def test_comments_of_accounts_without_write_access_are_kept_apart(self) -> None:
         forge = FakeForge()

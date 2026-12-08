@@ -320,7 +320,7 @@ class FlowTest(unittest.TestCase):
                                             owner=owner, sleep=lambda s: None)  # fmt: skip
         self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
         said = h.notifier.sent[-1].body + " ".join(" ".join(v) for v in h.forge.notes.values())
-        self.assertIn("not in this repository", said)
+        self.assertIn("found the cause outside this repository: the provider fails", said)
         self.assertIn("the provider returned 503", said)
 
     def test_the_writer_gets_the_findings(self) -> None:

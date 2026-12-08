@@ -126,6 +126,7 @@ MAX_PR_NOTES = 20  # human review comments given to the writer in one go
 PR_NOTE_CHARS = 2000
 PR_NOTES_KEPT = 500  # how many comment ids are remembered as handed over
 PR_NOTES_BACKLOG = 200  # how many comments that did not fit in a batch are kept for the next one
+OUTSIDE_REPOSITORY = "not in this repository:"  # a blocked analysis that found the cause elsewhere (investigate.py)
 STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
 REVIEW_NOTE = "Reviewers found problems; they are listed in the reference material."
 NOTICE_CHARS = 1500  # how much of the open feedback and findings an owner notice carries
@@ -328,6 +329,8 @@ class TicketFlow:
                 done.append((ticket, self._owned(ticket, self._retry_fault)))
             elif self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge"):
                 done.append((ticket, self._owned(ticket, self._owner_merged)))
+            elif self._edited_since_block(ticket):
+                done.append((ticket, self._owned(ticket, self._wake_edited)))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
                 done.append((ticket, self._owned(ticket, self.settle)))
@@ -764,14 +767,26 @@ class TicketFlow:
             if failures + 1 < ANALYSIS_TRIES:  # before any work: a short wait, then once more
                 return self._wait_resource(ticket, "the analysis before work gave no answer", seconds=120)
             return None
-        verdict = {"analysis_of": key, "analysis": found.to_fact()}
+        verdict: dict[str, object] = {"analysis_of": key, "analysis": found.to_fact()}
         if found.verdict != BLOCKED:
-            self._fact(ticket, **verdict)
+            self._fact(ticket, **verdict, analysis_blocked_of=None)
         elif began:  # an edit in the middle of the work: the text is analysed, the analysis the work follows stays
             self._fact(ticket, analysis_of=key)
         if found.verdict != BLOCKED:
             return None
-        why = "the analysis before work found that the ticket cannot be done as written: " + "; ".join(found.reasons)
+        outside = bool(found.reasons) and found.reasons[0].strip().lower().startswith(OUTSIDE_REPOSITORY)
+        if outside:
+            # The investigation found the cause, and it is not in this repository (data, a provider, another
+            # service): a diagnosis for whoever filed the ticket, not a requirement that is wrong.
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "outside_repository",
+                                                                 "key": key})  # fmt: skip
+            why = "the read-only investigation found the cause outside this repository: " + "; ".join(
+                r.strip()[len(OUTSIDE_REPOSITORY):].strip() if i == 0 else r for i, r in enumerate(found.reasons)
+            )
+        else:
+            why = "the analysis before work found that the ticket cannot be done as written: " + "; ".join(
+                found.reasons
+            )
         if found.suggestion:
             why += f". Suggested rewrite: {found.suggestion}"
         why = why[:3000]
@@ -783,8 +798,31 @@ class TicketFlow:
             return None
         # The block and the pause are one transaction: a crash between them would leave the ticket analysed and not
         # paused, and the writer would go on without the owner's say.
-        return self._wait_human(ticket, why + ". Edit the issue and resume it, or resume it as it is",
-                                along=[(EventKind.FACT, verdict)])
+        then = (". Narrow the issue to what this repository should change (an edit is analysed again by itself), or "
+                "close it; resume it as it is to work on it anyway") if outside else (
+                ". Edit the issue (it is analysed again by itself), or resume it as it is")
+        return self._wait_human(ticket, why + then, along=[(EventKind.FACT, {**verdict, "analysis_blocked_of": key})])
+
+    def _edited_since_block(self, ticket: str) -> bool:
+        """The ticket waits because its analysis blocked it, and its text has changed since (an edit, or a comment
+        of someone with write access: intake keeps both current). Edits never approve anything: the analysis runs
+        again on the new text and decides as it does for any ticket (SPEC §3)."""
+        facts = self.ledger.facts(ticket)
+        blocked = facts.get("analysis_blocked_of")
+        current = self.ledger.ticket(ticket)
+        return bool(blocked) and current.wake == f"owner:{ticket}" and self._key(facts) != blocked
+
+    def _wake_edited(self, ticket: str) -> Step:
+        target = self.ledger.ticket(ticket).resume_to or State.RUNNING
+        try:
+            self.ledger.move_ticket(
+                ticket, target, reason="its issue was edited: analysed again", slot_limit=self.limits.slots,
+                along=[(EventKind.GATE_DECISION, {"gate": "analysis", "decision": "edited_after_block"}),
+                       (EventKind.FACT, {"analysis_blocked_of": None})],
+            )  # fmt: skip
+        except SlotsFull:
+            return Step.PENDING  # the edit stays: woken once a slot frees
+        return Step.CLAIMED  # back in work: this pass begins it, and the analysis reads the new text
 
     def _key(self, facts: Mapping[str, object]) -> str:
         """What the ticket's analysis is tied to: its title, its body and the comments on it."""
@@ -2134,7 +2172,7 @@ class TicketFlow:
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
         reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "reviewer_faults": 0,
                                     "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
-                                    "ci_base_waits": 0, **_env_reset()}  # fmt: skip
+                                    "ci_base_waits": 0, "analysis_blocked_of": None, **_env_reset()}  # fmt: skip
         if fresh:
             reset.update(head="", base="")
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
