@@ -391,16 +391,16 @@ class Ledger:
     def adopt_merged(
         self, ticket_id: str, repo: str, *, reason: str, along: Sequence[tuple[EventKind, Payload]] = ()
     ) -> TicketState:
-        """Take over a ticket another host merged, to accept it here (gate/claims.py): new, or finished here
-        before, it starts at ``merged``. Like :meth:`reopen_ticket`, the one explicit way in; the change is on the
-        main branch already, so the ticket counts as pushed, and ``along`` (plain events) goes in the same
-        transaction."""
+        """Take over a ticket another host merged, to accept it here (gate/claims.py): new, eligible (seen, not
+        claimed), or finished here before, it starts at ``merged``. Like :meth:`reopen_ticket`, the one explicit
+        way in; the change is on the main branch already, so the ticket counts as pushed, and ``along`` (plain
+        events) goes in the same transaction."""
         if any(kind in _OWN_METHOD_KINDS for kind, _ in along):
             raise LedgerError("only plain events go along with a move")
         after = TicketState(State.MERGED, None, None)
         with self._tx():
             row = self._db.execute("SELECT state FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
-            if row is not None and State(row[0]) not in TERMINAL:
+            if row is not None and State(row[0]) not in TERMINAL and State(row[0]) is not State.ELIGIBLE:
                 raise TransitionError(f"{ticket_id} is {row[0]} here: it is not taken over")
             seq = self._append(
                 EventKind.TICKET,

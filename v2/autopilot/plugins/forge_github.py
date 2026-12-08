@@ -649,7 +649,7 @@ class GitHubForge:
         for line in listed.stdout.decode("utf-8", "replace").splitlines():
             oid, _, name = line.partition("\t")
             number = name[len(_CLAIMS):]
-            if _SHA.match(oid) and name.startswith(_CLAIMS) and number.isdigit():
+            if _SHA.match(oid) and name.startswith(_CLAIMS) and re.fullmatch(r"[1-9][0-9]{0,8}", number):
                 refs[int(number)] = oid
         missing = [oid for oid in refs.values() if oid not in self._claim_texts]
         if missing:  # one fetch brings every claim commit this host has not read yet
@@ -659,8 +659,11 @@ class GitHubForge:
                 raise ForgeTemporaryError(f"claims of {repo}: {_tail(done.stderr)}")
             for oid in missing:
                 shown = self._run_git(git_dir, "cat-file", "commit", oid)
-                if shown.returncode == 0:  # the message: after the header's blank line
-                    self._claim_texts[oid] = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:2000]
+                text = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:2000]  # after the header
+                if shown.returncode != 0 or not text.strip():
+                    # Never a guess: a claim that cannot be read is not someone's old claim (it may be live).
+                    raise ForgeTemporaryError(f"claims of {repo}: commit {oid[:12]} could not be read")
+                self._claim_texts[oid] = text
         return {n: ClaimRef(oid, self._claim_texts.get(oid, "")) for n, oid in refs.items()}
 
     def put_claim(self, repo: str, issue: int, text: str, *, expected: str | None) -> str:
@@ -691,7 +694,11 @@ class GitHubForge:
         if done.returncode == 0:
             return
         said = _tail(done.stderr)
-        if re.search(r"stale info|\[rejected\]|denied|403|already exists", said):
+        # Only a failed compare is a claim lost to another host. A rule or permission that refuses the ref is the
+        # code host's configuration: it is reported as trouble (and told), never taken for a race lost.
+        if re.search(r"stale info|already exists|fetch first", said) or (
+            "[rejected]" in said and "remote rejected" not in said
+        ):
             raise ForgeRejected(f"claim {refspec}: {said}")
         raise ForgeTemporaryError(f"claim {refspec}: {said}")
 

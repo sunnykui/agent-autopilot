@@ -600,9 +600,20 @@ class TicketFlow:
             try:
                 self.ledger.move_ticket(ticket, State.CLAIMED, reason="assigned", slot_limit=self.limits.slots)
             except SlotsFull:
+                self._unclaim_remote(cfg, issue.number)  # not worked here after all: another host may take it
                 return None
             return ticket
         return None
+
+    def _unclaim_remote(self, cfg: RepoConfig, number: int) -> None:
+        if self.claims is None:
+            return
+        try:
+            claim = self.claims.of(cfg.repo).get(number)
+            if claim is not None and self.claims.mine(claim) and claim.state == CLAIMED:
+                self.claims.drop(claim)
+        except (ForgeTemporaryError, ForgeRejected):
+            pass  # left to the sync: an eligible ticket's claim of this host goes there too
 
     def _reopened(self, cfg: RepoConfig, ticket: str, issue: Issue) -> bool:
         """A finished ticket whose issue is open and assigned to the owner again (the listing says so, and so does
@@ -681,17 +692,17 @@ class TicketFlow:
         assert self.claims is not None
         try:
             claim = self.claims.of(cfg.repo).get(number)
-            if claim is None:
-                return self.claims.take(cfg.repo, number) is not None
-            if self.claims.mine(claim):
+            if claim is not None and self.claims.mine(claim):
                 return claim.state == CLAIMED  # merged and handed off: the accepting host has it now
-            if claim.state == MERGED or self.claims.fresh(claim):
+            if claim is not None and (claim.state == MERGED or self.claims.fresh(claim)):
                 return False
-            # A host stopped renewing its claim long ago: taken over, unless a pull request of the ticket is open
-            # (someone may still be at it; the owner decides then).
+            # No claim, or one a host stopped renewing long ago: claimed (taken over), unless a pull request of the
+            # ticket is open (a host may still be at it, or worked it before claims were on; the owner decides).
             if self.forge.find_pull_request(cfg.repo, branch_of(f"{cfg.repo}#{number}")) is not None:
                 return False
             taken = self.claims.take(cfg.repo, number, expected=claim)
+            if claim is None:
+                return taken is not None
         except (ForgeTemporaryError, ForgeRejected):
             return False
         if taken is not None:
@@ -721,59 +732,127 @@ class TicketFlow:
         local = {int(t[len(prefix):]): t for t in self.ledger.tickets() if t.startswith(prefix)
                  and t[len(prefix):].isdigit() and self.ledger.ticket_repo(t) == cfg.repo}  # fmt: skip
         for number, ticket in local.items():
-            state = self.ledger.ticket(ticket).state
-            claim = remote.get(number)
-            adopted = claim is not None and self.ledger.facts(ticket).get("adopted_claim") == claim.oid
-            if state in TERMINAL:
-                if claim is not None and ((book.mine(claim) and claim.state == CLAIMED)
-                                          or (claim.state == MERGED and accepts and adopted)):  # fmt: skip
-                    book.drop(claim)  # finished here: the claim goes
-                continue
-            if state is State.ELIGIBLE or (cfg.handoff and state in _FINISH_WALK):
-                continue  # not claimed here yet / being handed off (_hand_off)
-            if claim is None:
-                book.take(cfg.repo, number)  # worked here from before claims, or the claim was lost: claimed now
-            elif book.mine(claim) and claim.state == CLAIMED:
-                book.beat(claim)
-            elif claim.state == MERGED and accepts and adopted:
-                if state not in _FINISH_WALK:  # its acceptance failed and it is fixed here: this host works it now
-                    book.take(cfg.repo, number, expected=claim)
-                continue
-            else:
-                self._claimed_elsewhere(ticket, claim, state)
+            try:
+                self._sync_ticket_claim(cfg, number, ticket, remote.get(number), accepts)
+            except (ForgeTemporaryError, ForgeRejected) as error:
+                self._claims_failed(cfg, error)
         if accepts:
             for number, claim in remote.items():
-                known = local.get(number)
                 if claim.state != MERGED or book.mine(claim):
                     continue
-                if known is not None and (self.ledger.ticket(known).state not in TERMINAL
-                                          or self.ledger.facts(known).get("adopted_claim") == claim.oid):  # fmt: skip
-                    continue
-                self._adopt_merged(cfg, number, claim)
+                try:
+                    self._adopt_if_due(cfg, number, claim, local.get(number))
+                except (ForgeTemporaryError, ForgeRejected) as error:
+                    self._claims_failed(cfg, error)
+
+    def _claims_failed(self, cfg: RepoConfig, error: Exception) -> None:
+        """A claim could not be written (or checked): told once a day per repository, never urgent; the ticket
+        is tried again next pass."""
+        day = int(self.clock() // 86400)
+        self.notifier.notify(Notice(f"{cfg.repo}:claims:{day}", f"{cfg.repo}: claims on the code host fail",
+                                    f"writing a claim ref (refs/autopilot/claims/*) failed: {redact(str(error))[:300]}."
+                                    " A rule of the code host that refuses these refs stops several hosts from sharing"
+                                    " the repository safely.", False))  # fmt: skip
+
+    def _sync_ticket_claim(self, cfg: RepoConfig, number: int, ticket: str, claim: Claim | None,
+                           accepts: bool) -> None:  # fmt: skip
+        book = self.claims
+        assert book is not None
+        state = self.ledger.ticket(ticket).state
+        adopted = claim is not None and self.ledger.facts(ticket).get("adopted_claim") == claim.oid
+        if state in TERMINAL or state is State.ELIGIBLE:
+            if claim is not None and ((book.mine(claim) and claim.state == CLAIMED)
+                                      or (state in TERMINAL and claim.state == MERGED and accepts
+                                          and adopted)):  # fmt: skip
+                book.drop(claim)  # finished here (or never claimed here after all): the claim goes
+            return
+        if cfg.handoff and state in _FINISH_WALK:
+            return  # being handed off (_hand_off)
+        if claim is None:
+            book.take(cfg.repo, number)  # worked here from before claims, or the claim was lost: claimed now
+        elif book.mine(claim) and claim.state == CLAIMED:
+            book.beat(claim)
+        elif claim.state == MERGED and accepts and adopted:
+            if state not in _FINISH_WALK:  # its acceptance failed and it is fixed here: this host works it now
+                book.take(cfg.repo, number, expected=claim)
+        else:
+            self._claimed_elsewhere(ticket, claim, state)
+
+    def _adopt_if_due(self, cfg: RepoConfig, number: int, claim: Claim, known: str | None) -> None:
+        """A merged claim of another host, on the accepting host: adopted unless the ticket is in work here, was
+        adopted from this claim already, or was itself merged here with the same commit (a hand-off that crashed
+        half way): then only the stale claim goes."""
+        assert self.claims is not None
+        if known is not None:
+            state = self.ledger.ticket(known).state
+            facts = self.ledger.facts(known)
+            if state not in TERMINAL and state is not State.ELIGIBLE:
+                return
+            if facts.get("adopted_claim") == claim.oid:
+                return
+            if state in TERMINAL and claim.merge_sha and facts.get("merge_sha") == claim.merge_sha:
+                self.claims.drop(claim)
+                return
+        self._adopt_merged(cfg, number, claim)
 
     def _claimed_elsewhere(self, ticket: str, claim: Claim, state: State) -> None:
         """Another host holds the claim of a ticket this host works (it took over a claim this host could not renew
         for hours): two hosts must not both write. Work stops here; the owner decides which host goes on."""
         if self.ledger.facts(ticket).get("claimed_elsewhere") == claim.oid:
-            return
-        self._fact(ticket, claimed_elsewhere=claim.oid)
-        why = (f"host {claim.host} claims this ticket too (since {claim.claimed_at}); this host stopped working it so "
-               "that two hosts never write for one ticket. Resume it here only if the other host no longer works it")
-        self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "claims", "decision": "claimed_elsewhere",
-                                                             "host": claim.host})  # fmt: skip
-        if state in WAITING or state in _FINISH_WALK:
+            return  # stopped for this claim once already (and the owner may have resumed it here since)
+        why = _claimed_why(claim)
+        along: list[tuple[EventKind, Mapping[str, object]]] = [
+            (EventKind.FACT, {"claimed_elsewhere": claim.oid}),
+            (EventKind.GATE_DECISION, {"gate": "claims", "decision": "claimed_elsewhere", "host": claim.host}),
+        ]
+        if state in WAITING or state in _FINISH_WALK:  # nothing is written for it here meanwhile: told, at once
+            for kind, payload in along:
+                self.ledger.record(kind, ticket, payload)
             self._notify(ticket, "claimed elsewhere", why, urgent=True)
             return
-        self._owned(ticket, lambda t: self._try_wait(t, lambda: self._wait_human(t, why)))
+        # Recorded only with the stop itself: a stop that could not happen now (a worker at the ticket) is tried
+        # again next pass; the worker's own next write stops at _halt meanwhile.
+        if self._owned(ticket, lambda t: self._try_wait(t, lambda: self._wait_human(t, why, along))) is Step.WAITING:
+            self._notify(ticket, "claimed elsewhere", why, urgent=True)
+
+    def _foreign_claim(self, ticket: str, cfg: RepoConfig) -> Claim | None:
+        """Read now, before a write for a ticket being worked: a live claim of another host that this host has not
+        stopped for yet. None when the claims are off, cannot be read (the write itself goes on), or are this
+        host's; also for the merged claim of a ticket adopted here, and once the owner resumed it after a stop."""
+        if self.claims is None:
+            return None
+        facts = self.ledger.facts(ticket)
+        try:
+            claim = self.claims.of(cfg.repo, fresh=True).get(_int(facts.get("issue")))
+        except (ForgeTemporaryError, ForgeRejected):
+            return None
+        if claim is None or self.claims.mine(claim) or facts.get("claimed_elsewhere") == claim.oid:
+            return None
+        if facts.get("adopted_claim") == claim.oid:
+            return None  # merged elsewhere, accepted (and fixed forward) here: the sync takes it over
+        return claim if claim.state == MERGED or self.claims.fresh(claim) else None
 
     def _adopt_merged(self, cfg: RepoConfig, number: int, claim: Claim) -> None:
         """A ticket another host merged (and does not accept): it starts here at merged, and the acceptance runs."""
         ticket = f"{cfg.repo}#{number}"
         try:
             view = self.forge.issue_view(cfg.repo, number)
+            pull = self.forge.pull_request(cfg.repo, claim.pull) if claim.pull else None
         except (ForgeTemporaryError, ForgeRejected):
             return  # read again next pass
         if view is None:
+            return
+        # A claim is a ref anyone with push access can write: nothing is accepted (or closed) on its word alone.
+        # The pull request must be the ticket's own, merged into the base branch with the commit the claim names,
+        # and the issue one this host would take itself.
+        assigned = cfg.assignee.casefold() in {name.casefold() for name in view.assignees}
+        genuine = (pull is not None and pull.merged and bool(claim.merge_sha) and pull.merge_sha == claim.merge_sha
+                   and pull.base_branch == cfg.base_branch and pull.head_branch == branch_of(ticket))  # fmt: skip
+        if view.is_pull or not assigned or (cfg.require_label and cfg.require_label not in view.labels) or not genuine:
+            self.notifier.notify(Notice(f"{ticket}:adoption:{claim.oid[:12]}", f"{ticket}: merged claim not taken",
+                                        f"host {claim.host} says it merged #{claim.pull} ({claim.merge_sha[:12]}) for"
+                                        " this issue, but the pull request or the issue does not match: nothing is"
+                                        " accepted or closed for it here.", False))  # fmt: skip (told once: its key)
             return
         issue = Issue(number, view.title, view.body, view.labels, view.assignees, view.author)
         facts: dict[str, object] = {
@@ -781,6 +860,7 @@ class TicketFlow:
             "merge_sha": claim.merge_sha, "branch": branch_of(ticket), "head": "", "base": "", "feedback": [],
             "hints": [], "fix_forwards": 0, "fix_forward_wait": "", "adopted": True, "adopted_claim": claim.oid,
             "adopted_from": claim.host, "claimed_elsewhere": None,
+            "acceptance_failures": 0, "receipt_missing": 0, "acceptance_round": "", "acceptance_failed": "",
         }  # fmt: skip
         self.ledger.adopt_merged(
             ticket, cfg.repo, reason=f"merged by host {claim.host} in #{claim.pull}: accepted here",
@@ -807,7 +887,10 @@ class TicketFlow:
             if claim is not None and not self.claims.mine(claim):
                 self._claimed_elsewhere(ticket, claim, current)
                 return Step.IDLE
-            done = claim is not None and claim.state == MERGED and claim.merge_sha == merge_sha  # after a restart
+            # After a restart: the merged claim is there already, or was there and the accepting host has finished
+            # (accepted, closed the issue and removed the claim): nothing is written again either way.
+            done = (claim is not None and claim.state == MERGED and claim.merge_sha == merge_sha) or (
+                claim is None and self.forge.issue_closed(cfg.repo, number))
             if not done and self.claims.hand_off(claim, cfg.repo, number, pull, merge_sha) is None:
                 return Step.IDLE  # changed meanwhile: read again next pass
         except (ForgeTemporaryError, ForgeRejected):
@@ -1020,6 +1103,10 @@ class TicketFlow:
                         f"should change and remove the label to have it worked.\n\n<!-- {tag} -->")
                 self.broker.comment(cfg.repo, number, text, ticket_id=ticket, generation=self.ledger.generation())
             self.broker.add_label(cfg.repo, number, label, ticket_id=ticket, generation=self.ledger.generation())
+            if not self.forge.held(cfg.repo, number, label):
+                # Put on but not holding (the label rule counts only labels set by people with write access, and
+                # the token's user may not be one): let go now, it would only be picked up again next pass.
+                raise ForgeRejected(f"the label {label} was put on but does not hold the issue")
         except OutcomeUnknown:
             return self._wait_resource(ticket, "a write to the code host has an unknown outcome", seconds=300)
         except (Refused, ForgeTemporaryError, ForgeRejected, LedgerError) as error:
@@ -2606,6 +2693,14 @@ class TicketFlow:
             held = True
         if held:
             return self._park_held(ticket)
+        other = self._foreign_claim(ticket, cfg)
+        if other is not None:
+            along = [(EventKind.FACT, {"claimed_elsewhere": other.oid}),
+                     (EventKind.GATE_DECISION, {"gate": "claims", "decision": "claimed_elsewhere",
+                                                "host": other.host})]  # fmt: skip
+            step = self._wait_human(ticket, _claimed_why(other), along)
+            self._notify(ticket, "claimed elsewhere", _claimed_why(other), urgent=True)
+            return step
         return None
 
     # -- intake that keeps failing --------------------------------------------------------------------------
@@ -2872,6 +2967,11 @@ def _own_note(body: str) -> bool:
     """A note the gate wrote: its tag is the last thing it writes, on a line of its own. A quote-reply carries the
     tag inside a "> " line, in the middle of the owner's own words."""
     return _TRAILING_MARKER.search(body) is not None
+
+
+def _claimed_why(claim: Claim) -> str:
+    return (f"host {claim.host} claims this ticket too (since {claim.claimed_at}); this host stopped working it so "
+            "that two hosts never write for one ticket. Resume it here only if the other host no longer works it")
 
 
 def _kind(issue: Issue) -> str:

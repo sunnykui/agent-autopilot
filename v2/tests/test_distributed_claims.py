@@ -1,4 +1,4 @@
-"""Two hosts watch one repository (gate/claims.py, SPEC §4.6): each ticket is worked by one of them, a merge on the
+"""Two hosts watch one repository (gate/claims.py, SPEC §4.5): each ticket is worked by one of them, a merge on the
 host without the acceptance is handed to the host with it, and finished tickets leave no claim behind.
 
 Two independent flows and ledgers share one code host (a FakeForge): ``vps1`` runs the acceptance, ``vps2`` hands
@@ -11,9 +11,20 @@ import json
 import unittest
 
 from autopilot.gate.acceptance import Acceptance, AcceptSpec
-from autopilot.gate.claims import CLAIMED, HEARTBEAT_SECONDS, LEASE_SECONDS, MERGED, Claim, ClaimBook, decode
+from autopilot.gate.claims import (
+    CLAIMED,
+    HEARTBEAT_SECONDS,
+    LEASE_SECONDS,
+    MERGED,
+    SKEW_SECONDS,
+    Claim,
+    ClaimBook,
+    decode,
+)
 from autopilot.gate.flow import Limits, Step, TicketFlow
-from autopilot.kernel.interfaces import CheckState, ClaimRef, IssueView
+from autopilot.gate.workers import ticket_lock
+from autopilot.kernel import locks
+from autopilot.kernel.interfaces import CheckState, ClaimRef, IssueView, PullRequest
 from autopilot.kernel.ledger import EventKind, LedgerError
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeNotifier
@@ -256,10 +267,6 @@ class SingleHostTest(unittest.TestCase):
         self.assertEqual(h.forge.claims, {})
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ConfigTest(unittest.TestCase):
     def build(self, gate_extra: str, repo_extra: str) -> object:
         import tempfile
@@ -305,3 +312,110 @@ class ConfigTest(unittest.TestCase):
             from autopilot.gate.acceptance import parse
 
             parse({"handoff": True, "command": "accept"}, "x")
+
+
+class ReviewFixesTest(TwoHosts):
+    """What an outside review of the claims found (2026-12-09), each pinned."""
+
+    def take_away(self, host: str = "vps2") -> Claim:
+        now = int(self.one.now[0])
+        other = Claim(host, REPO, 1, CLAIMED, now, now)
+        self.forge.claims[(REPO, 1)] = ClaimRef("e" * 40, other.text())
+        return decode(REPO, 1, self.forge.claims[(REPO, 1)])
+
+    def test_a_stop_a_busy_worker_blocked_is_tried_again(self) -> None:
+        self.flow1.run_once()
+        self.take_away()
+        self.forge.checks.pop((REPO, self.one.head_of(TICKET)), None)
+        with locks.held(ticket_lock(self.one.ledger, TICKET), wait=0):  # a worker of vps1 is at the ticket
+            self.flow1.run_once()
+        self.assertIsNot(self.one.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertIsNone(self.one.ledger.facts(TICKET).get("claimed_elsewhere"))  # not taken as done
+        self.flow1.run_once()
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+
+    def test_a_write_for_a_ticket_another_host_claimed_stops_before_it_happens(self) -> None:
+        self.flow1.run_once()
+        claim = self.take_away()
+        cfg = self.flow1.repos[REPO]
+        self.assertEqual(self.flow1._halt(TICKET, cfg), Step.WAITING)  # a worker's next write stops here
+        self.assertEqual(self.one.ledger.facts(TICKET).get("claimed_elsewhere"), claim.oid)
+        self.assertIsNone(self.flow1._halt(TICKET, cfg))  # stopped once for this claim: resumed, it goes on
+
+    def test_a_claim_won_but_no_slot_free_is_given_back(self) -> None:
+        from autopilot.kernel.ledger import SlotsFull
+
+        real = self.one.ledger.move_ticket
+
+        def full(ticket: str, to: State, **kw: object) -> object:
+            if to is State.CLAIMED:
+                raise SlotsFull("full")
+            return real(ticket, to, **kw)  # type: ignore[arg-type]
+
+        self.one.ledger.move_ticket = full  # type: ignore[method-assign,assignment]
+        self.flow1.run_once()  # another process took the last slot between intake's count and its move
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.ELIGIBLE)
+        self.assertIsNone(self.claim())  # vps2 may take it now
+        self.one.ledger.move_ticket = real  # type: ignore[method-assign]
+        self.assertEqual(self.flow2.run_once(), [(TICKET, Step.PUBLISHED)])
+
+    def test_a_forged_merged_claim_is_never_accepted_or_closed(self) -> None:
+        now = int(self.one.now[0])
+        forged = Claim("vps2", REPO, 1, MERGED, now, now, pull=9, merge_sha="abc")
+        self.forge.claims[(REPO, 1)] = ClaimRef("d" * 40, forged.text())
+        self.forge.pulls[(REPO, 9)] = PullRequest(9, "some-other-branch", "h", merged=True, base_branch="main",
+                                                  merge_sha="abc")  # fmt: skip
+        self.flow1.repos = {REPO: dataclasses.replace(self.flow1.repos[REPO], limits=Limits(
+            max_published_open=0, max_writer_runs=4))}  # fmt: skip  # vps1 takes nothing new itself
+        self.flow1.run_once()
+        with self.assertRaises(LedgerError):
+            self.one.ledger.ticket(TICKET)  # not adopted
+        self.assertTrue(any("merged claim not taken" in n.title for n in self.one.notifier.sent))
+
+    def test_heartbeats_from_the_future_and_odd_refs_hold_nothing(self) -> None:
+        book = self.flow1.claims
+        assert book is not None
+        now = int(self.one.now[0])
+        self.assertFalse(book.fresh(Claim("vps2", REPO, 1, CLAIMED, now, now + SKEW_SECONDS + 1)))
+        self.assertTrue(book.fresh(Claim("vps2", REPO, 1, CLAIMED, now, now + 5)))
+        for text in ('{"v":1,"host":"vps2","state":"claimed","claimed_at":1e400,"heartbeat_at":1}',
+                     '{"v":1,"host":"Bad Host","state":"claimed","claimed_at":1,"heartbeat_at":1}',
+                     '{"v":1,"host":"vps2","state":"claimed","claimed_at":true,"heartbeat_at":1}', ""):  # fmt: skip
+            claim = decode(REPO, 1, ClaimRef("c" * 40, text))
+            self.assertEqual(claim.host, "?")
+            self.assertFalse(book.fresh(claim))
+
+    def test_a_hand_off_whose_claim_the_acceptance_host_already_removed_finishes_quietly(self) -> None:
+        self.flow2.run_once()
+        real = self.flow2._hand_off
+        self.flow2._hand_off = lambda ticket: Step.IDLE  # type: ignore[method-assign]  # vps2 stops before handing off
+        self.merge_on(self.two, self.flow2)
+        self.flow2._hand_off = real  # type: ignore[method-assign]
+        facts = self.two.ledger.facts(TICKET)
+        assert self.flow2.claims is not None
+        self.flow2.claims.new_pass()
+        mine = self.flow2.claims.of(REPO)[1]
+        self.flow2.claims.hand_off(mine, REPO, 1, int(str(facts["pull"])), str(facts["merge_sha"]))
+        del self.forge.claims[(REPO, 1)]  # vps1 accepted, closed the issue and removed the claim meanwhile
+        self.forge.closed_issues.add((REPO, 1))
+        self.flow2.run_once()
+        self.assertIs(self.two.ledger.ticket(TICKET).state, State.CLOSED)
+        self.assertIsNone(self.claim())  # no merged claim written again (it would be adopted a second time)
+
+    def test_a_merged_claim_of_a_ticket_merged_here_is_not_adopted_again(self) -> None:
+        self.flow1.run_once()
+        self.merge_on(self.one, self.flow1)
+        sha = str(self.one.ledger.facts(TICKET)["merge_sha"])
+        self.one.ledger.move_ticket(TICKET, State.DEPLOYED, reason="t")
+        self.one.ledger.move_ticket(TICKET, State.VERIFIED, reason="t")
+        self.one.ledger.move_ticket(TICKET, State.CLOSED, reason="t")
+        now = int(self.one.now[0])
+        stale = Claim("vps2", REPO, 1, MERGED, now, now, pull=1, merge_sha=sha)
+        self.forge.claims[(REPO, 1)] = ClaimRef("b" * 40, stale.text())
+        self.flow1.run_once()
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.CLOSED)
+        self.assertIsNone(self.claim())  # only the stale claim went
+
+
+if __name__ == "__main__":
+    unittest.main()

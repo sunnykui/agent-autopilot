@@ -1,4 +1,4 @@
-"""Which host works which ticket, when several hosts watch the same repositories (SPEC §4.6).
+"""Which host works which ticket, when several hosts watch the same repositories (SPEC §4.5).
 
 A claim is a ref on the code host, ``refs/autopilot/claims/<issue>``, pointing at a commit without parents over the
 empty tree whose message is one line of JSON (``Claim``). Outside ``refs/heads`` and ``refs/tags`` it starts no CI
@@ -28,6 +28,9 @@ LEASE_SECONDS = 7200  # a claim without a heartbeat for this long may be taken o
 HEARTBEAT_SECONDS = 1200  # how often a host renews the claims of the tickets it works
 CLAIMED, MERGED = "claimed", "merged"
 HOST_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+SKEW_SECONDS = 600  # a heartbeat further in the future than this is no heartbeat (a broken clock, or a forged ref)
+UNKNOWN = "?"  # the host of a claim that cannot be read
+_STAMP = 10**12  # times are whole seconds; anything larger is no time
 
 
 @dataclass(frozen=True)
@@ -54,12 +57,16 @@ def decode(repo: str, issue: int, ref: ClaimRef) -> Claim:
     try:
         raw = json.loads(ref.text.strip().splitlines()[0])
         assert isinstance(raw, dict) and raw.get("v") == 1 and raw.get("state") in (CLAIMED, MERGED)
+        stamps = [raw["claimed_at"], raw["heartbeat_at"]]
+        assert all(type(t) is int and abs(t) < _STAMP for t in stamps)
         pull = raw.get("pull")
-        return Claim(str(raw["host"]), repo, issue, str(raw["state"]), int(raw["claimed_at"]),
-                     int(raw["heartbeat_at"]), pull if isinstance(pull, int) else None,
-                     str(raw.get("merge_sha") or ""), ref.oid)  # fmt: skip
-    except (ValueError, KeyError, TypeError, AssertionError, IndexError):
-        return Claim("?", repo, issue, CLAIMED, 0, 0, oid=ref.oid)
+        host = raw["host"]
+        assert isinstance(host, str) and HOST_ID.match(host)
+        return Claim(host, repo, issue, str(raw["state"]), stamps[0], stamps[1],
+                     pull if type(pull) is int and 0 < pull < _STAMP else None,
+                     str(raw.get("merge_sha") or "")[:64], ref.oid)  # fmt: skip
+    except (ValueError, KeyError, TypeError, AssertionError, IndexError, OverflowError):
+        return Claim(UNKNOWN, repo, issue, CLAIMED, 0, 0, oid=ref.oid)
 
 
 @dataclass
@@ -74,17 +81,22 @@ class ClaimBook:
     def new_pass(self) -> None:
         self._seen = {}
 
-    def of(self, repo: str) -> dict[int, Claim]:
-        """Every claim of ``repo`` (issue -> claim). Raises ``ForgeTemporaryError`` when it cannot be read."""
+    def of(self, repo: str, *, fresh: bool = False) -> dict[int, Claim]:
+        """Every claim of ``repo`` (issue -> claim), read once a pass (``fresh``: read now, as before a write of a
+        ticket worker, which lives outside the passes). Raises ``ForgeTemporaryError`` when it cannot be read."""
         if self._seen is None:
             self._seen = {}
-        if repo not in self._seen:
+        if fresh or repo not in self._seen:
             refs: Mapping[int, ClaimRef] = self.forge.claim_refs(repo)
             self._seen[repo] = {n: decode(repo, n, ref) for n, ref in refs.items()}
         return self._seen[repo]
 
     def fresh(self, claim: Claim) -> bool:
-        return self.clock() - claim.heartbeat_at < LEASE_SECONDS
+        """A heartbeat within the lease. One far in the future counts as none (it would hold the issue forever)."""
+        if claim.host == UNKNOWN:
+            return False
+        age = self.clock() - claim.heartbeat_at
+        return -SKEW_SECONDS <= age < LEASE_SECONDS
 
     def mine(self, claim: Claim | None) -> bool:
         return claim is not None and claim.host == self.host
