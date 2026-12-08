@@ -195,8 +195,10 @@ def read_long_token(spec):
         return None
     with os.fdopen(fd, encoding="utf-8") as handle:
         st = os.fstat(handle.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_size > 4096:
-            raise ValueError("the token file must be a plain file only its owner can read")
+        parent = os.stat(os.path.dirname(spec["path"]))
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_size > 4096 or st.st_uid != parent.st_uid \
+                or parent.st_mode & 0o022:
+            raise ValueError("the token file must be a plain file only its owner can read, in their own directory")
         token = handle.read().strip()
     if not LONG_TOKEN.fullmatch(token):
         raise ValueError("the token file does not hold a single token")

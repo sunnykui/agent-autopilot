@@ -59,14 +59,22 @@ def matching(paths: Sequence[str], globs: Sequence[str]) -> list[str]:
     return [p for p in paths if any(_glob(g).match(p) for g in globs)]
 
 
-def needs_spec(analysis: Analysis | None, config: E2eConfig, *, unanalysed: bool = False) -> bool:
+def needs_spec(
+    analysis: Analysis | None, config: E2eConfig, *, unanalysed: bool = False, changed: Sequence[str] | None = None
+) -> bool:
     """Whether the requirement applies: it is on and the analysis has a browser case. ``unanalysed``: the analysis
     could not be made for the ticket's text, so nobody can say there is no browser case; the requirement stays
-    instead of being dropped silently."""
+    instead of being dropped silently, but only for a change that touches the site the specs drive (the files
+    under ``strip_prefix``; ``changed`` unknown or no prefix: it stays). A back-end change is never held for a
+    browser spec it cannot have."""
     if not config.on:
         return False
     if analysis is None:
-        return unanalysed
+        if not unanalysed:
+            return False
+        if changed is None or not config.strip_prefix:
+            return True
+        return any(path.startswith(config.strip_prefix) for path in changed)
     return any(c.check == "browser" for c in analysis.cases)
 
 

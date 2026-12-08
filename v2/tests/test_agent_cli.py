@@ -8,6 +8,7 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from typing import Any
 
 from autopilot.kernel.interfaces import (
     AgentAdapter,
@@ -221,7 +222,7 @@ class CostTest(unittest.TestCase):
         "cache_read": "usage.cache_read_input_tokens", "cache_write": "usage.cache_creation_input_tokens",
     }  # fmt: skip
 
-    def usage(self, event: object, **spec: object) -> object:
+    def usage(self, event: object, **spec: object) -> Any:
         return CliAgent(spec_from_mapping("x", {**SPEC, **spec}))._usage([event])
 
     def test_the_reported_cost_wins_and_cache_tokens_are_kept(self) -> None:
@@ -241,7 +242,9 @@ class CostTest(unittest.TestCase):
     def test_codex_input_already_contains_its_cache_reads(self) -> None:
         event = {"type": "turn.completed", "usage": {"input_tokens": 1_000_000, "cached_input_tokens": 600_000,
                                                       "output_tokens": 0}}  # fmt: skip
-        picks = {"input": "usage.input_tokens", "output": "usage.output_tokens", "cache_read": "usage.cached_input_tokens"}
+        picks = {
+            "input": "usage.input_tokens", "output": "usage.output_tokens", "cache_read": "usage.cached_input_tokens",
+        }  # fmt: skip
         usage = self.usage(event, usage=picks, price=self.PRICE, input_includes_cache=True)
         self.assertAlmostEqual(usage.cost_usd, 0.4 * 2.0 + 0.6 * 0.5)
 

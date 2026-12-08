@@ -16,10 +16,12 @@ Configuration: /etc/autopilot/notify-mail.json, root-owned (the recipient lives 
 
 ``{subject}`` and ``{body}`` are replaced in whole arguments only (never a shell line). The body is HTML.
 A notice that cannot be sent stops the pass and is tried again on the next one, so the order holds; after
-``MAX_TRIES`` failed tries it is given up (and that is printed, so the journal shows it). The first run
+``MAX_TRIES`` failed tries a report is given up, after ``MAX_URGENT_TRIES`` an urgent notice (and that is
+printed, so the journal shows it). The first run
 starts at the end of the log: notices from before the mailer existed are not mailed.
 """
 
+import hashlib
 import html
 import json
 import os
@@ -31,8 +33,10 @@ import tempfile
 
 CONFIG_PATH = "/etc/autopilot/notify-mail.json"
 MAX_TRIES = 30
+MAX_URGENT_TRIES = 1440  # a day of passes: a notice the mail tool always refuses must not hold the rest forever
 MAX_BODY = 6000
 TIMEOUT = 60
+MAX_READ = 4 << 20
 
 
 def wanted(entry):
@@ -60,6 +64,11 @@ def body_of(entry):
     return f"<pre style=\"white-space:pre-wrap;font-family:monospace\">{html.escape(body)}</pre>"
 
 
+def label(entry):
+    """What the journal shows of a notice: a digest of its key, never the key itself (it is the gate's text)."""
+    return hashlib.sha256(str(entry.get("key", "")).encode()).hexdigest()[:12]
+
+
 def command(argv, entry):
     values = {"{subject}": subject_of(entry), "{body}": body_of(entry)}
     return [values.get(part, part) for part in argv]
@@ -67,17 +76,24 @@ def command(argv, entry):
 
 def read_new(path, offset):
     """Complete lines after ``offset``, and the offset after the last one. A log that shrank starts over."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    # Root reads a file the gate's account writes: never through a link, a pipe or a device, and never more
+    # than MAX_READ at once (a huge file is read over several passes).
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     with os.fdopen(fd, "rb") as handle:
-        size = os.fstat(handle.fileno()).st_size
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.stat(os.path.dirname(path) or ".").st_uid:
+            raise ValueError("the notices log is not a plain file of the gate's own")
+        size = st.st_size
         if offset > size:
             offset = 0
         handle.seek(offset)
-        data = handle.read()
+        data = handle.read(MAX_READ)
     lines, position = [], offset
     for raw in data.split(b"\n")[:-1]:  # the last piece has no newline yet: still being written
         position += len(raw) + 1
         lines.append((position, raw))
+    if not lines and len(data) >= MAX_READ:
+        lines.append((offset + len(data), b""))  # one line longer than any notice: skipped, not waited on
     return lines, size
 
 
@@ -113,6 +129,10 @@ def send(argv, user, entry):
 
     done = subprocess.run(command(argv, entry), env=env, cwd=owner.pw_dir, preexec_fn=drop,
                           stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT, check=False)  # fmt: skip
+    if done.returncode != 0:
+        # Not what it printed: a mail tool may echo its credentials. Run the command by hand to see it.
+        print(f"mail command exited {done.returncode} ({len(done.stderr)} bytes on stderr, not shown)",
+              file=sys.stderr)  # fmt: skip
     return done.returncode == 0
 
 
@@ -132,13 +152,15 @@ def run(cfg, sender=send):
                 ok = False
             if not ok:
                 state["tries"] = int(state.get("tries", 0)) + 1
-                if state["tries"] < MAX_TRIES:
+                # Something that waits for the owner is never given up: it is tried every pass until the mail
+                # tool works again (the journal says so). Only a report may be dropped after MAX_TRIES.
+                if state["tries"] < (MAX_URGENT_TRIES if entry.get("urgent") is True else MAX_TRIES):
                     save_state(cfg["state"], state)
-                    print(f"not sent yet: {str(entry.get('key'))[:80]} (try {state['tries']})", file=sys.stderr)
+                    print(f"not sent yet: {label(entry)} (try {state['tries']})", file=sys.stderr)
                     return 1
-                print(f"given up after {MAX_TRIES} tries: {str(entry.get('key'))[:80]}", file=sys.stderr)
+                print(f"given up after {state['tries']} tries: {label(entry)}", file=sys.stderr)
             else:
-                print(f"sent: {str(entry.get('key'))[:80]}")
+                print(f"sent: {label(entry)}")
         state = {"offset": position, "tries": 0}
         save_state(cfg["state"], state)
     if not lines:

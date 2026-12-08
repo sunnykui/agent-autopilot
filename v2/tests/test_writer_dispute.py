@@ -60,7 +60,7 @@ class DisputeFlowTest(Rounds):
         head = self.t.head_of(TICKET)
         self.assertEqual(self.ledger.review_families_passed(TICKET, head), {"other-family"})
         self.assertEqual(flow._open_findings(TICKET, head), [])
-        self.assertFalse([n for n in self.t.notifier.sent if "waiting_human" in n.subject])
+        self.assertFalse([n for n in self.t.notifier.sent if "waiting_human" in n.dedupe_key])
         costs = [e.payload["stage"] for e in self.ledger.events(kind=EventKind.COST)]
         self.assertIn("adjudicate", costs)
         self.assertEqual(flow._rounds(TICKET), 1)  # the adjudication is no review round
@@ -149,7 +149,7 @@ class ReworkDeltaTest(Rounds):
         self.writer_scripts(FIX, self.TIDY)
         flow = self.t.flow()
         flow.run_once()
-        earlier = next(e.payload["head_sha"] for e in self.ledger.events(kind=EventKind.EVIDENCE)
+        earlier = next(str(e.payload["head_sha"]) for e in self.ledger.events(kind=EventKind.EVIDENCE)
                        if e.payload.get("kind") == "review")  # fmt: skip
         base = str(self.ledger.facts(TICKET)["base"])
         self.assertTrue(flow._rework_only(TICKET, earlier, "other-family", base))
@@ -171,3 +171,34 @@ class ReworkDeltaTest(Rounds):
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
         self.assertEqual(len(self.t.review_agent.seen), 3)
+
+
+class AdjudicatorUnavailableTest(Rounds):
+    def test_an_adjudicator_that_cannot_run_is_a_wait_not_a_failure_of_the_writer(self) -> None:
+        from unittest import mock
+
+        from autopilot.gate.review import Reviewer
+        from autopilot.kernel.interfaces import SandboxBusy
+
+        DisputeFlowTest.disputing_writer(self)  # type: ignore[arg-type]
+        self.t.review_agent.answers = [FAIL]
+        with mock.patch.object(Reviewer, "adjudicate", side_effect=SandboxBusy("room busy")):
+            self.t.flow().run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.assertFalse([n for n in self.t.notifier.sent if "waiting_human" in n.dedupe_key])
+        self.assertNotIn(self.t.head_of(TICKET), diagnosis_heads(self.ledger.facts(TICKET).get("adjudicated_heads")))
+
+
+def diagnosis_heads(value: object) -> list[str]:
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+class E2eWithoutAnalysisTest(unittest.TestCase):
+    def test_without_an_analysis_only_a_change_to_the_site_needs_a_browser_spec(self) -> None:
+        from autopilot.gate import e2e
+
+        config = e2e.E2eConfig(specs=("apps/web/tests/e2e/**/*.spec.ts",), strip_prefix="apps/web/")
+        self.assertTrue(e2e.needs_spec(None, config, unanalysed=True))  # what the writer is told
+        self.assertTrue(e2e.needs_spec(None, config, unanalysed=True, changed=["apps/web/src/page.tsx"]))
+        self.assertFalse(e2e.needs_spec(None, config, unanalysed=True, changed=["services/api/main.py"]))
+        self.assertFalse(e2e.needs_spec(None, config, unanalysed=False, changed=["apps/web/src/page.tsx"]))

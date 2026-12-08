@@ -538,9 +538,8 @@ class Reviewer:
         self.ledger.record(
             EventKind.COST,
             ticket_id,
-            {"stage": "adjudicate", "agent": agent.name, "tokens": result.usage.total_tokens,
-             "usd": result.usage.cost_usd},
-        )  # fmt: skip
+            {"stage": "adjudicate", "agent": agent.name, **cost_fields(result.usage)},
+        )
         if result.end_reason is EndReason.NOT_LOGGED_IN:
             raise LoginUnavailable(f"{agent.name}: the login ran out during the adjudication")
         if quota.hit(result):

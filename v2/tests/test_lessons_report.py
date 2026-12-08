@@ -150,7 +150,8 @@ class BurningTest(ReportCase):
     def test_an_estimated_cost_counts_and_says_it_is_an_estimate(self) -> None:
         name = self.move(1)
         self.ledger.record(EventKind.COST, name, {"stage": "write", "usd": 1.0, "tokens": 10})
-        self.ledger.record(EventKind.COST, name, {"stage": "review", "usd": 0.5, "tokens": 10, "cost_source": "list_price"})
+        estimated = {"stage": "review", "usd": 0.5, "tokens": 10, "cost_source": "list_price"}
+        self.ledger.record(EventKind.COST, name, estimated)
         self.assertIn("- model cost: 1.50 USD (of which 0.50 USD estimated at list prices)", self.week())
 
 

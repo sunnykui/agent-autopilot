@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
 
 from autopilot.gate import e2e
 from autopilot.gate.flow import RepoConfig, Step, TicketFlow
@@ -134,8 +135,27 @@ class ReopenTest(Merged):
         del self.forge.threads[(REPO, 1)]  # assigned to the owner again (the listing still has it)
         self.now[0] += GRACE
         flow.run_once()
+        # Its pull request is still open (someone may be working on it): new work would push over it.
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        number = int(str(self.ledger.facts(TICKET)["pull"]))
+        self.forge.pulls[(REPO, number)] = replace(self.forge.pulls[(REPO, number)], closed=True)
+        flow.run_once()
         self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
         self.assertEqual(self.ledger.facts(TICKET)["reopens"], 1)
+
+    def test_a_hold_keeps_the_gate_from_closing_a_merged_issue(self) -> None:
+        flow = self.flow()
+        finish = flow._finish_merged
+        flow._finish_merged = lambda: None  # type: ignore[method-assign]
+        self.merge(flow)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.MERGED)
+        flow.repos[REPO] = replace(flow.repos[REPO], hold="owner hold")  # type: ignore[index]
+        finish()
+        self.assertNotIn((REPO, 1), self.forge.closed_issues)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.MERGED)
+        flow.repos[REPO] = replace(flow.repos[REPO], hold="")  # type: ignore[index]
+        finish()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.CLOSED)
 
     def test_an_issue_that_is_closed_on_the_host_is_never_started_even_when_listed(self) -> None:
         flow = self.finished()

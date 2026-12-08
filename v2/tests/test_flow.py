@@ -834,7 +834,11 @@ class FlowTest(unittest.TestCase):
 
         opened: list[Role] = []
         real_open = self.rooms.open
-        self.rooms.open = lambda role: (opened.append(role), real_open(role))[1]  # type: ignore[method-assign,assignment]
+        def counted(role: Role) -> Sandbox:
+            opened.append(role)
+            return real_open(role)
+
+        self.rooms.open = counted  # type: ignore[method-assign,assignment]
         self.rooms.check_login = refuse  # type: ignore[attr-defined]
         self.writer.login_need = lambda budget: ("claude", 1260)  # type: ignore[attr-defined]
         flow = self.flow()

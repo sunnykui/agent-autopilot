@@ -26,8 +26,10 @@ class MailerTest(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
-        self.cfg = {"log": os.path.join(self.dir, "notices.log"), "state": os.path.join(self.dir, "st", "s.json"),
-                    "run_as": "nobody", "argv": ["/bin/true", "--subject", "{subject}", "--body", "{body}"]}  # fmt: skip
+        self.cfg: dict[str, Any] = {
+            "log": os.path.join(self.dir, "notices.log"), "state": os.path.join(self.dir, "st", "s.json"),
+            "run_as": "nobody", "argv": ["/bin/true", "--subject", "{subject}", "--body", "{body}"],
+        }  # fmt: skip
         Path(self.cfg["log"]).write_text(_line("old:waiting_human:0", True))
         self.sent: list[dict[str, Any]] = []
         self.ok = True
@@ -62,9 +64,9 @@ class MailerTest(unittest.TestCase):
         mail.run(self.cfg, self.sender)
         self.assertEqual([e["key"] for e in self.sent], ["a:1", "b:1", "c:1"])
 
-    def test_a_notice_that_never_goes_out_is_given_up_and_does_not_block_the_rest(self) -> None:
+    def test_a_report_that_never_goes_out_is_given_up_and_does_not_block_the_rest(self) -> None:
         mail.run(self.cfg, self.sender)
-        self.append(_line("stuck:1", True) + _line("next:1", True))
+        self.append(_line("daily:stuck", False) + _line("next:1", True))
         self.ok = False
         for _ in range(mail.MAX_TRIES - 1):
             self.assertEqual(mail.run(self.cfg, self.sender), 1)
@@ -72,6 +74,29 @@ class MailerTest(unittest.TestCase):
         self.ok = True
         mail.run(self.cfg, self.sender)
         self.assertEqual([e["key"] for e in self.sent], ["next:1"])
+
+    def test_a_notice_that_waits_for_the_owner_is_never_given_up(self) -> None:
+        mail.run(self.cfg, self.sender)
+        self.append(_line("o/r#3:waiting_human:0", True))
+        self.ok = False
+        for _ in range(mail.MAX_TRIES + 5):  # far longer than a report is tried
+            self.assertEqual(mail.run(self.cfg, self.sender), 1)
+        self.ok = True
+        mail.run(self.cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["o/r#3:waiting_human:0"])
+
+    def test_a_line_longer_than_one_read_is_skipped(self) -> None:
+        mail.run(self.cfg, self.sender)
+        self.append("x" * (mail.MAX_READ + 10) + "\n" + _line("after:1", True))
+        for _ in range(3):
+            mail.run(self.cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["after:1"])
+
+    def test_a_log_that_is_not_a_plain_file_is_refused(self) -> None:
+        os.unlink(self.cfg["log"])
+        os.mkfifo(self.cfg["log"])
+        with self.assertRaises(ValueError):
+            mail.read_new(self.cfg["log"], 0)
 
     def test_values_replace_whole_arguments_only_and_the_body_is_escaped(self) -> None:
         argv = mail.command(["/bin/x", "--subject", "{subject}", "--body", "{body}", "x{body}"],

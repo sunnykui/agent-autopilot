@@ -586,7 +586,18 @@ class TicketFlow:
         except (ForgeTemporaryError, ForgeRejected):
             return False  # not knowing is no reason to start work: the next pass asks again
         assigned = view is not None and cfg.assignee.casefold() in {name.casefold() for name in view.assignees}
-        return view is not None and not view.is_pull and view.state == "open" and assigned
+        if view is None or view.is_pull or view.state != "open" or not assigned:
+            return False
+        pull = str(self.ledger.facts(ticket).get("pull") or "")
+        if pull.isdigit():
+            try:
+                old = self.forge.pull_request(cfg.repo, int(pull))
+            except (ForgeTemporaryError, ForgeRejected):
+                return False
+            if old is not None and not old.merged and not old.closed:
+                # Its pull request is still open (someone may be working on it): new work would push over it.
+                return False
+        return True
 
     def _reopen(self, ticket: str, issue: Issue) -> None:
         """Start a finished ticket again as fresh work: its history stays in the log, its per-attempt facts and
@@ -600,7 +611,8 @@ class TicketFlow:
             "verify_specs": [], "migration": None, "owner_merge": None, "needs_approval": None, "ci_pending": None,
             "merged_by_owner": None, "analysis_of": None, "analysis": None, "analysis_failed_of": None,
             "analysis_failures": 0, "pr_notes_seen": [], "pr_notes_backlog": [], "comment_pending": None,
-            "fault_retries": 0, "fault_code": None, **_env_reset(),
+            "fault_retries": 0, "fault_code": None, "adjudicated_heads": [], "adjudication": None,
+            "adjudicators_failed": [], "writer_said": None, "retro_failures": 0, **_env_reset(),
         }  # fmt: skip
         self.ledger.reopen_ticket(
             ticket, reason=f"issue #{issue.number} is open and assigned again",
@@ -623,6 +635,8 @@ class TicketFlow:
         if current not in _FINISH_WALK:
             return Step.IDLE
         cfg = self.repos[self.ledger.ticket_repo(ticket)]
+        if cfg.paused or cfg.hold or self._held(ticket):
+            return Step.IDLE  # a hold stops every write the gate would make, closing the issue too
         facts = self.ledger.facts(ticket)
         number = facts.get("issue")
         if isinstance(number, int):
@@ -1013,7 +1027,9 @@ class TicketFlow:
         changes = mirror.changes(base, mirror.tree_of(head))
         paths = [c.path for c in changes]
         analysis = self._analysis(facts)
-        if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)) and not e2e.matching(
+        if e2e.needs_spec(
+            analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts), changed=paths
+        ) and not e2e.matching(
             [c.path for c in changes if c.status != "D"], cfg.e2e_rules.specs
         ):
             # Not a review round and no test run: a plain check of the candidate's files, so it costs nothing.
@@ -1178,27 +1194,43 @@ class TicketFlow:
         else back to the writer once more with the reasoning."""
         head, feedback = str(facts["head"]), _texts(facts.get("feedback"))
         done = _texts(facts.get("adjudicated_heads"))
-        if head in done or not feedback or not feedback[0].startswith(REVIEW_NOTE):
+        if head in done or len(feedback) != 1 or not feedback[0].startswith(REVIEW_NOTE):
+            # Only reviewers' findings alone: a finding in a file the writer may not change (the owner's side note
+            # next to them) is the owner's to judge, never a model's.
             return None
         rounds = self._review_rounds(ticket, after=self._resume_seq(ticket, fresh=True))
         mine = next((r for r in rounds if r.head == head), None)
         priors = list(mine.findings)[:40] if mine is not None else []
         wrote = self._wrote_all(facts) | {writer.capabilities().family}
+        failed = set(_texts(facts.get("adjudicators_failed")))
         agent = next((a for a in self.review_agents
-                      if a.capabilities().family not in wrote and not self._quota_back(a.capabilities().family)), None)
-        if not priors or agent is None:
+                      if a.capabilities().family not in wrote | failed
+                      and not self._quota_back(a.capabilities().family)), None)  # fmt: skip
+        if not priors:
             return None
+        if agent is None:
+            others = [a for a in self.review_agents if a.capabilities().family not in wrote | failed]
+            if not others:
+                return None  # no family that could (still) judge it: the owner decides, as before
+            # Every other family is out of quota: a wait for the reset, not a failure of the writer.
+            back = min(self._quota_back(a.capabilities().family) for a in others)
+            return self._wait_resource(ticket, "waiting for an adjudicator's quota", seconds=self._seconds_until(back))
         texts = [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message}" for p in priors]
-        self._fact(ticket, adjudicated_heads=[*done, head])  # before the run: never twice for one head
+        family = agent.capabilities().family
+        # Counted as failed before the run: a run that dies with its worker is not tried with this family again.
+        self._fact(ticket, adjudicators_failed=[*failed, family])
         try:
             outcome = self.reviewers(cfg.repo).adjudicate(
                 agent, ticket, str(facts["base"]), head, str(facts.get("title", "")), str(facts.get("body", "")),
                 texts, disputes, **self._files_arg(ticket, facts))  # fmt: skip
-        except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError):
-            outcome = None
-        if outcome is None or not outcome.ran:
-            self._fact(ticket, adjudicated_heads=done)  # nobody answered: that is no adjudication
-            return None
+        except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
+            if isinstance(error, SandboxBusy):  # the room, not the family: the same family may try again
+                self._fact(ticket, adjudicators_failed=sorted(failed))
+            return self._wait_resource(ticket, f"the adjudicator could not run: {type(error).__name__}", seconds=300)
+        if not outcome.ran:
+            return self._wait_resource(ticket, "the adjudicator did not answer", seconds=300)
+        # Recorded only now that there is an answer: the owner's notice says "upheld" only when it was.
+        self._fact(ticket, adjudicated_heads=[*done, head], adjudicators_failed=[])
         gone = [priors[n - 1] for n in sorted(outcome.withdrawn)]
         left = [t for n, t in enumerate(texts, 1) if n not in outcome.withdrawn]
         verdict = " | ".join(f"F{n} {texts[n - 1][:120]}: {why}" for n, why in sorted(outcome.reasons.items()))
@@ -1240,6 +1272,12 @@ class TicketFlow:
                 continue
             blocking = any(isinstance(i, dict) and i.get("severity") in BLOCKING for i in kept)
             rest = {k: v for k, v in old.items() if k not in ("kind", "head_sha", "verdict", "family", "findings")}
+            answers = rest.get("checklist")
+            if not blocking and isinstance(answers, dict):
+                # A checklist question the family answered "problem" is not answered by the withdrawal: it is left
+                # out, so the head needs that question answered again before the family's pass counts.
+                rest["checklist"] = {k: a for k, a in answers.items()
+                                     if not (isinstance(a, dict) and a.get("problem") is True)}  # fmt: skip
             self.ledger.record_evidence(ticket, "review", head, Verdict.FAIL if blocking else Verdict.PASS,
                                         family=family, detail={**rest, "findings": kept,
                                                                "withdrawn": len(items) - len(kept)})  # fmt: skip
@@ -1800,7 +1838,8 @@ class TicketFlow:
             if event.payload.get("action") == "resume" and (event.payload.get("fresh") or not fresh):
                 last = event.seq
         for event in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket):
-            if event.payload.get("decision") == "fix_forward":  # failed acceptance: a new change, new rounds
+            # A failed acceptance, or an issue reopened after the ticket finished: a new change, new rounds.
+            if event.payload.get("decision") in ("fix_forward", "reopened"):
                 last = max(last, event.seq)
         return last
 
