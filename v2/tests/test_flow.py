@@ -178,7 +178,7 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertIn("could not publish: GET /repos/o/r/pulls", self.notifier.sent[-1].body)
-        self.assertTrue(self.notifier.sent[-1].urgent)  # a ticket that waits for the owner is told at once
+        self.assertFalse(self.notifier.sent[-1].urgent)  # about the ticket: in the day's report, not a mail now
 
     def test_review_defects_go_back_to_the_writer_then_pass(self) -> None:
         self.review_agent.answers = [FAIL, PASS]

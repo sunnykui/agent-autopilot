@@ -700,7 +700,7 @@ class TicketFlow:
                 told = self._owner_context(ticket)
                 self._notify(ticket, "exhausted",
                              f"used up its review rounds or writer runs.{told} {resume_hint(ticket)}",
-                             urgent=True)  # fmt: skip
+                             urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
             step = None if pending else self._write(ticket, cfg, facts)
             if step is Step.AGAIN:
@@ -2376,7 +2376,10 @@ class TicketFlow:
         if self.ledger.facts(ticket).get("needs_approval") is not None:
             self._fact(ticket, needs_approval=None)  # this pause is not the approval wait: no approval resumes it
         self.ledger.move_ticket(ticket, State.WAITING_HUMAN, reason=why, wake=f"owner:{ticket}", along=along)
-        self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=True)
+        # Into the day's report, not a mail now: what waits here is about the ticket itself (unclear, needs data
+        # from outside the code, no change to make, rounds used up). The issue gets a comment for whoever filed it.
+        # Only what the flow cannot pass without the owner (approvals, merges, migrations, freezes) is sent at once.
+        self._notify(ticket, "waiting_human", f"{why.rstrip('.')}. {resume_hint(ticket)}", urgent=False)
         return Step.WAITING
 
     def _epoch(self, ticket: str) -> int:
