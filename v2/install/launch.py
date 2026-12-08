@@ -548,13 +548,16 @@ def cmd_keep(cfg, args):
             return 0
         source_fd = open_run_dir(home, (".gate-deps", key), user.pw_uid)
         try:
-            return _keep_from(deps, key, final, f"/proc/self/fd/{source_fd}")
+            return _keep_from(deps, key, final, source_fd)
         finally:
             os.close(source_fd)
 
 
-def _keep_from(deps, key, final, source):
-    """Copy the tree ``source`` (a descriptor path, so it cannot be swapped for a link) into the cache."""
+def _keep_from(deps, key, final, source_fd):
+    """Copy the tree open as ``source_fd`` (a descriptor, so it cannot be swapped for a link) into the cache. The
+    copy program gets that descriptor under the same number (``pass_fds``): ``/proc/self/fd/N`` names it in the
+    copy's own process too, and without it N is closed there, or is some other file of the copy's own."""
+    source = f"/proc/self/fd/{source_fd}"
     # Measured before anything is copied, without following links: a huge tree never reaches the disk.
     total = files = 0
     for top, dirs, names in os.walk(source):
@@ -568,7 +571,7 @@ def _keep_from(deps, key, final, source):
     try:
         copy = ["/usr/bin/cp", "-R", "--no-dereference", "--preserve=mode,timestamps,links",
                 "--no-preserve=ownership", "--one-file-system", "--", source + "/.", staging]
-        done = subprocess.run(copy, check=False, capture_output=True, text=True)
+        done = subprocess.run(copy, check=False, capture_output=True, text=True, pass_fds=(source_fd,))
         if done.returncode != 0:
             raise RuntimeError(f"copy failed: {done.stderr.strip()[-300:]}")
         total = 0

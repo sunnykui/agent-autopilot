@@ -136,7 +136,11 @@ class KeepSourceTest(unittest.TestCase):
         cache = self.root / "cache"
         cache.mkdir()
         deps = {"dir": str(cache), "max_bytes": 10**6, "max_entries": 5}
-        launch._keep_from(deps, "k", str(cache / "k"), str(old))
+        fd = os.open(old, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)  # as keep calls it: by descriptor
+        try:
+            launch._keep_from(deps, "k", str(cache / "k"), fd)
+        finally:
+            os.close(fd)
         self.assertGreater((cache / "k").stat().st_mtime, 10**9)
         self.assertEqual((cache / "k" / "f").read_text(), "x")
 
