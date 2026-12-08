@@ -234,7 +234,7 @@ class Analyst:
             self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": STAGE, "decision": "no_answer",
                                                                  "agent": agent.name,
                                                                  "note": f"{result.end_reason.value}: "
-                                                                         f"{result.detail[:300]}"})  # fmt: skip
+                                                                         f"{result.detail[-300:]}"})  # fmt: skip
         if missing:
             raise LoginUnavailable("; ".join(missing))
         return None
