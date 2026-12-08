@@ -181,6 +181,13 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.verifier.runs[0], ("dev", sha, ("fa", "fb", "health")))
         self.assertEqual(self.verifier.runs[1][0], "prod")
 
+    def test_landed_names_the_commit_the_first_target_verified_for_acceptance_to_watch(self) -> None:
+        self.assertEqual(self.delivery.landed(REPO), "")
+        ticket, sha = self.merged_ticket({"a.py": "A = 2\n"})
+        self.deliver_fully()
+        self.assertEqual(self.delivery.landed(REPO), sha)
+        self.assertEqual(self.delivery.landed("o/unknown"), "")
+
     def test_a_ticket_whose_failed_acceptance_waits_for_a_slot_is_not_carried_on_to_closed(self) -> None:
         ticket, sha = self.merged_ticket({"a.py": "A = 2\n"})
         self.ledger.record(EventKind.FACT, ticket, {"fix_forward_wait": "the live check failed"})

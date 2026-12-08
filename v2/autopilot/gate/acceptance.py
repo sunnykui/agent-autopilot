@@ -130,6 +130,9 @@ class Acceptance:
     clock: Callable[[], float] = time.time
     forge: Forge | None = None  # reads the issue's comments (the receipt) and its state; None: neither is checked
     slots: int = 1  # execution slots a fix-forward may take
+    # What the repository's first deployment target last verified ("" when unknown): a change in it means a new
+    # version is live, so a round that deferred its tickets (the site did not have them yet) need not wait the interval.
+    landed: Callable[[str], str] = lambda repo: ""
 
     def run_once(self) -> list[str]:
         notes = []
@@ -207,16 +210,25 @@ class Acceptance:
             return note
         pending = self._pending_fixes(repo, spec)
         waiting = self._waiting(repo)
-        if not waiting or now < float(state.get("next_at") or 0):
+        landed = self._landed(repo)
+        # The interval is the fallback; a new version verified on the first target makes the next round due now.
+        arrived = bool(landed) and landed != state.get("landed", landed)
+        if not waiting or (now < float(state.get("next_at") or 0) and not arrived):
             return ", ".join(pending)
         run_id, issues = new_run_id(), sorted(waiting)
-        self._record(repo, run_id=run_id, issues=issues, started=now, next_at=now + spec.interval)
+        self._record(repo, run_id=run_id, issues=issues, started=now, next_at=now + spec.interval, landed=landed)
         try:
             self.owner.start(spec.command, run_id, {"AP_ACCEPT_ISSUES": ",".join(map(str, issues))})
         except OwnerRunError:
             self._record(repo, run_id="")  # next_at stays: tried again after the interval, not on every look
             raise
         return f"checking {issues} on the live environment"
+
+    def _landed(self, repo: str) -> str:
+        try:
+            return self.landed(repo)
+        except Exception:  # noqa: BLE001 - a signal that cannot be read only leaves the interval in charge
+            return ""
 
     def _settle(self, repo: str, spec: AcceptSpec, state: Mapping[str, Any], issues: list[int],
                 files: Mapping[str, str], tail: str) -> str:  # fmt: skip

@@ -432,7 +432,8 @@ def build(path: Path) -> Gate:
     return Gate(
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
-        acceptance=Acceptance(ledger, owner, accept_raw, notifier, _now, forge, number(host, "slots.max"))
+        acceptance=Acceptance(ledger, owner, accept_raw, notifier, _now, forge, number(host, "slots.max"),
+                              **({"landed": delivery.landed} if delivery is not None else {}))  # fmt: skip
         if accept_raw
         else None,
         brake=brake, doctor=doctor,

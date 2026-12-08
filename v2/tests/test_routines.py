@@ -261,6 +261,41 @@ class AcceptanceTest(Base):
         self.assertIs(self.ledger.ticket(ticket).state, State.CLOSED)
         self.assertEqual(self.ledger.facts("o/r#2").get("acceptance_failures"), 1)  # counted once
 
+    def test_a_deferred_round_runs_again_as_soon_as_the_deployment_lands_not_after_the_interval(self) -> None:
+        self.merged(1)
+        landed = ["old"]
+        acceptance = self.acceptance()
+        acceptance.landed = lambda repo: landed[0]
+        acceptance.run_once()
+        self.owner.results["accept"] = 1
+        self.owner.files["accept"] = {"summary.json": json.dumps({"deferredIssues": [{"issueNo": 1}]})}
+        acceptance.run_once()  # deferred: the dev environment does not have the change yet
+        self.owner.results.pop("accept")
+        self.now[0] += 60
+        acceptance.run_once()
+        self.assertEqual(len(self.owner.started), 1)  # still the same deployment: the interval holds
+        landed[0] = "new"  # delivery verified a new version on the first target
+        acceptance.run_once()
+        self.assertEqual(len(self.owner.started), 2)
+        self.assertEqual(acceptance._state("o/r")["landed"], "new")
+        self.owner.results["accept"] = 1
+        acceptance.run_once()
+        self.owner.results.pop("accept")
+        acceptance.run_once()
+        self.assertEqual(len(self.owner.started), 2)  # the landing was answered once, then the interval holds again
+
+    def test_without_a_landing_signal_the_interval_is_all_there_is(self) -> None:
+        self.merged(1)
+        acceptance = self.acceptance()
+        acceptance.run_once()
+        self.owner.results["accept"] = 1
+        self.owner.files["accept"] = {"summary.json": json.dumps({"deferredIssues": [{"issueNo": 1}]})}
+        acceptance.run_once()
+        self.owner.results.pop("accept")
+        self.now[0] += 60
+        acceptance.run_once()
+        self.assertEqual(len(self.owner.started), 1)
+
     def test_a_failed_start_waits_for_the_interval(self) -> None:
         self.merged(1)
         acceptance = self.acceptance()

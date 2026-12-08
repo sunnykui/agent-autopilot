@@ -113,6 +113,15 @@ class Delivery:
     new_id: Callable[[], str] = field(default=lambda: uuid.uuid4().hex)
     held: Callable[[str], str] = lambda repo: ""  # why nothing may move in a repository (its policy is unknown)
 
+    def landed(self, repo: str) -> str:
+        """The commit the repository's first target last verified live ("" if none): what acceptance after merge
+        watches, so that a round deferred for "not deployed yet" runs when the deployment lands."""
+        cfg = self.repos.get(repo)
+        if cfg is None or not cfg.targets:
+            return ""
+        version = _version(self._facts(target_id(repo, cfg.targets[0].name)).get("verified"))
+        return str(version["sha"]) if version is not None else ""
+
     # -- pass ---------------------------------------------------------------
 
     def run_once(self) -> None:
