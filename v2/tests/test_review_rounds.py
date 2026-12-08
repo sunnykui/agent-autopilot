@@ -93,6 +93,31 @@ class LaterRoundTest(Rounds):
         self.assertIn("+# tidy", second.split("This is a later round")[0])  # the delta: only what changed since
         self.assertIn("follow-up round", second)  # the whole change is not sent again (see test_writer_dispute)
 
+    def test_after_the_base_moved_the_later_round_is_not_shown_the_base_s_own_changes(self) -> None:
+        # 2026-12-08 (app #304): main moved, the gate merged it into the change, and the next full round was also
+        # given "the change since the last round" (old head -> new head), which held every commit of main in
+        # between; both reviewers raised other pull requests' code as this ticket's, and its rounds ran out.
+        origin, t = self.t.origin, self.t
+        git(origin, "checkout", "-q", "-b", "change")
+        (origin / "calc.py").write_text((origin / "calc.py").read_text() + "\n# the ticket's change\n")
+        git(origin, "commit", "-qam", "change")
+        since = git(origin, "rev-parse", "HEAD")
+        git(origin, "checkout", "-q", "main")
+        (origin / "other.py").write_text("UNRELATED = 'merged by someone else'\n")
+        git(origin, "add", "other.py")
+        git(origin, "commit", "-qm", "main moved")
+        base = git(origin, "rev-parse", "HEAD")
+        git(origin, "checkout", "-q", "-b", "synced")
+        git(origin, "cherry-pick", since)
+        head = git(origin, "rev-parse", "HEAD")
+        git(t.mirror.git_dir, "fetch", "-q", str(origin), "+refs/heads/*:refs/heads/*")
+        t.ledger.create_ticket(TICKET, REPO)
+        prior = (Prior("other-family", Finding("medium", "calc.py", "earlier finding")),)
+        t.reviewer.review(t.review_agent, TICKET, base, head, "t", "b", previous=prior, since=since)
+        shown = t.review_agent.seen[-1].instructions
+        self.assertIn("the ticket's change", shown)
+        self.assertNotIn("merged by someone else", shown)  # main's own commit is not part of this change
+
     def test_findings_of_the_other_family_reach_the_next_round_too(self) -> None:
         flow = self.t.flow(review_families=2)
         other = ScriptedReviewer("third-family", [verdict("high", "calc.py", "the third family says this"), PASS],

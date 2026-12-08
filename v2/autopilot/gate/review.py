@@ -458,7 +458,7 @@ class Reviewer:
         missed the earlier rounds, a delta too large to show): the late rule does not look at the delta."""
         family = agent.capabilities().family
         since_text, since_delta = "", None
-        if since and since != head and delta is None:
+        if since and since != head and delta is None and not self._base_moved(base, since):
             try:
                 since_text = self.mirror.diff(since, head, max_bytes=self.max_diff_bytes)
                 since_delta = parse_delta(since_text)
@@ -578,6 +578,12 @@ class Reviewer:
         if result.end_reason is not EndReason.COMPLETED:
             return Adjudication()
         return parse_adjudication(result.final_text, len(findings))
+
+    def _base_moved(self, base: str, since: str) -> bool:
+        """The earlier round's head was not built on ``base``: the base moved since and the gate merged it into
+        the change. Then "the change since the last round" would hold every commit of the base in between (other
+        people's work, shown as this ticket's), so the round is a full review of the change on its new base."""
+        return not self.mirror.is_ancestor(base, since)  # a commit it cannot read counts as moved: a full review
 
     @staticmethod
     def _earlier(previous: Sequence[Prior], since: str, head: str, delta: str) -> str:
