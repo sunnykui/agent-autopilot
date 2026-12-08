@@ -2,6 +2,14 @@
   "logins": {
     "claude": {
       "source": "/home/OWNER/.claude/.credentials.json",
+      "long_token": {
+        "path": "/home/OWNER/.config/ap2/claude-token",
+        "valid_days": 330,
+        "into": "claudeAiOauth",
+        "scopes": [
+          "user:inference"
+        ]
+      },
       "keep": [
         "claudeAiOauth"
       ],

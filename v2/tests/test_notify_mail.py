@@ -1,0 +1,81 @@
+"""The root-side mailer that brings the gate's notices to the owner (the script itself is run by a timer)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+_path = Path(__file__).parent.parent / "install" / "notify_mail.py"
+_spec = importlib.util.spec_from_file_location("notify_mail", _path)
+assert _spec is not None and _spec.loader is not None
+mail = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(mail)
+
+
+def _line(key: str, urgent: bool, body: str = "b") -> str:
+    return json.dumps({"at": 1, "key": key, "title": key, "body": body, "urgent": urgent}) + "\n"
+
+
+class MailerTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.cfg = {"log": os.path.join(self.dir, "notices.log"), "state": os.path.join(self.dir, "st", "s.json"),
+                    "run_as": "nobody", "argv": ["/bin/true", "--subject", "{subject}", "--body", "{body}"]}  # fmt: skip
+        Path(self.cfg["log"]).write_text(_line("old:waiting_human:0", True))
+        self.sent: list[dict[str, Any]] = []
+        self.ok = True
+
+    def sender(self, argv: list[str], user: str, entry: dict[str, Any]) -> bool:
+        if self.ok:
+            self.sent.append(entry)
+        return self.ok
+
+    def append(self, text: str) -> None:
+        with open(self.cfg["log"], "a") as handle:
+            handle.write(text)
+
+    def test_the_first_run_starts_at_the_end_and_later_ones_mail_what_is_new_and_wanted(self) -> None:
+        self.assertEqual(mail.run(self.cfg, self.sender), 0)
+        self.assertEqual(self.sent, [])  # history is not mailed
+        self.append(_line("o/r#1:waiting_human:0", True) + _line("o/r#1:slot:0", False) + _line("daily:d", False))
+        mail.run(self.cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["o/r#1:waiting_human:0", "daily:d"])
+        mail.run(self.cfg, self.sender)
+        self.assertEqual(len(self.sent), 2)  # nothing twice
+
+    def test_a_failed_send_is_tried_again_in_order_and_a_half_written_line_waits(self) -> None:
+        mail.run(self.cfg, self.sender)
+        self.append(_line("a:1", True) + _line("b:1", True) + '{"key": "c:1", "urg')
+        self.ok = False
+        self.assertEqual(mail.run(self.cfg, self.sender), 1)
+        self.ok = True
+        mail.run(self.cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["a:1", "b:1"])
+        self.append('ent": true, "title": "c", "body": ""}\n')
+        mail.run(self.cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["a:1", "b:1", "c:1"])
+
+    def test_a_notice_that_never_goes_out_is_given_up_and_does_not_block_the_rest(self) -> None:
+        mail.run(self.cfg, self.sender)
+        self.append(_line("stuck:1", True) + _line("next:1", True))
+        self.ok = False
+        for _ in range(mail.MAX_TRIES - 1):
+            self.assertEqual(mail.run(self.cfg, self.sender), 1)
+        mail.run(self.cfg, self.sender)  # the last try gives it up
+        self.ok = True
+        mail.run(self.cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["next:1"])
+
+    def test_values_replace_whole_arguments_only_and_the_body_is_escaped(self) -> None:
+        argv = mail.command(["/bin/x", "--subject", "{subject}", "--body", "{body}", "x{body}"],
+                            {"key": "o/r#2:waiting_human:1", "title": "o/r#2: waiting_human", "body": "<b>&"})
+        self.assertEqual(argv[2], "[Autopilot 待你处理] o/r#2: waiting_human")
+        self.assertIn("&lt;b&gt;&amp;", argv[4])
+        self.assertEqual(argv[5], "x{body}")

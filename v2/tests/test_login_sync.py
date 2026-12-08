@@ -73,3 +73,55 @@ class KeyringLoginTest(unittest.TestCase):
         data = {"t": 4102444800}
         self.assertIs(sync.renew(spec, data), data)
 
+
+
+class LongTokenTest(unittest.TestCase):
+    """A long-lived token the owner made once (``claude setup-token``) replaces the hourly login."""
+
+    spec: dict[str, Any] = {
+        "source": "/nonexistent/credentials.json",
+        "keep": ["claudeAiOauth"], "drop": [["claudeAiOauth", "refreshToken"]],
+        "expiry": {"path": ["claudeAiOauth", "expiresAt"], "unit": "ms"},
+    }  # fmt: skip
+
+    def _token_file(self, text: str, mode: int = 0o600) -> str:
+        import os
+        import tempfile
+
+        directory = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(directory))
+        path = os.path.join(directory, "token")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, mode)
+        os.write(fd, text.encode())
+        os.close(fd)
+        os.chmod(path, mode)
+        return path
+
+    def test_the_token_file_becomes_a_login_that_lasts_its_valid_days(self) -> None:
+        import os
+        import time
+
+        path = self._token_file("sk-ant-oat01-" + "x" * 40 + "\n")
+        spec = {**self.spec, "long_token": {"path": path, "valid_days": 300, "into": "claudeAiOauth",
+                                            "scopes": ["user:inference"]}}  # fmt: skip
+        data = sync.read_login(spec)
+        self.assertEqual(data["claudeAiOauth"]["accessToken"], "sk-ant-oat01-" + "x" * 40)
+        self.assertEqual(data["claudeAiOauth"]["scopes"], ["user:inference"])
+        expected = os.stat(path).st_mtime + 300 * 86400
+        self.assertAlmostEqual(sync.expiry_of(data, spec["expiry"]), expected, delta=1)
+        self.assertGreater(sync.expiry_of(data, spec["expiry"]), time.time() + 200 * 86400)
+        handed = sync.prepare(data, spec)  # no refresh token anywhere: it goes out as it is
+        self.assertEqual(handed["claudeAiOauth"]["accessToken"], data["claudeAiOauth"]["accessToken"])
+
+    def test_without_the_token_file_the_hourly_login_is_used(self) -> None:
+        spec = {**self.spec, "long_token": {"path": "/nonexistent/token", "valid_days": 300,
+                                            "into": "claudeAiOauth", "scopes": []}}  # fmt: skip
+        with self.assertRaises(FileNotFoundError):  # the fallback source, which does not exist here either
+            sync.read_login(spec)
+
+    def test_a_token_file_others_can_read_or_odd_content_is_refused(self) -> None:
+        long_token = {"valid_days": 300, "into": "claudeAiOauth", "scopes": []}
+        for text, mode in (("sk-ant-oat01-" + "x" * 40, 0o644), ("two words", 0o600), ("", 0o600)):
+            path = self._token_file(text, mode)
+            with self.assertRaises(ValueError):
+                sync.read_login({**self.spec, "long_token": {**long_token, "path": path}})

@@ -20,6 +20,10 @@ in the keyring. ``"renew": {"argv": [...], "below_seconds": N}`` runs the progra
 owner when the access token has less than N seconds left (the owner's login renews itself the way it
 does when the owner uses it), then reads the login again.
 
+``"long_token": {"path": "/home/OWNER/.config/ap2/claude-token", "valid_days": 330, "into":
+"claudeAiOauth", "scopes": ["user:inference"]}`` hands out a long-lived token the owner made once
+instead, while that file exists (see :func:`read_long_token`); without it, the login above is used.
+
 ``keep`` lists the top-level keys to copy; everything else in the source (for
 example tokens of unrelated services) is left behind. ``drop`` removes nested
 entries from what was kept, ``blank`` replaces them with an empty string (for
@@ -38,6 +42,7 @@ import json
 import math
 import os
 import pwd
+import re
 import stat
 import subprocess
 import sys
@@ -174,7 +179,37 @@ def read_keyring(spec):
     return json.loads(done.stdout)
 
 
+LONG_TOKEN = re.compile(r"[A-Za-z0-9_-]{20,512}")
+
+
+def read_long_token(spec):
+    """A long-lived token the owner made once (for Claude: ``claude setup-token``), as a login; None if absent.
+
+    The file holds the token alone, belongs to its owner and nobody else may read it. Such a token cannot be
+    renewed, so it is handed out as it is; it is taken to be valid for ``valid_days`` from when the file was
+    written (the issuer does not say, so the owner's number counts, set a little short of the real one).
+    """
+    try:
+        fd = os.open(spec["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077 or st.st_size > 4096:
+            raise ValueError("the token file must be a plain file only its owner can read")
+        token = handle.read().strip()
+    if not LONG_TOKEN.fullmatch(token):
+        raise ValueError("the token file does not hold a single token")
+    expires_ms = int((st.st_mtime + float(spec["valid_days"]) * 86400) * 1000)
+    return {spec["into"]: {"accessToken": token, "expiresAt": expires_ms, "scopes": list(spec.get("scopes", []))}}
+
+
 def read_login(login):
+    """The login to hand out: a long-lived token when the owner made one, else the program's own login."""
+    if "long_token" in login:
+        data = read_long_token(login["long_token"])
+        if data is not None:
+            return data
     return read_keyring(login["keyring"]) if "keyring" in login else read_source(login["source"])
 
 

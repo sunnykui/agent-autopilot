@@ -77,6 +77,15 @@ for name, login in spec.items():
         if not all(isinstance(p, list) and p and all(isinstance(k, str) for k in p) for p in paths):
             sys.exit(f"{name}: {action} must be a list of key paths")
         sync[name][action] = paths
+    long_token = login.get("long_token")
+    if long_token is not None:
+        if not isinstance(long_token, dict) or set(long_token) - {"path", "valid_days", "into", "scopes"} \
+                or not os.path.isabs(str(long_token.get("path", ""))) \
+                or not isinstance(long_token.get("valid_days"), int) or not 1 <= long_token["valid_days"] <= 366 \
+                or long_token.get("into") not in login["keep"] \
+                or not all(isinstance(s, str) for s in long_token.get("scopes", [])):
+            sys.exit(f"{name}: long_token is {{path (absolute), valid_days (1-366), into (a kept key), scopes}}")
+        sync[name]["long_token"] = long_token
     if "allow_renewing_access_token" in login:
         if not isinstance(login["allow_renewing_access_token"], bool):
             sys.exit(f"{name}: allow_renewing_access_token must be true or false")
