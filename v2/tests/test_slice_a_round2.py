@@ -59,6 +59,7 @@ class PostMergeTest(Harness):
     def fix_forwarding(self) -> TicketFlow:
         """A merged ticket sent back to work after a failed live acceptance: the broken commit is on main."""
         flow = self.flow()
+        flow.repos = {REPO: RepoConfig(REPO, assignee="me", delivers=True)}  # acceptance follows the merge
         flow.run_once()
         self.forge.checks[(REPO, str(self.ledger.facts(TICKET)["head"]))] = CheckState.PASSED
         self.assertEqual(flow.run_once(), [(TICKET, Step.MERGED)])

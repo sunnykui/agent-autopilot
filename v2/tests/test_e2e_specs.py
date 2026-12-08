@@ -146,6 +146,7 @@ class WriterAndGateTest(Harness):
 class FixForwardThroughTheFlowTest(Harness):
     def test_a_failed_acceptance_is_fixed_in_a_new_pull_request_and_accepted_again(self) -> None:
         flow, analyst = self.flow(UNIT_ONLY)
+        flow.repos = {REPO: RepoConfig(REPO, assignee="me", e2e_rules=RULES, delivers=True)}  # acceptance follows
         flow.run_once()
         first = self.ledger.facts(TICKET)
         self.forge.checks[(REPO, str(first["head"]))] = CheckState.PASSED

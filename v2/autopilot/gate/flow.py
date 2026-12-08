@@ -9,6 +9,7 @@ writer says is sent anywhere — pull request text is written by the gate.
 from __future__ import annotations
 
 import base64
+import contextlib
 import enum
 import fnmatch
 import hashlib
@@ -73,10 +74,11 @@ from autopilot.kernel.interfaces import (
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, LedgerError, SlotsFull, Verdict
 from autopilot.kernel.options import HIGH_RISK_DIRS
 from autopilot.kernel.redact import redact
-from autopilot.kernel.states import State, TransitionError
+from autopilot.kernel.states import TERMINAL, State, TransitionError
 
 CHECKS = "checks"
 PYTHON_TESTS = "Python unittest, a file named test_*.py"
+REOPEN_GRACE_SECONDS = 600  # a finished ticket's issue counts as reopened only this long after the gate's last move
 MAX_FAULT_RETRIES = 2  # automatic retries of a ticket paused by a gate fault, each after a new gate version
 HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
 HIGH_RISK_PATHS = (
@@ -331,6 +333,7 @@ class TicketFlow:
                 done.append((ticket, self._owned(ticket, self._park_held)))
             else:
                 done.append((ticket, self._begin(ticket)))
+        self._finish_merged()
         self._retrospect_one()
         for repo in self.repos.values():
             try:
@@ -553,9 +556,12 @@ class TicketFlow:
                 known = self.ledger.ticket(ticket).state
             except LedgerError:
                 known = None
+            if known in TERMINAL and self._reopened(cfg, ticket, issue):
+                self._reopen(ticket, issue)
+                known = State.ELIGIBLE
             if known is not None and known is not State.ELIGIBLE:
                 self._refresh_text(ticket, issue)
-                continue  # already being handled
+                continue  # already being handled (or finished, and its issue not reopened)
             if known is None:
                 self.ledger.create_ticket(ticket, cfg.repo)
             # Recorded (again) even for a known eligible ticket: a crash may have come between the two writes.
@@ -567,6 +573,75 @@ class TicketFlow:
                 return None
             return ticket
         return None
+
+    def _reopened(self, cfg: RepoConfig, ticket: str, issue: Issue) -> bool:
+        """A finished ticket whose issue is open and assigned to the owner again (the listing says so, and so does
+        the issue itself read by number). Only a while after the gate's own last move on the ticket: the gate closes
+        issues itself, and a listing that lags behind its close is no reopening."""
+        moved = [e.ts for e in self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)]
+        if not moved or self.clock() - moved[-1] < REOPEN_GRACE_SECONDS:
+            return False
+        try:
+            view = self.forge.issue_view(cfg.repo, issue.number)
+        except (ForgeTemporaryError, ForgeRejected):
+            return False  # not knowing is no reason to start work: the next pass asks again
+        assigned = view is not None and cfg.assignee.casefold() in {name.casefold() for name in view.assignees}
+        return view is not None and not view.is_pull and view.state == "open" and assigned
+
+    def _reopen(self, ticket: str, issue: Issue) -> None:
+        """Start a finished ticket again as fresh work: its history stays in the log, its per-attempt facts and
+        counters start over (a claim after this is a claim like any other), ``reopens`` counts the new lives."""
+        reopens = _int(self.ledger.facts(ticket).get("reopens")) + 1
+        fresh: dict[str, object] = {
+            "reopens": reopens, "head": "", "base": "", "pull": "", "merge_sha": "", "feedback": [], "hints": [],
+            "writer_failures": 0, "writer_families": [], "writer_runs": 0, "reviewer_faults": 0, "base_syncs": 0,
+            "base_red_waits": 0, "ci_base_waits": 0, "fix_forwards": 0, "fix_forward_wait": "",
+            "acceptance_failures": 0, "seed_patch": None, "seed_start": None, "seed_families": None,
+            "verify_specs": [], "migration": None, "owner_merge": None, "needs_approval": None, "ci_pending": None,
+            "merged_by_owner": None, "analysis_of": None, "analysis": None, "analysis_failed_of": None,
+            "analysis_failures": 0, "pr_notes_seen": [], "pr_notes_backlog": [], "comment_pending": None,
+            "fault_retries": 0, "fault_code": None, **_env_reset(),
+        }  # fmt: skip
+        self.ledger.reopen_ticket(
+            ticket, reason=f"issue #{issue.number} is open and assigned again",
+            along=[(EventKind.FACT, fresh),
+                   (EventKind.GATE_DECISION, {"gate": "flow", "decision": "reopened", "ticket": ticket,
+                                              "note": f"life {reopens + 1}"})],
+        )  # fmt: skip
+
+    def _finish_merged(self) -> None:
+        """A merged ticket of a repository with no delivery has nothing after the merge to wait for: the gate says so
+        on its issue, closes it and finishes the ticket (delivering repositories close after verification)."""
+        for ticket in self.ledger.tickets(State.MERGED, State.DEPLOYED, State.VERIFIED):
+            if self.ledger.ticket_repo(ticket) in self.repos and not self._delivers(ticket):
+                self._owned(ticket, self._finish_undelivered)
+
+    def _finish_undelivered(self, ticket: str) -> Step:
+        """Comment (once: its tag shows an earlier one), close the issue, then walk the ticket to its end. Every step
+        is safe to repeat after a crash; the walk follows the state machine, which has no shortcut out of merged."""
+        current = self.ledger.ticket(ticket).state
+        if current not in _FINISH_WALK:
+            return Step.IDLE
+        cfg = self.repos[self.ledger.ticket_repo(ticket)]
+        facts = self.ledger.facts(ticket)
+        number = facts.get("issue")
+        if isinstance(number, int):
+            tag = f"<!-- ap-notice:{hashlib.sha256(f'{ticket}:merged'.encode()).hexdigest()[:16]} -->"
+            generation = self.ledger.generation()
+            text = f"The change merged in PR #{facts.get('pull')}; there is nothing more for autopilot to do."
+            try:
+                if not any(tag in body for body in self.forge.comments(cfg.repo, number)):
+                    with contextlib.suppress(Refused):  # words the code host refuses: the close below still tells it
+                        self.broker.comment(cfg.repo, number, f"{text}\n\n{tag}", ticket_id=ticket,
+                                            generation=generation)  # fmt: skip
+                self.broker.close_issue(cfg.repo, number, ticket_id=ticket, generation=generation)
+                if not self.forge.issue_closed(cfg.repo, number):
+                    return Step.IDLE
+            except (ForgeTemporaryError, OutcomeUnknown, LedgerError):
+                return Step.IDLE  # reconciliation settles it; the ticket finishes on a later pass
+        for target in _FINISH_WALK[_FINISH_WALK.index(current) + 1 :]:
+            self.ledger.move_ticket(ticket, target, reason="merged; this repository has no delivery to follow")
+        return Step.MERGED
 
     # -- the work on one ticket ---------------------------------------------
 
@@ -598,6 +673,7 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             limits = self._lim(cfg)
             extra = (_int(facts.get("owner_resumes")) + _int(facts.get("fix_forwards"))) * limits.rounds_on_resume
+            extra += _int(facts.get("reopens")) * limits.max_rounds  # a reopened issue: the full allowance again
             # A candidate nobody has objected to yet is judged to the end (after a wait, a crash or the owner's
             # resume) instead of asking the writer to change work that may already be right; the budget is for
             # the work that goes back to the writer.
@@ -721,6 +797,13 @@ class TicketFlow:
         found = Analysis.from_fact(facts.get("analysis"))
         return found if found is not None and found.verdict != BLOCKED else None
 
+    def _unanalysed(self, facts: Mapping[str, object]) -> bool:
+        """The analysis was asked for and could not be made for the ticket's current text, so the work goes on
+        without it. What it would have said (a browser case or none) is unknown: the end-to-end requirement stays
+        rather than being dropped silently. A ticket labelled a chore or documentation has no user-visible case."""
+        return (bool(self.analysts) and self.analyst is not None and facts.get("analysis_failed_of") == self._key(facts)
+                and facts.get("kind") != "refactor")  # fmt: skip
+
     def _write(self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object]) -> Step | None:
         """Run the writer once and turn its edits into a candidate. ``None`` means: go on to judging."""
         start = str(facts.get("head") or facts["base"])
@@ -743,8 +826,8 @@ class TicketFlow:
                 " for each case checked by a test, add or extend a test that fails without the change."
             )
             hints = (analysis.for_writer(), *hints)
-            if e2e.needs_spec(analysis, cfg.e2e_rules):
-                instructions += "\n" + e2e.writer_text(cfg.e2e_rules)
+        if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
+            instructions += "\n" + e2e.writer_text(cfg.e2e_rules)
         instructions += "\n" + e2e.touched_features_text()
         talk = self._context_text(facts)
         task = TaskPackage(
@@ -930,7 +1013,7 @@ class TicketFlow:
         changes = mirror.changes(base, mirror.tree_of(head))
         paths = [c.path for c in changes]
         analysis = self._analysis(facts)
-        if analysis is not None and e2e.needs_spec(analysis, cfg.e2e_rules) and not e2e.matching(
+        if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)) and not e2e.matching(
             [c.path for c in changes if c.status != "D"], cfg.e2e_rules.specs
         ):
             # Not a review round and no test run: a plain check of the candidate's files, so it costs nothing.
@@ -997,8 +1080,8 @@ class TicketFlow:
             analysis = self._analysis(facts)
             if analysis is not None:
                 body = f"{body}\n\n{analysis.for_review()}"
-                if e2e.needs_spec(analysis, cfg.e2e_rules):
-                    body = f"{body}\n{e2e.reviewer_text()}"
+            if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
+                body = f"{body}\n{e2e.reviewer_text()}"
             talk = self._context_text(facts)
             if talk:
                 body = f"{body}\n\n{talk}"
@@ -2259,7 +2342,7 @@ class TicketFlow:
         """Which pause series the ticket is in: every owner resume, fix-forward and retry after a fault of the
         gate starts a new one, so the same cause is news again (not dropped as already told)."""
         facts = self.ledger.facts(ticket)
-        return sum(_int(facts.get(key)) for key in ("owner_resumes", "fix_forwards", "fault_retries"))
+        return sum(_int(facts.get(key)) for key in ("owner_resumes", "fix_forwards", "fault_retries", "reopens"))
 
     def _notify(self, ticket: str, cause: str, text: str, *, urgent: bool, report_only: bool = False) -> None:
         """Tell the owner. ``report_only``: news that asks nothing of them (it stays off the issue, whatever
@@ -2399,6 +2482,7 @@ def owner_side_note(files: Sequence[str]) -> str:
     )
 
 
+_FINISH_WALK = (State.MERGED, State.DEPLOYED, State.VERIFIED, State.CLOSED)  # the state machine's way to the end
 _PROOF_FIRST = ("fix", "feature", "refactor")  # when labels disagree, the kind that demands proof wins
 
 

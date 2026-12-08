@@ -45,6 +45,7 @@ class Published(Harness):
 class ReleaseAndMergeTest(Published):
     def test_a_ticket_whose_merge_landed_is_not_released_when_its_issue_is_closed(self) -> None:
         flow, head, pull = self.enqueued()
+        flow.repos = {REPO: RepoConfig(REPO, assignee="me", delivers=True)}  # delivery closes it, not the gate
         # The merge went through on the host while the gate was down; the issue was closed meanwhile.
         self.forge.pulls[(REPO, pull)] = PullRequest(pull, f"agent/{'o-r-1'}", head, True, "main", "m" * 40)
         self.forge.closed_issues.add((REPO, 1))

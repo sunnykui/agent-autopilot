@@ -1044,7 +1044,7 @@ class FlowTest(unittest.TestCase):
         flow.run_once()  # retrospective
         figures = self.ledger.facts(ticket)["retro"]
         assert isinstance(figures, dict)
-        self.assertEqual((figures["outcome"], figures["review_rounds"], figures["rework"]["review"]), ("merged", 2, 1))
+        self.assertEqual((figures["outcome"], figures["review_rounds"], figures["rework"]["review"]), ("closed", 2, 1))
         self.assertEqual(figures["defect_categories"], {"other": 1})
         self.assertIn('"review_rounds": 2', teacher.seen[0].instructions)
         self.assertNotIn("wrong", teacher.seen[0].instructions)  # the reviewer's own words never reach it
@@ -1098,7 +1098,8 @@ class FlowTest(unittest.TestCase):
             number, pull.head_branch, pull.head_sha, True, "main", "owner-sha"
         )
         flow.run_once()
-        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+        self.assertIs(self.ledger.ticket(ticket).state, State.CLOSED)  # nothing to deliver: the gate finishes it
+        self.assertIn((REPO, 1), self.forge.closed_issues)
 
     def test_a_line_the_file_already_had_is_not_the_changes_doing(self) -> None:
         (self.origin / "ops").mkdir()
@@ -1152,7 +1153,7 @@ class FlowTest(unittest.TestCase):
             number, pull.head_branch, pull.head_sha, True, "main", "owner-sha"
         )
         flow.run_once()
-        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+        self.assertIs(self.ledger.ticket(ticket).state, State.CLOSED)
         self.assertEqual(self.ledger.facts(ticket)["merge_sha"], "owner-sha")
 
     def test_a_pull_request_a_human_closed_without_merging_stops_the_ticket_with_one_notice(self) -> None:

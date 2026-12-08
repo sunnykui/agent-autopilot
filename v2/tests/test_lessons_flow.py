@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 from autopilot.gate import checklist, seeds
-from autopilot.gate.flow import MAX_REVIEWER_FAULTS, Step
+from autopilot.gate.flow import MAX_REVIEWER_FAULTS, RepoConfig, Step
 from autopilot.gate.mirror import GitError
 from autopilot.gate.report import Reports
 from autopilot.kernel.interfaces import CheckState
@@ -91,6 +91,7 @@ class IntakeTest(FlowCase):
     def test_an_issue_still_open_only_because_acceptance_is_pending_is_not_claimed_again(self) -> None:
         h = self.h
         flow = h.flow()
+        flow.repos = {REPO: RepoConfig(REPO, assignee="me", delivers=True)}  # delivery closes it, not the gate
         flow.run_once()
         h.forge.checks[(REPO, h.head_of(TICKET))] = CheckState.PASSED
         flow.run_once()

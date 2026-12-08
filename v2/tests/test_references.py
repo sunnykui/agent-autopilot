@@ -612,6 +612,7 @@ class ClosedOrTakenTest(Harness):
 
     def test_the_gates_own_close_after_the_merge_does_not_let_the_ticket_go(self) -> None:
         flow = self.h.flow()
+        flow.repos = {REPO: RepoConfig(REPO, assignee="me", delivers=True)}  # delivery closes it, not the gate
         flow.run_once()
         self.forge.checks[(REPO, self.h.head_of(TICKET))] = CheckState.PASSED
         self.assertEqual(flow.run_once(), [(TICKET, Step.MERGED)])

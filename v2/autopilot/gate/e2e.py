@@ -59,15 +59,22 @@ def matching(paths: Sequence[str], globs: Sequence[str]) -> list[str]:
     return [p for p in paths if any(_glob(g).match(p) for g in globs)]
 
 
-def needs_spec(analysis: Analysis | None, config: E2eConfig) -> bool:
-    """Whether the requirement applies: it is on and the analysis has a browser case."""
-    return config.on and analysis is not None and any(c.check == "browser" for c in analysis.cases)
+def needs_spec(analysis: Analysis | None, config: E2eConfig, *, unanalysed: bool = False) -> bool:
+    """Whether the requirement applies: it is on and the analysis has a browser case. ``unanalysed``: the analysis
+    could not be made for the ticket's text, so nobody can say there is no browser case; the requirement stays
+    instead of being dropped silently."""
+    if not config.on:
+        return False
+    if analysis is None:
+        return unanalysed
+    return any(c.check == "browser" for c in analysis.cases)
 
 
 def writer_text(config: E2eConfig) -> str:
-    """What the writer is told when the requirement applies."""
+    """What the writer is told when the requirement applies (without an analysis: for every user-visible case)."""
     lines = [
-        "End-to-end tests are required. For EVERY case marked [browser] in the analysis, add or extend an "
+        "End-to-end tests are required. For EVERY case marked [browser] in the analysis (with no analysis: every "
+        "user-visible behaviour the change touches), add or extend an "
         f"end-to-end spec (files matching: {', '.join(config.specs)}) that drives the DEPLOYED site in a real "
         "browser through the whole user flow, starting at the entry point the user starts from, with the "
         "repository's existing test accounts and fixtures. One spec may hold several cases, but every browser "
@@ -104,8 +111,15 @@ def reviewer_text() -> str:
     )
 
 
-def missing_feedback(config: E2eConfig, analysis: Analysis) -> str:
+def missing_feedback(config: E2eConfig, analysis: Analysis | None) -> str:
     """Why the candidate goes back to the writer when it holds no spec (not a review round)."""
+    if analysis is None:
+        return (
+            "The analysis before work could not be made, so the gate cannot tell whether a case only a browser shows "
+            f"is affected, and the change adds or modifies no end-to-end spec (files matching "
+            f"{', '.join(config.specs)}). Add one that drives the deployed site through the full user flow for each "
+            "user-visible behaviour the change touches."
+        )
     cases = [c.case for c in analysis.cases if c.check == "browser"]
     return (
         f"The analysis has {len(cases)} browser case(s) but the change adds or modifies no end-to-end spec "

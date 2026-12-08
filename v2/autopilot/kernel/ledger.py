@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .states import TERMINAL, State, TicketState, initial, occupies_slot, transition
+from .states import TERMINAL, State, TicketState, TransitionError, initial, occupies_slot, transition
 
 Payload = Mapping[str, object]
 
@@ -354,6 +354,35 @@ class Ledger:
                     int(after.state is State.PUBLISHED),
                     ticket_id,
                 ),
+            )
+            for kind, payload in along:
+                self._append(kind, ticket_id, payload)
+        return after
+
+    def reopen_ticket(
+        self, ticket_id: str, *, reason: str, along: Sequence[tuple[EventKind, Payload]] = ()
+    ) -> TicketState:
+        """Start a finished (closed or released) ticket again as fresh work: its issue was reopened or assigned
+        again. The state machine has no way out of a terminal state, so this is the one explicit way back, only
+        to ``eligible``; the old moves stay in the log and ``along`` (plain events) is written in the same
+        transaction. The ticket counts as not pushed again: its earlier pull request is finished."""
+        if any(kind in _OWN_METHOD_KINDS for kind, _ in along):
+            raise LedgerError("only plain events go along with a move")
+        with self._tx():
+            before = self.ticket(ticket_id)
+            if before.state not in TERMINAL:
+                raise TransitionError(f"{before.state.value} is not finished: it cannot be started again")
+            after = initial()
+            seq = self._append(
+                EventKind.TICKET,
+                ticket_id,
+                {"from": before.state.value, "to": after.state.value, "resume_to": None, "wake": None,
+                 "by_owner": False, "reopened": True, "reason": reason},
+            )  # fmt: skip
+            self._db.execute(
+                "UPDATE tickets SET state = ?, resume_to = NULL, wake = NULL, updated_seq = ?, pushed = 0"
+                " WHERE ticket_id = ?",
+                (after.state.value, seq, ticket_id),
             )
             for kind, payload in along:
                 self._append(kind, ticket_id, payload)
