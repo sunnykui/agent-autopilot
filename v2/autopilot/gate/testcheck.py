@@ -538,7 +538,10 @@ class TestChecker:
         """Why no unit run applies, or "": a repository of declared projects only (no Python run), where no
         changed path is in any project, leaving out the end-to-end specs that run only at acceptance. Running the
         projects then collects nothing, which is no defect of the change (2026-12-08: a ticket that changed one
-        end-to-end spec went to the owner as "no tests were collected"); its acceptance and CI checks decide."""
+        end-to-end spec went to the owner as "no tests were collected"); its acceptance and CI checks decide.
+        Code outside every project too (scripts, shared packages, root configuration): no declared runner covers
+        it, so a local run could only ever report "no tests were collected" (the owner's decision, 2026-12-08:
+        the required CI checks and the reviews judge it)."""
         if self.rules.python or not self.rules.projects:
             return ""
         live = set(e2e.matching(paths, self.rules.live_specs))

@@ -45,6 +45,10 @@ The change under review (base {base} -> candidate {head}):
 {diff}
 {fence}
 {earlier}
+Scope of reading: start from the files the diff touches and follow only their direct callers and callees (and
+the tests of those); read other files only when one of those leads you there. Do not scan the whole repository:
+a review is about this change, and an open-ended tour costs time without finding more.
+
 Check, in this order: does the change do what the ticket asks; is it correct for the inputs the
 program will really get (errors, concurrency, data invariants); do the tests really test the change
 (assertions that would fail without it); does it touch anything outside the ticket's scope; any

@@ -97,7 +97,9 @@ class WriterSignalTest(unittest.TestCase):
         self.assertIsNotNone(writer_signal("NEEDS_HUMAN_DECISION: Nonetheless, which market should X use?"))
         for real in ("NEEDS_HUMAN_DECISION: Not sure whether X or Y: which market?",
                      "NEEDS_HUMAN_DECISION: No default exists: should it be 30 or 90 days?",
-                     "NEEDS_HUMAN_DECISION: Needed: which plan gets the feature?"):  # fmt: skip
+                     "NEEDS_HUMAN_DECISION: Needed: which plan gets the feature?",
+                     "NEEDS_HUMAN_DECISION: None needed, but which database should it use?",
+                     "NEEDS_HUMAN_DECISION: 无。要用哪个数据库？"):  # fmt: skip
             self.assertIsNotNone(writer_signal(real), real)
 
     def test_anything_looser_is_no_signal(self) -> None:

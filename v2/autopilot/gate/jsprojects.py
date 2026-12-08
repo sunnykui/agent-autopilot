@@ -364,6 +364,10 @@ for project in projects:
         continue
     if os.path.lexists(target):
         continue  # the repository has one of its own: never overwritten
+    # Excluded before anything is copied: a copy cut short (a time-out) must not reach the patch either.
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    with open(exclude, "a", encoding="utf-8") as handle:
+        handle.write("/" + (project["dir"].strip("/") + "/" if project["dir"] != "." else "") + "node_modules/\n")
     done = subprocess.run(["cp", "-R", "--preserve=mode,timestamps,links", cached, target],
                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if done.returncode == 0:
@@ -374,9 +378,6 @@ for project in projects:
                        stderr=subprocess.DEVNULL)
         shutil.rmtree(target, ignore_errors=True)
         continue
-    os.makedirs(os.path.dirname(exclude), exist_ok=True)
-    with open(exclude, "a", encoding="utf-8") as handle:
-        handle.write("/" + (project["dir"].strip("/") + "/" if project["dir"] != "." else "") + "node_modules/\n")
     print("ready " + project["dir"], flush=True)
 """
 

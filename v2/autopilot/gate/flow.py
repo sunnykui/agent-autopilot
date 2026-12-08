@@ -750,6 +750,8 @@ class TicketFlow:
             return None  # work that began before there was an analysis goes on as it began
         failures = _int(facts.get("analysis_failures")) if facts.get("analysis_failed_of") == key else 0
         if failures >= ANALYSIS_TRIES:
+            if facts.get("edit_woken"):
+                return self._unanalysed_edit(ticket, key)
             return None  # this text could not be analysed: the work goes on without it, as before analysts
         try:
             found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body,
@@ -767,10 +769,12 @@ class TicketFlow:
             self._fact(ticket, analysis_failed_of=key, analysis_failures=failures + 1)
             if failures + 1 < ANALYSIS_TRIES:  # before any work: a short wait, then once more
                 return self._wait_resource(ticket, "the analysis before work gave no answer", seconds=120)
+            if facts.get("edit_woken"):
+                return self._unanalysed_edit(ticket, key)
             return None
         verdict: dict[str, object] = {"analysis_of": key, "analysis": found.to_fact()}
         if found.verdict != BLOCKED:
-            self._fact(ticket, **verdict, analysis_blocked_of=None)
+            self._fact(ticket, **verdict, analysis_blocked_of=None, edit_woken=None)
         elif began:  # an edit in the middle of the work: the text is analysed, the analysis the work follows stays
             self._fact(ticket, analysis_of=key)
         if found.verdict != BLOCKED:
@@ -819,11 +823,19 @@ class TicketFlow:
             self.ledger.move_ticket(
                 ticket, target, reason="its issue was edited: analysed again", slot_limit=self.limits.slots,
                 along=[(EventKind.GATE_DECISION, {"gate": "analysis", "decision": "edited_after_block"}),
-                       (EventKind.FACT, {"analysis_blocked_of": None})],
+                       (EventKind.FACT, {"analysis_blocked_of": None, "edit_woken": True,
+                                         "edit_wakes": _int(self.ledger.facts(ticket).get("edit_wakes")) + 1})],
             )  # fmt: skip
         except SlotsFull:
             return Step.PENDING  # the edit stays: woken once a slot frees
         return Step.CLAIMED  # back in work: this pass begins it, and the analysis reads the new text
+
+    def _unanalysed_edit(self, ticket: str, key: str) -> Step:
+        """An edit woke a blocked ticket, and the new text could not be analysed: only an analysis or the owner
+        lets that ticket start (an edit or a comment never does), so it waits again, for the next edit or a resume."""
+        return self._wait_human(ticket, "the edited issue could not be analysed (no answer twice). Edit it again, or "
+                                        "resume it to work on it as it is",
+                                along=[(EventKind.FACT, {"analysis_blocked_of": key, "edit_woken": None})])
 
     def _key(self, facts: Mapping[str, object]) -> str:
         """What the ticket's analysis is tied to: its title, its body and the comments on it."""
@@ -2177,7 +2189,8 @@ class TicketFlow:
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
         reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "reviewer_faults": 0,
                                     "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
-                                    "ci_base_waits": 0, "analysis_blocked_of": None, **_env_reset()}  # fmt: skip
+                                    "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
+                                    **_env_reset()}  # fmt: skip
         if fresh:
             reset.update(head="", base="")
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
@@ -2465,7 +2478,8 @@ class TicketFlow:
         """Which pause series the ticket is in: every owner resume, fix-forward and retry after a fault of the
         gate starts a new one, so the same cause is news again (not dropped as already told)."""
         facts = self.ledger.facts(ticket)
-        return sum(_int(facts.get(key)) for key in ("owner_resumes", "fix_forwards", "fault_retries", "reopens"))
+        keys = ("owner_resumes", "fix_forwards", "fault_retries", "reopens", "edit_wakes")  # an edit: a new pause
+        return sum(_int(facts.get(key)) for key in keys)
 
     def _notify(self, ticket: str, cause: str, text: str, *, urgent: bool, report_only: bool = False) -> None:
         """Tell the owner. ``report_only``: news that asks nothing of them (it stays off the issue, whatever

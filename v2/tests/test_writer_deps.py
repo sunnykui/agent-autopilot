@@ -60,6 +60,21 @@ class WorkDepsScriptTest(unittest.TestCase):
         self.assertNotIn("node_modules", patch)
 
 
+    def test_a_node_modules_without_its_exclude_line_still_stays_out_of_the_patch(self) -> None:
+        # A copy cut short (a time-out) before the exclude line: the patch's own filter keeps it out.
+        half = self.home / "repo" / "web" / "node_modules" / "pkg"
+        half.mkdir(parents=True)
+        (half / "index.js").write_text("half a copy\n")
+        (self.home / "repo" / "web" / "app.js").write_text("change\n")
+        patch = sh(self.home, _PATCH, self.baseline)
+        self.assertIn("web/app.js", patch)
+        self.assertNotIn("node_modules", patch)
+
+    def test_the_exclude_line_is_written_before_the_copy(self) -> None:
+        script = jsprojects.WORK_DEPS
+        self.assertLess(script.index("handle.write"), script.index('"cp", "-R"'))
+
+
 class WriterNoteTest(unittest.TestCase):
     def test_the_note_names_the_checks_per_project(self) -> None:
         projects = (TestProject("apps/web", "vitest", "node_modules/.bin/vitest", node="26",

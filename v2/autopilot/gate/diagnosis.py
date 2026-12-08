@@ -158,7 +158,7 @@ def writer_signal(final_text: str) -> Signal | None:
         found = _SIGNAL.match(line)
         if found:
             text = found.group(2).strip()
-            if _NO_SIGNAL.match(text):
+            if _NO_SIGNAL.match(text) and "?" not in text and "？" not in text:  # a question is never "none"
                 return None  # "NEEDS_HUMAN_DECISION: none." says there is nothing to ask
             return Signal(found.group(1), text[:SIGNAL_CHARS])
     return None

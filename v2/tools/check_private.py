@@ -38,7 +38,9 @@ def personal_mail(domain: str, words: list[str]) -> bool:
 
 
 def tracked(root: Path) -> list[Path]:
-    out = subprocess.run(["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True).stdout
+    # Files not added yet too (2026-12-08: a new script passed every check until it was committed).
+    out = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=root,
+                         capture_output=True, check=True).stdout  # fmt: skip
     return [root / name for name in out.decode().split("\0") if name]
 
 

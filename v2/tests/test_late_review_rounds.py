@@ -69,6 +69,8 @@ class LateRoundFlowTest(Rounds):
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
         self.assertEqual(len(self.t.review_agent.seen), 2)
         self.assertIn("do not invent narrower boundary cases", self.t.review_agent.seen[1].instructions)
+        for task in self.t.review_agent.seen:  # every round reads from the diff outwards, not the whole repository
+            self.assertIn("Do not scan the whole repository", task.instructions)
         body = self.forge.bodies[(REPO, 1)]
         self.assertIn("Follow-ups the review raised late", body)
         self.assertIn("calc.py: another viewport @\u200bsomeone did not try", body)  # nobody is notified

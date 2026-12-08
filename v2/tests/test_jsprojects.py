@@ -251,6 +251,17 @@ class DeclaredProjectTest(unittest.TestCase):
         evidence = [e.payload for e in self.ledger.events() if e.payload.get("kind") == "test_validity"]
         self.assertTrue(evidence and evidence[-1].get("deferred"))
 
+    def test_code_outside_every_project_is_deferred_not_a_dead_end(self) -> None:
+        # No declared runner covers it: a local run could only say "no tests were collected", and a fix ticket
+        # would then also miss its proving test, forever. The required CI checks and the reviews judge it.
+        for files in ({"scripts/deploy.sh": "#!/bin/sh\necho deploy\n"},
+                      {"packages/shared/a.js": "export const x = 1\n"}, {"package-lock.json": "{}\n"}):  # fmt: skip
+            for kind in ("fix", "refactor"):
+                verdict, why, _ = self.check(files, kind=kind)
+                self.assertIs(verdict, Verdict.PASS, (files, kind, why))
+                self.assertNotIn("no tests were collected", why)
+                self.assertIn("deferred to the acceptance run and the required CI checks", why)
+
     def test_a_change_in_a_project_with_no_collected_tests_still_fails(self) -> None:
         verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n"}, kind="fix")
         self.assertIs(verdict, Verdict.FAIL)

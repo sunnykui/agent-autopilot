@@ -40,7 +40,9 @@ _BASELINE = (
 # interpreter caches stay out even when committed or not ignored (running the tests leaves them behind).
 # Leaving a file out cannot smuggle anything in: the patch gate still checks everything the patch holds.
 CACHE_PATTERNS = ("**/__pycache__/**", "**/*.py[cod]", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**")
-_EXCLUDE = " ".join(f"':(glob,exclude){p}'" for p in (*CACHE_PATTERNS, f"{FILES_DIR}/**"))
+# Installed dependencies stay out too (the writer's room gets a copy of them: jsprojects.WORK_DEPS).
+DEPS_PATTERNS = ("**/node_modules/**",)
+_EXCLUDE = " ".join(f"':(glob,exclude){p}'" for p in (*CACHE_PATTERNS, *DEPS_PATTERNS, f"{FILES_DIR}/**"))
 _PATCH = (
     f"cd {REPO_DIR} && git add -A && git diff --cached --binary --no-color --no-ext-diff \"$1\" -- . {_EXCLUDE}"
 )

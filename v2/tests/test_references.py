@@ -494,6 +494,31 @@ class BlockedThenEditedTest(Harness):
         decisions = [e.payload.get("decision") for e in self.ledger.events(kind=EventKind.GATE_DECISION)]
         self.assertIn("edited_after_block", decisions)
 
+    def test_blocked_again_after_an_edit_is_news_again(self) -> None:
+        again = json.dumps({"verdict": "blocked", "reasons": ["still unclear: which market"], "suggestion": "",
+                            "plan": "", "files": [], "cases": []})  # fmt: skip
+        flow, _ = self.h.analysed([self.BLOCKED, again])
+        flow.run_once()
+        self.set_issue("Fix add(): edited")
+        self.later()
+        flow.run_once()
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        told = [n.body for n in self.h.notifier.sent if "waiting_human" in n.title]
+        self.assertEqual(len(told), 2, told)
+        self.assertIn("still unclear: which market", told[-1])
+
+    def test_an_edit_whose_analysis_fails_waits_again_instead_of_starting(self) -> None:
+        flow, analyst = self.h.analysed([self.BLOCKED, "no verdict", "no verdict either"])
+        flow.run_once()
+        self.set_issue("Fix add(): edited by a write-access account")
+        self.later()
+        for _ in range(4):
+            self.h.now[0] += 600  # past the short waits between the analysis tries
+            flow.run_once()
+        self.assertEqual(len(self.h.writer.started), 0)  # an edit never starts the work by itself
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+
     def test_an_edit_while_waiting_for_something_else_wakes_nothing(self) -> None:
         flow, analyst = self.h.analysed([READY])
         flow.run_once()
