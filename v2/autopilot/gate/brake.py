@@ -162,8 +162,16 @@ class Brake:
         automatic evaluation."""
         if mode not in HOLDS:
             raise ValueError(f"unknown hold {mode!r}")
-        self.ledger.record(EventKind.FACT, f"{KEY}:{repo}",
-                           {"hold": {"mode": mode, "approval": approval, "at": self.clock()}})  # fmt: skip
+        now = self.clock()
+        payload: dict[str, object] = {"hold": {"mode": mode, "approval": approval, "at": now}}
+        if mode == "":
+            # Handed back to the signals: the owner has judged what came before (that is why they held it), so the
+            # window counts from now; what happens after the hand-back trips it as before.
+            with contextlib.suppress(Unreadable):
+                auto, _ = self._read(repo)
+                if auto:  # the pause itself stays until the next look reads the new window (at once: checked is 0)
+                    payload["auto"] = {**auto, "armed": now, "checked": 0.0}
+        self.ledger.record(EventKind.FACT, f"{KEY}:{repo}", payload)
 
     def hold_approval(self, repo: str) -> str:
         """The approval that set the owner's hold now ("" when none)."""

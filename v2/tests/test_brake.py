@@ -199,6 +199,22 @@ class OwnerHoldAndState(BrakeCase):
         self.brake.hold(REPO, "", "a3")
         self.assertIn("quality brake", self.brake.stopped(REPO))
 
+    def test_handing_back_to_the_signals_counts_from_the_hand_back(self) -> None:
+        # The owner let merging go over failures they judged not the product's; handing back must not re-trip on them.
+        self.arm()
+        ticket = self.claim(1)
+        self.fail_acceptance(ticket, 1)
+        self.fail_acceptance(ticket, 2)
+        self.assertIn("acceptance failures", self.look())
+        self.brake.hold(REPO, "go", "a1")
+        self.now[0] += EVALUATE_PAUSE
+        self.brake.hold(REPO, "", "a2")
+        self.look()
+        self.assertEqual(self.brake.stopped(REPO), "")
+        self.fail_acceptance(ticket, 3)  # a new failure after the hand-back counts as before
+        self.fail_acceptance(ticket, 4)
+        self.assertIn("acceptance failures", self.look())
+
     def test_an_owner_hold_given_during_a_slow_evaluation_is_never_overwritten(self) -> None:
         self.arm()
         self.reverts = 3
