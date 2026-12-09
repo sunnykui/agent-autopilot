@@ -10,6 +10,7 @@ from autopilot.gate import checklist, seeds
 from autopilot.gate.flow import MAX_REVIEWER_FAULTS, RepoConfig, Step
 from autopilot.gate.mirror import GitError
 from autopilot.gate.report import Reports
+from autopilot.gate.retro import LESSON
 from autopilot.kernel.interfaces import CheckState
 from autopilot.kernel.ledger import EventKind
 from autopilot.kernel.states import State
@@ -146,6 +147,22 @@ class SeedsInFlowTest(FlowCase):
         self.assertEqual(checklist.stats(h.ledger, always_rule).hits, 1)
         self.assertEqual(checklist.stats(h.ledger, billing_rule).hits, 0)  # calc.py is in none of the folders
         self.assertEqual(checklist.required(h.ledger, REPO, ["calc.py"]), [])  # report only: nothing is asked
+
+
+class WriterLessonsTest(FlowCase):
+    def test_a_writer_gets_at_most_three_lessons_the_ones_about_a_folder_first_then_the_newest(self) -> None:
+        h = self.h
+        lessons = [("", "general one"), ("api", "about api"), ("", "general two"), ("", "general three"),
+                   ("web/e2e", "about e2e"), ("", "general four")]  # fmt: skip
+        for scope, text in lessons:  # oldest first
+            h.ledger.record(EventKind.FACT, "retro", {LESSON: {
+                "repo": REPO, "category": "tests", "scope": scope, "text": text, "source": "o/r#9"}})
+        h.flow().run_once()
+        hints = "\n".join(h.writer.started[0].hints)
+        block = hints.split("Lessons from earlier tickets in this repository:\n", 1)[1].split("\n\n", 1)[0]
+        lines = [line for line in block.splitlines() if line.startswith("- ")]
+        self.assertEqual(lines, ["- [tests] web/e2e: about e2e", "- [tests] api: about api",
+                                 "- [tests] whole repository: general four"])  # fmt: skip
 
 
 class ReportFilterTest(FlowCase):

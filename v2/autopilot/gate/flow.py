@@ -131,6 +131,7 @@ PR_NOTES_BACKLOG = 200  # how many comments that did not fit in a batch are kept
 OUTSIDE_REPOSITORY = "not in this repository:"  # a blocked analysis that found the cause elsewhere (investigate.py)
 WRITER_FAMILY_RESET = "writer_family_reset"  # gate decision: another family rewrites from the base
 ROOM_WAIT = 30  # a local room that is busy (SandboxBusy) frees in seconds: look again soon (2026-12-08: was 300)
+WRITER_LESSONS = 3  # earlier lessons handed to a writer per round
 STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
 REVIEW_NOTE = "Reviewers found problems; they are listed in the reference material."
 NOTICE_CHARS = 1500  # how much of the open feedback and findings an owner notice carries
@@ -1265,8 +1266,11 @@ class TicketFlow:
             instructions = "Your previous attempt was not accepted. Fix all of this, every instance:\n- " + "\n- ".join(
                 feedback
             )
-        earlier = lessons_for(self.ledger, cfg.repo, now=self.clock())
-        learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in earlier]
+        earlier = lessons_for(self.ledger, cfg.repo, limit=4 * WRITER_LESSONS, now=self.clock())
+        # At most WRITER_LESSONS: the ones about a named folder before whole-repository advice, newest first in each
+        # group. The newest three alone were often general advice the writer reads instead of the ticket (2026-12-09).
+        chosen = sorted(earlier, key=lambda x: not x.scope)[:WRITER_LESSONS]
+        learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in chosen]
         if learned:
             hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
         analysis = self._analysis(facts)
@@ -1929,7 +1933,8 @@ class TicketFlow:
                 except ForgeTemporaryError:
                     return Step.PENDING
                 if moved:
-                    return self._sync_base(ticket, cfg, running=False, why="")
+                    return self._sync_base(ticket, cfg, running=False,
+                                           why=f"pull request #{number} has a merge conflict")  # fmt: skip
             self._ci_pending(ticket, head)
             return Step.PENDING
         if checks is CheckState.NONE_REQUIRED:
