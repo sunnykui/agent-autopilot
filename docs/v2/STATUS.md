@@ -103,7 +103,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 | 认领读取并发 | `claim_refs` 不再无锁覆盖共享镜像的 `refs/autopilot/claims/*`：本地对象库已有的认领直接 `cat-file` 读；缺的按 oid 抓取（不写 ref、不写 FETCH_HEAD、不自动 gc）；仍读不到（心跳刚被替换）就重新列一次再判，仍不行才报“说不清”（`ff75007`） | 两个新测试先红后绿；独立只读审查无实质问题 |
 | 分析无结论的记录 | `no_answer` 没有 detail 时记下回答末尾 300 字（脱敏），不再只有 `completed: ` | 新测试先红后绿 |
 | 邮件只发日报 | 主人 2026-12-08：现阶段只要每天一封日报。邮件程序新增可选 `kinds`（默认三类都发）与 `host`（标题前缀）（`30f3db1`、`716c134`）。两台都配 `kinds = ["daily"]`；vps2 标题带 `claude-vps2` | 新测试；两台定时器 active，vps2 从日志末尾开始 |
-| vps2 只读排障 | `owner-commands.json` 只含 `videoclaw-investigate`（无部署、无 E2E）；同步脚本与两份只读凭据（管道传、600、dev 凭据加入 `.git/info/exclude`）；host.toml 补 `[repos."one2x-ai/videoclaw".investigate]` 与 `[gate] report` | 通过 owner-run 真跑一次探针：命令链路通；当时 Mac 睡眠，kubectl 桥不通，待 Mac 醒后复测 |
+| vps2 只读排障 | `owner-commands.json` 只含 `videoclaw-investigate`（无部署、无 E2E）；同步脚本与两份只读凭据（管道传、600、dev 凭据加入 `.git/info/exclude`）；host.toml 补 `[repos."one2x-ai/videoclaw".investigate]` 与 `[gate] report` | 通过 owner-run 真跑探针（`services`，prod 与 dev）：19:40 Mac 醒后两环境都返回服务清单（首次因 Mac 睡眠失败） |
 | vps1 配置 | `analysts`、`backup_writers` 去掉 agy；`brake.max_acceptance_failures = 4` | `config check` ok |
 | 刹车交回 | **未签 `brake-auto`**：7 天窗口里已有 4 次验收失败（#303 三次、#331 一次，全是非产品原因：spec 语言问题 + Dev 上第三方视频描述里的 36kr 链接被红线扫描误报，后者由 videoclaw #337 修），限 4 时签回会立刻再停合并。等主人定 | 账本只读统计 |
 
