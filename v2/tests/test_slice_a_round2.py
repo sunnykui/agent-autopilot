@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import unittest
 from pathlib import Path
@@ -220,6 +221,38 @@ class BaseWaitsTest(Harness):
         self.assertEqual((facts["ci_base_waits"], facts["base_red_waits"]), (0, 0))
         self.assertNotEqual(facts["head"], head)
 
+
+class ConflictTest(Harness):
+    """A pull request the code host calls unmergeable gets no CI: the gate syncs with the base at once."""
+
+    def _published_behind(self) -> tuple[str, int]:
+        h = self.h
+        h.writer.script = FIX_ADD
+        h.flow().run_once()
+        head = h.head_of(TICKET)
+        (h.origin / "README.md").write_text("other work\n")
+        git(h.origin, "add", "-A")
+        git(h.origin, "commit", "-qm", "other work")
+        pull = h.forge.find_pull_request(REPO, str(h.ledger.facts(TICKET)["branch"]))
+        assert pull is not None
+        return head, pull.number
+
+    def test_a_conflicting_pull_request_on_a_moved_base_is_synced_instead_of_waiting_for_ci(self) -> None:
+        h = self.h
+        head, number = self._published_behind()
+        key = (REPO, number)
+        h.forge.pulls[key] = dataclasses.replace(h.forge.pulls[key], mergeable=False)
+        h.forge.checks[(REPO, head)] = CheckState.PENDING
+        h.flow().run_once()
+        self.assertNotEqual(self.ledger.facts(TICKET)["head"], head)
+
+    def test_a_pending_pull_request_the_host_has_not_judged_keeps_waiting(self) -> None:
+        h = self.h
+        head, _ = self._published_behind()
+        h.forge.checks[(REPO, head)] = CheckState.PENDING
+        h.flow().run_once()
+        self.assertEqual(self.ledger.facts(TICKET)["head"], head)
+        self.assertIs(h.ledger.ticket(TICKET).state, State.PUBLISHED)
 
 class StandInTest(Harness):
     def test_a_family_found_out_of_quota_hands_over_to_a_spare_in_the_same_pass(self) -> None:

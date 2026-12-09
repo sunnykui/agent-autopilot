@@ -56,7 +56,10 @@ security problem. Report every instance of a problem class, not just the first.
 
 Judge the change against the ticket and the conventions of the code around it. Severity:
 - high: for realistic inputs the change does not do what the ticket asks, breaks existing behaviour,
-  loses or corrupts data, or opens a security hole.
+  loses or corrupts data, or opens a security hole. Also high: a defect that makes the repository's acceptance
+  or delivery gate fail every time, whatever the code does otherwise (a test timeout above the hard limit the
+  delivery script kills at, a hard dependency on an outside network with no fallback): call it high, not
+  medium, because after the first rounds a medium finding is let through as a follow-up.
 - medium: a real defect a careful maintainer would not merge: a wrong result for a realistic input,
   an error that is hidden, tests that would pass without the change, complexity the ticket does not
   need that makes the code harder to maintain.
@@ -67,7 +70,8 @@ Judge the change against the ticket and the conventions of the code around it. S
   splitting, Unicode normalization and case-folding corner cases (a ticket about plain words is not
   about these). Also low: a weakness the neighbouring code already has and the
   change merely shares, style, naming and alternatives.
-Every high or medium finding names a concrete input or scenario and what goes wrong.
+Be empirical: every high or medium finding names the file and line (path:LINE) or a counterexample that
+can be reproduced, the concrete input or scenario, and what goes wrong.
 When the ticket states acceptance criteria, they define what the change must do: a case they allow or
 leave out (a size range, a device, a fallback they permit) is at most low, and a high or medium finding
 that says the ticket is not met quotes the criterion it breaks. A claim about what a compiler, type

@@ -55,6 +55,17 @@ class VerdictTest(unittest.TestCase):
         self.assertIn("quotes the criterion it breaks", text)
         self.assertIn("is at most low unless you ran it here", text)
 
+    def test_a_defect_that_always_fails_the_delivery_gate_is_high_and_findings_are_empirical(self) -> None:
+        # Found on the real machine (app #331): a test timeout of 50 minutes against a delivery script that kills
+        # at 660 seconds was called medium, let through as a follow-up in a later round, and acceptance failed.
+        text = " ".join(PROMPT.split())
+        high, medium = text.index("- high:"), text.index("- medium:")
+        rule = text.index("acceptance or delivery gate fail every time")
+        self.assertTrue(high < rule < medium)
+        self.assertIn("a test timeout above the hard limit the delivery script kills at", text)
+        self.assertIn("call it high, not medium", text)
+        self.assertIn("names the file and line (path:LINE) or a counterexample that can be reproduced", text)
+
     def test_a_later_round_checks_the_earlier_findings_and_does_not_move_the_goalposts(self) -> None:
         # Found on the real machine (app #321, #322): five or six rounds, each re-reading the whole change and
         # pushing an earlier finding to a more extreme case. The gate also lowers such findings itself (flow tests).

@@ -1920,6 +1920,16 @@ class TicketFlow:
             if step is not None:
                 return step
         if checks is CheckState.PENDING:
+            if pull.mergeable is False:
+                # The change no longer merges into its base: the code host starts no CI on a conflicting pull
+                # request, so waiting only runs into the CI timeout (app #307 waited 1.5 hours). When the base
+                # moved, the change is brought up to it now; a conflict goes back to the writer.
+                try:
+                    moved = self._base_moved(ticket, cfg)
+                except ForgeTemporaryError:
+                    return Step.PENDING
+                if moved:
+                    return self._sync_base(ticket, cfg, running=False, why="")
             self._ci_pending(ticket, head)
             return Step.PENDING
         if checks is CheckState.NONE_REQUIRED:

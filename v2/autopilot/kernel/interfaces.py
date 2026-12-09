@@ -402,6 +402,9 @@ class PullRequest:
     base_branch: str = ""
     merge_sha: str = ""  # the commit the merge put on the target branch; empty while unmerged
     closed: bool = False  # closed without being merged (someone shut it); a merged request is never "closed"
+    # The host says the change cannot merge into its base as it stands (conflicts): no CI runs on it then.
+    # ``None``: the host has not worked it out (or did not say); only ``False`` is acted on.
+    mergeable: bool | None = None
 
 
 @dataclass(frozen=True)

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import datetime
+import posixpath
 import statistics
 import time
 from collections import Counter, defaultdict
@@ -41,6 +42,10 @@ EXPECTED_GAIN = 0.25  # a proposal says it cuts its number by a quarter; below t
 MIN_TICKETS = 3  # fewer finished tickets than this: no conclusion either way
 STREAK = 10
 NORMAL_REWORK = 1  # a ticket sent back this often or less did what review is for: it says nothing
+# The gate's own words when a ticket goes to the owner because acceptance failed or review went round in circles:
+# the painful cases the retrospective (finished tickets only) never sees. Matched in the gate's reason, not free text.
+STUCK_KINDS = (("failed acceptance", "failed acceptance"), ("does not converge", "review does not converge"))
+STUCK_PATHS = 8  # touched paths listed per stuck ticket
 LONG_WAIT_HOURS = 4  # a wait for a resource (a login, a tool) longer than this is news in the daily report
 COST_FACTOR, COST_MIN_TICKETS = 5.0, 5  # a ticket costing this many times its repository's median is flagged,
 # once the repository has this many other priced tickets to take a median of
@@ -165,6 +170,10 @@ class Reports:
             lines += long_waits
         lines += ["", "== Finished since the last report"] + (self._finished(window) or ["- nothing"])
         lines += ["", "== Notices since the last report"] + (self._notices_since(window) or ["- none"])
+        stuck = self._stuck(now)
+        if stuck:
+            lines += ["", "== Sent to you in the last 7 days for failed acceptance or review that does not converge"]
+            lines += stuck
         lines += ["", "== The last 7 days"] + self._numbers(now)
         return redact("\n".join(lines) + "\n")
 
@@ -333,6 +342,45 @@ class Reports:
                 out.append(f"- {ticket} [{_age(now - since)}]: {str(last.payload.get('reason', ''))[:300]}")
         return out
 
+    def _stuck(self, now: float) -> list[str]:
+        """Tickets that went to the owner in the last 7 days because acceptance failed or review did not converge,
+        with the paths their change touched and the gate's reason, masked: the hot spots to turn into hard checks
+        in the target repository. Deterministic; the retrospective's isolation (SPEC §7) is not involved."""
+        latest: dict[str, tuple[Event, str]] = {}
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            if event.ticket_id is None or event.ts < now - WEEK or event.payload.get("to") != "waiting_human":
+                continue
+            reason = str(event.payload.get("reason", ""))
+            kind = next((name for word, name in STUCK_KINDS if word in reason), None)
+            if kind is not None:
+                latest[event.ticket_id] = (event, kind)
+        out: list[str] = []
+        folders: Counter[str] = Counter()
+        for ticket, (event, kind) in sorted(latest.items(), key=lambda item: item[1][0].seq):
+            paths = self._touched(ticket)
+            folders.update({posixpath.dirname(p) or "." for p in paths})
+            when = time.strftime("%m-%d %H:%M", time.localtime(event.ts))
+            line = f"- {ticket} [{kind}, {when}]: {redact(str(event.payload.get('reason', '')))[:240]}"
+            if paths:
+                more = f" (+{len(paths) - STUCK_PATHS})" if len(paths) > STUCK_PATHS else ""
+                line += f"\n  touched: {', '.join(paths[:STUCK_PATHS])}{more}"
+            out.append(line)
+        repeated = [f"{folder} ({n})" for folder, n in folders.most_common(5) if n > 1]
+        if repeated:
+            out.append(f"- folders in more than one of them: {', '.join(repeated)}")
+        return out
+
+    def _touched(self, ticket: str) -> list[str]:
+        """The paths a ticket's change touches, from the gate's mirror; none when it cannot be read."""
+        facts = self.ledger.facts(ticket)
+        if not facts.get("head") or not facts.get("base"):
+            return []
+        try:
+            mirror = self.flow.mirrors(self.ledger.ticket_repo(ticket))
+            return sorted(c.path for c in mirror.changes(str(facts["base"]), mirror.tree_of(str(facts["head"]))))
+        except Exception:  # noqa: BLE001 - a report never fails on one ticket's history
+            return []
+
     def _closed_within(self, start: float, end: float) -> list[tuple[str, float]]:
         out = []
         for event in self.ledger.events(kind=EventKind.TICKET):
@@ -387,6 +435,10 @@ class Reports:
         checked = self._recheck(now)
         if checked:
             lines += ["", "== Earlier proposals, same measure"] + checked
+        stuck = self._stuck(now)
+        if stuck:
+            lines += ["", "== Stuck hot spots: failed acceptance or review that does not converge (last 7 days)"]
+            lines += stuck
         streaks = self._reviewer_streaks()
         if streaks:
             lines += ["", "== Reviewers to look at (SPEC §5.3)"] + streaks

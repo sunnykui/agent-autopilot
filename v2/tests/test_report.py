@@ -203,6 +203,33 @@ class ReportTest(unittest.TestCase):
         weekly = [n.dedupe_key for n in self.channel.sent if n.dedupe_key.startswith("weekly:")]
         self.assertEqual(weekly, ["weekly:2026-12-07", "weekly:2026-12-15"])
 
+    def test_tickets_sent_to_the_owner_for_failed_acceptance_or_circling_review_are_listed(self) -> None:
+        touched = {"h1": ["e2e/run.spec.ts", "e2e/helpers.ts"], "h2": ["e2e/other.spec.ts"]}
+        def changes(base: str, tree: str) -> list[SimpleNamespace]:
+            return [SimpleNamespace(path=p) for p in touched[tree]]
+
+        mirror = SimpleNamespace(tree_of=lambda head: head, changes=changes)
+        self.flow.mirrors = lambda repo: mirror
+        old = self.ticket(1, State.CLAIMED, State.WAITING_HUMAN, reason="failed acceptance 2 times")
+        self.now[0] += 8 * DAY
+        why = "failed acceptance on the live environment after 2 fix(es): password=hunter2hunter2"
+        failed = self.ticket(2, State.CLAIMED, State.WAITING_HUMAN, reason=why)
+        self.ledger.record(EventKind.FACT, failed, {"head": "h1", "base": "b"})
+        why = "the review does not converge: each of the last 3 rounds blocked on e2e"
+        circling = self.ticket(3, State.CLAIMED, State.WAITING_HUMAN, reason=why)
+        self.ledger.record(EventKind.FACT, circling, {"head": "h2", "base": "b"})
+        other = self.ticket(4, State.CLAIMED, State.WAITING_HUMAN, reason="a migration: the owner merges it")
+        both = ((self.reports.daily(), "for failed acceptance"), (self.reports.weekly(), "Stuck hot spots"))
+        for report, title in both:
+            section = report.split(title, 1)[1].split("\n== ", 1)[0]
+            self.assertIn(f"{failed} [failed acceptance", section)
+            self.assertIn("touched: e2e/helpers.ts, e2e/run.spec.ts", section)
+            self.assertIn(f"{circling} [review does not converge", section)
+            self.assertIn("folders in more than one of them: e2e (2)", section)
+            self.assertNotIn(old, section)
+            self.assertNotIn(other, section)
+            self.assertNotIn("hunter2hunter2", report)
+
     def test_a_reviewer_that_always_says_the_same_is_named(self) -> None:
         name = self.ticket(1, State.CLAIMED)
         for n in range(10):

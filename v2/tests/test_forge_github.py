@@ -166,6 +166,17 @@ class GitHubTest(unittest.TestCase):
         states = [forge.pull_request("o/r", n) for n in (5, 6, 7)]
         self.assertEqual([(p.closed, p.merged) for p in states if p], [(True, False), (False, True), (False, False)])
 
+    def test_whether_a_pull_request_merges_is_read_only_when_the_host_has_worked_it_out(self) -> None:
+        routes = {
+            ("GET", "/repos/o/r/pulls/5"): Response(200, {**pr(5, "agent/t1", SHA), "mergeable": False}, {}),
+            ("GET", "/repos/o/r/pulls/6"): Response(200, {**pr(6, "agent/t1", SHA), "mergeable": True}, {}),
+            ("GET", "/repos/o/r/pulls/7"): Response(200, {**pr(7, "agent/t1", SHA), "mergeable": None}, {}),
+            ("GET", "/repos/o/r/pulls/8"): Response(200, {**pr(8, "agent/t1", SHA), "mergeable": "dirty"}, {}),
+        }
+        forge = self.forge(routes)[0]
+        states = [forge.pull_request("o/r", n) for n in (5, 6, 7, 8)]
+        self.assertEqual([p.mergeable for p in states if p], [False, True, None, None])
+
     def test_reads(self) -> None:
         forge, stub = self.forge({
             ("GET", "/repos/o/r/git/ref/heads/agent/t1"): Response(200, {"ref": "refs/heads/agent/t1", "object": {"sha": SHA}}, {}),

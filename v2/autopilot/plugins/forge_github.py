@@ -746,6 +746,7 @@ def _pull(body: dict[str, object]) -> PullRequest | None:
         number, str(head.get("ref", "")), str(head.get("sha", "")), merged, str(base.get("ref", "")),
         merge_sha if isinstance(merge_sha, str) and _SHA.match(merge_sha) else "",
         closed=(not merged and body.get("state") == "closed"),
+        mergeable=mergeable if isinstance(mergeable := body.get("mergeable"), bool) else None,
     )  # fmt: skip
 
 
