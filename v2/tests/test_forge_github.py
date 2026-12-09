@@ -84,6 +84,63 @@ class GitHubTest(unittest.TestCase):
         heads = subprocess.run(["git", "--git-dir", str(remote), "for-each-ref"], capture_output=True, text=True)
         self.assertEqual(heads.stdout, "")  # nothing left, and no branch or tag was ever made
 
+    def _claim_remote(self) -> Path:
+        remote = self.root / "o" / "r.git"
+        remote.parent.mkdir()
+        for bare in (remote, self.root / "mirror.git", self.root / "other.git"):
+            subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        return remote
+
+    def _logging_git(self, before_fetch: str = "") -> tuple[str, Path]:
+        """A git that logs each subcommand; ``before_fetch`` (shell) runs once, just before the first fetch."""
+        log, once = self.root / "git.log", self.root / "fetched-once"
+        wrapper = self.root / "git-logging"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            'for a in "$@"; do case "$a" in -c|core.*|credential.*) ;; *) echo "$a" >> ' + str(log) + "; break;; esac; done\n"
+            'case " $* " in *" fetch "*) if [ ! -e ' + str(once) + " ]; then : > " + str(once) + "; " + (before_fetch or ":")
+            + "; fi;; esac\n"
+            'exec git "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        return str(wrapper), log
+
+    def test_a_claim_already_in_the_local_object_store_is_read_without_fetching_or_touching_local_refs(self) -> None:
+        # Every work-ticket is its own process with an empty cache, all sharing one bare mirror: a read must not fetch
+        # what is already there, and must never rewrite the shared local refs/autopilot/claims/* (cannot lock ref).
+        self._claim_remote()
+        writer = GitHubForge(self.token, lambda repo: self.root / "mirror.git", web=self.root.as_uri())
+        made = writer.put_claim("o/r", 7, '{"v":1,"host":"a"}', expected=None)
+        git, log = self._logging_git()
+        fresh = GitHubForge(self.token, lambda repo: self.root / "mirror.git", web=self.root.as_uri(), git=git)
+        self.assertEqual(fresh.claim_refs("o/r"), {7: ClaimRef(made, '{"v":1,"host":"a"}\n')})
+        self.assertNotIn("fetch", log.read_text().split())
+        other = GitHubForge(self.token, lambda repo: self.root / "other.git", web=self.root.as_uri())
+        self.assertEqual(other.claim_refs("o/r"), {7: ClaimRef(made, '{"v":1,"host":"a"}\n')})
+        for mirror in ("mirror.git", "other.git"):
+            refs = subprocess.run(["git", "--git-dir", str(self.root / mirror), "for-each-ref", "refs/autopilot"],
+                                  capture_output=True, text=True, check=True)  # fmt: skip
+            self.assertEqual(refs.stdout, "", mirror)
+
+    def test_a_claim_replaced_between_listing_and_fetching_is_read_again_not_failed(self) -> None:
+        # ls-remote names the old heartbeat, the remote moves on, the fetch brings only the new one: list again.
+        remote = self._claim_remote()
+        writer = GitHubForge(self.token, lambda repo: self.root / "mirror.git", web=self.root.as_uri())
+        writer.put_claim("o/r", 7, '{"v":1,"host":"a"}', expected=None)
+        made = subprocess.run(["git", "--git-dir", str(remote), "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                               "-m", '{"v":1,"host":"a","beat":2}'], capture_output=True, text=True, check=True,
+                              env={**os.environ, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@x",
+                                   "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@x"})  # fmt: skip
+        newer = made.stdout.strip()
+        older = subprocess.run(["git", "--git-dir", str(remote), "rev-parse", "refs/autopilot/claims/7"],
+                               capture_output=True, text=True, check=True).stdout.strip()  # fmt: skip
+        # The code host serves only what its refs reach: the replaced heartbeat is gone, as on GitHub.
+        move = (f"env -u GIT_DIR git --git-dir={remote} update-ref refs/autopilot/claims/7 {newer}"
+                f" && rm -f {remote}/objects/{older[:2]}/{older[2:]}")
+        git, _ = self._logging_git(before_fetch=move)
+        other = GitHubForge(self.token, lambda repo: self.root / "other.git", web=self.root.as_uri(), git=git)
+        self.assertEqual(other.claim_refs("o/r"), {7: ClaimRef(newer, '{"v":1,"host":"a","beat":2}\n')})
+
     def test_a_pull_request_closed_without_merging_says_so(self) -> None:
         routes = {
             ("GET", "/repos/o/r/pulls/5"): Response(200, {**pr(5, "agent/t1", SHA), "state": "closed"}, {}),

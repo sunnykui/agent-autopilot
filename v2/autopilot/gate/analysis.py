@@ -54,6 +54,7 @@ from autopilot.kernel.interfaces import (
     cost_fields,
 )
 from autopilot.kernel.ledger import EventKind, Ledger
+from autopilot.kernel.redact import redact
 
 STAGE = "analysis"
 READY, BLOCKED = "ready", "blocked"
@@ -294,10 +295,12 @@ class Analyst:
                     evidence.append(f"Round {rounds}:\n{kept}")
                     extra.append(_results_note(rounds, spec.max_rounds, shown))
                     continue
-                self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": STAGE, "decision": "no_answer",
-                                                                     "agent": agent.name,
-                                                                     "note": f"{result.end_reason.value}: "
-                                                                             f"{result.detail[-300:]}"})  # fmt: skip
+                # Without a detail (a finished answer that held no verdict), the end of what was said tells why.
+                said = result.detail[-300:] or redact(result.final_text.strip()[-300:])
+                self.ledger.record(EventKind.GATE_DECISION, ticket, {
+                    "gate": STAGE, "decision": "no_answer", "agent": agent.name,
+                    "note": f"{result.end_reason.value}: {said}",
+                })  # fmt: skip
                 break
         if missing:
             raise LoginUnavailable("; ".join(missing))

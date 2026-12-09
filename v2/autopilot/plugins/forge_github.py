@@ -641,7 +641,26 @@ class GitHubForge:
     # -- claims (gate/claims.py): refs/autopilot/claims/<issue> -------------------------------------------------
 
     def claim_refs(self, repo: str) -> Mapping[int, ClaimRef]:
+        # Every work-ticket is its own process (an empty cache) on one shared bare mirror. So a read never writes a ref
+        # there: the objects a fetch brings are enough, and a ref update would race the others' (cannot lock ref).
         git_dir = self.mirrors(repo)
+        trouble = ""
+        for _ in range(2):
+            refs = self._list_claims(repo, git_dir)
+            missing = [oid for oid in refs.values() if not self._read_claim(git_dir, oid)]
+            if missing:  # fetched by id: the objects come, no ref and no FETCH_HEAD is written
+                done = self._run_git(git_dir, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                                     "--no-auto-gc", "--no-auto-maintenance", self._url(repo), *missing)  # fmt: skip
+                trouble = _tail(done.stderr) if done.returncode != 0 else ""
+                missing = [oid for oid in missing if not self._read_claim(git_dir, oid)]
+            if not missing:
+                return {n: ClaimRef(oid, self._claim_texts[oid]) for n, oid in refs.items()}
+            # A claim listed and then replaced (a heartbeat) before the fetch is not on the code host any more: list
+            # again, once. Never a guess: a claim that still cannot be read is not someone's old claim (it may be live).
+            trouble = trouble or f"commit {missing[0][:12]} could not be read"
+        raise ForgeTemporaryError(f"claims of {repo}: {trouble}")
+
+    def _list_claims(self, repo: str, git_dir: Path) -> dict[int, str]:
         listed = self._run_git(git_dir, "ls-remote", self._url(repo), f"{_CLAIMS}*")
         if listed.returncode != 0:
             raise ForgeTemporaryError(f"claims of {repo}: {_tail(listed.stderr)}")
@@ -651,20 +670,18 @@ class GitHubForge:
             number = name[len(_CLAIMS):]
             if _SHA.match(oid) and name.startswith(_CLAIMS) and re.fullmatch(r"[1-9][0-9]{0,8}", number):
                 refs[int(number)] = oid
-        missing = [oid for oid in refs.values() if oid not in self._claim_texts]
-        if missing:  # one fetch brings every claim commit this host has not read yet
-            done = self._run_git(git_dir, "fetch", "--quiet", "--no-tags", self._url(repo),
-                                 f"+{_CLAIMS}*:{_CLAIMS}*")  # fmt: skip
-            if done.returncode != 0:
-                raise ForgeTemporaryError(f"claims of {repo}: {_tail(done.stderr)}")
-            for oid in missing:
-                shown = self._run_git(git_dir, "cat-file", "commit", oid)
-                text = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:2000]  # after the header
-                if shown.returncode != 0 or not text.strip():
-                    # Never a guess: a claim that cannot be read is not someone's old claim (it may be live).
-                    raise ForgeTemporaryError(f"claims of {repo}: commit {oid[:12]} could not be read")
-                self._claim_texts[oid] = text
-        return {n: ClaimRef(oid, self._claim_texts.get(oid, "")) for n, oid in refs.items()}
+        return refs
+
+    def _read_claim(self, git_dir: Path, oid: str) -> bool:
+        """Whether the claim commit's message is known: cached, or read from the mirror's objects (no network)."""
+        if oid in self._claim_texts:
+            return True
+        shown = self._run_git(git_dir, "cat-file", "commit", oid)
+        text = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:2000]  # after the header
+        if shown.returncode != 0 or not text.strip():
+            return False
+        self._claim_texts[oid] = text
+        return True
 
     def put_claim(self, repo: str, issue: int, text: str, *, expected: str | None) -> str:
         if expected is not None and not _SHA.match(expected):

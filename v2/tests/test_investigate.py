@@ -290,6 +290,16 @@ class AnalystLoopTest(unittest.TestCase):
         self.assertEqual(len(asked), 2)
         self.assertEqual(len(agent.seen), 1)  # the second answer was never started with a login about to run out
 
+    def test_a_finished_answer_without_a_verdict_keeps_its_last_words_redacted(self) -> None:
+        # The ledger showed `completed: ` and nothing else: with no detail, the end of what the analyst said is kept.
+        secret = "ghp_" + "A" * 36
+        agent, found = self.ask([f"I looked but the logs ran out; token {secret} was in the env. Unsure."], None)
+        self.assertIsNone(found)
+        note = next(str(d["note"]) for d in self.decisions() if d.get("decision") == "no_answer")
+        self.assertTrue(note.startswith("completed: "), note)
+        self.assertIn("the logs ran out", note)
+        self.assertNotIn(secret, note)
+
     def test_after_the_last_round_more_lines_are_no_answer(self) -> None:
         owner = FakeOwner(files=results_file(({"tool": "logs"}, True, "x")))
         agent, found = self.ask([line(tool="logs")], owner, InvestigateSpec("look", "", 2, 5))
