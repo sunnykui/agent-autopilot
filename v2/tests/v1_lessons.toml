@@ -373,7 +373,7 @@ id = "review-delta-and-previous-findings"
 source = "v1 tests/test_agent_autopilot.py::test_poteto_audit_five_high_leverage_fixes (4: previous_round_defects reach round 2); test_verified_followup_candidate_does_not_inherit_stale_defects_from_an_older_candidate; V1_LESSONS_TRIAGE.md row 12"
 lesson = "From round two on the reviewer sees what it said last time and the incremental diff, only reports high/medium problems, and does not move the goalposts."
 status = "covered"
-tests = ["tests/test_review_rounds.py::test_the_second_round_gets_the_earlier_findings_and_the_change_since", "tests/test_review_rounds.py::test_findings_of_the_other_family_reach_the_next_round_too", "tests/test_review_rounds.py::test_a_new_medium_finding_outside_the_change_is_lowered_and_passes", "tests/test_review_rounds.py::test_a_new_medium_finding_in_the_change_still_blocks"]
+tests = ["tests/test_review_rounds.py::test_the_second_round_gets_the_earlier_findings_and_the_change_since", "tests/test_review_rounds.py::test_findings_of_the_other_family_reach_the_next_round_too", "tests/test_review_rounds.py::test_a_new_medium_finding_outside_the_change_is_lowered_and_passes", "tests/test_review_rounds.py::test_a_new_medium_finding_in_the_change_is_a_follow_up_from_round_two"]
 
 [[lesson]]
 id = "review-non-convergence-stop"

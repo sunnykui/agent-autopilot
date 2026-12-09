@@ -24,6 +24,7 @@ from autopilot.kernel.interfaces import (
 )
 from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.states import State
+from autopilot.plugins.fakes import FakeAgent
 from tests import test_flow
 from tests.test_flow import FAIL, FIX, PASS, REPO, ScriptedReviewer, git
 
@@ -226,6 +227,36 @@ class StuckTest(Rounds):
         self.assertIn("round 3", why)
         self.assertIn("narrow them in the issue", why)
         self.assertIn("autopilot approve", why)  # the way back
+
+    def test_two_rounds_on_the_same_place_hand_the_ticket_to_another_family_from_the_base(self) -> None:
+        # 2026-12-08: a third round on the same place rarely converges; another family designs it again, once.
+        backup = FakeAgent(family="backup-family", script=self.CHURN, name="backup")
+        self.t.review_agent.answers = [verdict("high", "calc.py", "still wrong"),
+                                       verdict("high", "calc.py", "still wrong"),
+                                       verdict("high", "calc.py", "still wrong in the new design"), PASS]  # fmt: skip
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow()
+        flow.backup_writers = [backup]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual((len(self.t.writer.started), len(backup.started)), (2, 2))  # its rework stays its own
+        self.assertIn("starts this ticket again from the base", backup.started[0].instructions)
+        decisions = [e.payload for e in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=TICKET)]
+        self.assertEqual([d.get("family") for d in decisions if d.get("decision") == "writer_family_reset"],
+                         ["backup-family"])  # fmt: skip
+        facts = self.ledger.facts(TICKET)
+        self.assertEqual(facts["writer_families"], ["backup-family"])  # one family wrote the head
+        self.assertIsNone(facts.get("preferred_writer_family"))
+
+    def test_after_the_family_reset_three_more_rounds_on_one_place_wait_for_the_owner(self) -> None:
+        backup = FakeAgent(family="backup-family", script=self.CHURN, name="backup")
+        self.t.review_agent.answers = [verdict("high", "calc.py", "still wrong")]  # every round
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow(max_writer_runs=10, max_rounds=10)
+        flow.backup_writers = [backup]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual((len(self.t.writer.started), len(backup.started)), (2, STUCK_ROUNDS))
+        self.assertIn("does not converge", self.notifier_text())
 
     def notifier_text(self) -> str:
         return self.t.notifier.sent[-1].body

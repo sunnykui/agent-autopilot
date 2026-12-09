@@ -165,12 +165,13 @@ class ReworkDeltaTest(Rounds):
         self.assertEqual([f.severity for f in out], ["medium", "low"])
         self.assertEqual(lowered, 1)
 
-    def test_a_correctness_finding_far_from_the_change_still_blocks_a_later_round(self) -> None:
+    def test_a_correctness_medium_far_from_the_change_is_a_follow_up_in_a_later_round(self) -> None:
+        # 2026-12-08, the owner: from round 2 only high findings (and checklist categories) block.
         self.t.review_agent.answers = [FAIL, verdict("medium", "calc.py:200", "wrong result far away"), PASS]
         self.writer_scripts(FIX, self.TIDY)
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
-        self.assertEqual(len(self.t.review_agent.seen), 3)
+        self.assertEqual(len(self.t.review_agent.seen), 2)
 
 
 class AdjudicatorUnavailableTest(Rounds):

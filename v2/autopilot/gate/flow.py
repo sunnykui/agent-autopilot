@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.gate import checklist, diagnosis, e2e, irreversible, quota, ramp, seeds, supplychain
-from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, text_key
+from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, protected_named, text_key
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, MergeHeld, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.claims import CLAIMED, MERGED, Claim, ClaimBook
@@ -129,6 +129,8 @@ PR_NOTE_CHARS = 2000
 PR_NOTES_KEPT = 500  # how many comment ids are remembered as handed over
 PR_NOTES_BACKLOG = 200  # how many comments that did not fit in a batch are kept for the next one
 OUTSIDE_REPOSITORY = "not in this repository:"  # a blocked analysis that found the cause elsewhere (investigate.py)
+WRITER_FAMILY_RESET = "writer_family_reset"  # gate decision: another family rewrites from the base
+ROOM_WAIT = 30  # a local room that is busy (SandboxBusy) frees in seconds: look again soon (2026-12-08: was 300)
 STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
 REVIEW_NOTE = "Reviewers found problems; they are listed in the reference material."
 NOTICE_CHARS = 1500  # how much of the open feedback and findings an owner notice carries
@@ -179,6 +181,20 @@ Rules:
   Use these lines only when true; each must be one of the last lines of your message, spelled exactly.
 """
 
+
+# Always told to the writer (2026-12-08): a rule change waits for the owner's signature, so it is made only when
+# the ticket asks for it or nothing else can work.
+WRITER_PROTECTED = (
+    "Do not change the repository's protected rule files ({paths}: CI workflows, the gate's own files) unless the"
+    " ticket explicitly asks for it, or an existing CI workflow hard-codes the old behaviour so that the change"
+    " cannot pass without it. Solve the problem in the product and test code; a change to a protected file waits"
+    " for the owner's signed approval before anything is pushed."
+)
+PROTECTED_UNASKED = (
+    "This ticket does not ask for a change to the protected files {paths}. Take those changes back and solve it in"
+    " the product or test code. Keep them only if an existing CI workflow or build hard-codes the old behaviour so"
+    " that the change must fail without them; kept, they wait for the owner's signed approval."
+)
 
 # Option autonomy.decide_ambiguities: added to the writer's instructions.
 WRITER_DECIDE = (
@@ -309,7 +325,7 @@ class TicketFlow:
     # they mostly wait on a remote model, and test runs are already limited by their execution lanes).
     pressure: Callable[[], str] = lambda: ""
     light_pressure: Callable[[], str] = lambda: ""
-    pressure_wait_seconds: int = 300
+    pressure_wait_seconds: int = 30  # 2026-12-08: a local room frees in seconds, not minutes
     claims: ClaimBook | None = None  # several hosts share the repositories (gate/claims.py); None: this host alone
     ticket_files: Path | None = None  # where the images attached to tickets are saved (None: they are not fetched)
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
@@ -561,6 +577,11 @@ class TicketFlow:
         if self.ledger.slots_in_use() >= min(self.limits.slots, self.ledger.slot_cap()):
             self._refresh_running(cfg)
             return None
+        # Two hosts share the work (claims): one that already has work and is loaded or being updated takes nothing
+        # new; a free peer claims it within a pass. Nothing claimed here is ever let go for that (2026-12-08).
+        if self.claims is not None and self.ledger.slots_in_use() >= 1 and self._pressure_why(heavy=True):
+            self._refresh_running(cfg)
+            return None
         if cfg.paused or cfg.hold:
             return None
         if self.ledger.published_open(cfg.repo) + self._peer_claims(cfg) >= self._lim(cfg).max_published_open:
@@ -656,6 +677,7 @@ class TicketFlow:
             "fault_retries": 0, "fault_code": None, "adjudicated_heads": [], "adjudication": None,
             "adjudicators_failed": [], "writer_said": None, "retro_failures": 0, **_env_reset(),
             "assumptions": [], "published_assumptions": [], "outside_release_of": None, "outside_release_text": None,
+            "protected_warned": None, "family_reset_done": None, "preferred_writer_family": None,
         }  # fmt: skip
         self.ledger.reopen_ticket(
             ticket, reason=f"issue #{issue.number} is open and assigned again",
@@ -949,7 +971,7 @@ class TicketFlow:
             self._fact(ticket, base=base)
         # A candidate already tested, reviewed and signed only has to be pushed: that opens no room, so neither a
         # loaded host nor an install's drain holds it back (app #304, 2026-12-08).
-        step = (None if self._judged_and_signed(ticket, cfg) else self._host_busy(ticket)) or self._analyse(ticket, cfg)
+        step = (None if self._no_room_left(ticket, cfg) else self._host_busy(ticket)) or self._analyse(ticket, cfg)
         if step is not None:
             return step
         while True:
@@ -959,7 +981,7 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             # Each turn starts a writer (heavy: it builds and tests in its room) or, for a candidate nobody has
             # objected to yet, the judging rooms (light: remote models, and tests that wait for their lane).
-            step = None if self._judged_and_signed(ticket, cfg) else self._host_busy(
+            step = None if self._no_room_left(ticket, cfg) else self._host_busy(
                 ticket, heavy=not (bool(facts.get("head")) and not _texts(facts.get("feedback")))
             )
             if step is not None:
@@ -999,25 +1021,39 @@ class TicketFlow:
         except Exception:  # noqa: BLE001 - see above
             return ""
 
-    def _judged_and_signed(self, ticket: str, cfg: RepoConfig) -> bool:
-        """The candidate passed its test check and every review asked of it now, the owner signed the rule change it
-        waited for, and its analysis is current: what is left is the push, which runs in no room. Anything still
-        to do (a review a new checklist entry asks for, an edited issue to analyse) waits for the host as before."""
+    def _protected_unasked(self, cfg: RepoConfig, facts: Mapping[str, object], paths: Sequence[str]) -> list[str]:
+        """Protected files the candidate changes although the ticket never names one (its title and body only: a
+        comment cannot ask for it), sent back to the writer once per life of the ticket before any test or review
+        (option autonomy.decide_ambiguities). Not after a pull request exists (a CI fix there is the owner's
+        signature as before), and never for a migration: those follow SPEC §3 and §6.4 from the start."""
+        if not cfg.decide_ambiguities or facts.get("protected_warned") or facts.get("pull"):
+            return []
+        touched = [p for p in paths if is_protected(p, cfg.protected)]
+        if not touched or any(p.startswith(d.rstrip("/") + "/") for p in paths for d in cfg.migration_dirs):
+            return []
+        if protected_named(f"{facts.get('title', '')}\n{facts.get('body', '')}", cfg.protected):
+            return []
+        return touched
+
+    def _no_room_left(self, ticket: str, cfg: RepoConfig) -> bool:
+        """The candidate passed its test check and the reviews its policy asks for now, and its analysis is current:
+        what is left (waiting for a signed rule change, or the push) runs in no room, so neither a loaded host nor
+        an install's drain holds it (app #304, 2026-12-08). Anything still to do (a review a new checklist entry
+        asks for, an edited issue to analyse) waits for the host as before."""
         facts = self.ledger.facts(ticket)
         head, base = facts.get("head"), facts.get("base")
         if not isinstance(head, str) or not head or not isinstance(base, str) or _texts(facts.get("feedback")):
             return False
-        evidence = self.ledger.latest_evidence(ticket, head)
-        signed = evidence.get((APPROVAL, RULES)) is Verdict.PASS
-        if evidence.get(("test_validity", None)) is not Verdict.PASS or not signed:
+        if self.ledger.latest_evidence(ticket, head).get(("test_validity", None)) is not Verdict.PASS:
             return False
         if self.analysts and self.analyst is not None and facts.get("analysis_of") not in (None, self._key(facts)):
             return False
         mirror = self.mirrors(cfg.repo)
         paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
-        asked = checklist.required(self.ledger, cfg.repo, paths)
+        asked = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, paths))
         required = self._required_families(paths, cfg, self._supply_chain(cfg, base, head))
-        return len(checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})) >= required
+        policy = ReviewPolicy(required, self._wrote(facts), asked, self._wrote_all(facts))
+        return policy.satisfied_by(checklist.families_passed(self.ledger, ticket, head, set(asked)))
 
     def _host_busy(self, ticket: str, heavy: bool = False) -> Step | None:
         """A room is not started on a host that is short of disk or being updated, and a writer not on one that
@@ -1053,7 +1089,7 @@ class TicketFlow:
         except LoginUnavailable as error:
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
         except SandboxBusy as error:
-            return self._wait_resource(ticket, f"analysis: {error}", seconds=300)
+            return self._wait_resource(ticket, f"analysis: {error}", seconds=ROOM_WAIT)
         except (IsolationError, GitError) as error:
             found = None
             self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "room_failed",
@@ -1243,6 +1279,8 @@ class TicketFlow:
         if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
             instructions += "\n" + e2e.writer_text(cfg.e2e_rules)
         instructions += "\n" + e2e.touched_features_text()
+        if cfg.protected:
+            instructions += "\n" + WRITER_PROTECTED.format(paths=", ".join(cfg.protected[:8]))
         if cfg.decide_ambiguities:
             instructions += "\n" + WRITER_DECIDE
         talk = self._context_text(facts)
@@ -1282,7 +1320,17 @@ class TicketFlow:
         contributors = set(_texts(facts.get("writer_families"))) | (set(_texts(facts.get("seed_families")))
                                                                     if seed else set())  # fmt: skip
         partial, partial_writer = b"", None  # the latest unfinished edits of a writer that ran out of quota
-        for writer in (self.writer, *self.backup_writers):
+        writers = [self.writer, *self.backup_writers]
+        preferred = facts.get("preferred_writer_family")
+        if isinstance(preferred, str) and preferred:  # chosen by a family reset: it goes first
+            self._fact(ticket, preferred_writer_family=None)
+        reset = facts.get("family_reset_done")
+        # And it keeps the line it began: a rework by the first family on top of its head would make both families
+        # writers of it, and a two-family host would then have no independent family left to review it.
+        lead = preferred if isinstance(preferred, str) and preferred else reset if isinstance(reset, str) else ""
+        if lead:
+            writers.sort(key=lambda w: w.capabilities().family != lead)
+        for writer in writers:
             family = writer.capabilities().family
             known = self._quota_back(family)
             if known:  # another ticket found it out of quota: no room, no run, until its reset
@@ -1298,7 +1346,7 @@ class TicketFlow:
                 room = self.rooms.open(Role.WORK)
             except SandboxBusy:
                 self._fact(ticket, writer_runs=runs)
-                return self._wait_resource(ticket, "no work room free", seconds=300)
+                return self._wait_resource(ticket, "no work room free", seconds=ROOM_WAIT)
             except IsolationError as error:
                 if not diagnosis.classify(str(error)).environment:
                     raise  # not a known kind of trouble: a gate fault, as before
@@ -1440,6 +1488,23 @@ class TicketFlow:
         changes = mirror.changes(base, mirror.tree_of(head))
         paths = [c.path for c in changes]
         analysis = self._analysis(facts)
+        unasked = self._protected_unasked(cfg, facts, paths)
+        if unasked and self.ledger.latest_evidence(ticket, head).get((APPROVAL, RULES)) is Verdict.PASS:
+            unasked = []  # already signed (or signed before this rule existed): never thrown away
+        if unasked:  # not a review round and no test run: told once, then the owner's signature decides as before
+            # The writer goes on from the base with the candidate's other edits as its seed: taking the protected
+            # edits back would itself be an edit of a protected file (the executor marks every run that touches one).
+            keep = [p for p in paths if not is_protected(p, cfg.protected)]
+            seed = mirror.patch_between(base, mirror.overlay(base, head, keep)) if keep else b""
+            open_findings = self._open_findings(ticket, head)
+            self._fact(ticket, protected_warned=True, head="", writer_families=[],
+                       seed_patch=base64.b64encode(seed).decode("ascii") if seed else None,
+                       seed_start=base if seed else None,
+                       seed_families=sorted(self._wrote_all(facts) - {""}) if seed else None,
+                       feedback=[PROTECTED_UNASKED.format(paths=", ".join(unasked[:10])),
+                                 *([OPEN_FINDINGS_NOTE] if open_findings else [])],
+                       hints=open_findings)  # fmt: skip
+            return Step.AGAIN
         if e2e.needs_spec(
             analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts), changed=paths
         ) and not e2e.matching(
@@ -1455,7 +1520,7 @@ class TicketFlow:
             try:
                 judgement = self.checkers(cfg.repo).check(ticket, base, head, paths, str(facts.get("kind", "fix")))
             except SandboxBusy:
-                return self._wait_resource(ticket, "execution room busy", seconds=300)
+                return self._wait_resource(ticket, "execution room busy", seconds=ROOM_WAIT)
             except IsolationError as error:
                 return self._retry_or_human(ticket, facts, f"test runs failed: {error}")
             if judgement.verdict is not Verdict.PASS:
@@ -1542,7 +1607,7 @@ class TicketFlow:
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
-                return self._wait_resource(ticket, f"reviewer {agent.name}: {error}", seconds=300)
+                return self._wait_resource(ticket, f"reviewer {agent.name}: {error}", seconds=ROOM_WAIT)
             except IsolationError as error:
                 return self._reviewer_fault(ticket, f"reviewer {agent.name}: room failed: {error}")
             if result.outcome is ReviewOutcome.REVIEWER_FAULT:
@@ -1560,6 +1625,9 @@ class TicketFlow:
                     return self._wait_unfixable(ticket, cfg, blocked, paths)
                 flagged |= {locate(f.path)[0] for f in mine}
         if findings:
+            reset = None if incremental else self._family_reset(ticket, facts, findings)
+            if reset is not None:
+                return reset
             stuck = "" if incremental else self._stuck(ticket)
             if stuck:
                 return self._wait_human(ticket, stuck)
@@ -1643,7 +1711,8 @@ class TicketFlow:
         except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
             if isinstance(error, SandboxBusy):  # the room, not the family: the same family may try again
                 self._fact(ticket, adjudicators_failed=sorted(failed))
-            return self._wait_resource(ticket, f"the adjudicator could not run: {type(error).__name__}", seconds=300)
+            return self._wait_resource(ticket, f"the adjudicator could not run: {type(error).__name__}",
+                                       seconds=ROOM_WAIT if isinstance(error, SandboxBusy) else 300)  # fmt: skip
         if not outcome.ran:
             return self._wait_resource(ticket, "the adjudicator did not answer", seconds=300)
         # Recorded only now that there is an answer: the owner's notice says "upheld" only when it was.
@@ -2285,7 +2354,7 @@ class TicketFlow:
                 last = event.seq
         for event in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket):
             # A failed acceptance, or an issue reopened after the ticket finished: a new change, new rounds.
-            if event.payload.get("decision") in ("fix_forward", "reopened"):
+            if event.payload.get("decision") in ("fix_forward", "reopened", WRITER_FAMILY_RESET):
                 last = max(last, event.seq)
         return last
 
@@ -2306,13 +2375,48 @@ class TicketFlow:
             return []
         return [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message}" for p in chosen.findings][:40]
 
+    def _stuck_spots(self, ticket: str, rounds_in_a_row: int) -> tuple[list[ReviewRound], set[tuple[str, str]]]:
+        """The last ``rounds_in_a_row`` review rounds since the owner last resumed, and the (file, category) every one
+        of them blocked on; no spots when there are fewer rounds or one of them passed."""
+        rounds = self._review_rounds(ticket, after=self._resume_seq(ticket))[-rounds_in_a_row:]
+        if len(rounds) < rounds_in_a_row or not all(r.findings for r in rounds):
+            return rounds, set()
+        return rounds, {spot for spot in set.intersection(*(r.spots() for r in rounds)) if spot[0]}
+
+    def _family_reset(self, ticket: str, facts: Mapping[str, object], findings: Sequence[str]) -> Step | None:
+        """Before a third round on the same place (2026-12-08): once per life of the ticket, a writer of a family
+        that wrote none of the head starts again from the base. Its edits never go on top of the head: a head two
+        families wrote would leave no independent family to review it on a two-family host. The new rounds are
+        counted from here; stuck again, the owner decides as before."""
+        if facts.get("family_reset_done") or facts.get("pull"):  # a published pull keeps its own line of commits
+            return None
+        _, spots = self._stuck_spots(ticket, STUCK_ROUNDS - 1)
+        if not spots:
+            return None
+        wrote = self._wrote_all(facts)
+        other = next((w.capabilities().family for w in self.backup_writers
+                      if w.capabilities().family not in wrote and not self._quota_back(w.capabilities().family)),
+                     None)  # fmt: skip
+        if other is None:
+            return None
+        where = ", ".join(sorted(f"{file} ({category})" for file, category in spots))
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {
+            "gate": "review", "decision": WRITER_FAMILY_RESET, "family": other, "spots": sorted(map(list, spots)),
+        })  # fmt: skip
+        note = (
+            f"A writer of another family starts this ticket again from the base. The earlier attempt was blocked in "
+            f"{STUCK_ROUNDS - 1} review rounds in a row on {where}: design that part differently so that this class "
+            "of defect cannot occur, instead of patching the cases the reviewers named (they are in the hints)."
+        )
+        self._fact(ticket, family_reset_done=other, head="", writer_families=[], seed_patch=None, seed_start=None,
+                   seed_families=None, preferred_writer_family=other, feedback=[note],
+                   hints=list(findings[:40]))  # fmt: skip
+        return Step.AGAIN
+
     def _stuck(self, ticket: str) -> str:
         """Why the rework does not converge, or "" (SPEC §5.3): the last ``STUCK_ROUNDS`` review rounds since the
         owner last resumed all have blocking findings, and one file and category is among them in every round."""
-        rounds = self._review_rounds(ticket, after=self._resume_seq(ticket))[-STUCK_ROUNDS:]
-        if len(rounds) < STUCK_ROUNDS or not all(r.findings for r in rounds):
-            return ""
-        spots = {spot for spot in set.intersection(*(r.spots() for r in rounds)) if spot[0]}
+        rounds, spots = self._stuck_spots(ticket, STUCK_ROUNDS)
         if not spots:
             return ""
         lines = []
@@ -2545,7 +2649,8 @@ class TicketFlow:
                                     "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
                                     **_env_reset()}  # fmt: skip
         if fresh:
-            reset.update(head="", base="")
+            reset.update(head="", base="", seed_patch=None, seed_start=None, seed_families=None,
+                         protected_warned=None, family_reset_done=None, preferred_writer_family=None)  # fmt: skip
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
         # and a crash never leaves the ticket moved with the candidate the owner asked to drop.
         self.ledger.move_ticket(

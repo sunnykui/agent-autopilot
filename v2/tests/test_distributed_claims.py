@@ -143,6 +143,32 @@ class OneHostPerTicketTest(TwoHosts):
         self.assertIsNone(self.claim(2))
 
 
+class LoadedHostTest(TwoHosts):
+    def test_a_loaded_host_with_work_leaves_new_issues_to_the_free_peer(self) -> None:
+        # 2026-12-08: a loaded or draining host kept claiming and the idle peer got nothing. Nothing already
+        # claimed is let go (that would count as a reopen); new issues are just not taken.
+        self.one.issue(2, "second")
+        cfg1, cfg2 = self.flow1.repos[REPO], self.flow2.repos[REPO]
+        self.flow1.limits = dataclasses.replace(self.flow1.limits, slots=4)
+        assert self.flow1.claims is not None and self.flow2.claims is not None
+        self.flow1.claims.new_pass()
+        self.assertEqual(self.flow1.intake(cfg1), TICKET)
+        self.flow1.pressure = lambda: "a new version of the gate is being installed"
+        self.flow1.claims.new_pass()
+        self.assertIsNone(self.flow1.intake(cfg1))  # busy with work: takes nothing new
+        self.flow2.claims.new_pass()
+        self.assertEqual(self.flow2.intake(cfg2), f"{REPO}#2")  # the free peer does
+        self.flow1.pressure = lambda: ""
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.CLAIMED)  # its own work stays its own
+
+    def test_an_idle_loaded_host_still_takes_work(self) -> None:
+        self.flow1.pressure = lambda: "the host is busy: load 9.0 on 4 CPUs"
+        cfg1 = self.flow1.repos[REPO]
+        assert self.flow1.claims is not None
+        self.flow1.claims.new_pass()
+        self.assertEqual(self.flow1.intake(cfg1), TICKET)  # no work here: the load is someone else's
+
+
 class HandOffTest(TwoHosts):
     def test_a_merge_on_the_worker_is_accepted_and_closed_by_the_acceptance_host(self) -> None:
         self.assertEqual(self.flow2.run_once(), [(TICKET, Step.PUBLISHED)])  # vps2 claims and works it

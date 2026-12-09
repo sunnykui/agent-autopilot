@@ -246,7 +246,7 @@ intake.assignee = "me"
         self.assertFalse(gate.flow.repos["o/r"].owner_comments)
         self.assertEqual(gate.flow.repos["o/r"].protected, BUILT_IN_PROTECTED)
         self.assertEqual(self.build().flow.repos["o/r"].owner_comments, True)
-        self.assertEqual(gate.flow.pressure_wait_seconds, 300)
+        self.assertEqual(gate.flow.pressure_wait_seconds, 30)
 
     def test_a_bad_disk_list_is_refused(self) -> None:
         with self.assertRaises(ConfigError):

@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from autopilot.gate import checklist
@@ -235,6 +235,38 @@ class FlowTest(unittest.TestCase):
         flow.light_pressure = lambda: "a new version of the gate is being installed"
         self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.WAITING)])
         self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_RESOURCE)
+
+    def test_an_unasked_rule_change_is_sent_back_once_then_waits_for_the_signature(self) -> None:
+        # 2026-12-08: writers touched CI files no ticket asked for, and every such ticket waited for a signature.
+        self.writer.script = FIX + " && echo 'python3 -m unittest' >> ../repo/.autopilot/verify"
+        flow = self.flow()
+        flow.repos = {REPO: replace(flow.repos[REPO], decide_ambiguities=True)}
+        flow.review_agents = [self.review_agent, ScriptedReviewer("fam-third", [PASS], name="second")]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertEqual(len(self.writer.started), 2)  # sent back once, kept it: the signature decides as before
+        self.assertIn("does not ask for a change to the protected files .autopilot/verify",
+                      self.writer.started[1].instructions)  # fmt: skip
+        self.assertIn("Do not change the repository's protected rule files", self.writer.started[0].instructions)
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        needs = self.ledger.facts("o/r#1").get("needs_approval")
+        self.assertIsInstance(needs, dict)
+        assert isinstance(needs, dict)
+        self.assertEqual(needs.get("category"), "rules")
+
+    def test_an_unasked_rule_change_taken_back_goes_on_without_a_signature(self) -> None:
+        scripts = [FIX + " && echo 'python3 -m unittest' >> ../repo/.autopilot/verify", "true"]  # then left alone
+        original = self.writer.run
+
+        def run(sandbox, task, budget):  # type: ignore[no-untyped-def]
+            self.writer.script = scripts[min(len(self.writer.started), 1)]
+            return original(sandbox, task, budget)
+
+        self.writer.run = run  # type: ignore[method-assign]
+        flow = self.flow()
+        flow.repos = {REPO: replace(flow.repos[REPO], decide_ambiguities=True)}
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertEqual(len(self.writer.started), 2)  # the second run starts from the fix without the rule edit
+        self.assertIsNone(self.ledger.facts("o/r#1").get("needs_approval"))  # no signature asked
 
     def test_a_rule_change_is_pushed_and_merged_only_with_the_owners_signed_approval(self) -> None:
         flow, head = self.rule_change()

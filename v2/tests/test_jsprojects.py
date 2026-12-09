@@ -140,7 +140,7 @@ class DeclaredProjectTest(unittest.TestCase):
         head = self.mirror.commit(tree, self.base, "c", Identity("g", "g@example.invalid"), when=0)
         return head, [c.path for c in self.mirror.changes(self.base, tree)]
 
-    def check(self, files: Mapping[str, str], kind: str = "fix") -> tuple[Verdict, str, tuple[str, ...]]:
+    def check(self, files: Mapping[str, str | None], kind: str = "fix") -> tuple[Verdict, str, tuple[str, ...]]:
         head, paths = self.candidate(files)
         judgement = self.checker.check("t1", self.base, head, paths, kind)
         return judgement.verdict, " ".join(judgement.reasons), judgement.proving

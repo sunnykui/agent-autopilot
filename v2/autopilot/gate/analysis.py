@@ -80,7 +80,10 @@ Read the ticket and the code it concerns, then decide:
 Acceptance cases: 2 to 8, each one a concrete check a person or a test can run: the situation (size,
 account, data), what the user does, and what must happen. Say for each how it is checked: "test" (a unit
 or component test the writer adds), "browser" (only a real browser on the deployed site shows it) or
-"review" (read in the code). Cover every acceptance criterion of the ticket and nothing it does not ask.
+"review" (read in the code). Prefer "test": whatever a unit, component or API test can show going from
+failing to passing is "test". Use "browser" only for a flow that really crosses the frontend and the backend
+services (routing, sign-in and access) and that the existing end-to-end suite does not already cover.
+Cover every acceptance criterion of the ticket and nothing it does not ask.
 When the reference material lists images attached to the ticket, open them: they often show the exact
 situation the ticket is about.
 

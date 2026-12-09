@@ -430,7 +430,7 @@ BUILTIN = Schema(
         Option(
             "host.wait_seconds",
             Kind.INT,
-            300,
+            30,  # 2026-12-08: was 300; a busy host is looked at again within the pass interval
             "How long a ticket waits before the host is looked at again once it was too busy.",
             minimum=30,
             maximum=3600,
