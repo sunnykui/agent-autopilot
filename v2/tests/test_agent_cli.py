@@ -29,7 +29,8 @@ EXAMPLE = Path(__file__).resolve().parent.parent / "install" / "agents.example.t
 FAKE_CLI = r"""#!/usr/bin/env python3
 import json, os, sys, time
 prompt = sys.stdin.read()
-mode = next((w for w in ("quota", "nologin", "garbage", "sleep", "failflag", "toolout") if w in prompt), "ok")
+modes = ("quota", "nologin", "garbage", "sleep", "failflag", "toolout", "fablelimit")
+mode = next((w for w in modes if w in prompt), "ok")
 open("touched-by-" + ("ro" if "--ro" in sys.argv else "rw"), "w").write(prompt)
 if mode == "sleep":
     time.sleep(30)
@@ -40,6 +41,10 @@ if mode == "quota":
 if mode == "nologin":
     print("Not logged in. Please run /login", file=sys.stderr); sys.exit(1)
 here = os.path.basename(os.getcwd())
+if mode == "fablelimit":  # claude -p: the failure is in its result, nothing on stderr, exit 1
+    print(json.dumps({"type": "say", "text": "You've hit your Fable limit · resets 11am (America/Los_Angeles)."}))
+    print(json.dumps({"type": "end", "failed": True}))
+    sys.exit(1)
 if mode == "toolout":  # a tool printed quota words; the run itself broke for another reason
     print(json.dumps({"type": "tool", "output": "usage limit reached (read from a file)"}))
     print(json.dumps({"type": "say", "text": "final"}))
@@ -125,6 +130,17 @@ class ConformanceTest(unittest.TestCase):
         result, _ = self.run_task("quota")
         self.assertIs(result.end_reason, EndReason.QUOTA)
         self.assertIn("usage limit reached", result.detail)  # the reset time is read from these
+
+    def test_a_failure_the_cli_reports_only_in_its_result_is_the_crash_reason(self) -> None:
+        # app #307 (2026-12-09): the analyst crashed with "exit 1" alone; the CLI had said its Fable limit was hit.
+        from autopilot.gate import quota
+
+        result, _ = self.run_task("fablelimit")
+        self.assertIs(result.end_reason, EndReason.CRASHED)  # no rule of this CLI's own matches the words
+        self.assertIn("hit your Fable limit", result.detail)
+        self.assertTrue(quota.hit(result))  # the built-in quota words see them: a wait for the reset, no fault
+        result, _ = self.run_task("toolout")  # words a tool printed are still not the CLI's own
+        self.assertEqual(result.detail, "exit 1")
 
     def test_timeout(self) -> None:
         result, _ = self.run_task("sleep", seconds=2)

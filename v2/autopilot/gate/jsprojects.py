@@ -396,14 +396,18 @@ for project in projects:
 
 
 def writer_spec(
-    projects: Sequence[TestProject], node_root: str, cached: Mapping[str, str]
+    projects: Sequence[TestProject], node_root: str, cached: Mapping[str, str], scope: Sequence[str] = ()
 ) -> list[dict[str, Any]]:
-    """For WORK_DEPS: every project that has a cache tree for the tree the writer starts from."""
+    """For WORK_DEPS: every project that has a cache tree for the tree the writer starts from. ``scope``: the files
+    the work is known to be about (what the candidate already changes, what the analysis names): only the projects
+    owning one of them are copied (each copy is hundreds of megabytes); none known, or none of them in a project
+    with a cache, and every project is. The gate's own test runs still cover every project the change touches."""
+    have = [p for p in projects if cached.get(p.dir)]
+    mine = [p for p in have if any(p.owns(f) for f in scope)]
     return [
         {"dir": p.dir, "cache": cached[p.dir], "path": posixpath.join(node_root, p.node, "bin") if p.node else "",
          "verify": p.verify, "command": p.command, "tool": p.tool}  # fmt: skip
-        for p in projects
-        if cached.get(p.dir)
+        for p in (mine or have)
     ]
 
 

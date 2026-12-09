@@ -380,13 +380,14 @@ class TestChecker:
                 out[directory] = path
         return out
 
-    def stage_writer_deps(self, room: Sandbox, tree: str) -> str:
+    def stage_writer_deps(self, room: Sandbox, tree: str, scope: Sequence[str] = ()) -> str:
         """Copy the cached dependencies of ``tree`` (what the writer starts from) into the writer's room, and say
         what the writer may run with them ("" when there is nothing to copy or the copy failed). Never raises
-        for the copy itself: without it the writer works as before and the gate's own runs decide."""
+        for the copy itself: without it the writer works as before and the gate's own runs decide. ``scope``: see
+        ``jsprojects.writer_spec``."""
         if not self.rules.projects or not self.rules.deps_cache:
             return ""
-        wanted = jsprojects.writer_spec(self.rules.projects, self.rules.node_root, self._cached(tree))
+        wanted = jsprojects.writer_spec(self.rules.projects, self.rules.node_root, self._cached(tree), scope)
         if not wanted:
             return ""
         argv = ["python3", "-I", "-c", jsprojects.WORK_DEPS, REPO_DIR, json.dumps(wanted)]

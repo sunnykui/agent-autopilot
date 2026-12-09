@@ -160,6 +160,11 @@ Ticket: {title}
 
 Rules:
 - Make the change with the smallest correct edit. Do not touch files the ticket does not need.
+- Before you reply, check your change against every case the analysis lists (when one is given) and against
+  every path that does the same job in parallel: history replay, streaming (SSE), reconnect, timeout and error
+  endings. The reviewers try each one. Then run the type check and the unit tests related to your change in each
+  subproject you changed, with what the room already has installed (for example node_modules/.bin/tsc and the
+  test files next to the code), and fix what fails before you reply.
 - For a bug fix, add or change a unit test ({tests}) that fails
   without your fix and passes with it. For a new feature, add tests for it. Run the tests if you can; when the
   room cannot (dependencies not installed, no network for a package registry), still make the change and its
@@ -1004,6 +1009,12 @@ class TicketFlow:
                              f"used up its review rounds or writer runs.{told} {resume_hint(ticket)}",
                              urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
+            if not pending:  # a writer round starts from the base as it is now, not from where the ticket began
+                step = self._catch_up_base(ticket, cfg, facts)
+                if step is Step.AGAIN:
+                    continue
+                if step is not None:
+                    return step
             step = None if pending else self._write(ticket, cfg, facts)
             if step is Step.AGAIN:
                 continue
@@ -1238,6 +1249,21 @@ class TicketFlow:
         found = self._images(ticket, facts)
         return {"files": found} if found else {}
 
+    def _writer_scope(self, facts: Mapping[str, object], mirror: Mirror) -> list[str]:
+        """The files a writer round is known to be about: what the candidate changes already (a rework) and what the
+        analysis names. Empty when neither is known (the writer's room then gets every project's dependencies)."""
+        scope: list[str] = []
+        head, base = facts.get("head"), facts.get("base")
+        if isinstance(head, str) and head and isinstance(base, str) and base:
+            try:
+                scope += [c.path for c in mirror.changes(base, mirror.tree_of(head))]
+            except Exception:  # noqa: BLE001 - only the speed-up is lost: every project is copied
+                return []
+        analysis = self._analysis(facts)
+        if analysis is not None:
+            scope += list(analysis.files)
+        return scope
+
     def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:
         """The analysis of the ticket's current text, if it is ready."""
         # The analysis of the text the ticket had when the work began stands for the whole of this work: a comment or
@@ -1362,7 +1388,8 @@ class TicketFlow:
                     seed = b""  # does not apply here: this run starts from the plain snapshot
                 # The base's cached dependencies, so the writer type-checks and runs related tests itself before it
                 # hands the patch back (2026-12-08: rounds were spent on type errors the writer could not see).
-                ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(start))
+                ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(start),
+                                                                  self._writer_scope(facts, mirror))  # fmt: skip
                 run_task = dataclasses.replace(task, instructions=task.instructions + ready) if ready else task
                 result = writer.run(room, run_task, Budget(self._lim(cfg).work_timeout))
                 patch = _collect(room, baseline, result)
@@ -1548,6 +1575,13 @@ class TicketFlow:
         halted = self._halt(ticket, cfg)  # reviews take long: nothing is pushed for an issue closed meanwhile
         if halted is not None:
             return halted
+        # The base may have moved during the tests and reviews: a change pushed on the old one is only sent back as
+        # conflicting seconds later (app #307, 2026-12-09: twice 13-22 s after the push), so it is brought up first.
+        try:
+            if self._base_moved(ticket, cfg):
+                return self._sync_base(ticket, cfg, running=True, why="")
+        except ForgeTemporaryError as error:
+            return self._wait_resource(ticket, f"could not fetch: {error}")
         return self._publish(ticket, cfg, Candidate(ticket, base, head, tuple(paths)), required, writer_family)
 
     def _review(
@@ -2176,12 +2210,32 @@ class TicketFlow:
         return self._wait_resource(ticket, f"waiting for the base branch to recover: {why[:200]}",
                                    seconds=self.limits.base_red_wait_seconds)
 
+    def _catch_up_base(self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object]) -> Step | None:
+        """Before a writer round: when the base branch moved, the round starts from it (a writer working ten minutes
+        on an old base only gets the result sent back as conflicting). No candidate yet: the base is just moved. A
+        candidate with findings to fix: it is brought up like a sync (``_sync_base``), keeping the findings and not
+        counted against ``MAX_BASE_SYNCS`` (the writer round is counted). Unfinished edits of an earlier run are made
+        on the commit they started from, so with those nothing moves; a fetch that fails changes nothing either."""
+        start = str(facts.get("head") or facts.get("base") or "")
+        if not start or _seed_of(facts, start):
+            return None
+        try:
+            new_base = self.mirrors(cfg.repo).fetch(self.forge, cfg.repo, cfg.base_branch)
+        except ForgeTemporaryError:
+            return None
+        if new_base == str(facts.get("base")):
+            return None
+        if not facts.get("head"):
+            self._fact(ticket, base=new_base)
+            return Step.AGAIN
+        return self._sync_base(ticket, cfg, running=True, why="", keep_findings=True)
+
     def _base_moved(self, ticket: str, cfg: RepoConfig) -> bool:
         """The base branch is not where the ticket's change was made from any more."""
         base = self.mirrors(cfg.repo).fetch(self.forge, cfg.repo, cfg.base_branch)
         return base != str(self.ledger.facts(ticket).get("base"))
 
-    def _sync_base(self, ticket: str, cfg: RepoConfig, *, running: bool, why: str) -> Step:
+    def _sync_base(self, ticket: str, cfg: RepoConfig, *, running: bool, why: str, keep_findings: bool = False) -> Step:
         """Bring a ticket's change up to the moved base branch, in the gate's own mirror, with no agent.
 
         Clean: the change is made again on the new base (through the patch gate like any candidate), the tests
@@ -2189,7 +2243,8 @@ class TicketFlow:
         file the change touches; none of it counts as a review round (SPEC §5.1). Conflicting: a writer round
         with the conflicting files and the new base. ``running``: called in the ticket's own work (the state stays
         and the work goes on), otherwise from ``settle`` (the ticket goes back to work). A base that did not move
-        asks the owner with ``why`` (the merge was refused for another cause)."""
+        asks the owner with ``why`` (the merge was refused for another cause). ``keep_findings``: before a writer
+        round (``_catch_up_base``): the findings it is to fix stay, and the sync is not counted."""
         facts = self.ledger.facts(ticket)
         mirror = self.mirrors(cfg.repo)
         old_base, old_head = str(facts["base"]), str(facts["head"])
@@ -2197,13 +2252,14 @@ class TicketFlow:
         if new_base == old_base:
             return self._wait_human(ticket, why)
         syncs = _int(facts.get("base_syncs"))
-        if syncs >= MAX_BASE_SYNCS:
+        if syncs >= MAX_BASE_SYNCS and not keep_findings:
             return self._wait_human(ticket, f"{cfg.base_branch} moved {MAX_BASE_SYNCS} times since the change was"
                                             " made; the gate stops keeping up with it by itself")  # fmt: skip
         tree, conflicts = mirror.merge_trees(old_base, new_base, old_head)
         if conflicts:
             return self._redo_on_base(ticket, mirror, new_base, running, "conflicts with it in "
-                                      + ", ".join(conflicts[:10]) + (" and more" if len(conflicts) > 10 else ""))
+                                      + ", ".join(conflicts[:10]) + (" and more" if len(conflicts) > 10 else ""),
+                                      keep_findings=keep_findings)  # fmt: skip
         number = int(str(facts["issue"]))
         try:
             candidate = self.executors(cfg.repo).accept_patch(
@@ -2214,7 +2270,8 @@ class TicketFlow:
             if rejected.reason is Reason.EMPTY:
                 return self._wait_human(ticket, f"{cfg.base_branch} now has everything this change does; close the"
                                                 " ticket, or resume it to have the change made again")  # fmt: skip
-            return self._redo_on_base(ticket, mirror, new_base, running, f"cannot be applied to it ({rejected})")
+            return self._redo_on_base(ticket, mirror, new_base, running, f"cannot be applied to it ({rejected})",
+                                      keep_findings=keep_findings)  # fmt: skip
         head = candidate.head_sha
         before = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(old_base, mirror.tree_of(old_head))}
         after = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(new_base, mirror.tree_of(head))}
@@ -2232,6 +2289,9 @@ class TicketFlow:
             "base_syncs": syncs + 1, "ci_base_waits": 0, "base_red_waits": 0,
             "sync": {"head": head, "from": old_head, "mode": mode, "touched": touched[:300]},
         }  # fmt: skip
+        if keep_findings:
+            update.update(feedback=list(_texts(facts.get("feedback"))), hints=list(_texts(facts.get("hints"))),
+                          base_syncs=syncs)  # fmt: skip
         return self._adopt(ticket, update, f"{cfg.base_branch} moved: change merged into it ({mode} review)", running)
 
     def _adopt(self, ticket: str, update: dict[str, object], reason: str, running: bool) -> Step:
@@ -2247,7 +2307,9 @@ class TicketFlow:
             return Step.PENDING
         return Step.REWORK
 
-    def _redo_on_base(self, ticket: str, mirror: Mirror, new_base: str, running: bool, what: str) -> Step:
+    def _redo_on_base(
+        self, ticket: str, mirror: Mirror, new_base: str, running: bool, what: str, keep_findings: bool = False
+    ) -> Step:  # fmt: skip
         """The change cannot be put on the new base mechanically: a writer round starts from the new base and is
         shown the change it made before (counted as a writer run like any other)."""
         facts = self.ledger.facts(ticket)
@@ -2262,8 +2324,12 @@ class TicketFlow:
             "the new base. Make your change again on top of it: keep what the base has now and what your change did."
         ]
         hint = f"Your earlier change, as a diff against the old base:\n{shown}"
+        hints = [hint]
+        if keep_findings:  # the findings this round was going to fix are still to be fixed
+            feedback += list(_texts(facts.get("feedback")))
+            hints = [*_texts(facts.get("hints")), hint]
         update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": 0,
-                                     "hints": [hint], "ci_base_waits": 0, "base_red_waits": 0}  # fmt: skip
+                                     "hints": hints, "ci_base_waits": 0, "base_red_waits": 0}  # fmt: skip
         return self._adopt(ticket, update, f"{new_base[:12]}: the change conflicts with the moved base", running)
 
     def _carry_rules_signature(
@@ -2499,6 +2565,8 @@ class TicketFlow:
             if not batch:
                 return
             for agent in batch:
+                if findings:  # the reviewer before found blocking defects: this round goes back to the writer now
+                    return
                 seen.add(agent.capabilities().family)
                 yield agent
 

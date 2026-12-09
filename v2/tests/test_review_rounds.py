@@ -124,12 +124,34 @@ class LaterRoundTest(Rounds):
         other = ScriptedReviewer("third-family", [verdict("high", "calc.py", "the third family says this"), PASS],
                                  name="second")  # fmt: skip
         flow.review_agents = [self.t.review_agent, other]
-        self.t.review_agent.answers = [FAIL, PASS]
+        self.t.review_agent.answers = [PASS]  # a blocking finding of the first family would end the round early
         self.writer_scripts(FIX, self.TIDY)
         flow.run_once()
         later = self.t.review_agent.seen[1].instructions
         self.assertIn("third-family, high, calc.py: the third family says this", later)
-        self.assertIn("other-family, high, calc.py: wrong", other.seen[1].instructions)
+
+    def test_a_blocking_finding_of_the_first_reviewer_sends_the_round_back_before_the_second_is_asked(self) -> None:
+        # 2026-12-09 (app #307): with two families required, the first found a high defect and the second was
+        # still asked (its own room and minutes), and when it crashed into a wait the first's round was lost.
+        flow = self.t.flow(review_families=2)
+        other = ScriptedReviewer("third-family", [PASS], name="second")
+        flow.review_agents = [self.t.review_agent, other]
+        self.t.review_agent.answers = [FAIL, PASS]
+        self.writer_scripts(FIX, self.TIDY)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.review_agent.seen), 2)
+        self.assertEqual(len(other.seen), 1)  # only the second head: the first went back to the writer at once
+
+    def test_a_low_finding_or_a_pass_of_the_first_reviewer_still_asks_the_second(self) -> None:
+        for first in (PASS, verdict("low", "calc.py", "a nit")):
+            with self.subTest(first=first[:30]):
+                self.setUp()
+                flow = self.t.flow(review_families=2)
+                other = ScriptedReviewer("third-family", [PASS], name="second")
+                flow.review_agents = [self.t.review_agent, other]
+                self.t.review_agent.answers = [first]
+                self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+                self.assertEqual((len(self.t.review_agent.seen), len(other.seen)), (1, 1))
 
     def test_a_new_medium_finding_outside_the_change_is_lowered_and_passes(self) -> None:
         self.t.review_agent.answers = [FAIL, verdict("medium", "calc.py:200", "something else entirely", "edge_cases")]

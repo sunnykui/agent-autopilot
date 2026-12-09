@@ -88,6 +88,44 @@ class WriterNoteTest(unittest.TestCase):
         self.assertEqual(jsprojects.writer_note([]), "")
 
 
+class WriterScopeTest(unittest.TestCase):
+    PROJECTS = (TestProject("apps/web", "vitest", "v"), TestProject("apps/api", "jest", "j"),
+                TestProject("apps/collector", "jest", "j"))  # fmt: skip
+    CACHED = {"apps/web": "/c/w", "apps/api": "/c/a", "apps/collector": "/c/c"}
+
+    def dirs(self, scope: tuple[str, ...]) -> list[str]:
+        return [p["dir"] for p in jsprojects.writer_spec(self.PROJECTS, "/n", self.CACHED, scope)]
+
+    def test_only_the_projects_the_work_is_about_are_copied(self) -> None:
+        # 2026-12-09: each writer room copied every project's node_modules (about 88 s) for a change in one.
+        self.assertEqual(self.dirs(("apps/api/src/a.ts", "apps/api/test/a.spec.ts")), ["apps/api"])
+        self.assertEqual(self.dirs(("apps/api/a.ts", "apps/web/b.tsx")), ["apps/web", "apps/api"])
+
+    def test_with_nothing_known_or_nothing_in_a_project_every_project_is_copied(self) -> None:
+        every = ["apps/web", "apps/api", "apps/collector"]
+        self.assertEqual(self.dirs(()), every)
+        self.assertEqual(self.dirs(("skills/run-automation/SKILL.md",)), every)
+
+    def test_the_writer_round_is_told_what_the_candidate_and_the_analysis_cover(self) -> None:
+        t = test_flow.FlowTest("test_issue_to_merge")
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        flow = t.flow()
+        seen: list[list[str]] = []
+        checkers = flow.checkers
+
+        def recording(repo: str):  # type: ignore[no-untyped-def]
+            checker = checkers(repo)
+            checker.stage_writer_deps = lambda room, tree, scope=(): seen.append(list(scope)) or ""  # type: ignore[method-assign,func-returns-value]
+            return checker
+
+        flow.checkers = recording
+        t.review_agent.answers = [test_flow.FAIL, test_flow.PASS]
+        flow.run_once()
+        self.assertEqual(seen[0], [])  # the first round: nothing known yet (no analysis in this harness)
+        self.assertIn("calc.py", seen[1])  # the rework: what the candidate changes
+
+
 class WriterGetsTheNoteTest(unittest.TestCase):
     def test_the_writer_is_told_what_it_can_run(self) -> None:
         t = test_flow.FlowTest("test_issue_to_merge")
@@ -98,7 +136,7 @@ class WriterGetsTheNoteTest(unittest.TestCase):
 
         def with_deps(repo: str):  # type: ignore[no-untyped-def]
             checker = checkers(repo)
-            checker.stage_writer_deps = lambda room, tree: "\n\nThis room has the dependencies installed: web"  # type: ignore[method-assign]
+            checker.stage_writer_deps = lambda room, tree, scope=(): "\n\nThis room has the dependencies installed: web"  # type: ignore[method-assign]
             return checker
 
         flow.checkers = with_deps

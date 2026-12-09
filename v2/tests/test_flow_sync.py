@@ -157,6 +157,70 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(h.ledger.facts("o/r#1")["base"], git(h.origin, "rev-parse", "HEAD"))
         self.assertNotIn("waiting_human", " ".join(n.dedupe_key for n in h.notifier.sent))
 
+    def moving_reviewer(self, answers: list[str], name: str, text: str) -> None:
+        """The reviewer's first run happens while someone else's change reaches the base branch."""
+        h, run = self.h, self.h.review_agent.run
+        h.review_agent.answers = answers
+
+        def review(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            if len(h.review_agent.seen) == 0:
+                self.advance_origin(name, text)
+            return run(sandbox, task, budget)
+
+        h.review_agent.run = review  # type: ignore[method-assign]
+
+    def test_a_base_that_moved_during_the_reviews_is_merged_in_before_the_push(self) -> None:
+        # app #307 (2026-12-09): twice the pull request was pushed on the old base and called conflicting 13-22 s
+        # later; the push now waits for the change to be brought up to the base, with no agent and no round.
+        h = self.h
+        h.writer.script = FIX_ADD
+        self.moving_reviewer([test_flow.PASS], "README.md", "other work\n")
+        flow = h.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        facts = h.ledger.facts("o/r#1")
+        new_base = git(h.origin, "rev-parse", "HEAD")
+        self.assertEqual((facts["base"], h.mirror.resolve(f"{facts['head']}^")), (new_base, new_base))
+        pull = h.forge.find_pull_request(REPO, str(facts["branch"]))
+        assert pull is not None
+        self.assertEqual(pull.head_sha, facts["head"])  # what was pushed is the change on the new base
+        self.assertEqual((len(h.writer.started), len(h.review_agent.seen)), (1, 1))  # reviews carried over
+        self.assertEqual(facts["base_syncs"], 1)
+        self.assertEqual(flow._rounds("o/r#1"), 1)
+
+    def test_a_writer_round_starts_from_the_moved_base_and_keeps_the_findings_it_fixes(self) -> None:
+        h = self.h
+        h.writer.script = FIX_ADD
+        self.moving_reviewer([test_flow.FAIL, test_flow.PASS], "README.md", "other work\n")
+        flow = h.flow()
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        new_base = git(h.origin, "rev-parse", "HEAD")
+        facts = h.ledger.facts("o/r#1")
+        self.assertEqual(len(h.writer.started), 2)
+        second = h.writer.started[1]
+        self.assertTrue(any("calc.py: wrong" in hint for hint in second.hints))  # the finding to fix is still there
+        self.assertIn("other work", (h.origin / "README.md").read_text())
+        self.assertEqual(facts["base"], new_base)
+        self.assertEqual(git(h.mirror.git_dir, "merge-base", new_base, str(facts["head"])), new_base)
+        self.assertEqual(facts.get("base_syncs", 0), 0)  # a catch-up before a writer round is not counted
+
+    def test_a_writer_round_with_no_candidate_just_starts_from_the_moved_base(self) -> None:
+        # After a conflicting sync the candidate is gone (head "") and the findings wait for the writer.
+        h, flow = self.h, self.h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        cfg = flow.repos[REPO]
+        flow._fact("o/r#1", head="", feedback=["the base moved and your change conflicts with it"])
+        self.assertIsNone(flow._catch_up_base("o/r#1", cfg, h.ledger.facts("o/r#1")))  # nothing moved
+        new_base = self.advance_origin("README.md", "other work\n")
+        self.assertIs(flow._catch_up_base("o/r#1", cfg, h.ledger.facts("o/r#1")), Step.AGAIN)
+        facts = h.ledger.facts("o/r#1")
+        conflict = ["the base moved and your change conflicts with it"]
+        self.assertEqual((facts["base"], facts["feedback"]), (new_base, conflict))
+        # Unfinished edits made on the old base keep it: moving would throw them away.
+        flow._fact("o/r#1", base="0" * 40, seed_patch="eA==", seed_start="0" * 40)
+        self.assertIsNone(flow._catch_up_base("o/r#1", cfg, h.ledger.facts("o/r#1")))
+        self.assertEqual(h.ledger.facts("o/r#1")["base"], "0" * 40)
+
     def test_a_refusal_with_the_base_unmoved_still_goes_to_the_owner(self) -> None:
         h = self.h
         flow, head1, _ = self.publish_two()

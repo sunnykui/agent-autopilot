@@ -292,6 +292,28 @@ class FlowTest(unittest.TestCase):
         self.forge.checks[(REPO, new)] = CheckState.PASSED
         self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
 
+    def test_a_signed_rule_change_brought_up_to_the_base_before_its_push_keeps_its_signature(self) -> None:
+        # The base moved while the owner was signing: the push waits for the sync, and the signature carries.
+        flow, head = self.rule_change()
+        ticket = "o/r#1"
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="merge", ticket=ticket)).id, SIGNATURE)
+        self.assertEqual(len(apply(gate)), 1)
+        (self.origin / "README.md").write_text("other work\n")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-qm", "another ticket")
+        new_base = git(self.origin, "rev-parse", "HEAD")
+        self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.PUBLISHED)])
+        new = self.head_of(ticket)
+        self.assertNotEqual(new, head)
+        self.assertEqual(self.mirror.resolve(f"{new}^"), new_base)
+        pull = self.forge.find_pull_request(REPO, branch_of(ticket))
+        assert pull is not None
+        self.assertEqual(pull.head_sha, new)
+        carried = [e.payload for e in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket)
+                   if e.payload.get("kind") == "approval" and e.payload.get("head_sha") == new]  # fmt: skip
+        self.assertEqual((carried[-1]["verdict"], carried[-1].get("carried_from")), ("pass", head))
+
     def test_a_rule_file_that_differs_after_the_update_waits_for_a_new_signature(self) -> None:
         flow, head = self.rule_change()
         ticket = "o/r#1"

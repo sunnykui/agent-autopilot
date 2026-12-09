@@ -264,6 +264,10 @@ class CliAgent:
                     # The CLI's own words: they say when the quota is back, or which tool was denied.
                     detail = (own if rule.reason is EndReason.QUOTA else said).strip()[-_TAIL:]
                 return AgentResult(rule.reason, usage, final_text, detail or rule.pattern.pattern)
+        # A CLI that reports its failure in its result and prints nothing on stderr (claude -p: is_error with
+        # "You've hit your Fable limit · resets 11am", app #307 2026-12-09) gave "exit 1" alone: no reason for the
+        # owner, and the built-in quota words (``quota.hit``) never saw what it said. Its own words are the reason.
+        detail = detail.strip() or own.strip()[-_TAIL:]
         return AgentResult(EndReason.CRASHED, usage, final_text, detail or f"exit {outcome.exit_code}")
 
     def _usage(self, events: Sequence[object]) -> Usage:
