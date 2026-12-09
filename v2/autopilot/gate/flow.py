@@ -1559,7 +1559,10 @@ class TicketFlow:
         everyone = self._earlier_round(ticket, head)[1]  # what any family found in the round before
         out_until: list[float] = []  # when each reviewer family that is out of quota is back
         incremental = False  # a review of just what a base sync changed: no round, so nothing for ``_stuck``
-        earlier_rounds = [r for r in self._review_rounds(ticket, after=self._resume_seq(ticket)) if r.head != head]
+        # An owner's plain resume keeps the rounds counting (a late round still blocks on high findings only); a
+        # fresh start, a reopen, a fix forward or a writer family reset start again at round 1 (2026-12-08).
+        restart = self._resume_seq(ticket, fresh=True)
+        earlier_rounds = [r for r in self._review_rounds(ticket, after=restart) if r.head != head]
         late = len(earlier_rounds) + 1 >= LATE_ROUND  # this head is that round: new medium findings become follow-ups
         raised = tuple(p for r in earlier_rounds for p in r.findings)
         for agent in self._agents_to_ask(ticket, head, required, family, asked, findings):
@@ -2196,6 +2199,7 @@ class TicketFlow:
         before = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(old_base, mirror.tree_of(old_head))}
         after = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(new_base, mirror.tree_of(head))}
         touched = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        self._carry_rules_signature(ticket, cfg, mirror, (old_base, old_head), (new_base, head), before, after)
         if not touched:  # the update touched no file of the change: what was reviewed is what is there
             mode = "carry"
             self._carry_reviews(ticket, old_head, head)
@@ -2241,6 +2245,37 @@ class TicketFlow:
         update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": 0,
                                      "hints": [hint], "ci_base_waits": 0, "base_red_waits": 0}  # fmt: skip
         return self._adopt(ticket, update, f"{new_base[:12]}: the change conflicts with the moved base", running)
+
+    def _carry_rules_signature(
+        self, ticket: str, cfg: RepoConfig, mirror: Mirror, old: tuple[str, str], new: tuple[str, str],
+        before: Mapping[str, tuple[object, object]], after: Mapping[str, tuple[object, object]],
+    ) -> None:  # fmt: skip
+        """The owner's signed approval of a rule change stands for the base sync's head when the protected files
+        are byte for byte what was signed: the same files, the same content and mode, on a base that left them
+        alone (app #304, 2026-12-08: a merge of main asked for the same signature again). Any other change to a
+        protected file waits for a new signature (SPEC §3)."""
+        (old_base, old_head), (new_base, head) = old, new
+        signed = self._approval_of(ticket, old_head, RULES)
+        if signed is None:
+            return
+        was = {p: v for p, v in before.items() if is_protected(p, cfg.protected)}
+        now = {p: v for p, v in after.items() if is_protected(p, cfg.protected)}
+        if not was or was != now:
+            return
+        if any(mirror.file_blob(old_base, p) != mirror.file_blob(new_base, p) for p in was):
+            return
+        kept = {k: v for k, v in signed.items() if k not in ("kind", "head_sha", "verdict", "family")}
+        self.ledger.record_evidence(ticket, APPROVAL, head, Verdict.PASS, family=RULES,
+                                    detail={**kept, "carried_from": old_head})  # fmt: skip
+
+    def _approval_of(self, ticket: str, head: str, category: str) -> Mapping[str, object] | None:
+        """The latest approval record of ``category`` for ``head`` when it is a pass (the owner signed it)."""
+        latest: Mapping[str, object] | None = None
+        for event in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+            payload = event.payload
+            if (payload.get("kind"), payload.get("head_sha"), payload.get("family")) == (APPROVAL, head, category):
+                latest = payload
+        return latest if latest is not None and latest.get("verdict") == Verdict.PASS.value else None
 
     def _carry_reviews(self, ticket: str, old_head: str, head: str) -> None:
         """The reviews that passed ``old_head`` also stand for ``head``, the same change on a newer base (the

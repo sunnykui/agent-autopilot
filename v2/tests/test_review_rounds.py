@@ -289,6 +289,20 @@ class StuckTest(Rounds):
         self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
 
 
+    def test_after_a_plain_resume_the_rounds_stay_late_and_a_medium_finding_is_a_follow_up(self) -> None:
+        # 2026-12-08 (#307, #308): a resume counted the rounds from one again, and a medium finding the late
+        # rounds lower sent the ticket back to the writer.
+        self.t.review_agent.answers = [verdict("high", "calc.py", "still wrong")] * STUCK_ROUNDS + [
+            verdict("medium", "calc.py", "a name could be clearer"), PASS]  # fmt: skip
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        flow.resume(TICKET)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS)  # the medium finding went into the PR text
+
+
 class SyncTest(Rounds):
     def test_a_review_of_a_base_sync_is_no_round_and_never_stops_the_rework(self) -> None:
         flow = self.t.flow()

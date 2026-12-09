@@ -236,6 +236,53 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.WAITING)])
         self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_RESOURCE)
 
+    def test_a_signed_rule_change_brought_up_to_the_base_keeps_its_signature_while_the_rule_files_stay_the_same(
+        self,
+    ) -> None:
+        # app #304 (2026-12-08): another ticket merged, the gate brought this one up to main, and the signature on
+        # the rule change was asked for again although the rule files were byte for byte what the owner signed.
+        flow, head = self.rule_change()
+        ticket = "o/r#1"
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="merge", ticket=ticket)).id, SIGNATURE)
+        self.assertEqual(len(apply(gate)), 1)
+        self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.PUBLISHED)])
+        (self.origin / "README.md").write_text("other work\n")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-qm", "another ticket")
+        pull = self.forge.find_pull_request(REPO, branch_of(ticket))
+        assert pull is not None
+        self.forge.behind.add((REPO, pull.number))
+        self.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(ticket, Step.REWORK), (ticket, Step.PUBLISHED)])
+        new = self.head_of(ticket)
+        self.assertNotEqual(new, head)
+        carried = [e.payload for e in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket)
+                   if e.payload.get("kind") == "approval" and e.payload.get("head_sha") == new]  # fmt: skip
+        # The update itself is marked as a rule change first (the executor's mark); the signature then carries.
+        self.assertEqual((carried[-1]["verdict"], carried[-1].get("carried_from"), carried[-1].get("target")),
+                         ("pass", head, "main"))  # fmt: skip
+        self.forge.checks[(REPO, new)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+
+    def test_a_rule_file_that_differs_after_the_update_waits_for_a_new_signature(self) -> None:
+        flow, head = self.rule_change()
+        ticket = "o/r#1"
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="merge", ticket=ticket)).id, SIGNATURE)
+        apply(gate)
+        facts = self.ledger.facts(ticket)
+        base = str(facts["base"])
+        cfg = flow.repos[REPO]
+        signed = {".autopilot/verify": ("100644", "a" * 40), "calc.py": ("100644", "b" * 40)}
+        for after in ({**signed, ".autopilot/verify": ("100644", "c" * 40)},  # changed
+                      {**signed, ".github/ci.yml": ("100644", "d" * 40)},  # a protected file added
+                      {**signed, ".autopilot/verify": ("100755", "a" * 40)}):  # its mode changed
+            flow._carry_rules_signature(ticket, cfg, self.mirror, (base, head), (base, "e" * 40), signed, after)
+            self.assertIsNone(self.ledger.latest_evidence(ticket, "e" * 40).get(("approval", "rules")))
+        flow._carry_rules_signature(ticket, cfg, self.mirror, (base, head), (base, "e" * 40), signed, dict(signed))
+        self.assertIs(self.ledger.latest_evidence(ticket, "e" * 40).get(("approval", "rules")), Verdict.PASS)
+
     def test_an_unasked_rule_change_is_sent_back_once_then_waits_for_the_signature(self) -> None:
         # 2026-12-08: writers touched CI files no ticket asked for, and every such ticket waited for a signature.
         self.writer.script = FIX + " && echo 'python3 -m unittest' >> ../repo/.autopilot/verify"
