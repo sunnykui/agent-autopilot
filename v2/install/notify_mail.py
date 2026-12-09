@@ -13,9 +13,10 @@ Configuration: /etc/autopilot/notify-mail.json, root-owned (the recipient lives 
      "run_as": "OWNER",
      "argv": ["/usr/local/bin/mail-tool", "send", "--to", "someone@example.com",
               "--subject", "{subject}", "--body", "{body}"],
-     "host": "NAME"}
+     "host": "NAME", "kinds": ["daily"]}
 
-``host`` (optional) leads each title, for an owner several hosts mail.
+``host`` (optional) leads each title, for an owner several hosts mail. ``kinds`` (optional, default all three)
+names what is mailed: "urgent" (sent at once), "daily", "weekly"; ["daily"] mails only the daily report.
 ``{subject}`` and ``{body}`` are replaced in whole arguments only (never a shell line). The body is HTML.
 A notice that cannot be sent stops the pass and is tried again on the next one, so the order holds; after
 ``MAX_TRIES`` failed tries a report is given up, after ``MAX_URGENT_TRIES`` an urgent notice (and that is
@@ -41,10 +42,22 @@ TIMEOUT = 60
 MAX_READ = 4 << 20
 
 
-def wanted(entry):
-    """Mailed: what the gate sent at once, and the daily and weekly reports. The rest waits for the report."""
+KINDS = ("urgent", "daily", "weekly")
+
+
+def kind_of(entry):
     key = str(entry.get("key", ""))
-    return entry.get("urgent") is True or key.startswith(("daily:", "weekly:"))
+    if key.startswith("daily:"):
+        return "daily"
+    if key.startswith("weekly:"):
+        return "weekly"
+    return "urgent" if entry.get("urgent") is True else ""
+
+
+def wanted(entry, kinds=KINDS):
+    """Mailed: what the gate sent at once, and the daily and weekly reports, as far as ``kinds`` names them (the
+    owner may take only the daily report: it lists what waits for them). The rest waits for the report."""
+    return kind_of(entry) in kinds
 
 
 def subject_of(entry):
@@ -152,7 +165,7 @@ def run(cfg, sender=send):
             entry = json.loads(raw)
         except ValueError:
             entry = None
-        if isinstance(entry, dict) and wanted(entry):
+        if isinstance(entry, dict) and wanted(entry, cfg.get("kinds", KINDS)):
             try:
                 ok = sender(cfg["argv"], cfg["run_as"], from_host(entry, cfg.get("host", "")))
             except (OSError, subprocess.SubprocessError):
@@ -189,6 +202,10 @@ def main():
             or not isinstance(cfg.get("argv"), list) or not all(isinstance(a, str) and a for a in cfg["argv"]) \
             or not os.path.isabs(cfg["argv"][0]):
         print("config: log, state, run_as and argv (absolute program first) are required", file=sys.stderr)
+        return 2
+    kinds = cfg.get("kinds", KINDS)
+    if not isinstance(kinds, list | tuple) or not kinds or not set(kinds) <= set(KINDS):
+        print(f"config: kinds, when given, is a non-empty list of {', '.join(KINDS)}", file=sys.stderr)
         return 2
     if not isinstance(cfg.get("host", ""), str) or len(cfg.get("host", "")) > 40:
         print("config: host, when given, is a short name", file=sys.stderr)

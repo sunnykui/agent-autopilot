@@ -98,6 +98,13 @@ class MailerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mail.read_new(self.cfg["log"], 0)
 
+    def test_kinds_daily_mails_only_the_daily_report(self) -> None:
+        cfg = {**self.cfg, "kinds": ["daily"]}
+        mail.run(cfg, self.sender)
+        self.append(_line("o/r#1:waiting_human:0", True) + _line("weekly:w", False) + _line("daily:d", False))
+        mail.run(cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["daily:d"])
+
     def test_a_named_host_leads_the_title_and_none_leaves_it_as_it_was(self) -> None:
         # Two hosts mail the same owner: the second one's notices say where they came from.
         mail.run(self.cfg, self.sender)
