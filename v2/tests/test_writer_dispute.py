@@ -65,6 +65,29 @@ class DisputeFlowTest(Rounds):
         self.assertIn("adjudicate", costs)
         self.assertEqual(flow._rounds(TICKET), 1)  # the adjudication is no review round
 
+    def test_a_dispute_after_a_catch_up_sync_is_still_adjudicated(self) -> None:
+        # Review of 267f40e: the base moved during the review, the writer round began with a sync to a new head,
+        # and the dispute found no review round of that head: it went to the owner instead of the adjudicator.
+        from tests.test_flow import git
+
+        self.disputing_writer()
+        self.t.review_agent.answers = [FAIL, WITHDRAWN]
+        review = self.t.review_agent.run
+
+        def moving(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            if not self.t.review_agent.seen:
+                (self.t.origin / "README.md").write_text("other work\n")
+                git(self.t.origin, "add", "-A")
+                git(self.t.origin, "commit", "-qm", "other work")
+            return review(sandbox, task, budget)
+
+        self.t.review_agent.run = moving  # type: ignore[method-assign]
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(self.ledger.facts(TICKET)["base"], git(self.t.origin, "rev-parse", "HEAD"))
+        self.assertEqual(len(self.t.review_agent.seen), 2)  # the review and the adjudication
+        self.assertFalse([n for n in self.t.notifier.sent if "waiting_human" in n.dedupe_key])
+
     def test_an_upheld_finding_goes_back_to_the_writer_with_the_reasoning(self) -> None:
         self.disputing_writer()
         self.t.review_agent.answers = [FAIL, UPHELD, PASS]

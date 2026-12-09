@@ -22,7 +22,7 @@ usage = { input = "usage.input_tokens", output = "usage.output_tokens", cost = "
 # Example list prices only (used if the CLI ever reports no cost). Keep current.
 price = { input = 3.0, output = 15.0, cache_read = 0.3, cache_write = 3.75 }
 errors = [
-    { pattern = "(?i)usage limit|rate.?limit|credit balance|overloaded", reason = "quota" },
+    { pattern = "(?i)usage limit|rate.?limit|credit balance|overloaded|hit your (\\w+ ){0,3}limit", reason = "quota" },
     { pattern = "(?i)not logged in|invalid api key|please run /login|authentication_error|OAuth token has expired", reason = "not_logged_in" },
     { pattern = "(?i)permission.*denied|requires approval", reason = "tool_denied" },
 ]

@@ -1577,8 +1577,9 @@ class TicketFlow:
             return halted
         # The base may have moved during the tests and reviews: a change pushed on the old one is only sent back as
         # conflicting seconds later (app #307, 2026-12-09: twice 13-22 s after the push), so it is brought up first.
+        # A ticket that used up its syncs is pushed as before: a move that conflicts is ``settle``'s to handle.
         try:
-            if self._base_moved(ticket, cfg):
+            if _int(facts.get("base_syncs")) < MAX_BASE_SYNCS and self._base_moved(ticket, cfg):
                 return self._sync_base(ticket, cfg, running=True, why="")
         except ForgeTemporaryError as error:
             return self._wait_resource(ticket, f"could not fetch: {error}")
@@ -1725,7 +1726,12 @@ class TicketFlow:
             # next to them) is the owner's to judge, never a model's.
             return None
         rounds = self._review_rounds(ticket, after=self._resume_seq(ticket, fresh=True))
-        mine = next((r for r in rounds if r.head == head), None)
+        # A catch-up sync before this writer round made a new head of the reviewed one (``_catch_up_base``): the
+        # findings disputed are that reviewed head's.
+        sync = facts.get("sync")
+        judged = (str(sync.get("from")) if isinstance(sync, Mapping) and sync.get("head") == head
+                  and not any(r.head == head for r in rounds) else head)  # fmt: skip
+        mine = next((r for r in rounds if r.head == judged), None)
         priors = list(mine.findings)[:40] if mine is not None else []
         wrote = self._wrote_all(facts) | {writer.capabilities().family}
         failed = set(_texts(facts.get("adjudicators_failed")))
@@ -1769,6 +1775,10 @@ class TicketFlow:
             "withdrawn": len(gone), "upheld": len(left), "note": verdict[:300]})  # fmt: skip
         if gone:
             self._withdraw(ticket, head, gone)
+            if judged != head:  # the findings were the reviewed head's: its verdicts, then carried as the sync was
+                self._withdraw(ticket, judged, gone)
+                if isinstance(sync, Mapping) and sync.get("mode") == "carry":
+                    self._carry_reviews(ticket, judged, head)
         if not left:
             self._fact(ticket, feedback=[], hints=[])  # nothing is open: the head goes on to the reviews it still lacks
             return Step.AGAIN
@@ -2249,8 +2259,8 @@ class TicketFlow:
         mirror = self.mirrors(cfg.repo)
         old_base, old_head = str(facts["base"]), str(facts["head"])
         new_base = mirror.fetch(self.forge, cfg.repo, cfg.base_branch)
-        if new_base == old_base:
-            return self._wait_human(ticket, why)
+        if new_base == old_base:  # no ``why``: a catch-up whose base went back meanwhile, nothing to ask
+            return self._wait_human(ticket, why) if why else Step.AGAIN
         syncs = _int(facts.get("base_syncs"))
         if syncs >= MAX_BASE_SYNCS and not keep_findings:
             return self._wait_human(ticket, f"{cfg.base_branch} moved {MAX_BASE_SYNCS} times since the change was"
@@ -2289,9 +2299,9 @@ class TicketFlow:
             "base_syncs": syncs + 1, "ci_base_waits": 0, "base_red_waits": 0,
             "sync": {"head": head, "from": old_head, "mode": mode, "touched": touched[:300]},
         }  # fmt: skip
-        if keep_findings:
+        if keep_findings:  # the round to come is still the same rework: its findings and its failure count stay
             update.update(feedback=list(_texts(facts.get("feedback"))), hints=list(_texts(facts.get("hints"))),
-                          base_syncs=syncs)  # fmt: skip
+                          base_syncs=syncs, writer_failures=_int(facts.get("writer_failures")))  # fmt: skip
         return self._adopt(ticket, update, f"{cfg.base_branch} moved: change merged into it ({mode} review)", running)
 
     def _adopt(self, ticket: str, update: dict[str, object], reason: str, running: bool) -> Step:
@@ -2325,10 +2335,12 @@ class TicketFlow:
         ]
         hint = f"Your earlier change, as a diff against the old base:\n{shown}"
         hints = [hint]
+        failures = 0
         if keep_findings:  # the findings this round was going to fix are still to be fixed
             feedback += list(_texts(facts.get("feedback")))
             hints = [*_texts(facts.get("hints")), hint]
-        update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": 0,
+            failures = _int(facts.get("writer_failures"))
+        update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": failures,
                                      "hints": hints, "ci_base_waits": 0, "base_red_waits": 0}  # fmt: skip
         return self._adopt(ticket, update, f"{new_base[:12]}: the change conflicts with the moved base", running)
 

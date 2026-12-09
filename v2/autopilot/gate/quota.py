@@ -45,7 +45,8 @@ def is_quota_text(text: str) -> bool:
 
 def words(result: AgentResult) -> str:
     """What the CLI said when it ended: the text a reset time is read from. Only its own words (``detail``: its
-    error output, or the lines that matched its rule); never the model's final text, which can quote anything."""
+    error output, the lines that matched its rule, or the failure it reported, with its final text only when it
+    reported the run failed, as ``agent_cli`` reads its rules); never the final text of a run that ended well."""
     return result.detail[-2000:]
 
 

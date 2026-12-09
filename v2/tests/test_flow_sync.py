@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from dataclasses import dataclass
 
-from autopilot.gate.flow import MAX_BASE_RED_WAITS, Step, TicketFlow
+from autopilot.gate.flow import MAX_BASE_RED_WAITS, MAX_BASE_SYNCS, Step, TicketFlow
 from autopilot.kernel.interfaces import AgentResult, Budget, CheckState, EndReason, Sandbox, TaskPackage
 from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.states import State
@@ -186,6 +186,42 @@ class SyncTest(unittest.TestCase):
         self.assertEqual((len(h.writer.started), len(h.review_agent.seen)), (1, 1))  # reviews carried over
         self.assertEqual(facts["base_syncs"], 1)
         self.assertEqual(flow._rounds("o/r#1"), 1)
+
+    def test_a_ticket_that_used_up_its_syncs_is_pushed_as_before(self) -> None:
+        # Review of 267f40e: the check before the push must not turn a push that would merge into an owner's wait.
+        h = self.h
+        h.writer.script = FIX_ADD
+        flow = h.flow()
+        original = flow._fact
+
+        def capped(ticket: str, **facts: object) -> None:
+            original(ticket, **facts)
+            if "head" in facts and facts["head"]:
+                original(ticket, base_syncs=MAX_BASE_SYNCS)
+
+        flow._fact = capped  # type: ignore[method-assign]
+        self.moving_reviewer([test_flow.PASS], "README.md", "other work\n")
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertNotEqual(h.ledger.facts("o/r#1")["base"], git(h.origin, "rev-parse", "HEAD"))  # not synced
+
+    def test_a_sync_with_no_reason_and_an_unmoved_base_just_goes_on(self) -> None:
+        # The base went back between the check and the sync (a force push): nothing to ask the owner.
+        h, flow = self.h, self.h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        self.assertIs(flow._sync_base("o/r#1", flow.repos[REPO], running=True, why=""), Step.AGAIN)
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.PUBLISHED)
+
+    def test_a_catch_up_keeps_the_writer_failure_count(self) -> None:
+        h, flow = self.h, self.h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        cfg = flow.repos[REPO]
+        flow._fact("o/r#1", feedback=["Reviewers found problems"], writer_failures=2)
+        self.advance_origin("README.md", "other work\n")
+        self.assertIs(flow._catch_up_base("o/r#1", cfg, h.ledger.facts("o/r#1")), Step.AGAIN)
+        facts = h.ledger.facts("o/r#1")
+        self.assertEqual((facts["writer_failures"], facts["feedback"]), (2, ["Reviewers found problems"]))
 
     def test_a_writer_round_starts_from_the_moved_base_and_keeps_the_findings_it_fixes(self) -> None:
         h = self.h
