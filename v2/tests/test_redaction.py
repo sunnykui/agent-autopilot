@@ -67,6 +67,25 @@ class RedactTest(unittest.TestCase):
             self.assertNotIn(leak, out, text)
         self.assertEqual(redact("http://host:8080/x"), "http://host:8080/x")
 
+    def test_json_headers_any_scheme_cookies_and_google_tokens_are_masked(self) -> None:
+        # 2026-12-09 review: these went out whole.
+        google = "ya29." + "a0AfH6SMB" * 4
+        key = "AIza" + "SyA1234567" * 3 + "abcde"
+        refresh = "1//0g" + "abcdefghij" * 3
+        texts = ['{"Authorization": "Basic dXNlcjpwYXNzd29yZA"}', "Authorization: ApiKey secret12345abc",
+                 f"token {google} end", f"key {key} x", f"r {refresh} end", "Cookie: sid=abc123secret; other=def",
+                 "Set-Cookie: session=zzzzzzzzzzzz; Path=/"]  # fmt: skip
+        for text in texts:
+            with self.subTest(text=text[:20]):
+                out = redact(text)
+                secrets = ("dXNlcjpwYXNzd29yZA", "secret12345abc", google, key, refresh, "abc123secret", "zzzzzzzzzzzz")
+                for part in secrets:
+                    self.assertNotIn(part, out)
+        for text in ("the cookie jar is fine", "authorization required"):
+            self.assertEqual(redact(text), text)
+        found = {name for name, pattern in SECRET_PATTERNS for text in (google, key) if pattern.search(text)}
+        self.assertEqual(found, {"google access token", "google api key"})  # a patch that adds one is refused
+
     def test_names_stay_and_values_go(self) -> None:
         self.assertEqual(redact("password=hunter2hunter2"), f"password={MASK}")
         self.assertEqual(redact("Authorization: Bearer abcdefghijklmnop"), f"Authorization: {MASK}")

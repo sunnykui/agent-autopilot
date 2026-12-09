@@ -254,7 +254,10 @@ class Acceptance:
             return f"no summary from the acceptance run; nothing decided. Output: {tail[-300:]}"
         self._record(repo, blind_rounds=0)
         waiting = self._waiting(repo, SETTLING)
-        passed = {n for n in map(_number, summary.get("passedIssues") or []) if n is not None}
+        passed_raw = summary.get("passedIssues") or []
+        if not isinstance(passed_raw, list):  # a number or a string would crash every pass or be read digit by digit
+            passed_raw = []
+        passed = {n for n in map(_number, passed_raw) if n is not None}
         failed_raw = summary.get("failedIssues") or {}
         if not isinstance(failed_raw, dict):
             failed_raw = {}
@@ -396,7 +399,9 @@ class Acceptance:
                      "acceptance_failures": 0, "acceptance_error": redact(reason)[:400], "acceptance_round": run_id,
                      "acceptance_failed": run_id,
                      "fix_forward_wait": "", "fixed_merge_sha": sha, "protected_warned": None,
-                     "family_reset_done": None, "preferred_writer_family": None}  # fmt: skip
+                     "family_reset_done": None, "preferred_writer_family": None,
+                     # the merged pull is done with: its owner-merge and migration marks are not the next one's
+                     "owner_merge": None, "migration": None, "head_writer_family": None}  # fmt: skip
         try:
             self.ledger.move_ticket(
                 ticket, State.RUNNING, reason=f"failed acceptance: fix {done + 1} of {spec.max_fix_forwards}",

@@ -23,6 +23,8 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("forge token", re.compile(r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b")),
     ("chat token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
     ("model api key", re.compile(r"\bsk-(ant-)?[A-Za-z0-9_-]{40,}\b")),
+    ("google access token", re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}")),  # the agy rooms' token shape
+    ("google api key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("url with credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]{3,}@")),
 )
 
@@ -35,13 +37,19 @@ _MASKED: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
     re.compile(r"\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}\b"),
     re.compile(r"\bwhsec_[A-Za-z0-9]{12,}\b"),
+    re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}"),  # a Google access token
+    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"),  # a Google API key
+    re.compile(r"(?<![A-Za-z0-9])1//[0-9A-Za-z_-]{20,}"),  # a Google refresh token
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"),  # a signed web token
     re.compile(r"(?<=://)[^/\s:@]*:[^/\s@]+(?=@)"),  # user:password in a URL (the user may be empty)
 )
-# "Authorization: Basic abc", "Authorization: Bearer abc": the header's whole value.
+# "Authorization: Basic abc", "Authorization: ApiKey abc", {"Authorization": "Bearer abc"}: the header's whole
+# value, whatever the scheme (2026-12-09: a JSON header and a scheme other than bearer/basic/token kept theirs).
 _HEADER = re.compile(
-    r"(?i)\b(authorization|proxy-authorization)(\s*[:=]\s*)[\"']?(?:(?:bearer|basic|token)\s+)?[^\s'\",;]+"
+    r"(?i)\b(authorization|proxy-authorization)(\\?[\"']?\s*[:=]\s*)\\?[\"']?(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s'\",;\\]+"
 )
+# "Cookie: sid=abc; other=def", "Set-Cookie: ...": the rest of the header line.
+_COOKIE = re.compile(r"(?i)\b(cookie|set-cookie)(\\?[\"']?\s*:\s*)\\?[\"']?[^\n\"'\\]+")
 _BEARER = re.compile(r"(?i)\b(bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}")
 # "password=hunter2", "api_key: abc", {"password": "abc"} (also JSON inside a JSON string): the name stays, the
 # value goes.
@@ -57,6 +65,7 @@ def redact(text: str) -> str:
     for pattern in _MASKED:
         out = pattern.sub(MASK, out)
     out = _HEADER.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", out)
+    out = _COOKIE.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", out)
     out = _BEARER.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", out)
     return _ASSIGNED.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", out)
 

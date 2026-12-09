@@ -39,6 +39,7 @@ from autopilot.kernel.interfaces import (
     CheckState,
     EndReason,
     ForgeRejected,
+    ForgeTemporaryError,
     Interrupted,
     Issue,
     LoginUnavailable,
@@ -179,6 +180,32 @@ class FlowTest(unittest.TestCase):
         self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertIn("could not publish: GET /repos/o/r/pulls", self.notifier.sent[-1].body)
         self.assertFalse(self.notifier.sent[-1].urgent)  # about the ticket: in the day's report, not a mail now
+
+    def test_a_code_host_that_does_not_answer_while_publishing_is_waited_for_not_the_owners(self) -> None:
+        # 2026-12-09 review: a 502 on a read before the push sent a ready ticket to the owner for a signature.
+        def busy(repo: str, head_branch: str) -> list[object]:
+            raise ForgeTemporaryError("GET /repos/o/r/pulls: 502")
+
+        self.forge.pull_requests = busy  # type: ignore[method-assign,assignment]
+        self.assertEqual(self.flow().run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+
+    def test_a_fresh_resume_forgets_who_wrote_the_dropped_candidate(self) -> None:
+        # 2026-12-09 review: the old writers stayed, and on a two-family host no independent reviewer was left.
+        flow, _ = self.rule_change()
+        self.ledger.record(EventKind.FACT, "o/r#1", {"writer_families": ["fam-a", "fam-b"], "head_writer_family": "fam-b",
+                                                      "assumptions": ["chose A"]})  # fmt: skip
+        flow.resume("o/r#1", fresh=True)
+        facts = self.ledger.facts("o/r#1")
+        self.assertEqual((facts.get("writer_families"), facts.get("head_writer_family"), facts.get("assumptions")),
+                         ([], None, []))  # fmt: skip
+
+    def test_an_owner_merge_ticket_without_a_pull_request_waits_quietly(self) -> None:
+        # 2026-12-09 review: a fix forward cleared the pull and int("") failed on every pass.
+        flow = self.flow()
+        self.ledger.create_ticket("o/r#1", REPO)
+        self.ledger.record(EventKind.FACT, "o/r#1", {"pull": "", "owner_merge": ["merge.by_owner"]})
+        self.assertIs(flow._owner_merged("o/r#1"), Step.IDLE)
 
     def test_review_defects_go_back_to_the_writer_then_pass(self) -> None:
         self.review_agent.answers = [FAIL, PASS]

@@ -276,7 +276,8 @@ def _unquote(text: str) -> str:
 def locate(path: str) -> tuple[str, int | None]:
     """A finding's path as (file, first line): ``a/b.py:12-15`` -> (``a/b.py``, 12)."""
     m = re.match(
-        r"^(?:\./)?(?P<file>.*?)(?:[:#]L?(?P<line>\d+)(?::\d+|[-,]L?\d+)?)?\s*$", _unquote(path.strip().strip("`"))
+        r"^(?:\./)?(?P<file>.*?)(?:[:#]L?(?P<line>\d+)(?::\d+|[-,]L?\d+)?)?\s*$", _unquote(path.strip().strip("`")),
+        re.S,  # a path a model wrote over two lines matches too (2026-12-09 review: it raised)
     )
     assert m is not None  # every text matches
     return m.group("file"), int(m.group("line")) if m.group("line") else None

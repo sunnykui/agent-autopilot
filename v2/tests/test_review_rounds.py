@@ -195,6 +195,7 @@ class LaterRoundTest(Rounds):
         self.assertEqual(locate("file.py#L42"), ("file.py", 42))
         self.assertEqual(locate("file.py:L42-L50"), ("file.py", 42))
         self.assertEqual(locate("`file.py:42`"), ("file.py", 42))
+        self.assertEqual(locate("file.py:42\nsee above"), ("file.py:42\nsee above", None))  # 2026-12-09: raised
 
     def test_delta_covers_a_diff_side_prefix_and_quoted_paths(self) -> None:
         diff = (
@@ -456,6 +457,19 @@ class QuotaTest(Rounds):
         self.assertEqual(len(spare.seen), 1)
         self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
 
+    def test_a_family_that_wrote_part_of_the_head_never_stands_in_for_an_independent_one(self) -> None:
+        # 2026-12-09 review: the stand-in was matched against the head's writer only, so a co-writer took the place
+        # of an independent family out of quota, and the ticket went to the owner instead of waiting for the reset.
+        independent = ScriptedReviewer("independent-family", [PASS], name="independent")
+        co_writer = ScriptedReviewer("co-writer-family", [PASS], name="co-writer")
+        flow = self.t.flow()
+        flow.review_agents = [independent, co_writer]
+        self.ledger.create_ticket(TICKET, REPO)
+        flow._quota_back = lambda family: 1e12 if family == "independent-family" else 0.0  # type: ignore[method-assign]
+        flow._wrote_all = lambda facts: frozenset({"head-writer-family", "co-writer-family"})  # type: ignore[method-assign]
+        picked = flow._with_stand_ins(TICKET, "h" * 40, 1, "head-writer-family", ())
+        self.assertEqual([a.capabilities().family for a in picked], ["independent-family"])  # waits for its reset
+
     def test_a_crash_that_says_quota_is_quota(self) -> None:
         class Crashing(QuotaReviewer):
             def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
@@ -593,6 +607,13 @@ class QuotaTextTest(unittest.TestCase):
         utc = ZoneInfo("UTC")
         found = quota.reset_time("resets 9pm", self.NOW, local=utc)
         self.assertEqual(found, datetime(2026, 12, 7, 21, 0, tzinfo=UTC).timestamp() + quota.CUSHION_SECONDS)
+
+    def test_a_wait_in_a_unit_that_is_not_a_known_word_is_not_guessed(self) -> None:
+        # 2026-12-09 review: "500 milliseconds" was read by its first letter as 500 minutes.
+        self.assertIsNone(quota._relative("retry in 500 milliseconds", 0.0))
+        self.assertIsNone(quota._relative("retry in 3 microseconds", 0.0))
+        self.assertEqual(quota._relative("try again in 1 hour and 5 minutes", 0.0), (0, 3900.0))
+        self.assertEqual(quota._relative("try again in 2h 13m", 0.0), (0, 7980.0))
 
     def test_quota_words(self) -> None:
         for text in ("Claude AI usage limit reached", "429 Too Many Requests", "You exceeded your current quota",

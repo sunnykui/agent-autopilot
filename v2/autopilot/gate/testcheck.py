@@ -302,12 +302,11 @@ class TestChecker:
     ) -> tuple[TestRun, TestRun, TestRun, RunOutcome | None]:
         """The three runs for declared projects, with the large part done once.
 
-        Only the candidate runs every test related to the change. The base then runs just what the judgement
-        reads from it: the test files the change touches (did they pass before?), the files of tests that
-        fail or are skipped on the candidate (were they so already?) and the tests related to files the change
-        deletes. The candidate's test files then go over the base in the same room, which installed once, and
-        only those run (the proof). A related test that passes on
-        the candidate needs nothing from the base.
+        Per project, the base runs what the candidate ran: a project with its own new or edited test files runs
+        those (and the files of tests failing on the candidate: were they so already?); any other project runs the
+        tests related to every changed or deleted file, so a test the candidate no longer collects counts as lost.
+        The candidate's test files then go over the base in the same room, which installed once, and only those
+        run (the proof).
         """
         # The candidate's main flow (condition 4) runs in the candidate's room right after its tests: the
         # install is done, a type error comes back with the test verdict, and the merge needs no room later.
@@ -345,7 +344,10 @@ class TestChecker:
             # Same mode as the candidate's run, project by project: its own test files (and those failing on the
             # candidate: were they so before?); one not on the base is simply not run there.
             base_own = sorted({p for p in set(own) | failing if fast(p)})
-            base_run = self._declared_in(room, sorted(set(changed) | failing | set(deleted)), cached, base_own)
+            # A project in "related" mode runs the tests related to every changed file on the base too: a candidate
+            # that drops a test from collection (a changed vitest or jest config) has it count as lost
+            # (2026-12-09 review; SPEC §4.1). A project in "tests" mode runs its own test files, as on the candidate.
+            base_run = self._declared_in(room, sorted(set(paths) | failing), cached, base_own)
             if not changed:
                 return base_run, candidate_run, base_run, early
             present = {p: self.mirror.file_blob(head, p) for p in support}

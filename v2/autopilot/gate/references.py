@@ -288,6 +288,7 @@ def _classify(url: str) -> Link | None:
 def collect(
     forge: Forge, repo: str, number: int, body: str, *, pages: PageFetcher | None, now: float,
     previous: TicketContext | None = None, image_dir: Path | None = None, readable: Sequence[str] = (),
+    protected: Sequence[str] = (),
 ) -> TicketContext:  # fmt: skip
     """Read the comments and the links of issue ``repo``#``number`` (whose text is ``body``). Never raises for
     one thing that cannot be read: it is listed as not read. When the comments cannot be read, the ones read
@@ -295,7 +296,8 @@ def collect(
 
     ``readable``: repositories besides ``repo`` whose issues, pull requests and files a link may be followed
     into (the gate's token may see more than the owner meant to show a ticket's author). Comments of accounts
-    without write access to ``repo`` are kept apart (``outside``): no link in them is followed."""
+    without write access to ``repo`` are kept apart (``outside``): no link in them is followed.
+    ``protected``: the repository's own protected paths, never read beside the built-in ones."""
     note = ""
     outside: tuple[Comment, ...] = ()
     try:
@@ -334,7 +336,7 @@ def collect(
             continue
         taken[link.kind] += 1
         try:
-            got = _read(forge, link, pages, image_dir, images)
+            got = _read(forge, link, pages, image_dir, images, protected)
         except PageRefused as refused:
             missing.append(Missing(label, f"not read: {refused}"))
         except ForgeTemporaryError as error:
@@ -361,19 +363,19 @@ def _label(link: Link) -> str:
 
 def _read(
     forge: Forge, link: Link, pages: PageFetcher | None, image_dir: Path | None = None,
-    images: list[ImageRef] | None = None,
+    images: list[ImageRef] | None = None, protected: Sequence[str] = (),
 ) -> Source | str:  # fmt: skip
     """What the link holds, or (a string) why it is not read. An image is saved (and added to ``images``)
     when there is a place for it; it then reads as an empty string, which collect() does not list as missing."""
     if link.kind == "issue":
         return _read_issue(forge, link)
     if link.kind == "file":
-        return _read_file(forge, link, image_dir, images if images is not None else [])
+        return _read_file(forge, link, image_dir, images if images is not None else [], protected)
     if link.kind == "upload":
         return _read_upload(forge, link, image_dir, images if images is not None else [])
     if pages is None or not pages.hosts:
         return "not fetched: the host is not on this repository's read_hosts list"
-    return Source(link.rest, pages.read(link.rest)[:PAGE_CHARS])
+    return Source(link.rest, redact(pages.read(link.rest))[:PAGE_CHARS])
 
 
 def _read_issue(forge: Forge, link: Link) -> Source | str:
@@ -391,18 +393,28 @@ def _read_issue(forge: Forge, link: Link) -> Source | str:
     return Source(f"{link.repo}#{link.number}", text)
 
 
+def _not_readable(path: str, protected: Sequence[str]) -> bool:
+    """A path the gate does not read for a ticket: a protected one (built in, or the repository's own), or one that
+    is not plain (``./x``, ``a//b``, ``/x``, ``..``): GitHub serves those as the plain path, so they would slip
+    past the protected-path match (2026-12-09)."""
+    parts = path.split("/")
+    if not path or any(part in ("", ".", "..") for part in parts):
+        return True
+    return is_protected(path, (*BUILT_IN_PROTECTED, *protected))
+
+
 def _read_file(forge: Forge, link: Link, image_dir: Path | None = None,
-               images: list[ImageRef] | None = None) -> Source | str:  # fmt: skip
+               images: list[ImageRef] | None = None, protected: Sequence[str] = ()) -> Source | str:  # fmt: skip
     place, _, fragment = link.rest.partition("#")
     segments = place.split("/")
     text, shown = None, ""
     if _IMAGE_PATH.search(segments[-1]):
-        return _read_image_file(forge, link, segments, image_dir, images if images is not None else [])
+        return _read_image_file(forge, link, segments, image_dir, images if images is not None else [], protected)
     # The reference may itself contain slashes (a branch such as feature/x): try the shortest first.
     for cut in range(1, min(4, len(segments))):
         ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])
-        if is_protected(path, BUILT_IN_PROTECTED):  # credentials and agent configuration are not ticket material
-            return "not read: a protected path (credentials or agent configuration)"
+        if _not_readable(path, protected):  # credentials and agent configuration are not ticket material
+            return "not read: a protected or not a plain path (credentials or agent configuration)"
         text = forge.file_text(link.repo, path, ref, max_bytes=FILE_BYTES)
         if text is not None:
             shown = f"{link.repo}:{path}@{ref}"
@@ -418,14 +430,14 @@ def _read_file(forge: Forge, link: Link, image_dir: Path | None = None,
 
 
 def _read_image_file(forge: Forge, link: Link, segments: list[str], image_dir: Path | None,
-                     images: list[ImageRef]) -> Source | str:  # fmt: skip
+                     images: list[ImageRef], protected: Sequence[str] = ()) -> Source | str:  # fmt: skip
     """An image of a repository the token can read (``.../blob/REF/shot.png?raw=true``, also ``/raw/``): fetched
     through the contents API (the raw address needs a login a model's room does not have) and passed on as an image."""
     place = link.rest.partition("#")[0]
     for cut in range(1, min(4, len(segments))):
         ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])
-        if is_protected(path, BUILT_IN_PROTECTED):
-            return "not read: a protected path (credentials or agent configuration)"
+        if _not_readable(path, protected):
+            return "not read: a protected or not a plain path (credentials or agent configuration)"
         got = forge.file_bytes(link.repo, path, ref, max_bytes=IMAGE_BYTES)
         if got is not None:
             kind = IMAGE_TYPES.get(got.content_type)
@@ -463,7 +475,7 @@ def _read_upload(forge: Forge, link: Link, image_dir: Path | None, images: list[
         return _save_image(got, link.rest, kind, image_dir, images)
     if not got.content_type.startswith(_TEXT_UPLOADS):
         return f"a file of type {got.content_type or 'unknown'}: only text files are read"
-    text = got.data.decode("utf-8", "replace")[:UPLOAD_CHARS]
+    text = redact(got.data.decode("utf-8", "replace"))[:UPLOAD_CHARS]
     cut = got.truncated or len(got.data) > UPLOAD_BYTES
     return Source(link.rest, text + ("\n[cut: longer than the limit]" if cut else ""))
 

@@ -265,20 +265,27 @@ class Brake:
     def _ledger_counts(self, repo: str, since: float) -> tuple[int, int, int]:
         mine = {t for t in self.ledger.tickets() if self.ledger.ticket_repo(t) == repo}
         runs = no_result = acceptance = 0
-        failed_rounds: set[tuple[str, str]] = set()  # one failed round is one failure, however many facts carry it
+        # One failed round is one failure, however many facts carry it, and it counts when it first failed: a fix
+        # forward waiting for a slot writes the round again on every try (2026-12-09 review: after a hand-back to
+        # the signals, those retries counted the old failures again).
+        first_failed: dict[tuple[str, str], float] = {}
         for event in self.ledger.events():
-            if event.ts < since or event.ticket_id not in mine:
+            if event.ticket_id not in mine:
+                continue
+            if event.kind is EventKind.FACT:
+                round_id = event.payload.get("acceptance_failed")
+                if isinstance(round_id, str) and round_id:
+                    first_failed.setdefault((event.ticket_id, round_id), event.ts)
+                    continue
+            if event.ts < since:
                 continue
             if event.kind is EventKind.TICKET and event.payload.get("to") == "claimed":
                 runs += 1
             elif event.kind is EventKind.FACT:
                 no_result += 1 if event.payload.get(WORKER_CRASH) else 0
-                round_id = event.payload.get("acceptance_failed")
-                if isinstance(round_id, str) and round_id:
-                    failed_rounds.add((event.ticket_id, round_id))
-                elif event.payload.get("acceptance_failures"):  # counted before rounds were named
+                if event.payload.get("acceptance_failures"):  # counted before rounds were named
                     acceptance += 1
-        return runs, no_result, acceptance + len(failed_rounds)
+        return runs, no_result, acceptance + sum(1 for ts in first_failed.values() if ts >= since)
 
     @staticmethod
     def trips(rules: Rules, e: Evidence) -> list[str]:

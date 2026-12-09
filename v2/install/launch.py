@@ -413,8 +413,9 @@ def start_unit(cfg, role, run_id, user, home, timeout, env, argv, stdin=None):
             text=True,
         ).stdout.strip()
     finally:
-        # Also reached when the caller gives up and terminates us: nothing may outlive the call.
-        stop_units(unit)
+        # Also reached when the caller gives up and terminates us: nothing may outlive the call. With the suffix: the
+        # check that no unit is left lists by pattern, and a name without it matches nothing (2026-12-09 review).
+        stop_units(f"{unit}.service")
     if result == "timeout":
         return EX_TIMEOUT
     return status

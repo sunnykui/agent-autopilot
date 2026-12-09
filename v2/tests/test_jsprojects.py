@@ -31,12 +31,13 @@ out = [a.split("=", 1)[1] for a in args if a.startswith("--outputFile=")][0]
 given = [a for a in args if not a.startswith("-") and a != "related"]
 open(".ran", "a").write(" ".join(args) + "\n")
 tests = set()
+excluded = set(open("exclude.txt").read().split()) if os.path.exists("exclude.txt") else set()  # the "config"
 for root, _, names in os.walk("."):
     for name in names:
         if name.endswith(".test.js"):
             path = os.path.join(root, name)[2:]
             text = open(path).read()
-            if text.startswith("excluded"):  # left out by the runner's configuration
+            if text.startswith("excluded") or path in excluded:  # left out by the runner's configuration
                 continue
             if path in given or any(g in text for g in given):
                 tests.add(path)
@@ -360,6 +361,19 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIs(verdict, Verdict.PASS, why)
         for each in log.read_text().splitlines():
             self.assertIn("--findRelatedTests", each.split())
+
+    def test_a_refactor_that_drops_a_test_from_the_runners_config_is_caught(self) -> None:
+        # 2026-12-09 review (SPEC §4.1: a change to the configuration so that tests are not collected, the run
+        # still green): with no test file changed the base ran nothing, so nothing could count as lost.
+        (self.work / "web" / "other.test.js").write_text("check sub calc.js =>\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-qm", "another test")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a * b\n",
+                                      "web/exclude.txt": "calc.test.js\n"}, kind="refactor")  # fmt: skip
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertIn("web/calc.test.js::zero", why)  # lost: it passed on the base
 
     def test_a_change_without_test_files_runs_the_related_tests(self) -> None:
         log = self.work.parent / "runs.log"

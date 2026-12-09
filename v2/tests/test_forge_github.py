@@ -122,6 +122,21 @@ class GitHubTest(unittest.TestCase):
                                   capture_output=True, text=True, check=True)  # fmt: skip
             self.assertEqual(refs.stdout, "", mirror)
 
+    def test_a_claim_ref_with_an_empty_message_reads_as_nobodys_claim_instead_of_stopping_all_claims(self) -> None:
+        # 2026-12-09 review: one such ref made every read of the repository's claims fail, for good.
+        remote = self._claim_remote()
+        made = subprocess.run(["git", "--git-dir", str(remote), "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+                               ], input="", capture_output=True, text=True, check=True,
+                              env={**os.environ, "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@x",
+                                   "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@x"}).stdout.strip()  # fmt: skip
+        blob = subprocess.run(["git", "--git-dir", str(remote), "hash-object", "-w", "--stdin"], input="x",
+                              capture_output=True, text=True, check=True).stdout.strip()  # fmt: skip
+        for issue, oid in ((8, made), (9, blob)):
+            subprocess.run(["git", "--git-dir", str(remote), "update-ref", f"refs/autopilot/claims/{issue}", oid],
+                           check=True)  # fmt: skip
+        reader = GitHubForge(self.token, lambda repo: self.root / "mirror.git", web=self.root.as_uri())
+        self.assertEqual(reader.claim_refs("o/r"), {8: ClaimRef(made, ""), 9: ClaimRef(blob, "")})
+
     def test_a_claim_replaced_between_listing_and_fetching_is_read_again_not_failed(self) -> None:
         # ls-remote names the old heartbeat, the remote moves on, the fetch brings only the new one: list again.
         remote = self._claim_remote()
@@ -414,6 +429,12 @@ class GitHubTest(unittest.TestCase):
             ([{"id": 9, "name": "jp-ci-ok", "app": app, "status": "completed", "conclusion": "success"},
               {"id": 7, "name": "jp-ci-ok", "app": {"id": 1}, "status": "completed", "conclusion": "failure"}],
              CheckState.FAILED, ["jp-ci-ok"]),  # another app's run of that name is a check of its own
+            ([{"id": 9, "name": "jp-ci-ok", "app": app, "status": "completed", "conclusion": "success"},
+              {"id": 7, "name": "jp-ci-ok", "app": {"id": 1}, "status": "in_progress"}],
+             CheckState.PENDING, []),  # 2026-12-09 review: another app still running is not hidden by a pass
+            ([{"id": 7, "name": "jp-ci-ok", "app": {"id": 1}, "status": "in_progress"},
+              {"id": 9, "name": "jp-ci-ok", "app": app, "status": "completed", "conclusion": "success"}],
+             CheckState.PENDING, []),  # in either order
         ]  # fmt: skip
         for listed, state, failing in cases:
             with self.subTest(state=state, failing=failing):

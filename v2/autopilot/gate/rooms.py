@@ -42,7 +42,10 @@ _BASELINE = (
 CACHE_PATTERNS = ("**/__pycache__/**", "**/*.py[cod]", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**")
 # Installed dependencies stay out too (the writer's room gets a copy of them: jsprojects.WORK_DEPS).
 DEPS_PATTERNS = ("**/node_modules/**",)
-_EXCLUDE = " ".join(f"':(glob,exclude){p}'" for p in (*CACHE_PATTERNS, *DEPS_PATTERNS, f"{FILES_DIR}/**"))
+# ``.ap2-task.md``: where ap2-agy puts a prompt too long for one argument; a run killed at its time limit leaves it
+# behind (2026-12-09 review), and it is never part of a change.
+_EXCLUDE = " ".join(f"':(glob,exclude){p}'"
+                    for p in (*CACHE_PATTERNS, *DEPS_PATTERNS, f"{FILES_DIR}/**", ".ap2-task.md"))
 _PATCH = (
     f"cd {REPO_DIR} && git add -A && git diff --cached --binary --no-color --no-ext-diff \"$1\" -- . {_EXCLUDE}"
 )

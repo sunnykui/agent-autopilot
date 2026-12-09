@@ -467,15 +467,18 @@ class GitHubForge:
         for run in _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs")):
             name = str(run.get("name", ""))
             if run.get("status") != "completed":
-                runs.setdefault(name, "pending")
+                state = "pending"
             else:
                 # A skipped required job did not test this head, so it is not green.
-                ok = run.get("conclusion") in ("success", "neutral")
-                runs[name] = "passed" if ok and runs.get(name) != "failed" else "failed"
+                state = "passed" if run.get("conclusion") in ("success", "neutral") else "failed"
+            # Two apps may report one name: the worse stands (failed, then pending, then passed), whatever the order
+            # (2026-12-09 review: a passed run hid another app's pending one).
+            earlier = runs.get(name, "passed")
+            runs[name] = state if _CHECK_RANK[state] >= _CHECK_RANK[earlier] else earlier
         statuses: dict[str, str] = {}
         for status in self._get_pages(f"/repos/{repo}/commits/{sha}/status", "statuses"):
-            state = status.get("state")
-            verdict = {"success": "passed", "pending": "pending"}.get(str(state), "failed")
+            status_state = status.get("state")
+            verdict = {"success": "passed", "pending": "pending"}.get(str(status_state), "failed")
             statuses.setdefault(str(status.get("context", "")), verdict)
         states = []
         for name in sorted(required):
@@ -678,8 +681,12 @@ class GitHubForge:
             return True
         shown = self._run_git(git_dir, "cat-file", "commit", oid)
         text = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:2000]  # after the header
-        if shown.returncode != 0 or not text.strip():
-            return False
+        if shown.returncode != 0:
+            if self._run_git(git_dir, "cat-file", "-e", oid).returncode != 0:
+                return False  # not here (yet): fetched by id, or listed again
+            text = ""  # here, but no commit (a blob, a tree): a claim nobody can read
+        # An empty or unreadable claim is read as "" (an old claim of an unknown host, taken over by compare-and-swap)
+        # rather than not read: one such ref stopped claiming for the whole repository (2026-12-09 review).
         self._claim_texts[oid] = text
         return True
 
@@ -788,6 +795,9 @@ def _quote(text: str) -> str:
 
 def _tail(data: bytes) -> str:
     return data.decode("utf-8", "replace").strip()[-400:]
+
+
+_CHECK_RANK = {"passed": 0, "pending": 1, "failed": 2}
 
 
 def _latest_runs(runs: Iterable[dict[str, object]]) -> list[dict[str, object]]:

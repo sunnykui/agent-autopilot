@@ -1867,7 +1867,9 @@ class TicketFlow:
             )  # fmt: skip
         except OutcomeUnknown:
             return self._wait_resource(ticket, "a write to the code host has an unknown outcome", seconds=300)
-        except (Refused, ForgeTemporaryError, ForgeRejected) as error:
+        except ForgeTemporaryError as error:  # a read before the write (the branch, the pull) failed: try again
+            return self._wait_resource(ticket, f"the code host did not answer: {error}"[:300])
+        except (Refused, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
         self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family,
                    verify_specs=specs, follow_ups=later, published_assumptions=decided)  # fmt: skip
@@ -2084,7 +2086,10 @@ class TicketFlow:
         """A migration ticket waits for the owner to merge it; once merged it goes on like any other."""
         facts = self.ledger.facts(ticket)
         cfg = self.repos[self.ledger.ticket_repo(ticket)]
-        pull = self.forge.pull_request(cfg.repo, int(str(facts["pull"])))
+        number = str(facts.get("pull") or "")
+        if not number.isdigit():  # no pull request (yet) to wait for: a fix forward cleared it
+            return Step.IDLE
+        pull = self.forge.pull_request(cfg.repo, int(number))
         if pull is None or not pull.merged or not pull.merge_sha:
             return Step.IDLE
         if pull.base_branch and pull.base_branch != cfg.base_branch:
@@ -2500,7 +2505,9 @@ class TicketFlow:
                 continue
             stand_in = next((a for a in self.review_agents
                              if a not in wanted and a.capabilities().family not in used | out
-                             and (a.capabilities().family == family) == (mine == family)), None)  # fmt: skip
+                             # of the same kind: a family that wrote part of the head stands in only for one that
+                             # did too (2026-12-09: a co-writer stood in for an independent family)
+                             and (a.capabilities().family in wrote) == (mine in wrote)), None)  # fmt: skip
             if stand_in is None and mine not in wrote and any(
                 a.capabilities().family not in wrote | out | {mine} for a in wanted
             ):  # SPEC §5.1: another family stays, the writer's own as a fresh session is the second one
@@ -2684,8 +2691,11 @@ class TicketFlow:
                                     "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
                                     **_env_reset()}  # fmt: skip
         if fresh:
+            # A new candidate from the base: nobody wrote it yet (2026-12-09: the old writers stayed and a host with
+            # two families had no independent reviewer left).
             reset.update(head="", base="", seed_patch=None, seed_start=None, seed_families=None,
-                         protected_warned=None, family_reset_done=None, preferred_writer_family=None)  # fmt: skip
+                         protected_warned=None, family_reset_done=None, preferred_writer_family=None,
+                         writer_families=[], head_writer_family=None, assumptions=[])  # fmt: skip
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
         # and a crash never leaves the ticket moved with the candidate the owner asked to drop.
         self.ledger.move_ticket(
@@ -2719,7 +2729,8 @@ class TicketFlow:
         before = TicketContext.from_fact(facts.get("context"))
         pages = self.pages(cfg.read_hosts) if cfg.read_hosts else None
         found = collect(self.forge, cfg.repo, number, body, pages=pages, now=now, previous=before,
-                        image_dir=self._image_dir(ticket), readable=(*self.repos, *cfg.read_repos))  # fmt: skip
+                        image_dir=self._image_dir(ticket), readable=(*self.repos, *cfg.read_repos),
+                        protected=cfg.protected)  # fmt: skip
         if found != before:
             self._fact(ticket, context=found.to_fact())
 

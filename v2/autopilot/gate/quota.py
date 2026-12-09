@@ -36,7 +36,6 @@ _CLOCK = re.compile(
 )
 _MONTH_NAMES = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 _MONTHS = {name: number for number, name in enumerate(_MONTH_NAMES, 1)}
-_SECONDS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 
 
 def is_quota_text(text: str) -> bool:
@@ -113,14 +112,23 @@ def _epoch(text: str) -> tuple[int, float] | None:
     return (m.start(), float(m.group(1))) if m else None
 
 
+_UNIT_SECONDS = {
+    **dict.fromkeys(("s", "sec", "secs", "second", "seconds"), 1),
+    **dict.fromkeys(("m", "min", "mins", "minute", "minutes"), 60),
+    **dict.fromkeys(("h", "hr", "hrs", "hour", "hours"), 3600),
+    **dict.fromkeys(("d", "day", "days"), 86400),
+    **dict.fromkeys(("w", "wk", "wks", "week", "weeks"), 7 * 86400),
+}
+
+
 def _relative(text: str, now: float) -> tuple[int, float] | None:
     m = _RELATIVE.search(text)
     if m is None:
         return None
     total = 0.0
     for amount, unit in _UNIT.findall(m.group("dur")):
-        factor = _SECONDS.get(unit.lower()[:1])
-        if factor is None or unit.lower() in ("ms", "mo", "month", "months"):
+        factor = _UNIT_SECONDS.get(unit.lower())  # exact words only: "milliseconds" is not minutes (2026-12-09)
+        if factor is None:
             return None
         total += float(amount) * factor
     return (m.start(), now + total) if total > 0 else None

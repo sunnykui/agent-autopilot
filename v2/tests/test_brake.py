@@ -215,6 +215,27 @@ class OwnerHoldAndState(BrakeCase):
         self.fail_acceptance(ticket, 4)
         self.assertIn("acceptance failures", self.look())
 
+    def test_a_fix_forward_retrying_for_a_slot_does_not_count_its_old_failure_again(self) -> None:
+        # 2026-12-09 review: a fix forward waiting for a slot writes its failed round again on every try, and after
+        # the hand-back those retries counted the old failures as new ones.
+        self.arm()
+        ticket = self.claim(1)
+
+        def failed(n: int) -> None:
+            self.ledger.record(EventKind.FACT, ticket, {"acceptance_failed": f"run-{n}"})
+
+        failed(1)
+        failed(2)
+        self.assertIn("acceptance failures", self.look())
+        self.brake.hold(REPO, "go", "a1")
+        self.now[0] += EVALUATE_PAUSE
+        self.brake.hold(REPO, "", "a2")
+        self.now[0] += 10
+        failed(1)  # the retries carry the old rounds' names
+        failed(2)
+        self.look()
+        self.assertEqual(self.brake.stopped(REPO), "")
+
     def test_an_owner_hold_given_during_a_slow_evaluation_is_never_overwritten(self) -> None:
         self.arm()
         self.reverts = 3

@@ -682,6 +682,23 @@ class ReferenceTrustTest(unittest.TestCase):
         self.assertEqual(texts, ["password=[redacted]"])
         self.assertTrue(any("protected" in m.why for m in found.missing), found.missing)
 
+    def test_a_path_that_is_not_plain_or_protected_by_the_repository_is_not_read_and_uploads_are_masked(self) -> None:
+        # 2026-12-09 review: GitHub serves ./x and a//b as the plain path, so they slipped past the protected match;
+        # the repository's own protected paths were not applied; uploads went into the context unmasked.
+        forge = FakeForge()
+        forge.files[(REPO, "./.github/workflows/deploy.yml", "main")] = "token: one"
+        forge.files[(REPO, "deploy//prod.yaml", "main")] = "token: two"
+        forge.files[(REPO, "deploy/prod.yaml", "main")] = "token: three"
+        note = "https://github.com/" "user-attachments/files/1/log.txt"
+        forge.uploads[note] = Download("text/plain", b"password=hunter2hunter2 and the rest")
+        base = f"https://github.com/{REPO}/blob/main/"
+        body = f"{base}./.github/workflows/deploy.yml {base}deploy//prod.yaml {base}deploy/prod.yaml {note}"
+        found = collect(forge, REPO, 1, body, pages=None, now=1.0, protected=("deploy/**",))
+        rendered = found.render()
+        for leaked in ("token: one", "token: two", "token: three", "hunter2hunter2"):
+            self.assertNotIn(leaked, rendered)
+        self.assertIn("password=[redacted]", rendered)
+
     def test_an_address_python_cannot_parse_is_listed_not_fatal(self) -> None:
         links = find_links(["x http://a\u2100b.example/ y"], REPO, 1)
         self.assertEqual([link.kind for link in links], ["page"])

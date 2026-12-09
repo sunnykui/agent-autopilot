@@ -84,6 +84,18 @@ class TwoHosts(unittest.TestCase):
         return notes
 
 
+class MalformedSummaryTest(TwoHosts):
+    def test_a_summary_whose_passed_issues_are_not_a_list_decides_nothing_and_does_not_stop_acceptance(self) -> None:
+        # 2026-12-09 review: a number crashed every pass; a string was read digit by digit ("12" -> #1 and #2).
+        self.assertEqual(self.flow1.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.forge.checks[(REPO, self.one.head_of(TICKET))] = CheckState.PASSED
+        self.flow1.run_once()
+        acceptance, owner = self.acceptance()
+        for odd in (1, "12"):
+            self.assertNotIn("accepted", self.accept_round(acceptance, owner, passedIssues=odd))
+        self.assertIs(self.one.ledger.ticket(TICKET).state, State.MERGED)
+
+
 class OneHostPerTicketTest(TwoHosts):
     def test_the_first_host_to_claim_works_it_and_the_other_never_touches_it(self) -> None:
         self.assertEqual(self.flow1.run_once(), [(TICKET, Step.PUBLISHED)])
