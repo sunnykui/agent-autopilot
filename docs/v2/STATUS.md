@@ -620,6 +620,7 @@ v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T
 
 - agy（1.5.25）两台都配好：去掉 `--mode plan`、模型 `gemini-4-carbon-medium`、180 秒超时、登录续期窗口放宽；vps2 装了 `agy` 与 `ap2-agy` 并复制登录。冒烟两次都在 60 秒内。
 - agy 一度从 `reviewers` 撤回（它的审查命令能跑 shell，不满足 SPEC §4.1“审查只用只读工具”）；同日主人决定先接受这一点，两台 `reviewers` 恢复为 `codex, claude, agy`。
+- 12-09 两台 agy 改为 420 秒超时（`--print-timeout 420s`，`login_min = 420`，备份 `agents.toml.bak-20261209-agy-timeout`）：180 秒让大改动的审查每次都 "print timeout after 3m0s"，#307 因此三次被交给主人；420 秒仍在 `review.timeout_seconds = 480` 之内。
 - 用 agy 对全流程做了两轮找茬（报告在运行机 `~/.cache/agent-work/ap2/agy-review/`）。逐条核对后，影响线上的这批一次修完：
 
 | 问题 | 修法 |
