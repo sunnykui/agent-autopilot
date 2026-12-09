@@ -292,7 +292,9 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIs(verdict, Verdict.FAIL)
         self.assertIn("wrote no report (exit 7)", why)
 
-    def test_the_related_tests_run_once_and_dependencies_install_twice(self) -> None:
+    def test_a_change_with_test_files_runs_only_those_and_dependencies_install_twice(self) -> None:
+        # The owner, 2026-12-08: the tests related to 20+ changed files took 20-31 minutes over three runs; the
+        # change's own test files carry the proof, CI runs everything.
         log = self.work.parent / "runs.log"
         self.use(project(install=(f"echo install >> {log}",), command=f'printf "%s\\n" "$*" >> {log}; python3 tool.py'))
         fixed = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js a + b\n"}
@@ -303,10 +305,35 @@ class DeclaredProjectTest(unittest.TestCase):
         runs = [line for line in lines if line != "install"]
         # The base has nothing to run (the test file is new, nothing fails on the candidate): two runs.
         self.assertEqual(len(runs), 2)
-        self.assertIn("calc.js", runs[0].split())  # the candidate: everything related to the change
-        for later in runs[1:]:  # the proof: only the changed test file
-            self.assertNotIn("calc.js", later.split())
-            self.assertIn("add.test.js", later.split())
+        self.assertIn("--runTestsByPath", runs[0].split())  # the candidate: its own test file, by path
+        for each in runs:  # the candidate and the proof: only the changed test file, never the related code
+            self.assertNotIn("calc.js", each.split())
+            self.assertIn("add.test.js", each.split())
+
+    def test_a_deleted_test_file_beside_a_code_change_still_runs_the_related_tests(self) -> None:
+        # Review of 7250d65: a deleted test is no test of the candidate's; the edited code's tests must still run.
+        log = self.work.parent / "runs.log"
+        self.use(project(command=f'printf "%s\\n" "$*" >> {log}; python3 tool.py'))
+        (self.work / "web" / "old.test.js").write_text("check old calc.js =>\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-qm", "an old test")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) -- a + b\n", "web/old.test.js": None},
+                                     kind="refactor")  # fmt: skip
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertIn("web/calc.test.js::zero", why)  # the broken code is caught
+        self.assertIn("--findRelatedTests", log.read_text().splitlines()[0].split())
+
+    def test_a_change_without_test_files_runs_the_related_tests(self) -> None:
+        log = self.work.parent / "runs.log"
+        self.use(project(command=f'printf "%s\\n" "$*" >> {log}; python3 tool.py'))
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) -- a + b\n"}, kind="refactor")
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertIn("web/calc.test.js::zero", why)  # an existing test the refactor breaks is still caught
+        first = log.read_text().splitlines()[0].split()  # the candidate's run; a later proof may name test files
+        self.assertIn("--findRelatedTests", first)
+        self.assertIn("calc.js", first)
 
     def test_dependencies_come_from_the_cache_filled_from_the_base_only(self) -> None:
         log, cache = self.work.parent / "runs.log", self.work.parent / "cache"
@@ -449,6 +476,11 @@ class ProjectRulesTest(unittest.TestCase):
         self.assertEqual(web.files(paths), ["src/a.tsx", "src/a.css"])  # a test may import any file
         (entry,) = jsprojects.spec([web], paths, "/opt/ap2/node")
         self.assertEqual((entry["files"], entry["path"]), (["src/a.tsx", "src/a.css"], "/opt/ap2/node/26/bin"))
+        self.assertEqual(entry["mode"], "related")
+        with_test = [*paths, "apps/web/src/a.test.tsx"]
+        self.assertEqual(jsprojects.spec([web], with_test, "/n")[0]["mode"], "related")  # base and mixed runs
+        (own,) = jsprojects.spec([web], with_test, "/opt/ap2/node", own_tests=["apps/web/src/a.test.tsx"])
+        self.assertEqual((own["mode"], own["files"]), ("tests", ["src/a.test.tsx"]))  # the candidate's own tests
         self.assertEqual(jsprojects.spec([web], ["apps/api/src/b.ts"], "/n"), [])
 
     def test_a_declaration_is_checked_strictly(self) -> None:

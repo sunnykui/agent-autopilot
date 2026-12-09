@@ -21,8 +21,11 @@ install ran, and handed to root (the launcher's ``keep``): a candidate can never
 the install reads but the list leaves out makes a candidate with a changed copy of it run against the base's
 dependencies, so list generously.
 
-Only tests related to the change run (``vitest related`` / ``jest --findRelatedTests``): a full suite can
-take many minutes and the three runs of SPEC §4.1 would take three times that; CI still runs everything.
+Only the change's own tests run. When the change adds or edits test files of a project, just those files run
+(``vitest run FILES`` / ``jest --runTestsByPath FILES``): they carry the red-to-green proof, and the related tests
+of 20+ changed files took 20-31 minutes over the three runs of SPEC §4.1 while CI runs everything in ~3 minutes
+(the owner, 2026-12-08). Only a change with no test file in the project (a refactor) runs the tests related to
+its files (``vitest related`` / ``jest --findRelatedTests``).
 The runner below goes into the execution room as text; its report is the tools' own JSON (both write
 the same shape), turned into the per-test results the judgement reads.
 """
@@ -140,17 +143,23 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
 
 
 def spec(
-    projects: Sequence[TestProject], paths: Sequence[str], node_root: str, cached: Mapping[str, str] | None = None
+    projects: Sequence[TestProject], paths: Sequence[str], node_root: str, cached: Mapping[str, str] | None = None,
+    own_tests: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """What the room runner gets: the touched projects with the files their related tests start from.
+    """What the room runner gets: the touched projects with the files their related tests start from ("related").
+    ``own_tests`` (the candidate's run only: test files the change adds or edits, present on the candidate): a
+    project with any of them runs just those ("tests"). The base and mixed runs keep "related": they look for
+    the tests of files the change deletes, which only related tests find.
     ``cached``: project dir -> a cache tree to copy instead of installing."""
     out = []
     for project in projects:
         files = project.files(paths)
+        tests = project.files([t for t in own_tests if is_test_file(t)])
         if files:
             out.append({
+                "mode": "tests" if tests else "related",
                 "dir": project.dir, "tool": project.tool, "command": project.command, "install": list(project.install),
-                "path": posixpath.join(node_root, project.node, "bin") if project.node else "", "files": files,
+                "path": posixpath.join(node_root, project.node, "bin") if project.node else "", "files": tests or files,
                 "cache": (cached or {}).get(project.dir, ""),
             })  # fmt: skip
     return out
@@ -250,10 +259,13 @@ for number, project in enumerate(projects):
     report = os.path.join(os.environ.get("HOME", root), f".gate-report-{number}-{os.urandom(8).hex()}.json")
     if os.path.exists(report):
         os.remove(report)
+    own = project.get("mode") == "tests"  # just the change's own test files; else the tests related to its files
     if project["tool"] == "vitest":
-        extra = ["related", "--run", *files, "--reporter=json", "--outputFile=" + report, "--passWithNoTests"]
+        extra = ["run" if own else "related", *([] if own else ["--run"]), *files, "--reporter=json",
+                 "--outputFile=" + report, "--passWithNoTests"]
     else:
-        extra = ["--findRelatedTests", *files, "--json", "--outputFile=" + report, "--passWithNoTests"]
+        extra = ["--runTestsByPath" if own else "--findRelatedTests", *files, "--json", "--outputFile=" + report,
+                 "--passWithNoTests"]
     done = run(["sh", "-c", project["command"] + ' "$@"', "sh", *extra], where, env)
     try:
         if done.returncode not in (0, 1):  # 1: some tests failed; anything else: the runner itself broke

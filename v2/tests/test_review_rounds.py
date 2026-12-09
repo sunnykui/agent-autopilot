@@ -142,12 +142,13 @@ class LaterRoundTest(Rounds):
         assert isinstance(findings, list)
         self.assertEqual(findings[0]["severity"], "low")
 
-    def test_a_new_medium_finding_in_the_change_still_blocks(self) -> None:
+    def test_a_new_medium_finding_in_the_change_is_a_follow_up_from_round_two(self) -> None:
+        # The owner, 2026-12-08: from round 2 only high findings block (test_late_review_rounds).
         self.t.review_agent.answers = [FAIL, verdict("medium", "calc.py:3", "the new line is wrong"), PASS]
         self.writer_scripts(FIX, self.TIDY)
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
-        self.assertEqual(len(self.t.review_agent.seen), 3)  # the second round blocked, a third passed
+        self.assertEqual(len(self.t.review_agent.seen), 2)  # the second round's medium is a follow-up
 
     def test_the_first_round_lowers_nothing(self) -> None:
         self.t.review_agent.answers = [verdict("medium", "calc.py:200", "far from anything"), PASS]

@@ -1,6 +1,6 @@
-"""From review round 2, a new medium finding (not about correctness or security) is a follow-up on the
-pull request, not another rework round (review.limit_to_delta ``late``; 2026-12-08: tickets took 10 and 12 rounds
-of ever new findings)."""
+"""From review round 2, only high findings (and checklist categories) block: every medium finding is a follow-up on
+the pull request, not another rework round (review.limit_to_delta ``late``; 2026-12-08: tickets took 10 and 12 rounds
+of ever new findings, then 5-6 rounds of medium "correctness" and same-file findings with nothing lowered)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ TIDY = FIX + " && echo '# tidy' >> calc.py"  # appended again on every run: each
 
 
 class LateLimitTest(unittest.TestCase):
-    def test_a_late_round_lowers_new_medium_findings_but_not_correctness_repeats_or_high(self) -> None:
+    def test_a_late_round_lowers_every_medium_finding_and_keeps_high_and_checklist(self) -> None:
         delta = Delta({"a.py": frozenset({1})})
         earlier = [Prior("fam", Finding("medium", "b.py:3", "old", "tests"))]
         found = [
@@ -27,30 +27,30 @@ class LateLimitTest(unittest.TestCase):
             Finding("medium", "f.py", "a checklist answer", "security"),
         ]
         out, lowered = limit_to_delta(found, delta, earlier, frozenset({"security"}), late=True)
-        self.assertEqual([f.severity for f in out], ["low", "low", "medium", "medium", "high", "medium"])
-        self.assertEqual(lowered, 2)
-        self.assertTrue(out[0].message.startswith(FOLLOW_UP))
+        self.assertEqual([f.severity for f in out], ["low", "low", "low", "low", "high", "medium"])
+        self.assertEqual(lowered, 4)
+        self.assertTrue(all(f.message.startswith(FOLLOW_UP) for f in out[:4]))
         early, _ = limit_to_delta(found, delta, earlier, frozenset({"security"}))
-        self.assertEqual([f.severity for f in early][:2], ["medium", "medium"])  # before the late rounds: as before
+        # Before the late rounds, as before: the same-file repeat and correctness block, the rest by where it is.
+        self.assertEqual([f.severity for f in early], ["medium", "medium", "medium", "medium", "high", "medium"])
 
-    def test_security_is_never_a_follow_up_and_a_defect_back_from_an_older_round_still_blocks(self) -> None:
+    def test_security_and_a_defect_back_from_an_older_round_are_follow_ups_too_when_late(self) -> None:
+        # The owner, 2026-12-08: no medium back door in late rounds. A real security hole is a high finding.
         delta = Delta({"a.py": frozenset({1})})
         found = [Finding("medium", "a.py:1", "token in the log", "security"),
                  Finding("medium", "g.py", "back again", "edge_cases")]  # fmt: skip
         older = [Prior("fam", Finding("medium", "g.py:4", "first seen in round 1", "edge_cases"))]
-        out, lowered = limit_to_delta(found, delta, [], late=True, raised=older)
-        self.assertEqual([f.severity for f in out], ["medium", "medium"])
-        self.assertEqual(lowered, 0)
+        out, lowered = limit_to_delta(found, delta, older, late=True, raised=older)
+        self.assertEqual([f.severity for f in out], ["low", "low"])
+        self.assertEqual(lowered, 2)
 
-    def test_with_no_reviewed_head_before_a_late_round_security_still_blocks(self) -> None:
-        # Third-round review, 2026-12-08: an empty delta lowered a new medium security finding "for where it is".
+    def test_with_no_reviewed_head_before_a_late_round_every_medium_is_a_follow_up(self) -> None:
         found = [Finding("medium", "a.py:1", "token in the log", "security"),
                  Finding("medium", "b.py", "misses the empty input", "edge_cases"),
-                 Finding("medium", "c.py", "would pass on the base", "tests")]  # fmt: skip
+                 Finding("high", "c.py", "deletes user data", "correctness")]  # fmt: skip
         out, lowered = limit_to_delta(found, None, [], late=True)
-        self.assertEqual([f.severity for f in out], ["medium", "low", "low"])
+        self.assertEqual([f.severity for f in out], ["low", "low", "high"])
         self.assertEqual(lowered, 2)
-        self.assertTrue(all(f.message.startswith(FOLLOW_UP) for f in out[1:]))
 
 
 class ApprovalTextTest(unittest.TestCase):
@@ -106,13 +106,25 @@ class LateRoundFlowTest(Rounds):
         self.assertEqual(len(self.t.review_agent.seen), 2)
         self.assertIn("the test would also pass on the base", self.forge.bodies[(REPO, 1)])
 
-    def test_a_new_correctness_finding_still_blocks_a_late_round(self) -> None:
+    def test_a_medium_correctness_finding_in_a_late_round_is_a_follow_up(self) -> None:
         self.t.review_agent.answers = [
             FAIL,
             verdict("medium", "calc.py", "wrong for negative numbers", "correctness"),
             PASS,
         ]
         self.writer_scripts(FIX, TIDY)
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.review_agent.seen), 2)
+        self.assertIn("wrong for negative numbers", self.forge.bodies[(REPO, 1)])
+
+    def test_a_high_finding_still_blocks_a_late_round(self) -> None:
+        self.t.review_agent.answers = [
+            FAIL,
+            verdict("high", "calc.py", "returns the wrong sum", "correctness"),
+            PASS,
+        ]
+        self.writer_scripts(FIX, TIDY, TIDY)
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
         self.assertEqual(len(self.t.review_agent.seen), 3)

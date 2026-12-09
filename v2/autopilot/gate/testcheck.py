@@ -262,7 +262,7 @@ class TestChecker:
 
     def _run(
         self, tree: str, paths: Sequence[str] = (), verify: Sequence[Mapping[str, Any]] = (),
-        verified: list[RunOutcome] | None = None,
+        verified: list[RunOutcome] | None = None, own_tests: Sequence[str] = (),
     ) -> TestRun:  # fmt: skip
         """One run in a fresh room: Python unittest (unless turned off) and the touched declared projects.
         With ``verify``: then those projects' verify commands in the same room, the outcome put in ``verified``."""
@@ -270,7 +270,7 @@ class TestChecker:
         if self.rules.python:
             runners.append(["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern])
         cached = self._cached(tree)
-        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root, cached)
+        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root, cached, own_tests)
         if projects:
             runners.append(["python3", "-I", "-c", jsprojects.RUNNER, REPO_DIR, json.dumps(projects)])
         verify = [{**v, "cache": cached.get(v["dir"], "")} for v in verify]
@@ -315,7 +315,10 @@ class TestChecker:
             self.rules.projects, paths, self.rules.node_root)
         verified: list[RunOutcome] = []
         self._warm(self.mirror.tree_of(base), paths)
-        candidate_run = self._run(self.mirror.tree_of(head), paths, verify, verified)
+        # The candidate runs its own new or edited test files alone where it has some (they carry the proof; CI
+        # runs everything, 2026-12-08); a project without any runs the tests related to its changed files.
+        own = [p for p in changed if jsprojects.is_test_file(p) and self.mirror.file_blob(head, p) is not None]
+        candidate_run = self._run(self.mirror.tree_of(head), paths, verify, verified, own)
         early = verified[0] if verified else None
         if not candidate_run.ok:
             return candidate_run, candidate_run, candidate_run, early

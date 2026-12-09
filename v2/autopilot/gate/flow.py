@@ -947,7 +947,9 @@ class TicketFlow:
             except ForgeTemporaryError as error:
                 return self._wait_resource(ticket, f"could not fetch: {error}")
             self._fact(ticket, base=base)
-        step = self._host_busy(ticket) or self._analyse(ticket, cfg)
+        # A candidate already tested, reviewed and signed only has to be pushed: that opens no room, so neither a
+        # loaded host nor an install's drain holds it back (app #304, 2026-12-08).
+        step = (None if self._judged_and_signed(ticket, cfg) else self._host_busy(ticket)) or self._analyse(ticket, cfg)
         if step is not None:
             return step
         while True:
@@ -957,7 +959,9 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             # Each turn starts a writer (heavy: it builds and tests in its room) or, for a candidate nobody has
             # objected to yet, the judging rooms (light: remote models, and tests that wait for their lane).
-            step = self._host_busy(ticket, heavy=not (bool(facts.get("head")) and not _texts(facts.get("feedback"))))
+            step = None if self._judged_and_signed(ticket, cfg) else self._host_busy(
+                ticket, heavy=not (bool(facts.get("head")) and not _texts(facts.get("feedback")))
+            )
             if step is not None:
                 return step
             limits = self._lim(cfg)
@@ -994,6 +998,26 @@ class TicketFlow:
             return self.pressure() if heavy else self.light_pressure()
         except Exception:  # noqa: BLE001 - see above
             return ""
+
+    def _judged_and_signed(self, ticket: str, cfg: RepoConfig) -> bool:
+        """The candidate passed its test check and every review asked of it now, the owner signed the rule change it
+        waited for, and its analysis is current: what is left is the push, which runs in no room. Anything still
+        to do (a review a new checklist entry asks for, an edited issue to analyse) waits for the host as before."""
+        facts = self.ledger.facts(ticket)
+        head, base = facts.get("head"), facts.get("base")
+        if not isinstance(head, str) or not head or not isinstance(base, str) or _texts(facts.get("feedback")):
+            return False
+        evidence = self.ledger.latest_evidence(ticket, head)
+        signed = evidence.get((APPROVAL, RULES)) is Verdict.PASS
+        if evidence.get(("test_validity", None)) is not Verdict.PASS or not signed:
+            return False
+        if self.analysts and self.analyst is not None and facts.get("analysis_of") not in (None, self._key(facts)):
+            return False
+        mirror = self.mirrors(cfg.repo)
+        paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
+        asked = checklist.required(self.ledger, cfg.repo, paths)
+        required = self._required_families(paths, cfg, self._supply_chain(cfg, base, head))
+        return len(checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})) >= required
 
     def _host_busy(self, ticket: str, heavy: bool = False) -> Step | None:
         """A room is not started on a host that is short of disk or being updated, and a writer not on one that

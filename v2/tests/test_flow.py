@@ -208,6 +208,34 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
         return flow, self.head_of("o/r#1")
 
+    def test_an_approved_candidate_is_published_while_an_install_drains_the_host(self) -> None:
+        # app #304 (2026-12-08): tested, reviewed twice and signed, it only had to push, and the install's drain
+        # sent it back to wait. Publishing opens no room, so the drain does not hold it; nothing else runs.
+        flow, head = self.rule_change()
+        ticket = "o/r#1"
+        gate = self.gate(flow)
+        request = ask(gate, argparse.Namespace(what="merge", ticket=ticket))
+        give(gate, request.id, SIGNATURE)
+        self.assertEqual(len(apply(gate)), 1)
+        flow.light_pressure = lambda: "a new version of the gate is being installed"
+        flow.pressure = lambda: "a new version of the gate is being installed"
+        seen, started = len(self.review_agent.seen), len(self.writer.started)
+        self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.PUBLISHED)])
+        self.assertEqual((len(self.review_agent.seen), len(self.writer.started)), (seen, started))  # no room
+
+    def test_a_signed_candidate_with_a_review_still_owed_waits_for_the_drain(self) -> None:
+        # Review of 7250d65: a checklist entry approved while it waited asks a family that has not passed: that
+        # review is a room, so the drain still holds the ticket.
+        flow, head = self.rule_change()
+        ticket = "o/r#1"
+        gate = self.gate(flow)
+        give(gate, ask(gate, argparse.Namespace(what="merge", ticket=ticket)).id, SIGNATURE)
+        self.assertEqual(len(apply(gate)), 1)
+        flow._required_families = lambda paths, cfg, risks=(): 3  # type: ignore[method-assign]
+        flow.light_pressure = lambda: "a new version of the gate is being installed"
+        self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_RESOURCE)
+
     def test_a_rule_change_is_pushed_and_merged_only_with_the_owners_signed_approval(self) -> None:
         flow, head = self.rule_change()
         ticket = "o/r#1"

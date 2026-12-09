@@ -283,8 +283,7 @@ def locate(path: str) -> tuple[str, int | None]:
 
 
 FOLLOW_UP = "[follow-up: first raised in a late review round] "  # a lowered late finding; listed in the PR body
-LATE_ROUND = 2  # from this review round on, a new medium finding (not correctness or security) no longer blocks
-STILL_BLOCKING = frozenset({"correctness", "security"})  # a medium finding of these is never a late follow-up
+LATE_ROUND = 2  # from this review round on, only high findings (and checklist categories) block
 
 
 def limit_to_delta(
@@ -296,23 +295,24 @@ def limit_to_delta(
     stays wrong wherever the delta is: 2026-12-07), a finding that repeats an earlier one (same file and category),
     and the categories in ``keep`` (a checklist answer needs its blocking finding).
 
-    ``late`` (round ``LATE_ROUND`` or later): a new medium finding is low wherever it is, unless it is about
-    correctness or security, repeats one of any earlier round (``raised``: a defect fixed once and back again is no
-    new finding) or is kept: rounds that each find something new do not converge (2026-12-08: 10 and 12 rounds on
-    two tickets), so it becomes a follow-up listed on the pull request.
+    ``late`` (round ``LATE_ROUND`` or later): only high findings and the categories in ``keep`` still block. Every
+    medium finding is low, whatever its category, file or whether an earlier round raised it, and becomes a
+    follow-up listed on the pull request. The owner, 2026-12-08: rounds that each found a medium on the same
+    file or called wording and test details "correctness" ran 5-6 rounds with nothing lowered (#304, #307, #308).
     ``delta`` None (a late round with no reviewed head before it): nothing is lowered for where it is.
     Returns the findings and how many were lowered."""
-    earlier = {(locate(p.finding.path)[0], p.finding.category) for p in (*previous, *(raised if late else ()))}
+    earlier = {(locate(p.finding.path)[0], p.finding.category) for p in previous}
     out: list[Finding] = []
     lowered = 0
     for f in findings:
         file, line = locate(f.path)
-        if f.severity != "medium" or f.category in keep or (file, f.category) in earlier or f.category == "correctness":
+        if f.severity != "medium" or f.category in keep:
             out.append(f)
             continue
-        if late and f.category not in STILL_BLOCKING:  # security: the delta rule below, as in any later round
+        if late:
             out.append(Finding("low", f.path, f"{FOLLOW_UP}{f.message}"[:2000], f.category))
-        elif delta is None or delta.covers(file, line) or not file or f.category in CROSS_CUTTING:
+        elif ((file, f.category) in earlier or f.category == "correctness" or delta is None or delta.covers(file, line)
+              or not file or f.category in CROSS_CUTTING):  # fmt: skip
             out.append(f)
             continue
         else:
