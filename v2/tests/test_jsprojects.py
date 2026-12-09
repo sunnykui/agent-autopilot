@@ -325,6 +325,42 @@ class DeclaredProjectTest(unittest.TestCase):
         self.assertIn("web/calc.test.js::zero", why)  # the broken code is caught
         self.assertIn("--findRelatedTests", log.read_text().splitlines()[0].split())
 
+    def test_an_edited_test_file_runs_alone_in_all_three_runs(self) -> None:
+        # 2026-12-08: the base ran the tests related to the changed code while the candidate ran only its own test
+        # file, so a related test the candidate never ran counted as lost.
+        log = self.work.parent / "runs.log"
+        self.use(project(command=f'printf "%s\\n" "$*" >> {log}; python3 tool.py'))
+        (self.work / "web" / "other.test.js").write_text("check sub calc.js =>\n")  # related to calc.js, passes
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-qm", "another test")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n",
+                                      "web/calc.test.js": OLD_TEST + "check adds calc.js a + b\n"})  # fmt: skip
+        self.assertIs(verdict, Verdict.PASS, why)
+        runs = log.read_text().splitlines()
+        self.assertEqual(len(runs), 3)  # the candidate, the base, the proof
+        for each in runs:
+            self.assertIn("--runTestsByPath", each.split())
+            self.assertNotIn("other.test.js", each.split())
+
+    def test_a_deleted_file_beside_an_edited_test_keeps_the_related_tests_in_all_three_runs(self) -> None:
+        # 2026-12-08: the base found the deleted file's tests by relation, the candidate ran only its own test file,
+        # and the tests it never ran counted as lost.
+        log = self.work.parent / "runs.log"
+        self.use(project(command=f'printf "%s\\n" "$*" >> {log}; python3 tool.py'))
+        (self.work / "web" / "notes.txt").write_text("old notes\n")
+        (self.work / "web" / "calc.test.js").write_text(OLD_TEST + "// see notes.txt\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-qm", "notes")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n", "web/notes.txt": None,
+                                      "web/add.test.js": "check adds calc.js a + b\n"})  # fmt: skip
+        self.assertIs(verdict, Verdict.PASS, why)
+        for each in log.read_text().splitlines():
+            self.assertIn("--findRelatedTests", each.split())
+
     def test_a_change_without_test_files_runs_the_related_tests(self) -> None:
         log = self.work.parent / "runs.log"
         self.use(project(command=f'printf "%s\\n" "$*" >> {log}; python3 tool.py'))

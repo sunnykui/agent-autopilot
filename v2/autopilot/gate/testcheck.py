@@ -315,9 +315,17 @@ class TestChecker:
             self.rules.projects, paths, self.rules.node_root)
         verified: list[RunOutcome] = []
         self._warm(self.mirror.tree_of(base), paths)
-        # The candidate runs its own new or edited test files alone where it has some (they carry the proof; CI
-        # runs everything, 2026-12-08); a project without any runs the tests related to its changed files.
-        own = [p for p in changed if jsprojects.is_test_file(p) and self.mirror.file_blob(head, p) is not None]
+        # A project with its own new or edited test files runs just those, in all three runs alike (they carry the
+        # proof; CI runs everything, 2026-12-08): one run looking wider than another would count what only it saw
+        # as lost. A project where the change deletes a file runs related tests in all three: only they find
+        # the tests that used the deleted file. A project without test files of its own runs related tests too.
+        deleted = [q for q in paths if self.mirror.file_blob(head, q) is None]
+        gone = [project for project in self.rules.projects if any(project.owns(d) for d in deleted)]
+
+        def fast(path: str) -> bool:
+            return jsprojects.is_test_file(path) and not any(project.owns(path) for project in gone)
+
+        own = [p for p in changed if fast(p) and self.mirror.file_blob(head, p) is not None]
         candidate_run = self._run(self.mirror.tree_of(head), paths, verify, verified, own)
         early = verified[0] if verified else None
         if not candidate_run.ok:
@@ -333,15 +341,17 @@ class TestChecker:
             stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(base), max_bytes=self.snapshot_bytes))
             # A file the change deletes relates to nothing on the candidate: the tests that used it are found
             # on the base, where they still pass, and then count as lost when the candidate does not pass them.
-            deleted = [q for q in paths if self.mirror.file_blob(head, q) is None]
             cached = self._cached(self.mirror.tree_of(base))
-            base_run = self._declared_in(room, sorted(set(changed) | failing | set(deleted)), cached)
+            # Same mode as the candidate's run, project by project: its own test files (and those failing on the
+            # candidate: were they so before?); one not on the base is simply not run there.
+            base_own = sorted({p for p in set(own) | failing if fast(p)})
+            base_run = self._declared_in(room, sorted(set(changed) | failing | set(deleted)), cached, base_own)
             if not changed:
                 return base_run, candidate_run, base_run, early
             present = {p: self.mirror.file_blob(head, p) for p in support}
             files = {p: self.mirror.blob(b, max_bytes=self.snapshot_bytes) for p, b in present.items() if b}
             overlay_files(room, files, [p for p, b in present.items() if b is None])
-            mixed_run = self._declared_in(room, changed, cached)
+            mixed_run = self._declared_in(room, changed, cached, own)
         finally:
             room.close()
         return base_run, candidate_run, mixed_run, early
@@ -446,8 +456,10 @@ class TestChecker:
         except IsolationError as error:
             log.warning("dependency cache: %s", error)
 
-    def _declared_in(self, room: Sandbox, paths: Sequence[str], cached: Mapping[str, str]) -> TestRun:
-        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root, cached)
+    def _declared_in(
+        self, room: Sandbox, paths: Sequence[str], cached: Mapping[str, str], own_tests: Sequence[str] = ()
+    ) -> TestRun:
+        projects = jsprojects.spec(self.rules.projects, paths, self.rules.node_root, cached, own_tests)
         if not projects:
             return TestRun({})
         nonce = self.nonce()

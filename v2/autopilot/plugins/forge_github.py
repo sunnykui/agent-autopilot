@@ -24,7 +24,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -464,7 +464,7 @@ class GitHubForge:
         # A check run and a commit status of one name are two things GitHub counts: a required name needs both
         # to pass when both exist, so they are told apart here.
         runs: dict[str, str] = {}
-        for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"):
+        for run in _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs")):
             name = str(run.get("name", ""))
             if run.get("status") != "completed":
                 runs.setdefault(name, "pending")
@@ -550,7 +550,7 @@ class GitHubForge:
             raise ValueError("bad commit id")
         required = self._required_checks(repo, base_branch)
         failed: dict[str, FailedCheck] = {}
-        for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"):
+        for run in _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs")):
             name = str(run.get("name", ""))
             done = run.get("status") == "completed" and run.get("conclusion") not in ("success", "neutral")
             if name not in required or not done:
@@ -788,3 +788,22 @@ def _quote(text: str) -> str:
 
 def _tail(data: bytes) -> str:
     return data.decode("utf-8", "replace").strip()[-400:]
+
+
+def _latest_runs(runs: Iterable[dict[str, object]]) -> list[dict[str, object]]:
+    """The newest check run of each (name, app): GitHub lists a run cancelled by a newer one of the same workflow
+    (concurrency) or replaced by a re-run next to it, and only the newest counts (app #304, 2026-12-08: a cancelled
+    `jp-ci-ok` beside its green successor held a green pull request for the owner)."""
+    newest: dict[tuple[str, object], dict[str, object]] = {}
+    for run in runs:
+        app = run.get("app")
+        key = (str(run.get("name", "")), app.get("id") if isinstance(app, dict) else None)
+        kept = newest.get(key)
+        if kept is None or _run_id(run) > _run_id(kept):
+            newest[key] = run
+    return list(newest.values())
+
+
+def _run_id(run: Mapping[str, object]) -> int:
+    value = run.get("id")
+    return value if isinstance(value, int) and not isinstance(value, bool) else -1

@@ -395,6 +395,33 @@ class GitHubTest(unittest.TestCase):
         }  # fmt: skip
         self.assertIs(self.forge(routes)[0].check_state("o/r", SHA, "main"), CheckState.FAILED)
 
+    def test_only_the_newest_run_of_a_check_counts(self) -> None:
+        # app #304, 2026-12-08: concurrency cancelled the first `jp-ci-ok` run; GitHub lists it beside its green
+        # successor, and the old failure held a green pull request for the owner.
+        base = "/repos/o/r"
+        protection = ("GET", f"{base}/branches/main/protection/required_status_checks")
+        runs = ("GET", f"{base}/commits/{SHA}/check-runs")
+        app = {"id": 15368}
+        cancelled = {"id": 148050919223, "name": "jp-ci-ok", "app": app, "status": "completed", "conclusion": "cancelled"}
+        cases = [
+            ([cancelled, {"id": 148052916267, "name": "jp-ci-ok", "app": app, "status": "completed",
+                          "conclusion": "success"}], CheckState.PASSED, []),
+            ([{"id": 148052916267, "name": "jp-ci-ok", "app": app, "status": "in_progress"}, cancelled],
+             CheckState.PENDING, []),  # a re-run under way: wait for it, not the old failure
+            ([{"id": 7, "name": "jp-ci-ok", "app": app, "status": "completed", "conclusion": "success"},
+              {"id": 9, "name": "jp-ci-ok", "app": app, "status": "completed", "conclusion": "failure"}],
+             CheckState.FAILED, ["jp-ci-ok"]),  # a newer failure still fails
+            ([{"id": 9, "name": "jp-ci-ok", "app": app, "status": "completed", "conclusion": "success"},
+              {"id": 7, "name": "jp-ci-ok", "app": {"id": 1}, "status": "completed", "conclusion": "failure"}],
+             CheckState.FAILED, ["jp-ci-ok"]),  # another app's run of that name is a check of its own
+        ]  # fmt: skip
+        for listed, state, failing in cases:
+            with self.subTest(state=state, failing=failing):
+                forge = self.forge({protection: Response(200, {"contexts": ["jp-ci-ok"]}, {}),
+                                    runs: Response(200, {"check_runs": listed}, {})})[0]  # fmt: skip
+                self.assertIs(forge.check_state("o/r", SHA, "main"), state)
+                self.assertEqual([f.name for f in forge.failed_checks("o/r", SHA, "main")], failing)
+
     def test_checks_required_by_a_ruleset_alone_are_required(self) -> None:
         base = "/repos/o/r"
         routes = {

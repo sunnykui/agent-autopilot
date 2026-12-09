@@ -24,8 +24,9 @@ dependencies, so list generously.
 Only the change's own tests run. When the change adds or edits test files of a project, just those files run
 (``vitest run FILES`` / ``jest --runTestsByPath FILES``): they carry the red-to-green proof, and the related tests
 of 20+ changed files took 20-31 minutes over the three runs of SPEC §4.1 while CI runs everything in ~3 minutes
-(the owner, 2026-12-08). Only a change with no test file in the project (a refactor) runs the tests related to
-its files (``vitest related`` / ``jest --findRelatedTests``).
+(the owner, 2026-12-08). The base and mixed runs do the same per project. Only a change with no test file in the
+project (a refactor), or one that deletes a file of the project, runs the tests related to its files
+(``vitest related`` / ``jest --findRelatedTests``).
 The runner below goes into the execution room as text; its report is the tools' own JSON (both write
 the same shape), turned into the per-test results the judgement reads.
 """
@@ -147,9 +148,9 @@ def spec(
     own_tests: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """What the room runner gets: the touched projects with the files their related tests start from ("related").
-    ``own_tests`` (the candidate's run only: test files the change adds or edits, present on the candidate): a
-    project with any of them runs just those ("tests"). The base and mixed runs keep "related": they look for
-    the tests of files the change deletes, which only related tests find.
+    ``own_tests``: test files the change adds or edits; a project with any of them runs just those ("tests"),
+    in the base, candidate and mixed runs alike. The caller leaves out a project where the change deletes a file:
+    only related tests find the tests that used it. A listed file missing from a tree is not run there.
     ``cached``: project dir -> a cache tree to copy instead of installing."""
     out = []
     for project in projects:
