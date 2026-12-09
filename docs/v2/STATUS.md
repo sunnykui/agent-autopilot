@@ -619,7 +619,7 @@ v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T
 ## agy 试接与第二轮外部审查（2026-12-09）
 
 - agy（1.5.25）两台都配好：去掉 `--mode plan`、模型 `gemini-4-carbon-medium`、180 秒超时、登录续期窗口放宽；vps2 装了 `agy` 与 `ap2-agy` 并复制登录。冒烟两次都在 60 秒内。
-- 但 agy 已从两台 `reviewers` 撤回（主人 2026-12-09）：它的审查命令仍能跑 shell，不满足 SPEC §4.1“审查只用只读工具”。配置和登录保留，以后它有真正只读的模式再接回。
+- agy 一度从 `reviewers` 撤回（它的审查命令能跑 shell，不满足 SPEC §4.1“审查只用只读工具”）；同日主人决定先接受这一点，两台 `reviewers` 恢复为 `codex, claude, agy`。
 - 用 agy 对全流程做了两轮找茬（报告在运行机 `~/.cache/agent-work/ap2/agy-review/`）。逐条核对后，影响线上的这批一次修完：
 
 | 问题 | 修法 |
