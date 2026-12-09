@@ -12,8 +12,10 @@ Configuration: /etc/autopilot/notify-mail.json, root-owned (the recipient lives 
     {"log": "/var/lib/PREFIX/gate/notices.log", "state": "/var/lib/PREFIX-notify/state.json",
      "run_as": "OWNER",
      "argv": ["/usr/local/bin/mail-tool", "send", "--to", "someone@example.com",
-              "--subject", "{subject}", "--body", "{body}"]}
+              "--subject", "{subject}", "--body", "{body}"],
+     "host": "NAME"}
 
+``host`` (optional) leads each title, for an owner several hosts mail.
 ``{subject}`` and ``{body}`` are replaced in whole arguments only (never a shell line). The body is HTML.
 A notice that cannot be sent stops the pass and is tried again on the next one, so the order holds; after
 ``MAX_TRIES`` failed tries a report is given up, after ``MAX_URGENT_TRIES`` an urgent notice (and that is
@@ -136,6 +138,11 @@ def send(argv, user, entry):
     return done.returncode == 0
 
 
+def from_host(entry, host):
+    """With ``host`` set (several hosts mail one owner), the title starts with it; without, nothing changes."""
+    return {**entry, "title": f"{host} · {entry.get('title', '')}"} if host else entry
+
+
 def run(cfg, sender=send):
     """One pass: mail what is new. Returns how many notices could not be sent (0 or 1)."""
     state = load_state(cfg["state"], os.stat(cfg["log"]).st_size)
@@ -147,7 +154,7 @@ def run(cfg, sender=send):
             entry = None
         if isinstance(entry, dict) and wanted(entry):
             try:
-                ok = sender(cfg["argv"], cfg["run_as"], entry)
+                ok = sender(cfg["argv"], cfg["run_as"], from_host(entry, cfg.get("host", "")))
             except (OSError, subprocess.SubprocessError):
                 ok = False
             if not ok:
@@ -182,6 +189,9 @@ def main():
             or not isinstance(cfg.get("argv"), list) or not all(isinstance(a, str) and a for a in cfg["argv"]) \
             or not os.path.isabs(cfg["argv"][0]):
         print("config: log, state, run_as and argv (absolute program first) are required", file=sys.stderr)
+        return 2
+    if not isinstance(cfg.get("host", ""), str) or len(cfg.get("host", "")) > 40:
+        print("config: host, when given, is a short name", file=sys.stderr)
         return 2
     return run(cfg)
 
