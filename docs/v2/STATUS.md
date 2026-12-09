@@ -92,9 +92,22 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 | app #307 | 审查方 agy 一直超时 | agy 今天所有审查要么超时要么崩溃 | 主机一审查名单去掉 agy（codex + 新会话 Claude，SPEC §5.1 允许）；签名恢复 |
 | app #308、#331 | 审查连续三轮不收敛 | 每轮都在追测试写法的强度（mock 是否复现 SQL、浏览器用例点哪），不是功能 | 在 issue 里收窄验收标准；签名恢复 |
 
-质量刹车：videoclaw 因“7 天 2 次验收失败”停了所有合并，两次都是 #303 的 spec 问题，不是产品回归。签了 `brake-go`；**2026-12-15 07:30（美西）后要签 `brake-auto`**（早签会按 7 天窗口立刻再停）。
+质量刹车：videoclaw 因“7 天 2 次验收失败”停了所有合并，两次都是 #303 的 spec 问题，不是产品回归。签了 `brake-go`；交回 `brake-auto` 的安排见“收尾加固”一节。
 
 顺带：验收脚本挑“改产品的那个 PR”作为回执提交，闸门以前只认最后一次合并，两边口径对不上，已在闸门一侧统一。
+
+## 收尾加固（2026-12-08 晚）
+
+| 项 | 做了什么 | 验证 |
+|---|---|---|
+| 认领读取并发 | `claim_refs` 不再无锁覆盖共享镜像的 `refs/autopilot/claims/*`：本地对象库已有的认领直接 `cat-file` 读；缺的按 oid 抓取（不写 ref、不写 FETCH_HEAD、不自动 gc）；仍读不到（心跳刚被替换）就重新列一次再判，仍不行才报“说不清”（`ff75007`） | 两个新测试先红后绿；独立只读审查无实质问题 |
+| 分析无结论的记录 | `no_answer` 没有 detail 时记下回答末尾 300 字（脱敏），不再只有 `completed: ` | 新测试先红后绿 |
+| 邮件只发日报 | 主人 2026-12-08：现阶段只要每天一封日报。邮件程序新增可选 `kinds`（默认三类都发）与 `host`（标题前缀）（`30f3db1`、`716c134`）。两台都配 `kinds = ["daily"]`；vps2 标题带 `claude-vps2` | 新测试；两台定时器 active，vps2 从日志末尾开始 |
+| vps2 只读排障 | `owner-commands.json` 只含 `videoclaw-investigate`（无部署、无 E2E）；同步脚本与两份只读凭据（管道传、600、dev 凭据加入 `.git/info/exclude`）；host.toml 补 `[repos."one2x-ai/videoclaw".investigate]` 与 `[gate] report` | 通过 owner-run 真跑一次探针：命令链路通；当时 Mac 睡眠，kubectl 桥不通，待 Mac 醒后复测 |
+| vps1 配置 | `analysts`、`backup_writers` 去掉 agy；`brake.max_acceptance_failures = 4` | `config check` ok |
+| 刹车交回 | **未签 `brake-auto`**：7 天窗口里已有 4 次验收失败（#303 三次、#331 一次，全是非产品原因：spec 语言问题 + Dev 上第三方视频描述里的 36kr 链接被红线扫描误报，后者由 videoclaw #337 修），限 4 时签回会立刻再停合并。等主人定 | 账本只读统计 |
+
+全量检查：1146 个测试 + 新增，`716c134` 全过；两台已用 `app.sh` 部署（不 FORCE）。
 
 ## 第 4 步（2026-12-06）
 
