@@ -17,7 +17,7 @@ CUSHION_SECONDS = 60  # after the announced time: the limit is lifted a moment l
 MAX_WAIT_SECONDS = 8 * 86400  # a time further away than this is a misreading, not a reset
 
 QUOTA_WORDS = re.compile(
-    r"(?i)usage limit|rate[ _-]?limit|quota|hit your (?:\w+ ){0,3}limit|limit reached|too many requests"
+    r"(?i)usage limit|rate[ _-]?limit|quota|hit your (?:[\w-]+ ){0,3}limit|limit reached|too many requests"
 )
 
 _ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?")
