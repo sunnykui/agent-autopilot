@@ -241,6 +241,16 @@ class RoutinesTest(Base):
         self.assertEqual(self.notifier.sent, [])
         self.assertEqual(self.owner.names(), ["pin-probe"])  # and no run started
 
+    def test_healthy_idle_probes_append_no_facts(self) -> None:
+        runner = self.runner(Routine("pin", run="pin", probe="pin-probe", interval=120))
+        self.owner.results["pin-probe"] = 1
+        for _ in range(5):
+            runner.run_once()
+            runner.run_once()
+            self.now[0] += 121
+        self.assertEqual(self.ledger.events(kind=EventKind.FACT, ticket_id="routine:pin"), [])
+        self.assertEqual(self.owner.names().count("pin-probe"), 5)
+
     def test_parse(self) -> None:
         (r,) = parse_routines({"pin": {"run": "pin", "probe": "pin-probe", "interval": 300, "max_per_day": 24}})
         self.assertEqual(

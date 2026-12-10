@@ -175,6 +175,13 @@ class RepoFindings(RepoChecks):
         self.spec = RepoSpec(REPO, "main", gate_merges=False)
         self.assertIn("WARN  o/r: main requires approving reviews", self.lines())
 
+    def test_missing_status_checks_is_warn_when_owner_merges(self) -> None:
+        self.rules = BranchProtection((), 0, False, False)
+        self.spec = RepoSpec(REPO, "main", gate_merges=True, owner_merges=True)
+        lines = self.lines()
+        self.assertIn("WARN  o/r: main requires status checks", lines)
+        self.assertNotIn("FAIL  o/r: main requires status checks", lines)
+
     def test_a_merge_queue_is_reported(self) -> None:
         self.rules = BranchProtection(("ci",), 0, True, True)
         self.assertIn("merge queue is on", self.lines())

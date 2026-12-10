@@ -249,7 +249,16 @@ class Ledger:
             self._append(EventKind.HUMAN_ACTION, ticket_id, payload)
             return True
 
-    def events(self, *, kind: EventKind | None = None, ticket_id: str | None = None, after: int = 0) -> list[Event]:
+    def events(
+        self,
+        *,
+        kind: EventKind | None = None,
+        ticket_id: str | None = None,
+        after: int = 0,
+        no_ticket: bool = False,
+        since: float | None = None,
+        contains: str | None = None,
+    ) -> list[Event]:
         """Events in order; ``after``: only those with a greater sequence number."""
         sql = "SELECT seq, ts, kind, ticket_id, attempt_id, payload FROM events"
         where: list[str] = ["seq > ?"]
@@ -257,9 +266,17 @@ class Ledger:
         if kind is not None:
             where.append("kind = ?")
             args.append(kind.value)
-        if ticket_id is not None:
+        if no_ticket:
+            where.append("ticket_id IS NULL")
+        elif ticket_id is not None:
             where.append("ticket_id = ?")
             args.append(ticket_id)
+        if since is not None:
+            where.append("ts >= ?")
+            args.append(since)
+        if contains is not None:
+            where.append("instr(payload, ?) > 0")
+            args.append(contains)
         sql += " WHERE " + " AND ".join(where)
         rows = self._db.execute(sql + " ORDER BY seq", args).fetchall()
         return [Event(r[0], r[1], EventKind(r[2]), r[3], r[4], json.loads(r[5])) for r in rows]

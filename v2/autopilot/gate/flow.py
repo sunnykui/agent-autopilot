@@ -413,6 +413,7 @@ class TicketFlow:
     code_version: str = ""  # the gate's own code; a fault pause is retried once this changes ("": never)
     # Analysis before work (gate/analysis.py): the strongest models first; none: the writer starts at once.
     analysts: Sequence[AgentAdapter] = ()
+    triagers: Sequence[AgentAdapter] = ()  # independent models for stuck-review triage and dispute adjudication
     analyst: Callable[[str], Analyst] | None = None
     pages: Callable[[tuple[str, ...]], PageFetcher] = PageFetcher  # reads the web pages a ticket links to
     # Why a CPU-heavy room (a writer) should not start now (host load, steal, disk, an install; gate/pressure.py),
@@ -1990,14 +1991,25 @@ class TicketFlow:
         priors = list(mine.findings)[:40] if mine is not None else []
         wrote = self._wrote_all(facts) | {writer.capabilities().family}
         failed = set(_texts(facts.get("adjudicators_failed")))
-        agent = next((a for a in self.review_agents
-                      if a.capabilities().family not in wrote | failed
-                      and not self._quota_back(a.capabilities().family)
-                      and not self._benched(a.name, BENCH_REVIEW)), None)  # fmt: skip
         if not priors:
             return None
-        if agent is None:
-            others = [a for a in self.review_agents if a.capabilities().family not in wrote | failed]
+        raised = {p.family for p in priors}
+        seen_names: set[str] = set()
+        pool: list[AgentAdapter] = []
+        for a in (*self.review_agents, *self.triagers):
+            if a.name not in seen_names:
+                seen_names.add(a.name)
+                pool.append(a)
+        ready = [a for a in pool
+                 if a.capabilities().family not in wrote | failed
+                 and not self._quota_back(a.capabilities().family)
+                 and not self._benched(a.name, BENCH_REVIEW)]  # fmt: skip
+        # Prefer an independent third family (neither wrote the head nor raised the disputed findings).
+        ordered = [a for a in ready if a.capabilities().family not in raised] + [
+            a for a in ready if a.capabilities().family in raised
+        ]
+        if not ordered:
+            others = [a for a in pool if a.capabilities().family not in wrote | failed]
             if not others:
                 return None  # no family that could (still) judge it: the owner decides, as before
             # Every other family is out of quota: a wait for the reset, not a failure of the writer.
@@ -2005,18 +2017,28 @@ class TicketFlow:
                        for a in others)  # fmt: skip
             return self._wait_resource(ticket, "waiting for an adjudicator's quota", seconds=self._seconds_until(back))
         texts = [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message}" for p in priors]
-        family = agent.capabilities().family
-        # Counted as failed before the run: a run that dies with its worker is not tried with this family again.
-        self._fact(ticket, adjudicators_failed=[*failed, family])
-        try:
-            outcome = self.reviewers(cfg.repo).adjudicate(
-                agent, ticket, str(facts["base"]), head, str(facts.get("title", "")), str(facts.get("body", "")),
-                texts, disputes, **self._files_arg(ticket, facts))  # fmt: skip
-        except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
-            if isinstance(error, SandboxBusy):  # the room, not the family: the same family may try again
-                self._fact(ticket, adjudicators_failed=sorted(failed))
-            return self._wait_resource(ticket, f"the adjudicator could not run: {type(error).__name__}",
-                                       seconds=ROOM_WAIT if isinstance(error, SandboxBusy) else 300)  # fmt: skip
+        review_names = {a.name for a in self.review_agents}
+        agent, outcome = ordered[0], None
+        for idx, candidate in enumerate(ordered):
+            agent = candidate
+            family = agent.capabilities().family
+            # Counted as failed before the run: a run that dies with its worker is not tried with this family again.
+            self._fact(ticket, adjudicators_failed=sorted(failed | {family}))
+            try:
+                outcome = self.reviewers(cfg.repo).adjudicate(
+                    agent, ticket, str(facts["base"]), head, str(facts.get("title", "")), str(facts.get("body", "")),
+                    texts, disputes, **self._files_arg(ticket, facts))  # fmt: skip
+                break
+            except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
+                # A triager-only agent that is temporarily unavailable falls back to the next candidate instead of stalling.
+                if isinstance(error, (LoginUnavailable, SandboxBusy)) and agent.name not in review_names and idx + 1 < len(ordered):
+                    self._fact(ticket, adjudicators_failed=sorted(failed))
+                    continue
+                if isinstance(error, SandboxBusy):  # the room, not the family: the same family may try again
+                    self._fact(ticket, adjudicators_failed=sorted(failed))
+                return self._wait_resource(ticket, f"the adjudicator could not run: {type(error).__name__}",
+                                           seconds=ROOM_WAIT if isinstance(error, SandboxBusy) else 300)  # fmt: skip
+        assert outcome is not None
         if not outcome.ran:
             return self._wait_resource(ticket, "the adjudicator did not answer", seconds=300)
         # Recorded only now that there is an answer: the owner's notice says "upheld" only when it was.
@@ -2949,18 +2971,22 @@ class TicketFlow:
         earlier = [r for r in rounds if r.head != head][-STUCK_ROUNDS:]
         raised = {p.family for r in (*earlier, mine) for p in r.findings}
         wrote = self._wrote_all(facts)
-        candidates = [a for a in (*self.review_agents, *self.analysts)
-                      if not self._quota_back(a.capabilities().family) and not self._benched(a.name)]
-        agent = next((a for a in candidates if a.capabilities().family not in wrote | raised), None)  # fmt: skip
-        independent = agent is not None
-        if agent is None:
-            # With two families configured, both wrote or blocked: an agent that itself did neither (another model of
-            # a family already involved) may still triage, but only to redesign or to ask the owner (no defer).
-            involved = self._involved_agents(ticket, {r.head for r in (*earlier, mine)})
-            agent = next((a for a in candidates if a.name not in involved), None)
-        if agent is None:
+        seen_names: set[str] = set()
+        candidates: list[AgentAdapter] = []
+        for a in (*self.triagers, *self.review_agents, *self.analysts):
+            if a.name in seen_names:
+                continue
+            seen_names.add(a.name)
+            if not self._quota_back(a.capabilities().family) and not self._benched(a.name):
+                candidates.append(a)
+        indep = [a for a in candidates if a.capabilities().family not in wrote | raised]
+        involved = self._involved_agents(ticket, {r.head for r in (*earlier, mine)})
+        # With two families configured, both wrote or blocked: an agent that itself did neither (another model of
+        # a family already involved) may still triage, but only to redesign or to ask the owner (no defer).
+        fallback = [a for a in candidates if a not in indep and a.name not in involved]
+        to_try = (indep + fallback)[:2]
+        if not to_try:
             return self._wait_human(ticket, stuck)
-        family = agent.capabilities().family
         priors = list(mine.findings)
         texts = [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message[:500]}" for p in priors]
         before = [f"round {n} ({r.head[:8]}): [{p.finding.severity}] {p.finding.path}: {p.finding.message[:300]}"
@@ -2969,17 +2995,28 @@ class TicketFlow:
         agreed = f"{analysis.plan}\n{analysis.for_review()}" if analysis is not None else ""
         # Marked before the run: a run that dies with its worker is not tried again; the owner decides then.
         self._fact(ticket, stuck_triage_done=True)
-        failed = ""
-        try:
-            answer = self.reviewers(cfg.repo).triage(
-                agent, ticket, base, head, str(facts.get("title", "")), str(facts.get("body", "")), agreed, before,
-                texts, **self._files_arg(ticket, facts))  # fmt: skip
-        except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
-            answer, failed = None, f"{type(error).__name__}: {error}"
-        self.ledger.record(EventKind.GATE_DECISION, ticket, {
-            "gate": "review", "decision": "stuck_triaged", "family": family, "agent": agent.name, "head": head,
-            "independent": independent, "answer": answer.decision if answer is not None else "none",
-            "note": redact(answer.reason if answer is not None else failed or "no usable answer")[:300]})  # fmt: skip
+        agent, family, independent, answer = to_try[0], to_try[0].capabilities().family, False, None
+        for candidate in to_try:
+            agent = candidate
+            family = agent.capabilities().family
+            independent = family not in wrote | raised
+            failed, env_wait = "", False
+            try:
+                answer = self.reviewers(cfg.repo).triage(
+                    agent, ticket, base, head, str(facts.get("title", "")), str(facts.get("body", "")), agreed, before,
+                    texts, **self._files_arg(ticket, facts))  # fmt: skip
+            except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
+                answer, failed = None, f"{type(error).__name__}: {error}"
+                env_wait = isinstance(error, (LoginUnavailable, SandboxBusy))
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {
+                "gate": "review", "decision": "stuck_triaged", "family": family, "agent": agent.name, "head": head,
+                "independent": independent, "answer": answer.decision if answer is not None else "none",
+                "note": redact(answer.reason if answer is not None else failed or "no usable answer")[:300]})  # fmt: skip
+            if answer is not None:
+                self._agent_ok(agent.name, BENCH_REVIEW)
+                break
+            if not env_wait:
+                self._agent_fault(ticket, agent.name, BENCH_REVIEW, failed or "no usable answer")
         if answer is None:
             return self._wait_human(ticket, stuck)
         if answer.decision == DEFER_FOLLOWUP and not independent:

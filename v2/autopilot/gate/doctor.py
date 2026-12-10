@@ -357,7 +357,8 @@ class Doctor:
         base = spec.base_branch
         out = [Finding(bool(rules.required_checks), f"{spec.repo}: {base} requires status checks",
                        f"in the repository's branch protection or ruleset for {base}, require the CI checks "
-                       "(the gate merges only what the host says passed)", blocking=spec.gate_merges)]  # fmt: skip
+                       "(the gate merges only what the host says passed)",
+                       blocking=spec.gate_merges and not spec.owner_merges)]  # fmt: skip
         if spec.reviews_required:
             out.append(Finding(rules.required_reviews >= spec.reviews_required,
                                f"{spec.repo}: {base} requires {spec.reviews_required} approving review(s)",

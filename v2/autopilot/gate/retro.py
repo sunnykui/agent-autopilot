@@ -366,7 +366,7 @@ def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
     """Every lesson learned in ``repo``, oldest first (for the checklist, SPEC §7 upgrade ladder, and the report),
     generic process advice left out (:func:`stored_lesson`)."""
     out = []
-    for event in ledger.events(kind=EventKind.FACT):
+    for event in ledger.events(kind=EventKind.FACT, contains=f'"{LESSON}"'):
         raw = event.payload.get(LESSON)
         if stored_lesson(raw, repo):
             out.append({k: str(raw[k]) for k in ("category", "scope", "text", "source")})
@@ -382,11 +382,12 @@ def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float 
     """
     found: list[Lesson] = []
     latest: dict[tuple[str, str], float] = {}
-    for event in ledger.events(kind=EventKind.FACT):
+    events = ledger.events(kind=EventKind.FACT, contains=f'"{LESSON}"')
+    for event in events:
         raw = event.payload.get(LESSON)
         if stored_lesson(raw, repo):
             latest[(str(raw["category"]), str(raw["scope"]))] = event.ts
-    for event in reversed(ledger.events(kind=EventKind.FACT)):
+    for event in reversed(events):
         raw = event.payload.get(LESSON)
         if stored_lesson(raw, repo):
             kind = (str(raw["category"]), str(raw["scope"]))
@@ -423,3 +424,137 @@ def lessons_for_writer(ledger: Ledger, repo: str, paths: Sequence[str], limit: i
     scoped = [x for x in alive if x.scope and here(x.scope)]
     general = [x for x in alive if not x.scope and len(sources[x.category]) >= MIN_SOURCES]
     return (scoped + general)[:limit]
+
+
+SYNC_SECONDS = 1800  # how often a host exchanges lessons with peer hosts per repository
+MAX_SHARED_LESSONS = 50  # newest sanitized lessons published per host per repository
+_SYNC_SCOPE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
+
+
+def _clean_scope(raw: object) -> str | None:
+    if raw is None or raw == "":
+        return ""
+    if not isinstance(raw, str):
+        return None
+    norm = posixpath.normpath(raw.strip().strip("/"))
+    if norm in ("", "."):
+        return ""
+    if len(norm) > 120 or norm.startswith("/") or ".." in norm.split("/") or not _SYNC_SCOPE.fullmatch(norm):
+        return None
+    return norm
+
+
+def _valid_peer_lesson(item: object, repo: str) -> Lesson | None:
+    if not isinstance(item, dict):
+        return None
+    category = item.get("category")
+    scope = _clean_scope(item.get("scope", ""))
+    source = item.get("source")
+    raw_text = item.get("text")
+    if (
+        not isinstance(category, str)
+        or category not in CATEGORIES
+        or scope is None
+        or not isinstance(source, str)
+        or not re.fullmatch(rf"{re.escape(repo)}#[1-9][0-9]*", source)
+        or not isinstance(raw_text, str)
+    ):
+        return None
+    text = _one_line(raw_text, LESSON_CHARS)
+    if not text or process_platitude(text) or not _PLAIN.fullmatch(text) or _LINK.search(text):
+        return None
+    return Lesson(category, scope, text, source)
+
+
+@dataclass
+class LessonSync:
+    """Shares sanitized per-repository lessons across peer hosts via ``refs/autopilot/lessons/<host_id>``.
+
+    Each host writes only its own ref (zero write contention) and imports unseen peer lessons into its local
+    ledger, deduplicated by ``lesson_id``. Read-only or unreachable repositories are skipped without failing.
+    """
+
+    ledger: Ledger
+    forge: object
+    host_id: str
+    repos: object  # Callable[[], Sequence[str]]
+    clock: object  # Callable[[], float]
+    interval: int = SYNC_SECONDS
+    _last_sync: dict[str, float] = field(default_factory=dict, repr=False)
+    _seen_oids: dict[str, set[str]] = field(default_factory=dict, repr=False)
+    _local_counts: dict[str, int] = field(default_factory=dict, repr=False)
+
+    def run_once(self, *, force: bool = False) -> list[str]:
+        from autopilot.gate import checklist
+        from autopilot.kernel.interfaces import ForgeRejected, ForgeTemporaryError
+
+        if not self.host_id or not hasattr(self.forge, "lesson_refs") or not hasattr(self.forge, "put_lesson_ref"):
+            return []
+        notes: list[str] = []
+        now = float(self.clock())  # type: ignore[operator]
+        for repo in self.repos():  # type: ignore[operator]
+            local = lessons_in(self.ledger, repo)
+            changed_locally = len(local) != self._local_counts.get(repo, -1)
+            last = self._last_sync.get(repo)
+            if not force and not changed_locally and last is not None and now - last < self.interval:
+                continue
+            try:
+                refs = self.forge.lesson_refs(repo)  # type: ignore[attr-defined]
+            except (ForgeRejected, ForgeTemporaryError, OSError):
+                self._last_sync[repo] = now
+                continue
+            seen = self._seen_oids.setdefault(repo, set())
+            existing_ids = {
+                lesson_id(Lesson(x["category"], x["scope"], x["text"], x["source"])) for x in local
+            }
+            imported: list[Lesson] = []
+            for peer, ref in sorted(refs.items()):
+                if peer == self.host_id or ref.oid in seen:
+                    continue
+                seen.add(ref.oid)
+                try:
+                    doc = json.loads(ref.text)
+                except ValueError:
+                    continue
+                if not isinstance(doc, dict) or doc.get("repo") != repo or not isinstance(doc.get("lessons"), list):
+                    continue
+                for raw in doc["lessons"][:MAX_SHARED_LESSONS]:
+                    cand = _valid_peer_lesson(raw, repo)
+                    if cand is None:
+                        continue
+                    cid = lesson_id(cand)
+                    if cid not in existing_ids:
+                        existing_ids.add(cid)
+                        imported.append(cand)
+            if imported:
+                self.ledger.record_all(
+                    [(EventKind.FACT, None, {LESSON: {**asdict(l), "repo": repo}}) for l in imported]
+                )
+                local = lessons_in(self.ledger, repo)
+                checklist.propose(self.ledger, repo, local)
+                notes.append(f"lessons {repo}: imported {len(imported)} from peer")
+            # Export newest sanitized lessons under this host's own ref only when the payload changed.
+            payload_lessons = local[-MAX_SHARED_LESSONS:]
+            mine = refs.get(self.host_id)
+            remote_lessons: object = None
+            if mine is not None:
+                try:
+                    parsed = json.loads(mine.text)
+                    if isinstance(parsed, dict) and parsed.get("repo") == repo:
+                        remote_lessons = parsed.get("lessons")
+                except ValueError:
+                    remote_lessons = None
+            if payload_lessons and remote_lessons != payload_lessons:
+                text = json.dumps(
+                    {"v": 1, "host": self.host_id, "repo": repo, "lessons": payload_lessons},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                try:
+                    self.forge.put_lesson_ref(repo, self.host_id, text, expected=mine.oid if mine else None)  # type: ignore[attr-defined]
+                    notes.append(f"lessons {repo}: published {len(payload_lessons)}")
+                except (ForgeRejected, ForgeTemporaryError, OSError):
+                    pass
+            self._local_counts[repo] = len(local)
+            self._last_sync[repo] = now
+        return notes

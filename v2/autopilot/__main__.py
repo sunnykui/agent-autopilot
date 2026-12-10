@@ -304,7 +304,7 @@ def _pass(gate: Gate, workers: Workers, *, once: bool) -> None:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
     if gate.delivery is not None:
         gate.delivery.run_once()
-    for part in (gate.acceptance, gate.routines):
+    for part in (gate.acceptance, gate.routines, getattr(gate, "lesson_sync", None)):
         if part is None:
             continue
         try:

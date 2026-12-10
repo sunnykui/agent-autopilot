@@ -67,6 +67,7 @@ from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.pagefetch import valid_pattern
 from autopilot.gate.pressure import DRAIN_FILE, HostPressure, PressureLimits
 from autopilot.gate.report import Digest, Fanout, Reports
+from autopilot.gate.retro import LessonSync
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
 from autopilot.gate.routines import Routines
@@ -137,6 +138,7 @@ class Gate:
     acceptance: Acceptance | None = None  # acceptance after merge ([repos."x".acceptance])
     brake: Brake | None = None  # the quality brake: merging pauses when what was merged turns out bad (SPEC §6.5)
     doctor: Doctor | None = None  # host and repository checks; a blocking finding holds merges (SPEC §6.5)
+    lesson_sync: LessonSync | None = None  # shares sanitized lessons across peer hosts via git refs
 
 
 def build(path: Path) -> Gate:
@@ -167,6 +169,10 @@ def build(path: Path) -> Gate:
     if not isinstance(named_analysts, list):
         raise ConfigError("team.analysts: a list of agent names")
     analysts = [agent(str(name)) for name in named_analysts]
+    named_triagers = team.get("triagers", [])  # independent models for stuck triage and dispute adjudication
+    if not isinstance(named_triagers, list):
+        raise ConfigError("team.triagers: a list of agent names")
+    triagers = [agent(str(name)) for name in named_triagers]
 
     ledger = Ledger(Path(str(gate["ledger"])))
     mirrors_dir = Path(str(gate["mirrors"]))
@@ -360,7 +366,8 @@ def build(path: Path) -> Gate:
         repos=repos,
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
-        code_version=code_version(), analysts=analysts, ticket_files=Path(f"{ledger.path}.ticket-files"),
+        code_version=code_version(), analysts=analysts, triagers=triagers,
+        ticket_files=Path(f"{ledger.path}.ticket-files"),
         pressure=pressure.busy, light_pressure=pressure.light, pressure_wait_seconds=number(host, "host.wait_seconds"),
         analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
                                      "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
@@ -462,6 +469,7 @@ def build(path: Path) -> Gate:
         if runs_here
         else None,
         brake=brake, doctor=doctor,
+        lesson_sync=LessonSync(ledger, forge, host_id, lambda: sorted(repos), _now) if host_id else None,
     )  # fmt: skip
 
 
@@ -503,7 +511,7 @@ def _doctor(
     gate and its rooms keep files in, each a name = "path") and ``[repos."x".doctor] reviews = N``."""
     settings = _table(gate, "doctor", "gate")
     cli = importlib.import_module(_AGENT_PLUGIN)
-    named = {str(n) for key in ("backup_writers", "reviewers", "analysts") for n in team.get(key, [])}
+    named = {str(n) for key in ("backup_writers", "reviewers", "analysts", "triagers") for n in team.get(key, [])}
     named.add(str(team.get("writer", "")))
     specs = [cli.spec_from_mapping(n, agents_raw[n]) for n in sorted(named) if n in agents_raw]
     seeds = Path(str(settings["seeds_dir"])) if "seeds_dir" in settings else None

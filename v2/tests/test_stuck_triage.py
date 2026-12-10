@@ -326,5 +326,31 @@ class NothingChangedTest(Rounds):
         self.assertEqual(self.ledger.facts(TICKET)["feedback"], [f"{REVIEW_NOTE} x\n{NO_CHANGE_NOTE}"])
 
 
+
+
+class TriagersTest(Rounds):
+    def test_triagers_provide_independent_defer_and_fallback_on_no_answer(self) -> None:
+        self.t.review_agent.answers = [STILL_WRONG]
+        self.t.writer.script = CHURN
+        triager = ScriptedReviewer("third-family", [DEFER], name="agy")
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        flow.review_agents = [self.t.review_agent]
+        flow.triagers = [triager]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(triager.seen), 1)
+
+    def test_broken_primary_triager_falls_back_to_second_candidate(self) -> None:
+        self.t.review_agent.answers = [STILL_WRONG]
+        self.t.writer.script = CHURN
+        bad_triager = ScriptedReviewer("third-family", ["not valid json"], name="agy")
+        backup = ScriptedReviewer("fourth-family", [DEFER], name="backup-architect")
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        flow.review_agents = [self.t.review_agent]
+        flow.triagers = [bad_triager, backup]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(bad_triager.seen), 1)
+        self.assertEqual(len(backup.seen), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

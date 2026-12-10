@@ -253,6 +253,7 @@ class FakeForge:
     writes: list[str] = field(default_factory=list)
     claims: dict[tuple[str, int], ClaimRef] = field(default_factory=dict)  # refs/autopilot/claims/<issue>
     claim_error: Exception | None = None  # what reading the claims raises, when set
+    lesson_refs_store: dict[tuple[str, str], ClaimRef] = field(default_factory=dict)  # refs/autopilot/lessons/<host>
     _claim_seq: int = 0
     _fail: tuple[bool, bool] = (False, False)
 
@@ -428,6 +429,20 @@ class FakeForge:
         if self.claim_error is not None:
             raise self.claim_error
         return {n: ref for (r, n), ref in self.claims.items() if r == repo}
+
+    def lesson_refs(self, repo: str) -> Mapping[str, ClaimRef]:
+        if self.claim_error is not None:
+            raise self.claim_error
+        return {h: ref for (r, h), ref in self.lesson_refs_store.items() if r == repo}
+
+    def put_lesson_ref(self, repo: str, host: str, text: str, *, expected: str | None) -> str:
+        cur = self.lesson_refs_store.get((repo, host))
+        if (cur.oid if cur else None) != expected:
+            raise ForgeRejected(f"lessons {repo} {host}: lease mismatch")
+        self._claim_seq += 1
+        oid = f"{self._claim_seq:040x}"
+        self._write(f"lessons {repo} {host}", lambda: self.lesson_refs_store.__setitem__((repo, host), ClaimRef(oid, text)))
+        return oid
 
     def put_claim(self, repo: str, issue: int, text: str, *, expected: str | None) -> str:
         current = self.claims.get((repo, issue))

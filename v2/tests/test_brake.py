@@ -457,5 +457,21 @@ class OwnerApproval(unittest.TestCase):
         self.assertIn("owner holds merging stopped", self.brake.stopped(REPO))
 
 
+
+
+class SteadyStateFacts(BrakeCase):
+    def test_steady_state_evaluate_writes_no_extra_facts(self) -> None:
+        self.arm()
+        before = len(self.ledger.events(kind=EventKind.FACT, ticket_id=f"brake:{REPO}"))
+        for _ in range(5):
+            self.assertEqual(self.look(), "")
+        after = len(self.ledger.events(kind=EventKind.FACT, ticket_id=f"brake:{REPO}"))
+        self.assertEqual(after, before)
+        # Releasing an owner hold resets checked=0.0 and still re-evaluates immediately.
+        self.brake.hold(REPO, "", "a1")
+        self.reverts = 2
+        self.assertIn("paused", self.brake.evaluate(REPO))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from autopilot.kernel.interfaces import Notice, Notifier, OwnerCommands, OwnerRunError, RunState, new_run_id
@@ -69,6 +69,8 @@ class Routines:
     routines: Sequence[Routine]
     notifier: Notifier
     clock: Callable[[], float] = time.time
+    _probes: dict[str, tuple[str, float]] = field(default_factory=dict, repr=False)  # name -> (run_id, started)
+    _next_at: dict[str, float] = field(default_factory=dict, repr=False)  # name -> next_at
 
     def run_once(self) -> list[str]:
         """One look at every routine; what happened, for the log. A broken routine never stops the others."""
@@ -87,49 +89,81 @@ class Routines:
         return dict(raw) if isinstance(raw, dict) else {}
 
     def _fact(self, routine: Routine, **changes: Any) -> None:
+        if "next_at" in changes and isinstance(changes["next_at"], (int, float)):
+            self._next_at[routine.name] = float(changes["next_at"])
         state = {**self._state(routine), **changes}
         self.ledger.record(EventKind.FACT, f"{KEY}:{routine.name}", {KEY: state})
 
     def _step(self, routine: Routine) -> str:
         state, now = self._state(routine), self.clock()
-        phase, run_id = str(state.get("phase") or ""), str(state.get("run_id") or "")
+        mem_probe = self._probes.get(routine.name)
+        if mem_probe is not None:
+            phase, (run_id, started) = "probe", mem_probe
+        else:
+            phase = str(state.get("phase") or "")
+            run_id = str(state.get("run_id") or "")
+            started = float(state.get("started") or now)
         if phase in ("probe", "run"):
             command = routine.probe if phase == "probe" else routine.run
             try:
                 seen = self.owner.status(command, run_id)
             except OwnerRunError as error:
-                if now - float(state.get("started") or now) < STALE_SECONDS:
+                if now - started < STALE_SECONDS:
                     raise  # the run is still recorded: ask again on the next look, never start a second one
                 seen = RunState("lost", None, f"state unreadable: {error}")
             if seen.state == "running":
                 return ""
+            if phase == "probe":
+                self._probes.pop(routine.name, None)
             ok = seen.state == "done" and seen.exit == 0
             if phase == "probe" and (ok or (seen.state == "done" and seen.exit in (1, EX_TEMPFAIL))):
                 # A clean probe clears a failure it answers for: "nothing to do" any failure (nothing is left that
                 # failed), "there is work" one of the probe itself (a failed run stays failing, and keeps its longer
                 # wait, until a run passes). "Account busy" (75) says nothing either way.
                 clean = seen.exit == 1 or (ok and state.get("failed_phase") == "probe")
+                due = self._next_at.get(routine.name, now + routine.interval)
                 if clean and (state.get("failing") or state.get("failures")):
-                    self._fact(routine, failing=False, failures=0, failing_since=None, failed_phase=None)
+                    self._fact(routine, phase="", failing=False, failures=0, failing_since=None, failed_phase=None,
+                               next_at=due)  # fmt: skip
                     if state.get("failing"):
                         self.notifier.notify(Notice(f"routine:{routine.name}:{run_id}", f"routine {routine.name}",
                                                     "works again", False))  # fmt: skip
+                elif state.get("phase") == "probe":
+                    self._fact(routine, phase="")
                 if ok:
-                    return self._start(routine, self._state(routine), "run")
-                self._fact(routine, phase="")
+                    return self._start(routine, self._state(routine), "run", next_at=due)
                 return ""
-            return self._finished(routine, state, ok, seen, "probe" if phase == "probe" else "run")
-        if now < float(state.get("next_at") or 0):
+            return self._finished(routine, {**state, "run_id": run_id}, ok, seen,
+                                  "probe" if phase == "probe" else "run")  # fmt: skip
+        due = self._next_at.get(routine.name, float(state.get("next_at") or 0))
+        if now < due:
             return ""
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
         if routine.max_per_day and state.get("day") == day and int(state.get("runs_today") or 0) >= routine.max_per_day:
             return ""
-        self._fact(routine, next_at=now + routine.interval)  # the interval is how often to look, work or not
-        return self._start(routine, state, "probe" if routine.probe else "run")
+        next_at = now + routine.interval  # the interval is how often to look, work or not
+        if routine.probe:
+            return self._start_probe(routine, next_at)
+        return self._start(routine, state, "run", next_at=next_at)
 
-    def _start(self, routine: Routine, state: Mapping[str, Any], phase: str) -> str:
+    def _start_probe(self, routine: Routine, next_at: float) -> str:
+        # Read-only probes stay in memory while healthy so idle intervals do not append empty facts to the ledger.
+        run_id, started = new_run_id(), self.clock()
+        self._next_at[routine.name] = next_at
+        self._probes[routine.name] = (run_id, started)
+        try:
+            self.owner.start(routine.probe, run_id)
+        except OwnerRunError:
+            self._probes.pop(routine.name, None)
+            self._next_at[routine.name] = self.clock() + routine.retry_seconds
+            raise
+        return ""
+
+    def _start(self, routine: Routine, state: Mapping[str, Any], phase: str, *, next_at: float | None = None) -> str:
         run_id = new_run_id()
         changes: dict[str, Any] = {"phase": phase, "run_id": run_id, "started": self.clock()}
+        if next_at is not None:
+            changes["next_at"] = next_at
         if phase == "run":
             day = time.strftime("%Y-%m-%d", time.gmtime(self.clock()))
             before = int(state.get("runs_today") or 0) if state.get("day") == day else 0

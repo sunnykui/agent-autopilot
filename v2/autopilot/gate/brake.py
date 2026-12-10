@@ -25,7 +25,7 @@ import contextlib
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from autopilot.gate.mirror import GitError, Mirror
 from autopilot.gate.ramp import WORKER_CRASH
@@ -109,6 +109,7 @@ class Brake:
     notifier: Notifier
     repos: Callable[[], list[str]]
     clock: Callable[[], float] = time.time
+    _checked: dict[str, tuple[float, float]] = field(default_factory=dict, repr=False)  # repo -> (armed, checked)
 
     # -- reading ------------------------------------------------------------
 
@@ -171,6 +172,7 @@ class Brake:
                 auto, _ = self._read(repo)
                 if auto:  # the pause itself stays until the next look reads the new window (at once: checked is 0)
                     payload["auto"] = {**auto, "armed": now, "checked": 0.0}
+        self._checked.pop(repo, None)
         self.ledger.record(EventKind.FACT, f"{KEY}:{repo}", payload)
 
     def hold_approval(self, repo: str) -> str:
@@ -212,30 +214,41 @@ class Brake:
         if not auto.get("armed"):
             self._write(repo, auto, armed=now, paused=bool(auto.get("paused", False)),
                         since=auto.get("since", now), reason=str(auto.get("reason", "")), checked=now)  # fmt: skip
+            self._checked[repo] = (now, now)
             return "armed: counting from now"
-        if not force and now - float(str(auto.get("checked", 0))) < EVALUATE_SECONDS:
+        armed = float(str(auto["armed"]))
+        stored_checked = float(str(auto.get("checked", 0)))
+        mem = self._checked.get(repo)
+        last_checked = max(stored_checked, mem[1]) if stored_checked > 0 and mem is not None and mem[0] == armed else stored_checked
+        if not force and now - last_checked < EVALUATE_SECONDS:
             return ""
         rules = self.rules(repo)
-        since = max(now - rules.window_days * DAY, float(str(auto["armed"])))
+        since = max(now - rules.window_days * DAY, armed)
         evidence = self.evidence(repo, rules, since)
         trips = self.trips(rules, evidence)
         paused = bool(auto.get("paused"))
         if trips and not paused:
             reason = "; ".join(trips)
             self._write(repo, auto, paused=True, since=now, reason=reason, checked=now, notified=False)
+            self._checked[repo] = (armed, now)
             self._tell_paused(repo, now, reason, rules)
             return f"paused: {reason}"
         if trips and paused:
-            self._write(repo, auto, checked=now)
+            self._checked[repo] = (armed, now)
+            if stored_checked <= 0:
+                self._write(repo, auto, checked=now)
             if auto.get("notified") is False:  # the pause was kept but the owner was never told: tell again
                 self._tell_paused(repo, float(str(auto["since"])), str(auto.get("reason", "")), rules)
             return ""
         if paused and self.readable(rules, evidence):
             self._write(repo, auto, paused=False, since=now, reason="", checked=now)
+            self._checked[repo] = (armed, now)
             self.notifier.notify(Notice(f"brake:{repo}:{int(float(str(auto['since'])))}:open", f"{repo}: merging open",
                                         "The quality brake opened by itself: the window is clean again.", False))
             return "opened: the window is clean"
-        self._write(repo, auto, checked=now)
+        self._checked[repo] = (armed, now)
+        if stored_checked <= 0:
+            self._write(repo, auto, checked=now)
         return ""
 
     def _tell_paused(self, repo: str, since: float, reason: str, rules: Rules) -> None:
@@ -269,22 +282,21 @@ class Brake:
         # forward waiting for a slot writes the round again on every try (2026-12-09 review: after a hand-back to
         # the signals, those retries counted the old failures again).
         first_failed: dict[tuple[str, str], float] = {}
-        for event in self.ledger.events():
-            if event.ticket_id not in mine:
-                continue
-            if event.kind is EventKind.FACT:
-                round_id = event.payload.get("acceptance_failed")
-                if isinstance(round_id, str) and round_id:
-                    first_failed.setdefault((event.ticket_id, round_id), event.ts)
+        for ticket_id in sorted(mine):
+            for event in self.ledger.events(ticket_id=ticket_id):
+                if event.kind is EventKind.FACT:
+                    round_id = event.payload.get("acceptance_failed")
+                    if isinstance(round_id, str) and round_id:
+                        first_failed.setdefault((ticket_id, round_id), event.ts)
+                        continue
+                if event.ts < since:
                     continue
-            if event.ts < since:
-                continue
-            if event.kind is EventKind.TICKET and event.payload.get("to") == "claimed":
-                runs += 1
-            elif event.kind is EventKind.FACT:
-                no_result += 1 if event.payload.get(WORKER_CRASH) else 0
-                if event.payload.get("acceptance_failures"):  # counted before rounds were named
-                    acceptance += 1
+                if event.kind is EventKind.TICKET and event.payload.get("to") == "claimed":
+                    runs += 1
+                elif event.kind is EventKind.FACT:
+                    no_result += 1 if event.payload.get(WORKER_CRASH) else 0
+                    if event.payload.get("acceptance_failures"):  # counted before rounds were named
+                        acceptance += 1
         return runs, no_result, acceptance + sum(1 for ts in first_failed.values() if ts >= since)
 
     @staticmethod

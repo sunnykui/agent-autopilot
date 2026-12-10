@@ -50,6 +50,9 @@ from autopilot.kernel.interfaces import (
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _CLAIMS = "refs/autopilot/claims/"
+_LESSONS = "refs/autopilot/lessons/"
+_HOST_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+_LESSON_TEXT_LIMIT = 32_000
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
 _TIMEOUT = 30
@@ -143,6 +146,7 @@ class GitHubForge:
     name: str = "github"
     clock: Callable[[], float] = time.time  # seconds since the epoch: how long ago a required check failed
     _claim_texts: dict[str, str] = field(default_factory=dict, repr=False)  # claim commit -> its message
+    _lesson_texts: dict[str, str] = field(default_factory=dict, repr=False)  # lesson commit -> its message
 
     # -- plumbing ---------------------------------------------------------
 
@@ -754,6 +758,67 @@ class GitHubForge:
             raise ValueError("bad commit id")
         ref = f"{_CLAIMS}{int(issue)}"
         self._claim_ref_push(repo, self.mirrors(repo), f"--force-with-lease={ref}:{expected}", f":{ref}")
+
+    # -- shared lessons (gate/retro.py): refs/autopilot/lessons/<host_id> ---------------------------------------
+
+    def lesson_refs(self, repo: str) -> Mapping[str, ClaimRef]:
+        git_dir = self.mirrors(repo)
+        trouble = ""
+        for _ in range(2):
+            refs = self._list_lessons(repo, git_dir)
+            missing = [oid for oid in refs.values() if not self._read_lesson(git_dir, oid)]
+            if missing:
+                done = self._run_git(git_dir, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                                     "--no-auto-gc", "--no-auto-maintenance", self._url(repo), *missing)  # fmt: skip
+                trouble = _tail(done.stderr) if done.returncode != 0 else ""
+                missing = [oid for oid in missing if not self._read_lesson(git_dir, oid)]
+            if not missing:
+                return {host: ClaimRef(oid, self._lesson_texts[oid]) for host, oid in refs.items()}
+            trouble = trouble or f"commit {missing[0][:12]} could not be read"
+        raise ForgeTemporaryError(f"lessons of {repo}: {trouble}")
+
+    def _list_lessons(self, repo: str, git_dir: Path) -> dict[str, str]:
+        listed = self._run_git(git_dir, "ls-remote", self._url(repo), f"{_LESSONS}*")
+        if listed.returncode != 0:
+            raise ForgeTemporaryError(f"lessons of {repo}: {_tail(listed.stderr)}")
+        refs: dict[str, str] = {}
+        for line in listed.stdout.decode("utf-8", "replace").splitlines():
+            oid, _, name = line.partition("\t")
+            host = name[len(_LESSONS):]
+            if _SHA.match(oid) and name.startswith(_LESSONS) and _HOST_KEY.fullmatch(host):
+                refs[host] = oid
+        return refs
+
+    def _read_lesson(self, git_dir: Path, oid: str) -> bool:
+        if oid in self._lesson_texts:
+            return True
+        shown = self._run_git(git_dir, "cat-file", "commit", oid)
+        text = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:_LESSON_TEXT_LIMIT]
+        if shown.returncode != 0:
+            if self._run_git(git_dir, "cat-file", "-e", oid).returncode != 0:
+                return False
+            text = ""
+        self._lesson_texts[oid] = text
+        return True
+
+    def put_lesson_ref(self, repo: str, host: str, text: str, *, expected: str | None) -> str:
+        if not _HOST_KEY.fullmatch(host):
+            raise ValueError(f"bad host id: {host!r}")
+        if expected is not None and not _SHA.match(expected):
+            raise ValueError("bad commit id")
+        git_dir = self.mirrors(repo)
+        ref = f"{_LESSONS}{host}"
+        made = self._run_git(git_dir, "commit-tree", _EMPTY_TREE, "-m", text, identity=True)
+        oid = made.stdout.decode().strip()
+        if made.returncode != 0 or not _SHA.match(oid):
+            self._run_git(git_dir, "hash-object", "-t", "tree", "-w", "--stdin")
+            made = self._run_git(git_dir, "commit-tree", _EMPTY_TREE, "-m", text, identity=True)
+            oid = made.stdout.decode().strip()
+            if made.returncode != 0 or not _SHA.match(oid):
+                raise ForgeTemporaryError(f"lessons {host}: {_tail(made.stderr)}")
+        self._claim_ref_push(repo, git_dir, f"--force-with-lease={ref}:{expected or ''}", f"{oid}:{ref}")
+        self._lesson_texts[oid] = text
+        return oid
 
     def _claim_ref_push(self, repo: str, git_dir: Path, lease: str, refspec: str) -> None:
         done = self._run_git(git_dir, "push", "--quiet", "--no-verify", lease, self._url(repo), refspec)
