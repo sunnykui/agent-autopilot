@@ -4,8 +4,12 @@ exactly like an agent out of quota: a stand-in may take its place, and a review 
 
 from __future__ import annotations
 
-from autopilot.gate.flow import BENCH_SECONDS, Step
-from autopilot.kernel.ledger import EventKind
+import threading
+from types import SimpleNamespace
+from typing import Any, cast
+
+from autopilot.gate.flow import BENCH_SECONDS, Step, TicketFlow
+from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.states import State
 from tests.test_flow import PASS, ScriptedReviewer
 from tests.test_review_rounds import TICKET, Rounds
@@ -21,10 +25,14 @@ class ReviewerBenchTest(Rounds):
         return self.ledger.facts(f"bench:{role}:{name}")
 
     def test_three_faults_in_a_row_bench_the_reviewer_for_a_day_and_the_review_waits(self) -> None:
+        # One fault of another ticket first: a bench needs faults from at least two tickets.
+        self.ledger.record(EventKind.FACT, "bench:review:scripted-reviewer",
+                           {"faults": [{"at": self.now[0], "ticket": "o/r#9"}]})  # fmt: skip
         self.t.review_agent.answers = [NO_VERDICT]
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
-        self.assertEqual(len(self.t.review_agent.seen), 2)  # the run and its one retry
+        self.assertEqual(len(self.t.review_agent.seen), 2)  # the run and its one retry, counted as one fault
+        self.assertEqual(len(self.bench_fact("scripted-reviewer")["faults"]), 2)  # type: ignore[arg-type]
         self.assertEqual(self.benched(), [])
         self.now[0] += 1801
         flow.run_once()
@@ -53,6 +61,25 @@ class ReviewerBenchTest(Rounds):
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
         self.assertEqual((len(self.t.review_agent.seen), len(stand_in.seen)), (0, 1))
 
+    def test_a_benched_reviewer_gives_way_to_another_agent_of_its_own_family(self) -> None:
+        flow = self.t.flow()
+        sibling = ScriptedReviewer("other-family", [PASS], name="sibling")
+        flow.review_agents = [self.t.review_agent, sibling]
+        self.ledger.record(EventKind.FACT, "bench:review:scripted-reviewer", {"until": self.now[0] + 100})
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual((len(self.t.review_agent.seen), len(sibling.seen)), (0, 1))
+
+    def test_a_reviewer_benched_during_the_review_gives_way_to_another_agent_of_its_own_family(self) -> None:
+        self.ledger.record(EventKind.FACT, "bench:review:scripted-reviewer",
+                           {"faults": [{"at": self.now[0], "ticket": "o/r#8"}, {"at": self.now[0], "ticket": "o/r#9"}]})
+        self.t.review_agent.answers = [NO_VERDICT]
+        flow = self.t.flow()
+        sibling = ScriptedReviewer("other-family", [PASS], name="sibling")
+        flow.review_agents = [self.t.review_agent, sibling]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual((len(self.t.review_agent.seen), len(sibling.seen)), (1, 1))
+        self.assertEqual(len(self.benched()), 1)
+
     def test_a_benched_required_family_makes_the_ticket_wait_never_pass(self) -> None:
         flow = self.t.flow()
         self.ledger.record(EventKind.FACT, "bench:review:scripted-reviewer", {"until": self.now[0] + 100})
@@ -72,22 +99,77 @@ class ReviewerBenchTest(Rounds):
         flow = self.t.flow()
         self.ledger.create_ticket(TICKET, "o/r")
         self.assertEqual(flow._agent_fault(TICKET, "x", "review", "timeout"), 0.0)
-        self.assertEqual(flow._agent_fault(TICKET, "x", "review", "timeout"), 0.0)
+        self.assertEqual(flow._agent_fault("o/r#2", "x", "review", "timeout"), 0.0)
         self.now[0] += BENCH_SECONDS + 1  # the two before are older than a day
         self.assertEqual(flow._agent_fault(TICKET, "x", "review", "timeout"), 0.0)
         self.assertEqual(len(self.bench_fact("x")["faults"]), 1)  # type: ignore[arg-type]
         self.assertEqual(flow._agent_fault(TICKET, "x", "review", "timeout"), 0.0)
-        until = flow._agent_fault(TICKET, "x", "review", "password=hunter2hunter2 timed out")
+        until = flow._agent_fault("o/r#2", "x", "review", "password=hunter2hunter2 timed out")
         self.assertEqual(until, self.now[0] + BENCH_SECONDS)
         self.assertEqual(flow._benched("x", "review"), until)
         self.assertEqual(flow._benched("x", "analysis"), 0.0)  # per role
         self.assertEqual(flow._benched("x"), until)  # any role
         self.assertNotIn("hunter2", str(self.benched()))
         self.assertEqual(self.bench_fact("x")["faults"], [])  # bounded: kept short, started over
-        off = self.t.flow(bench_after_faults=0)
+        off = self.t.flow(bench_after_faults=0)  # off: nothing is counted
         for _ in range(5):
             self.assertEqual(off._agent_fault(TICKET, "y", "review", "timeout"), 0.0)
         self.assertEqual(self.bench_fact("y"), {})
+
+    def test_faults_of_one_ticket_alone_never_bench_the_reviewer(self) -> None:
+        flow = self.t.flow()
+        self.ledger.create_ticket(TICKET, "o/r")
+        for _ in range(6):  # one hard ticket is not the model's fault
+            self.assertEqual(flow._agent_fault(TICKET, "x", "review", "timeout"), 0.0)
+        self.assertEqual(flow._benched("x"), 0.0)
+        self.assertGreater(flow._agent_fault("o/r#2", "x", "review", "timeout"), 0.0)  # a second ticket: benched
+
+    def test_the_environment_s_trouble_is_never_counted_against_the_model(self) -> None:
+        flow = self.t.flow()
+        self.ledger.create_ticket(TICKET, "o/r")
+        for n, why in enumerate(("curl: (6) Could not resolve host: api.example.com",
+                                 "bwrap: setting up uid map: Permission denied",
+                                 "Error: not logged in, please run /login")):  # fmt: skip
+            self.assertEqual(flow._agent_fault(f"o/r#{n + 2}", "x", "review", why), 0.0)
+        self.assertEqual(self.bench_fact("x"), {})
+
+    def test_an_attempt_and_its_failed_retry_count_once(self) -> None:
+        self.t.review_agent.answers = [NO_VERDICT]
+        flow = self.t.flow()
+        flow.run_once()
+        self.assertEqual(len(self.t.review_agent.seen), 2)
+        self.assertEqual(len(self.bench_fact("scripted-reviewer")["faults"]), 1)  # type: ignore[arg-type]
+
+    def test_a_success_written_by_another_worker_is_not_overwritten_by_an_older_list(self) -> None:
+        # Two workers share the bench record: one counts a fault while the other records a success. Without the
+        # bench lock the fault's write is based on the list it read before the success, and the success is lost.
+        flow = self.t.flow()
+        self.ledger.create_ticket(TICKET, "o/r")
+        self.ledger.record(EventKind.FACT, "bench:review:x", {"faults": [{"at": self.now[0], "ticket": "o/r#8"}]})
+        path, reads = self.ledger.path, self.ledger.facts
+        other = threading.Thread(target=self.other_worker_succeeds, args=(path,))
+
+        def facts(ticket_id: str) -> dict[str, object]:
+            found = reads(ticket_id)
+            if ticket_id == "bench:review:x" and not other.is_alive() and other.ident is None:
+                other.start()  # the other worker's success, while this one has read the list
+                other.join(timeout=0.5)
+            return found
+
+        flow.ledger.facts = facts  # type: ignore[method-assign]
+        flow._agent_fault(TICKET, "x", "review", "timeout")
+        other.join(timeout=10)
+        self.assertFalse(other.is_alive())
+        flow.ledger.facts = reads  # type: ignore[method-assign]
+        self.assertEqual(self.bench_fact("x")["faults"], [])  # the success waited for the fault: it has the last word
+
+    @staticmethod
+    def other_worker_succeeds(path: object) -> None:
+        ledger = Ledger(str(path))
+        try:
+            TicketFlow._agent_ok(cast(Any, SimpleNamespace(ledger=ledger)), "x", "review")
+        finally:
+            ledger.close()
 
 
 class AnalystBenchTest(Rounds):
@@ -96,17 +178,42 @@ class AnalystBenchTest(Rounds):
         self.ledger.create_ticket(TICKET, "o/r")
         for n in range(3):
             mark = max(e.seq for e in self.ledger.events())
-            self.ledger.record(EventKind.COST, TICKET, {"stage": "analysis", "agent": "a1", "usd": 1.0})
-            self.ledger.record(EventKind.GATE_DECISION, TICKET, {"gate": "analysis", "decision": "no_answer",
+            ticket = TICKET if n != 1 else "o/r#2"  # faults of two tickets
+            self.ledger.record(EventKind.COST, ticket, {"stage": "analysis", "agent": "a1", "usd": 1.0})
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "no_answer",
                                                                  "agent": "a1", "note": "timeout: no answer"})
-            self.ledger.record(EventKind.GATE_DECISION, TICKET, {"gate": "analysis", "decision": "no_answer",
+            self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "no_answer",
                                                                  "agent": "a2", "note": "quota: limit reached"})
-            flow._analysts_ran(TICKET, mark, answered=False)
+            flow._analysts_ran(ticket, mark, answered=False)
             self.assertEqual(bool(flow._benched("a1", "analysis")), n == 2)
         self.assertEqual(flow._benched("a2", "analysis"), 0.0)  # out of quota is no fault
 
+    def test_an_analyst_failing_twice_in_one_analysis_counts_once(self) -> None:
+        flow = self.t.flow()
+        self.ledger.create_ticket(TICKET, "o/r")
+        mark = max(e.seq for e in self.ledger.events())
+        for _ in range(3):
+            self.ledger.record(EventKind.GATE_DECISION, TICKET, {"gate": "analysis", "decision": "no_answer",
+                                                                 "agent": "a1", "note": "timeout: no answer"})
+        flow._analysts_ran(TICKET, mark, answered=False)
+        self.assertEqual(len(self.ledger.facts("bench:analysis:a1")["faults"]), 1)  # type: ignore[arg-type]
+
+    def test_when_every_analyst_is_benched_the_ticket_waits_for_the_first_bench_end_and_counts_no_failure(
+        self,
+    ) -> None:
+        flow, analyst = self.t.analysed([PASS])
+        self.ledger.record(EventKind.FACT, "bench:analysis:analyst", {"until": self.now[0] + 5000})
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertEqual(len(analyst.seen), 0)
+        self.assertEqual(len(self.t.writer.started), 0)  # no work starts without its analysis
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{self.now[0] + 5000:.0f}")
+        self.assertNotIn("analysis_failures", self.ledger.facts(TICKET))
+
     def test_a_benched_analyst_is_skipped(self) -> None:
         flow, analyst = self.t.analysed([PASS])
+        other = ScriptedReviewer("analyst-family", [PASS], name="other-analyst")
+        flow.analysts = [analyst, other]
         self.ledger.record(EventKind.FACT, "bench:analysis:analyst", {"until": self.now[0] + 100})
         flow.run_once()
         self.assertEqual(len(analyst.seen), 0)

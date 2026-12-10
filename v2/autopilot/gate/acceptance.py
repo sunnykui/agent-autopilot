@@ -426,7 +426,10 @@ class Acceptance:
                      # a new change: the stuck review may be triaged once again, and the old follow-ups were its pull's
                      "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
                      # the merged pull is done with: its owner-merge and migration marks are not the next one's
-                     "owner_merge": None, "migration": None, "head_writer_family": None}  # fmt: skip
+                     "owner_merge": None, "migration": None, "head_writer_family": None,
+                     # a fresh cost allowance (the flow's ``_cost_stop``): the repair of a failed live acceptance is
+                     # not stopped at once by what the merged change cost
+                     "cost_allowance_base": round(self.ledger.spent(ticket), 4)}  # fmt: skip
         try:
             self.ledger.move_ticket(
                 ticket, State.RUNNING, reason=f"failed acceptance: fix {done + 1} of {spec.max_fix_forwards}",

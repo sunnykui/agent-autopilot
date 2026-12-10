@@ -198,13 +198,61 @@ class DeadManTest(unittest.TestCase):
         with open(self.cfg["log"], "a") as handle:
             handle.write(text)
 
+    @staticmethod
+    def written(key: str, at: float) -> str:
+        return json.dumps({"at": int(at), "key": key, "title": key, "body": "b", "urgent": True}) + "\n"
+
+    def test_a_host_back_after_ten_gives_the_gate_half_an_hour_to_write_its_report(self) -> None:
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 10, 40)  # the host was down all morning and is back
+        self.go()
+        self.assertEqual(self.sent, [])  # nothing written today yet: the gate may be starting
+        self.now[0] = self.at(2026, 12, 9, 10, 45)
+        self.append(self.written("o/r#1:waiting_human:0", self.now[0]))  # the gate writes again
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 11, 10)  # past ten and eleven, but the gate wrote only 25 minutes ago
+        self.go()
+        self.assertEqual([e["key"] for e in self.sent], ["o/r#1:waiting_human:0"])
+        self.now[0] = self.at(2026, 12, 9, 11, 14)
+        self.append(self.written("daily:2026-12-09", self.now[0]))
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 12, 0)
+        self.go()
+        self.assertNotIn("deadman:2026-12-09", [e["key"] for e in self.sent])
+
+    def test_a_gate_that_writes_but_never_its_report_is_told_half_an_hour_after_its_first_line(self) -> None:
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 10, 40)
+        self.append(self.written("o/r#1:waiting_human:0", self.now[0]))
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 11, 9)
+        self.go()
+        self.assertNotIn("deadman:2026-12-09", [e["key"] for e in self.sent])
+        self.now[0] = self.at(2026, 12, 9, 11, 11)
+        self.go()
+        self.assertEqual([e["key"] for e in self.sent][-1], "deadman:2026-12-09")
+
+    def test_a_gate_that_writes_nothing_at_all_today_is_told_from_the_hour_after(self) -> None:
+        self.go()
+        self.append(self.written("o/r#1:waiting_human:0", self.at(2026, 12, 8, 23, 30)))  # yesterday's
+        self.now[0] = self.at(2026, 12, 9, 10, 59)
+        self.go()
+        self.assertNotIn("deadman:2026-12-09", [e["key"] for e in self.sent])
+        self.now[0] = self.at(2026, 12, 9, 11, 0)
+        self.go()
+        self.assertEqual([e["key"] for e in self.sent][-1], "deadman:2026-12-09")
+
     def test_no_daily_report_by_ten_sends_one_fixed_mail_that_day_and_never_on_the_first_day(self) -> None:
         self.now[0] = self.at(2026, 12, 8, 23, 0)
         self.go()  # the first day is not checked: the mailer did not watch the morning
         self.assertEqual(self.sent, [])
+        self.now[0] = self.at(2026, 12, 9, 9, 0)
+        self.append(self.written("o/r#1:waiting_human:0", self.now[0]))  # the gate is writing today
+        self.go()
         self.now[0] = self.at(2026, 12, 9, 9, 59)
         self.go()
-        self.assertEqual(self.sent, [])  # not yet ten
+        self.assertEqual(self.sent[1:], [])  # not yet ten
+        self.sent = []
         self.now[0] = self.at(2026, 12, 9, 10, 1)
         self.go()
         self.now[0] = self.at(2026, 12, 9, 10, 2)
@@ -214,9 +262,9 @@ class DeadManTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)  # once that day
         self.assertEqual(self.sent[0]["title"], "主机 box1：今天还没有日报，网关可能已停止")
         self.assertTrue(self.sent[0]["urgent"])
-        self.now[0] = self.at(2026, 12, 10, 10, 30)
+        self.now[0] = self.at(2026, 12, 10, 11, 0)
         self.go()
-        self.assertEqual(len(self.sent), 2)  # and again the next day it is still missing
+        self.assertEqual(len(self.sent), 2)  # and again the next day it is still missing (nothing written: at 11)
 
     def test_a_daily_report_in_the_log_today_is_enough_even_when_it_is_not_mailed_or_not_sent_yet(self) -> None:
         self.go()
@@ -241,11 +289,11 @@ class DeadManTest(unittest.TestCase):
     def test_yesterdays_report_does_not_count_for_today_and_a_failed_alert_is_tried_again(self) -> None:
         self.go()
         self.append(_line("daily:2026-12-08", False))
-        self.now[0] = self.at(2026, 12, 9, 10, 5)
+        self.now[0] = self.at(2026, 12, 9, 11, 5)
         self.ok = False
         self.go()
         self.ok = True
-        self.now[0] = self.at(2026, 12, 9, 10, 6)
+        self.now[0] = self.at(2026, 12, 9, 11, 6)
         self.go()
         self.assertEqual([e["key"] for e in self.sent], ["daily:2026-12-08", "deadman:2026-12-09"])
 

@@ -105,8 +105,17 @@ class Routines:
                 return ""
             ok = seen.state == "done" and seen.exit == 0
             if phase == "probe" and (ok or (seen.state == "done" and seen.exit in (1, EX_TEMPFAIL))):
+                # A clean probe clears a failure it answers for: "nothing to do" any failure (nothing is left that
+                # failed), "there is work" one of the probe itself (a failed run stays failing, and keeps its longer
+                # wait, until a run passes). "Account busy" (75) says nothing either way.
+                clean = seen.exit == 1 or (ok and state.get("failed_phase") == "probe")
+                if clean and (state.get("failing") or state.get("failures")):
+                    self._fact(routine, failing=False, failures=0, failing_since=None, failed_phase=None)
+                    if state.get("failing"):
+                        self.notifier.notify(Notice(f"routine:{routine.name}:{run_id}", f"routine {routine.name}",
+                                                    "works again", False))  # fmt: skip
                 if ok:
-                    return self._start(routine, state, "run")
+                    return self._start(routine, self._state(routine), "run")
                 self._fact(routine, phase="")
                 return ""
             return self._finished(routine, state, ok, seen, "probe" if phase == "probe" else "run")
@@ -138,11 +147,11 @@ class Routines:
         changes: dict[str, Any] = {"phase": "", "last_result": "ok" if ok else seen.state, "failing": not ok,
                                    "last_exit": seen.exit, "last_tail": seen.tail[-600:]}  # fmt: skip
         if ok:
-            changes.update(failures=0, failing_since=None)
+            changes.update(failures=0, failing_since=None, failed_phase=None)
         else:
             failures = _whole(state.get("failures")) + 1
             changes.update(failures=failures, failing_since=state.get("failing_since") or self.clock(),
-                           next_at=self.clock() + retry_after(routine, failures))  # fmt: skip
+                           next_at=self.clock() + retry_after(routine, failures), failed_phase=what_ran)  # fmt: skip
             if what_ran == "run":  # a failed run does not use up the day's runs
                 changes["runs_today"] = max(0, _whole(state.get("runs_today")) - 1)
         self._fact(routine, **changes)

@@ -17,6 +17,7 @@ from autopilot.gate.doctor import (
     prod_deploys,
     pushes_to,
     read_mounts,
+    renews_itself,
 )
 from autopilot.kernel.interfaces import BranchProtection, ForgeRejected, ForgeTemporaryError
 from autopilot.kernel.ledger import EventKind, Ledger
@@ -382,6 +383,37 @@ class HostChecks(unittest.TestCase):
         now[0] += 86400
         doctor.run_once()
         self.assertEqual(len(doctor.ledger.events()), events + 1)
+
+    def test_a_login_that_renews_itself_is_not_warned_about_however_short_its_access_token(self) -> None:
+        now = [1_000_000.0]
+        # An hour and ten days left on the access tokens the sync copies every few minutes: no warning. The long-lived
+        # token that cannot renew itself is warned about two weeks ahead.
+        expiry = {"agy": now[0] + 3600, "codex": now[0] + 10 * 86400, "claude": now[0] + 12 * 86400}
+        doctor = self.doctor(
+            logins={"agy": "agy", "codex": "codex", "claude": "claude"},
+            login_expires=lambda login: expiry.get(login), login_renews=lambda login: login != "claude",
+            clock=lambda: now[0],
+        )  # fmt: skip
+        doctor.run_once(force=True)
+        self.assertEqual(doctor.ledger.facts("doctor:host")["doctor"]["problems"],  # type: ignore[index]
+                         ["login 'claude' for agent 'claude' expires in 12 days"])  # fmt: skip
+
+    def test_a_login_that_renews_itself_and_has_run_out_is_still_reported(self) -> None:
+        now = [1_000_000.0]
+        doctor = self.doctor(
+            logins={"agy": "agy"}, login_expires=lambda login: now[0] - 60, login_renews=lambda login: True,
+            login_problem=lambda login: "the login has expired", clock=lambda: now[0],
+        )  # fmt: skip
+        doctor.run_once(force=True)
+        self.assertEqual(doctor.ledger.facts("doctor:host")["doctor"]["problems"],  # type: ignore[index]
+                         ["login 'agy' for agent 'agy' is present and not expired"])  # fmt: skip
+
+    def test_a_seed_with_a_refresh_token_entry_renews_itself_and_a_long_lived_token_does_not(self) -> None:
+        self.assertTrue(renews_itself({"tokens": {"access_token": "a", "refresh_token": ""}}))
+        self.assertTrue(renews_itself({"token": {"access_token": "a", "refresh_token": "", "expiry": "x"}}))
+        self.assertTrue(renews_itself([{"refreshToken": ""}]))
+        self.assertFalse(renews_itself({"claudeAiOauth": {"accessToken": "a", "expiresAt": 1, "scopes": []}}))
+        self.assertFalse(renews_itself("refresh_token"))
 
     def test_a_host_look_that_raises_keeps_the_repositories_checked(self) -> None:
         def broken() -> list[tuple[str, str]]:

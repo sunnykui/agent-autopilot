@@ -7,6 +7,7 @@ import dataclasses
 
 from autopilot.gate.flow import Step
 from autopilot.kernel.interfaces import AgentResult, Budget, Sandbox, TaskPackage, Usage
+from autopilot.kernel.ledger import EventKind
 from autopilot.kernel.states import State
 from tests.test_flow import FAIL, FIX, PASS
 from tests.test_review_rounds import TICKET, Rounds
@@ -47,6 +48,17 @@ class CostStopTest(Rounds):
         self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
         said = self.t.notifier.sent[-1].body
         self.assertIn("this ticket has cost 24.00 USD (12.00 USD since you last resumed it)", said)
+
+    def test_a_ticket_in_flight_when_the_stop_is_switched_on_gets_its_allowance_from_then(self) -> None:
+        self.priced_writer(6.0)
+        self.t.review_agent.answers = [FAIL] * 8 + [PASS]
+        # Spent before the stop was switched on, with no allowance recorded: it does not count against the stop.
+        self.ledger.record(EventKind.COST, TICKET, {"stage": "writer", "agent": "w", "usd": 50.0})
+        flow = self.t.flow(ticket_cost_stop_usd=10.0)  # type: ignore[arg-type]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertEqual(self.ledger.facts(TICKET)["cost_allowance_base"], 50.0)
+        self.assertEqual(len(self.t.writer.started), 2)  # 56 USD, then 62 USD: the allowance of 10 from 50 is used
+        self.assertEqual(self.ledger.facts(TICKET)["cost_stop"], {"spent": 62.0, "base": 50.0, "limit": 10.0})
 
     def test_the_default_zero_never_stops(self) -> None:
         self.priced_writer(600.0)

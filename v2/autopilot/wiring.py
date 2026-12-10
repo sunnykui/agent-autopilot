@@ -55,7 +55,7 @@ from autopilot.gate.brake import Brake, Rules, reverted_tickets
 from autopilot.gate.broker import Broker
 from autopilot.gate.claims import HOST_ID, ClaimBook
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
-from autopilot.gate.doctor import Doctor, RepoSpec, read_mounts
+from autopilot.gate.doctor import Doctor, RepoSpec, read_mounts, renews_itself
 from autopilot.gate.e2e import E2eConfig
 from autopilot.gate.executor import BUILT_IN_PROTECTED, PatchRules, WriteExecutor
 from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
@@ -529,6 +529,14 @@ def _doctor(
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
+    def login_renews(login: str) -> bool:
+        """Whether the copied login is renewed by the sync (``renews_itself``); False when it cannot be read."""
+        assert seeds is not None
+        try:
+            return renews_itself(json.loads((seeds / f"{login}.json").read_text(encoding="utf-8"))["login"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     forge_table = _table(gate, "forge", "gate")
     token = forge_table.get("token_file")
     keep: dict[str, Path] = {"ledger folder": Path(str(gate["ledger"])).parent, "mirrors": Path(str(gate["mirrors"]))}
@@ -562,6 +570,7 @@ def _doctor(
         programs=tuple(s.write[0] for s in specs),
         logins=_by_login(specs) if seeds is not None else {},
         which=shutil.which, login_problem=login_problem, login_expires=login_expires,
+        login_renews=login_renews,
         token_file=Path(str(token)) if token else None, paths=keep, deps_cache=deps_cache, mounts=read_mounts,
         protection=getattr(forge, "branch_protection", None),
         environment_protected=getattr(forge, "environment_protected", None),

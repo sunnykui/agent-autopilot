@@ -207,6 +207,19 @@ def prod_deploys(files: Mapping[str, str], branch: str) -> list[ProdDeploy]:
 # -- where the gate keeps its files ----------------------------------------------------------------------------------
 
 
+def renews_itself(login: object) -> bool:
+    """Whether a seed's login is a copy of a login that renews itself: it holds a refresh token entry (blanked or
+    dropped from what runs get, see install/sync_logins.py), so the sync copies a fresh access token every few minutes
+    and its short expiry says nothing about the login running out. A long-lived token the owner made once has no
+    such entry: it runs out when its expiry says."""
+    if isinstance(login, dict):
+        return any(("refresh" in str(k).lower() and "token" in str(k).lower()) or renews_itself(v)
+                   for k, v in login.items())  # fmt: skip
+    if isinstance(login, list):
+        return any(renews_itself(v) for v in login)
+    return False
+
+
 def memory_disk(path: Path, mounts: Sequence[tuple[str, str]]) -> bool:
     """Whether ``path`` is on a memory disk: under a well-known memory folder or on a tmpfs mount."""
     text = str(path)
@@ -261,6 +274,9 @@ class Doctor:
     which: Callable[[str], str | None] = lambda name: None
     login_problem: Callable[[str], str] = lambda name: ""  # "" good; else what is wrong (empty: cannot tell)
     login_expires: Callable[[str], float | None] = lambda name: None  # when a login's copy runs out (None: unknown)
+    # whether a login's copy is renewed by the sync from the owner's own login (``renews_itself``); one that is not
+    # (a long-lived token) is warned about two weeks ahead, one that is only once it has run out
+    login_renews: Callable[[str], bool] = lambda name: False
     token_file: Path | None = None
     paths: Mapping[str, Path] = field(default_factory=dict)  # what the gate keeps where: label -> folder or file
     # where the gate looks for the launcher's dependency cache (None: no project keeps one)
@@ -432,7 +448,9 @@ class Doctor:
 
     def host_once(self, *, force: bool = False) -> None:
         """Once a day (and with ``force``), what is wrong on this host, kept for the daily report only: the host
-        findings that do not pass, and logins whose copy runs out within ``LOGIN_WARN_DAYS``. Reads files and the
+        findings that do not pass, and logins that run out: one that cannot renew itself (a long-lived token) within
+        ``LOGIN_WARN_DAYS``, one that renews itself only once its copy has run out (a failing host finding: its access
+        token lasts an hour or a few days and is renewed by the sync, so its expiry is no warning). Reads files and the
         mount table; runs no agent and holds nothing."""
         stored = self.ledger.facts(HOST).get(KEY)
         at = stored.get("at") if isinstance(stored, dict) else None
@@ -441,8 +459,8 @@ class Doctor:
             return
         problems = [f.what for f in self.host_findings() if not f.ok]
         for agent, login in sorted(self.logins.items()):
-            expires = self.login_expires(login)
-            if expires is not None and now < expires < now + LOGIN_WARN_DAYS * 86400:
+            expires = self.login_expires(login)  # one that has run out is a failing host finding already
+            if expires is not None and now < expires < now + LOGIN_WARN_DAYS * 86400 and not self.login_renews(login):
                 problems.append(f"login {login!r} for agent {agent!r} expires in {int((expires - now) // 86400)} days")
         self.ledger.record(EventKind.FACT, HOST, {KEY: {"at": now, "problems": problems[:MAX_HOST_PROBLEMS]}})
 

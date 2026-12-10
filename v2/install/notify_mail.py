@@ -20,7 +20,11 @@ names what is mailed: "urgent" (sent at once), "daily", "weekly"; ["daily"] mail
 ["daily", "weekly"] both reports. ``deadman_hour`` (optional, default 10): when the local time is past it and the
 log holds no daily report of today, one fixed mail says so (once a day, whatever ``kinds`` says): the gate that
 writes the report has probably stopped, and nothing else would tell the owner. The day the mailer starts (or first
-runs with this check) is not checked: it did not see that morning's log.
+runs with this check) is not checked: it did not see that morning's log. Nor is a gate that only just started (the
+host came back after that hour): the mail waits until the log has a line of today older than ``DEADMAN_GRACE``
+seconds, or, with no line of today at all, until the hour after ``deadman_hour``.
+``deadman_hour`` must be later than the hour the gate writes its daily report (its host.toml); this script cannot read
+that file, so nothing checks it: set it at least an hour after the report hour, or the mail comes every day.
 ``{subject}`` and ``{body}`` are replaced in whole arguments only (never a shell line). The body is HTML: the
 report's own (the gate escaped everything in it) when the line carries one of at most ``MAX_HTML`` bytes, else the
 text, escaped, in a ``<pre>``.
@@ -46,7 +50,8 @@ from html.parser import HTMLParser
 CONFIG_PATH = "/etc/autopilot/notify-mail.json"
 MAX_TRIES = 30
 MAX_URGENT_TRIES = 1440  # a day of passes: a notice the mail tool always refuses must not hold the rest forever
-DEADMAN_HOUR = 10  # local hour by which the day's report is expected in the log
+DEADMAN_HOUR = 10  # local hour by which the day's report is expected in the log (after the gate's report hour)
+DEADMAN_GRACE = 1800  # seconds the gate has been writing today before a missing report counts
 MAX_BODY = 6000
 MAX_HTML = 65536  # bytes of a report's HTML mailed as it is; one argument may hold 128 KiB, the HTML stays well under
 TIMEOUT = 60
@@ -241,14 +246,40 @@ def daily_days(lines):
     return days
 
 
+def first_today(lines, state, now):
+    """Keep in ``state`` when the log's first line of today (local) was written (its ``at``), from ``lines``."""
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    kept = state.get("first_line")
+    first = kept.get("at") if isinstance(kept, dict) and kept.get("day") == today else None
+    for _, raw in lines:
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        at = entry.get("at") if isinstance(entry, dict) else None
+        if isinstance(at, bool) or not isinstance(at, (int, float)) or at > now + 60:
+            continue
+        if time.strftime("%Y-%m-%d", time.localtime(at)) == today and (first is None or at < first):
+            first = at
+    state["first_line"] = {"day": today, "at": first} if first is not None else None
+
+
 def deadman(cfg, sender, state, now):
     """One fixed mail a day when the day's report is not in the log by ``deadman_hour``. Returns whether a mail
-    was due and could not be sent (it is tried again on the next pass, that day only)."""
+    was due and could not be sent (it is tried again on the next pass, that day only). A gate that only just started
+    is given time: the log must have a line of today older than ``DEADMAN_GRACE``, or none of today at all an hour
+    later."""
     local = time.localtime(now)
     today = time.strftime("%Y-%m-%d", local)
     hour = cfg.get("deadman_hour", DEADMAN_HOUR)
     if local.tm_hour < hour or today in (state.get("daily_seen"), state.get("deadman_sent")):
         return False
+    kept = state.get("first_line")
+    first = kept.get("at") if isinstance(kept, dict) and kept.get("day") == today else None
+    if first is None and local.tm_hour < hour + 1:
+        return False  # nothing written today yet: the gate may be starting; an hour later it is down
+    if first is not None and now - first < DEADMAN_GRACE:
+        return False  # the gate writes again since a short while: its report may come yet
     host = cfg.get("host") or socket.gethostname()[:40]
     title = f"主机 {host}：今天还没有日报，网关可能已停止"
     body = (f"{title}。\n到本地时间 {hour} 点，通知日志里还没有今天的日报。请在这台主机上查看："
@@ -277,6 +308,7 @@ def run(cfg, sender=send, clock=time.time):
     lines, _ = read_new(cfg["log"], state["offset"])
     # Seen in the log is what counts, mailed or not: a report behind a notice the mail tool refuses is there too.
     state["daily_seen"] = max(daily_days(lines) | {str(state.get("daily_seen") or "")})
+    first_today(lines, state, now)
     failed = mail_new(cfg, sender, state, lines)
     return 1 if deadman(cfg, sender, state, now) else failed
 

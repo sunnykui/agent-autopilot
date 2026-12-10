@@ -1121,22 +1121,25 @@ class TicketFlow:
                 return step
 
     def _ticket_cost(self, ticket: str) -> float:
-        """What the ticket's model runs have cost so far (USD): the sum of its cost events, every stage, every life;
-        a run whose cost is not known counts 0."""
-        return sum(float(usd) for e in self.ledger.events(kind=EventKind.COST, ticket_id=ticket)
-                   if not isinstance(usd := e.payload.get("usd"), bool) and isinstance(usd, (int, float)))  # fmt: skip
+        """What the ticket's model runs have cost so far (USD), every stage, every life (``Ledger.spent``)."""
+        return self.ledger.spent(ticket)
 
     def _cost_stop(self, ticket: str, cfg: RepoConfig) -> Step | None:
         """The hard cost stop (option work.ticket_cost_stop_usd; 0: off): a ticket whose cost since its allowance
         began (``cost_allowance_base``, the cost when the owner last resumed it, written with the resume) reaches the
         stop goes to the owner. A resume gives the same amount again, so the spend is bounded by the stop times the
-        owner's resumes."""
+        owner's resumes. A ticket with no allowance yet (one in flight when the stop was switched on) gets one that
+        starts now: its past cost is recorded as the base on this first look, and only what it costs from here
+        counts."""
         limit = self._lim(cfg).ticket_cost_stop_usd
         if limit <= 0:
             return None
         raw = self.ledger.facts(ticket).get("cost_allowance_base")
-        base = float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float)) else 0.0
         spent = self._ticket_cost(ticket)
+        if raw is None:
+            self._fact(ticket, cost_allowance_base=round(spent, 4))
+            return None
+        base = float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float)) else 0.0
         if spent < base + limit:
             return None
         since = f" ({spent - base:.2f} USD since you last resumed it)" if base else ""
@@ -1217,13 +1220,17 @@ class TicketFlow:
             return None  # this text could not be analysed: the work goes on without it, as before analysts
         # An analyst benched for failing again and again is not asked (and paid) again before its bench ends.
         free = [a for a in self.analysts if not self._benched(a.name, BENCH_ANALYSIS)]
+        if not free:  # every analyst is benched: a wait until the first bench ends, never a failed analysis
+            back = min(self._benched(a.name, BENCH_ANALYSIS) or self.clock() for a in self.analysts)
+            return self._wait_resource(ticket, "every analyst is benched until " + _when(back),
+                                       seconds=self._seconds_until(back))  # fmt: skip
         mark = max((e.seq for e in self.ledger.events(ticket_id=ticket)), default=0)
         try:
             found = self.analyst(cfg.repo).analyse(free, ticket, str(facts["base"]), title, body,
                                                    self._context_text(facts), protected=cfg.protected,
                                                    **self._files_arg(ticket, facts),
                                                    **self._decide_arg(cfg),
-                                                   **self._prior_arg(facts)) if free else None  # fmt: skip
+                                                   **self._prior_arg(facts))  # fmt: skip
         except LoginUnavailable as error:
             self._analysts_ran(ticket, mark, answered=False)
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
@@ -1409,6 +1416,7 @@ class TicketFlow:
         out of quota) is a fault of that analyst (``_agent_fault``); the analyst whose answer was taken (the last one
         that ran, ``answered``) did its job."""
         ran = ""
+        failed: dict[str, str] = {}  # each analyst's fault in this analysis, counted once (its retries included)
         for event in self.ledger.events(ticket_id=ticket, after=mark):
             payload = event.payload
             if event.kind is EventKind.COST and payload.get("stage") == ANALYSIS_STAGE:
@@ -1416,7 +1424,11 @@ class TicketFlow:
             elif (event.kind is EventKind.GATE_DECISION and payload.get("gate") == ANALYSIS_STAGE
                   and payload.get("decision") == "no_answer" and payload.get("agent")
                   and not str(payload.get("note", "")).startswith(EndReason.QUOTA.value)):  # fmt: skip
-                self._agent_fault(ticket, str(payload["agent"]), BENCH_ANALYSIS, str(payload.get("note", "")))
+                who, note = str(payload["agent"]), str(payload.get("note", ""))
+                if who not in failed or diagnosis.classify(failed[who]).environment:
+                    failed[who] = note  # a fault of the model counts over the environment's
+        for name, note in failed.items():
+            self._agent_fault(ticket, name, BENCH_ANALYSIS, note)
         if answered and ran:
             self._agent_ok(ran, BENCH_ANALYSIS)
 
@@ -1856,15 +1868,18 @@ class TicketFlow:
                                              since=since, rework_only=rework, late=late, raised=raised,
                                              adjudicator=judge, **files)  # fmt: skip
                 incremental = incremental or delta is not None
-                benched = 0.0
+                benched, first = 0.0, ""
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
-                    benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
+                    first = result.note
+                    benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, first)
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT and not benched:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
                                              rework_only=rework, late=late, raised=raised, adjudicator=judge,
                                              **files)  # fmt: skip
-                    if result.outcome is ReviewOutcome.REVIEWER_FAULT:
+                    # The attempt and its retry count once: the retry only when the first was not counted (it was
+                    # the environment's trouble).
+                    if result.outcome is ReviewOutcome.REVIEWER_FAULT and diagnosis.classify(first).environment:
                         benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
@@ -3098,18 +3113,18 @@ class TicketFlow:
         self, ticket: str, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
         findings: Sequence[str],
     ) -> Iterator[AgentAdapter]:  # fmt: skip
-        """The reviewers to ask, each family once. A family found out of quota while asking changes who is wanted:
-        the list is made again for the stand-ins before the ticket goes to sleep until that family's reset."""
+        """The reviewers to ask, each agent once. A family found out of quota, or an agent benched, while asking
+        changes who is wanted: the list is made again for the stand-ins (for a benched agent, first another agent of
+        its own family) before the ticket goes to sleep until that family's reset or that bench's end."""
         seen: set[str] = set()
         while not findings:  # defects are going back to the writer anyway: no more rooms for this round
-            batch = [a for a in self._with_stand_ins(ticket, head, required, family, asked)
-                     if a.capabilities().family not in seen]  # fmt: skip
+            batch = [a for a in self._with_stand_ins(ticket, head, required, family, asked) if a.name not in seen]
             if not batch:
                 return
             for agent in batch:
                 if findings:  # the reviewer before found blocking defects: this round goes back to the writer now
                     return
-                seen.add(agent.capabilities().family)
+                seen.add(agent.name)
                 yield agent
 
     def _with_stand_ins(
@@ -3117,28 +3132,35 @@ class TicketFlow:
     ) -> list[AgentAdapter]:  # fmt: skip
         """The reviewers to ask: ``_pick_reviewers``, but a family out of quota whose review is still needed gives
         way to another family of the same kind (the writer's or not) that is not out. None to give way to: it stays
-        in the list, and the review waits for its reset."""
+        in the list, and the review waits for its reset. A benched agent is only that agent: another agent of its
+        family that is not benched takes its place first (the family's review counts the same)."""
         wanted = self._pick_reviewers(required, family, self._wrote_all(self.ledger.facts(ticket)))
-        out = {a.capabilities().family for a in self.review_agents
-               if self._quota_back(a.capabilities().family) or self._benched(a.name, BENCH_REVIEW)}  # fmt: skip
+        out = {a.capabilities().family for a in self.review_agents if self._quota_back(a.capabilities().family)}
+        benched = {a.name for a in self.review_agents if self._benched(a.name, BENCH_REVIEW)}
         used = {a.capabilities().family for a in wanted}
         wrote = {family} | self._wrote_all(self.ledger.facts(ticket))
         picked: list[AgentAdapter] = []
         for agent in wanted:
             mine = agent.capabilities().family
-            if mine not in out or self._reviewed(ticket, head, mine, asked):
+            if (mine not in out and agent.name not in benched) or self._reviewed(ticket, head, mine, asked):
                 picked.append(agent)
                 continue
+            same = None if mine in out else next((a for a in self.review_agents
+                                                  if a not in wanted and a not in picked and a.name not in benched
+                                                  and a.capabilities().family == mine), None)  # fmt: skip
+            if same is not None:
+                picked.append(same)
+                continue
             stand_in = next((a for a in self.review_agents
-                             if a not in wanted and a.capabilities().family not in used | out
+                             if a not in wanted and a.name not in benched and a.capabilities().family not in used | out
                              # of the same kind: a family that wrote part of the head stands in only for one that
                              # did too (2026-12-09: a co-writer stood in for an independent family)
                              and (a.capabilities().family in wrote) == (mine in wrote)), None)  # fmt: skip
             if stand_in is None and mine not in wrote and any(
-                a.capabilities().family not in wrote | out | {mine} for a in wanted
+                a.capabilities().family not in wrote | out | {mine} and a.name not in benched for a in wanted
             ):  # SPEC §5.1: another family stays, the writer's own as a fresh session is the second one
                 stand_in = next((a for a in self.review_agents
-                                 if a not in wanted and a.capabilities().family == family
+                                 if a not in wanted and a.name not in benched and a.capabilities().family == family
                                  and family not in used | out), None)  # fmt: skip
             if stand_in is None:
                 picked.append(agent)
@@ -3176,35 +3198,43 @@ class TicketFlow:
         return out
 
     def _agent_fault(self, ticket: str, name: str, role: str, why: str) -> float:
-        """Count one failed run of agent ``name`` in ``role`` (a timeout, a crash, no usable answer). The
-        ``bench_after_faults``-th in a row within ``BENCH_SECONDS`` benches it for ``BENCH_SECONDS``, for every ticket
-        on this host, with a gate decision ``agent_benched``; returns when the bench ends (0: not benched). Only the
-        last ``bench_after_faults`` faults are kept, so the record stays small."""
+        """Count one failed run of agent ``name`` in ``role`` (a timeout, a crash, no usable answer); the caller counts
+        one attempt once, its retry included. The environment's trouble (``diagnosis.classify``: the network, a room,
+        a login) is not the model's fault and is not counted. The ``bench_after_faults``-th fault in a row within
+        ``BENCH_SECONDS`` benches it for ``BENCH_SECONDS``, for every ticket on this host, with a gate decision
+        ``agent_benched``, but only when those faults come from at least two tickets (one hard ticket is not the
+        model's fault either); returns when the bench ends (0: not benched). Only the last ``bench_after_faults``
+        faults are kept, so the record stays small. The record is shared by the ticket workers: it is read and written
+        under the bench lock, so one worker's success is never overwritten by another's older list."""
         limit = self.limits.bench_after_faults
-        if limit <= 0:
+        if limit <= 0 or diagnosis.classify(why).environment:
             return 0.0
         now, key = self.clock(), f"{BENCH_KEY}:{role}:{name}"
-        raw = self.ledger.facts(key).get("faults")
-        kept = [float(t) for t in (raw if isinstance(raw, list) else [])
-                if not isinstance(t, bool) and isinstance(t, (int, float)) and now - t < BENCH_SECONDS]  # fmt: skip
-        faults = [*kept, now][-limit:]
-        if len(faults) < limit:
-            self.ledger.record(EventKind.FACT, key, {"faults": faults})
-            return 0.0
-        until = now + BENCH_SECONDS
-        self.ledger.record_all([
-            (EventKind.FACT, key, {"faults": [], "until": until}),
-            (EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "agent_benched", "agent": name,
-                                               "role": role, "until": until, "faults": len(faults),
-                                               "note": redact(why)[:300]}),
-        ])  # fmt: skip
+        with locks.held(self.ledger.lock_path(BENCH_KEY)):
+            raw = self.ledger.facts(key).get("faults")
+            kept = [f for f in (raw if isinstance(raw, list) else []) if isinstance(f, dict)
+                    and not isinstance(at := f.get("at"), bool) and isinstance(at, (int, float))
+                    and now - at < BENCH_SECONDS]  # fmt: skip
+            faults = [*kept, {"at": now, "ticket": ticket}][-limit:]
+            if len(faults) < limit or len({str(f.get("ticket")) for f in faults}) < 2:
+                self.ledger.record(EventKind.FACT, key, {"faults": faults})
+                return 0.0
+            until = now + BENCH_SECONDS
+            self.ledger.record_all([
+                (EventKind.FACT, key, {"faults": [], "until": until}),
+                (EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "agent_benched", "agent": name,
+                                                   "role": role, "until": until, "faults": len(faults),
+                                                   "note": redact(why)[:300]}),
+            ])  # fmt: skip
         return until
 
     def _agent_ok(self, name: str, role: str) -> None:
-        """Agent ``name`` gave a usable answer in ``role``: its faults in a row start again from none."""
+        """Agent ``name`` gave a usable answer in ``role``: its faults in a row start again from none (under the bench
+        lock, like ``_agent_fault``)."""
         key = f"{BENCH_KEY}:{role}:{name}"
-        if self.ledger.facts(key).get("faults"):
-            self.ledger.record(EventKind.FACT, key, {"faults": []})
+        with locks.held(self.ledger.lock_path(BENCH_KEY)):
+            if self.ledger.facts(key).get("faults"):
+                self.ledger.record(EventKind.FACT, key, {"faults": []})
 
     def _seconds_until(self, moment: float) -> int:
         return max(1, math.ceil(moment - self.clock()))

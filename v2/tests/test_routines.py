@@ -189,6 +189,50 @@ class RoutinesTest(Base):
         self.assertIn("probe failed", " ".join(runner.run_once()))
         self.assertEqual([n.title for n in self.notifier.sent], ["routine pin"])
 
+    def test_a_probe_with_nothing_to_do_after_failures_clears_the_failing_and_its_longer_wait(self) -> None:
+        runner = self.runner(Routine("pin", run="pin", probe="pin-probe", interval=300, retry_seconds=180))
+        self.owner.results["pin-probe"] = 2
+        for _ in range(4):  # four probe failures in a row: failing, and the wait has grown
+            runner.run_once()
+            runner.run_once()
+            self.now[0] += 3600
+        state = self.ledger.facts("routine:pin")["routine"]
+        self.assertEqual((state["failing"], state["failures"]), (True, 4))  # type: ignore[index]
+        self.owner.results["pin-probe"] = 1  # nothing to do: nothing is failing any more
+        runner.run_once()
+        runner.run_once()
+        state = self.ledger.facts("routine:pin")["routine"]
+        self.assertEqual((state["failing"], state["failures"], state["failing_since"]),  # type: ignore[index]
+                         (False, 0, None))  # fmt: skip
+        self.assertEqual(self.notifier.sent[-1].body, "works again")
+        self.owner.results["pin-probe"] = 2  # the next failure starts at the short wait again
+        self.now[0] += 301
+        runner.run_once()
+        runner.run_once()
+        state = self.ledger.facts("routine:pin")["routine"]
+        self.assertEqual(state["failures"], 1)  # type: ignore[index]
+        self.assertEqual(state["next_at"] - self.now[0], 180)  # type: ignore[index]
+
+    def test_a_probe_that_finds_work_clears_its_own_failure_but_not_a_failing_run(self) -> None:
+        runner = self.runner(Routine("pin", run="pin", probe="pin-probe", interval=300, retry_seconds=180))
+        self.owner.results["pin-probe"] = 2
+        runner.run_once()
+        runner.run_once()
+        self.owner.results["pin-probe"] = 0
+        self.owner.results["pin"] = 2
+        self.now[0] += 400
+        runner.run_once()
+        runner.run_once()  # the probe found work: its failure is over, the run starts
+        self.assertIs(self.ledger.facts("routine:pin")["routine"]["failing"], False)  # type: ignore[index]
+        runner.run_once()  # the run fails
+        state = self.ledger.facts("routine:pin")["routine"]
+        self.assertEqual((state["failing"], state["failures"]), (True, 1))  # type: ignore[index]
+        self.now[0] += 400
+        runner.run_once()
+        runner.run_once()  # the probe finds work again: the run's failure stands until a run passes
+        state = self.ledger.facts("routine:pin")["routine"]
+        self.assertEqual((state["failing"], state["failures"]), (True, 1))  # type: ignore[index]
+
     def test_a_probe_that_found_the_account_busy_is_not_now_not_a_failure(self) -> None:
         runner = self.runner(Routine("pin", run="pin", probe="pin-probe", interval=300))
         self.owner.results["pin-probe"] = 75  # the shared account's lock was not free within the wait
@@ -371,6 +415,15 @@ class FixForwardTest(AcceptanceTest):
         self.assertEqual(facts["fix_forwards"], 1)
         self.assertEqual(self.ledger.slots_in_use(), 1)
         self.assertEqual(self.spec_notes(), [])  # no owner involved yet
+
+    def test_a_fix_forward_starts_a_fresh_cost_allowance_so_the_repair_is_not_stopped_at_once(self) -> None:
+        ticket = self.merged(1)
+        self.ledger.record(EventKind.COST, ticket, {"stage": "writer", "agent": "w", "usd": 42.5})
+        self.ledger.record(EventKind.FACT, ticket, {"cost_allowance_base": 0.0})
+        acceptance = self.acceptance(max_fix_forwards=2)
+        self.round(acceptance, failedIssues={"1": "help button not found"})
+        self.assertIs(self.ledger.ticket(ticket).state, State.RUNNING)
+        self.assertEqual(self.ledger.facts(ticket)["cost_allowance_base"], 42.5)
 
     def test_the_fixes_are_bounded_then_the_owner_decides(self) -> None:
         ticket = self.merged(1)

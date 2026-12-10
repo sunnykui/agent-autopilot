@@ -2,6 +2,9 @@
 # Mail the owner what the gate wants them to see (see notify_mail.py).
 #
 #   sudo ./notify.sh install CONFIG.json     CONFIG.json: log, state, run_as, argv (holds the recipient)
+#                                            (example and options in notify_mail.py; its deadman_hour, default 10,
+#                                            must be at least an hour after the gate's [report] hour in host.toml,
+#                                            default 9: nothing checks that)
 #   sudo ./notify.sh test                    mail one test notice now
 #   sudo ./notify.sh remove
 #

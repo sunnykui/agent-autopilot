@@ -285,6 +285,12 @@ class Ledger:
             merged.update(event.payload)
         return merged
 
+    def spent(self, ticket_id: str) -> float:
+        """What the ticket's model runs have cost so far (USD): the sum of its cost events, every stage, every life;
+        a run whose cost is not known counts 0."""
+        return sum(float(usd) for e in self.events(kind=EventKind.COST, ticket_id=ticket_id)
+                   if not isinstance(usd := e.payload.get("usd"), bool) and isinstance(usd, (int, float)))  # fmt: skip
+
     def tickets(self, *states: State) -> list[str]:
         """Ticket ids, oldest first, optionally only those in ``states``."""
         rows = self._db.execute("SELECT ticket_id, state FROM tickets ORDER BY rowid").fetchall()
