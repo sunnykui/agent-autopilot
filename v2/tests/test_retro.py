@@ -138,5 +138,35 @@ class TicketEvidenceTest(unittest.TestCase):
         self.assertIn("run the tests", prompt)  # named as forbidden
 
 
+class StoredPlatitudesTest(unittest.TestCase):
+    """The generic lessons the live ledger held on 2026-12-09, which the first filter let through."""
+
+    def test_the_generic_lessons_found_in_the_live_ledger_are_process_platitudes(self) -> None:
+        from autopilot.gate.retro import process_platitude
+
+        for text in (
+            "After addressing review feedback, recheck the affected behavior and its callers before requesting another review.",  # noqa: E501
+            "After fixing a review finding, check related code paths for the same underlying mistake before resubmitting.",  # noqa: E501
+            "Before requesting review, check that the tests cover each acceptance criterion and run the relevant suite.",  # noqa: E501
+            "Before requesting review, trace each acceptance criterion through the changed behavior and verify the expected result.",  # noqa: E501
+            "Before resubmitting, verify every review finding against the revised patch.",
+            "Before sending a patch for review, check that the tests verify the behavior the patch changes.",
+            "Check that tests assert the expected behavior for every changed path before requesting review.",
+            "Run the relevant tests after the first coherent change so failures can guide the next edit.",
+            "Run the relevant tests as soon as the first implementation is ready so failures can inform the next edit.",
+            "Run the repository’s fast test suite after each patch and fix any failures before handing it off.",
+        ):
+            self.assertTrue(process_platitude(text), text)
+
+    def test_a_lesson_that_names_a_mechanism_is_kept(self) -> None:
+        from autopilot.gate.retro import process_platitude
+
+        for text in (
+            "A stream that ends with an SSE error event must also end the history replay path with status 409.",
+            "The seed helper ensureSeed() must check that the cached automation still exists after cleanupUat ran.",
+        ):
+            self.assertEqual(process_platitude(text), "", text)
+
+
 if __name__ == "__main__":
     unittest.main()

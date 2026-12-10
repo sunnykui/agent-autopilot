@@ -212,6 +212,18 @@ PROCESS_PLATITUDES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"|\b(all )?tests? (pass|are green)\b")),
     ("double-check", re.compile(r"(?i)\bdouble[- ]check|\bpay (close )?attention\b")),
     ("review your own work", re.compile(r"(?i)\breview (your|the) (own )?(changes?|work|code|diff)\b|\bself-review")),
+    # Found in the live ledger on 2026-12-09: every lesson the first filter kept was still one of these.
+    ("check each criterion", re.compile(r"(?i)\bacceptance criteri(on|a)\b")),
+    ("before the review", re.compile(
+        r"(?i)\b(before|after|prior to) (re-?submitting|hand(ing)? (it |the work )?off"
+        r"|request(ing)? (another |a )?review"
+        r"|send(ing)? (a |the )?(patch|change|work) (for|to) review|address(ing)? (the )?review)\b"
+        r"|\bbefore (requesting|asking for) (another |a )?review\b")),
+    ("answer the review", re.compile(
+        r"(?i)\b(every|each|all|a|the|outstanding) (outstanding )?review (findings?|feedback|comments?)\b")),
+    ("run the relevant tests", re.compile(
+        r"(?i)\b(re-?)?run (the )?(relevant|affected|related|repository[’']s|fast|unit)[\w ’']{0,30}(tests?|suite)\b"
+        r"|\b(check|verify|ensure|make sure) (that )?(the )?tests (cover|verify|assert|exercise)\b")),
 )
 # What makes a sentence concrete: a number, a code name (dotted, slashed, snake_case or camelCase, a call), an
 # assignment or option, an acronym, or a quoted name.
