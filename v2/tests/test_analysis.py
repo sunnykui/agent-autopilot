@@ -23,6 +23,41 @@ class AnalysisTest(unittest.TestCase):
         self.assertIn("[browser] a 390x844 phone shows the button", found.for_writer())
         self.assertEqual(Analysis.from_fact(found.to_fact()), found)
 
+    def test_the_invariants_are_kept_shown_to_the_writer_and_the_reviewers_and_round_trip(self) -> None:
+        found = parse(answer(invariants=["login keeps the session cookie", "  ", "orders stay idempotent"]))
+        assert found is not None
+        self.assertEqual(found.invariants, ("login keeps the session cookie", "orders stay idempotent"))
+        for shown in (found.for_writer(), found.for_review()):
+            with self.subTest(shown=shown[:30]):
+                self.assertIn("- login keeps the session cookie", shown)
+                self.assertIn("- orders stay idempotent", shown)
+        self.assertEqual(Analysis.from_fact(found.to_fact()), found)
+
+    def test_an_analysis_without_invariants_shows_no_invariants_section(self) -> None:
+        found = parse(answer())
+        assert found is not None
+        self.assertEqual(found.invariants, ())
+        self.assertNotIn("never break", found.for_writer() + found.for_review())
+
+    def test_a_record_written_before_invariants_existed_loads_with_none(self) -> None:
+        old = parse(answer())
+        assert old is not None
+        record = old.to_fact()
+        del record["invariants"]  # what the ledger holds from before the field
+        loaded = Analysis.from_fact(record)
+        assert loaded is not None
+        self.assertEqual((loaded.invariants, loaded.plan), ((), "p"))
+
+    def test_at_most_four_invariants_are_kept(self) -> None:
+        found = parse(answer(invariants=[f"path {n}" for n in range(9)]))
+        assert found is not None
+        self.assertEqual(len(found.invariants), 4)
+
+    def test_the_prompt_asks_for_the_invariants_the_change_must_not_break(self) -> None:
+        text = " ".join(PROMPT.split())
+        self.assertIn("invariants", text)
+        self.assertIn("must never break", text)
+
     def test_what_is_not_an_answer(self) -> None:
         for bad in (
             "no json",

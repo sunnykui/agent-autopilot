@@ -1100,7 +1100,8 @@ class TicketFlow:
             found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body,
                                                    self._context_text(facts), protected=cfg.protected,
                                                    **self._files_arg(ticket, facts),
-                                                   **self._decide_arg(cfg))  # fmt: skip
+                                                   **self._decide_arg(cfg),
+                                                   **self._prior_arg(facts))  # fmt: skip
         except LoginUnavailable as error:
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
         except SandboxBusy as error:
@@ -1247,6 +1248,13 @@ class TicketFlow:
 
     def _decide_arg(self, cfg: RepoConfig) -> dict[str, Any]:
         return {"decide": True} if cfg.decide_ambiguities else {}  # only when on: analysts without it keep working
+
+    def _prior_arg(self, facts: Mapping[str, object]) -> dict[str, Any]:
+        """The earlier analysis of this ticket, when it holds evidence of an investigation: a new analysis (an
+        edit, a comment) builds on it instead of looking into the same things again. Only when there is one:
+        analysts without the parameter keep working."""
+        found = Analysis.from_fact(facts.get("analysis"))
+        return {"prior": found} if found is not None and found.evidence else {}
 
     def _files_arg(self, ticket: str, facts: Mapping[str, object]) -> dict[str, Any]:
         found = self._images(ticket, facts)
