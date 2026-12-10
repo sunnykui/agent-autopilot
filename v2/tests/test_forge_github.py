@@ -755,5 +755,29 @@ class TicketContextReadsTest(GitHubTest):
         self.assertIsNone(other.body)  # the host gave no body: nothing is known about it
 
 
+    def test_skipped_required_check_on_base_branch_is_not_failed(self) -> None:
+        base = "/repos/o/r"
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(
+                200, {"contexts": ["typecheck", "ai-review"]}, {}
+            ),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(
+                200,
+                {
+                    "check_runs": [
+                        {"name": "typecheck", "status": "completed", "conclusion": "success", "id": 1},
+                        {"name": "ai-review", "status": "completed", "conclusion": "skipped", "id": 2},
+                    ]
+                },
+                {},
+            ),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": []}, {}),
+        }
+        forge = self.forge(routes)[0]
+        # On a PR head (settle=True), a skipped required check still fails.
+        self.assertIs(forge.check_state("o/r", SHA, "main", settle=True), CheckState.FAILED)
+        # On the base branch itself (settle=False), PR-only checks complete as skipped on push and do not mark base red.
+        self.assertIs(forge.check_state("o/r", SHA, "main", settle=False), CheckState.PASSED)
+
 if __name__ == "__main__":
     unittest.main()

@@ -613,8 +613,11 @@ class GitHubForge:
             if run.get("status") != "completed":
                 state = "pending"
             else:
-                # A skipped required job did not test this head, so it is not green.
-                state = "passed" if run.get("conclusion") in ("success", "neutral") else "failed"
+                # A skipped required job did not test a PR head, so it is not green. On the base branch itself
+                # (settle=False), PR-only required checks (e.g. ai-review) complete as skipped on push events and
+                # must not falsely mark the base branch red.
+                ok = ("success", "neutral", "skipped") if not settle else ("success", "neutral")
+                state = "passed" if run.get("conclusion") in ok else "failed"
             if state == "failed" and name in required:
                 failed_at.append(run.get("completed_at"))
             # Two apps may report one name: the worse stands (failed, then pending, then passed), whatever the order
