@@ -12,6 +12,7 @@ from pathlib import Path
 from autopilot.gate import e2e
 from autopilot.gate.acceptance import Acceptance, AcceptSpec
 from autopilot.gate.flow import RepoConfig, Step, TicketFlow
+from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.references import MAX_IMAGES, TicketContext, collect, load_images
 from autopilot.gate.rooms import collect_patch, stage_ticket_files, stage_workspace
 from autopilot.kernel.interfaces import (
@@ -141,6 +142,46 @@ class WriterAndGateTest(Harness):
         both = ["a/b/c.spec.ts", "a.spec.ts"]
         self.assertEqual(e2e.matching(both, ("**/*.spec.ts",)), both)
         self.assertEqual(e2e.matching(["e2e/sub/a.spec.tsx"], ("e2e/**/*.spec.ts",)), [])
+
+    def test_the_folders_of_the_specs_are_what_their_globs_fix_before_the_first_wildcard(self) -> None:
+        rules = e2e.E2eConfig(("apps/web/tests/e2e/**/*.spec.ts", "apps/web/e2e/*.spec.ts", "**/*.spec.ts",
+                               "docs/e2e/one.spec.ts", "apps/web/e2e/*.spec.ts"))  # fmt: skip
+        self.assertEqual(e2e.spec_dirs(rules), ["apps/web/tests/e2e/", "apps/web/e2e/", "docs/e2e/"])
+        self.assertEqual(e2e.spec_dirs(e2e.E2eConfig()), [])
+
+    def test_the_writer_room_of_a_browser_case_has_the_project_of_the_specs(self) -> None:
+        # 2026-12-09: the analysis named only back-end files, so the first writer room had no node_modules of the
+        # web project the browser spec is written in.
+        rules = e2e.E2eConfig(("apps/web/e2e/**/*.spec.ts",))
+        web = TestProject("apps/web", "vitest", "v")
+        for answer, wanted in ((BROWSER, True), (UNIT_ONLY.replace('"files": []', '"files": ["calc.py"]'), False)):
+            with self.subTest(browser=wanted):
+                self.setUp()
+                self.h.writer.script = f"{FIX} && mkdir -p apps/web/e2e && echo x > apps/web/e2e/a.spec.ts"
+                first = self.writer_scopes(self.flow(answer, rules)[0])[0]
+                self.assertIn("calc.py", first)  # what the analysis names
+                self.assertEqual(any(web.owns(path) for path in first), wanted)
+
+    def writer_scopes(self, flow: TicketFlow) -> list[list[str]]:
+        """The scope each writer room of one pass was staged for."""
+        seen: list[list[str]] = []
+        checkers = flow.checkers
+
+        def recording(repo: str):  # type: ignore[no-untyped-def]
+            checker = checkers(repo)
+            checker.stage_writer_deps = lambda room, tree, scope=(): seen.append(list(scope)) or ""  # type: ignore[method-assign,func-returns-value]
+            return checker
+
+        flow.checkers = recording
+        flow.run_once()
+        return seen
+
+    def test_a_writer_room_with_nothing_known_still_gets_every_project(self) -> None:
+        # The analysis could not be made, so the spec is required, but an empty scope already copies every project.
+        flow = self.h.flow()
+        cfg = RepoConfig(REPO, assignee="me", e2e_rules=e2e.E2eConfig(("apps/web/e2e/*.spec.ts",)))
+        flow._unanalysed = lambda facts: True  # type: ignore[method-assign]
+        self.assertEqual(flow._writer_scope({}, self.h.mirror, cfg), [])
 
 
 class FixForwardThroughTheFlowTest(Harness):

@@ -1249,9 +1249,11 @@ class TicketFlow:
         found = self._images(ticket, facts)
         return {"files": found} if found else {}
 
-    def _writer_scope(self, facts: Mapping[str, object], mirror: Mirror) -> list[str]:
+    def _writer_scope(self, facts: Mapping[str, object], mirror: Mirror, cfg: RepoConfig) -> list[str]:
         """The files a writer round is known to be about: what the candidate changes already (a rework) and what the
-        analysis names. Empty when neither is known (the writer's room then gets every project's dependencies)."""
+        analysis names, and with those, when the writer has to add an end-to-end spec, the folders of the specs (so
+        the room of round one has that project's dependencies too). Empty when neither is known (the writer's room
+        then gets every project's dependencies)."""
         scope: list[str] = []
         head, base = facts.get("head"), facts.get("base")
         if isinstance(head, str) and head and isinstance(base, str) and base:
@@ -1262,6 +1264,8 @@ class TicketFlow:
         analysis = self._analysis(facts)
         if analysis is not None:
             scope += list(analysis.files)
+        if scope and e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
+            scope += e2e.spec_dirs(cfg.e2e_rules)
         return scope
 
     def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:
@@ -1389,7 +1393,7 @@ class TicketFlow:
                 # The base's cached dependencies, so the writer type-checks and runs related tests itself before it
                 # hands the patch back (2026-12-08: rounds were spent on type errors the writer could not see).
                 ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(start),
-                                                                  self._writer_scope(facts, mirror))  # fmt: skip
+                                                                  self._writer_scope(facts, mirror, cfg))  # fmt: skip
                 run_task = dataclasses.replace(task, instructions=task.instructions + ready) if ready else task
                 result = writer.run(room, run_task, Budget(self._lim(cfg).work_timeout))
                 patch = _collect(room, baseline, result)
@@ -1566,6 +1570,16 @@ class TicketFlow:
         step = self._review(ticket, cfg, base, head, required, writer_family, paths)
         if step is not None:
             return step
+        # The base may have moved during the tests and reviews: a change pushed on the old one is only sent back as
+        # conflicting seconds later (app #307, 2026-12-09: twice 13-22 s after the push), so it is brought up first.
+        # A ticket that used up its syncs is pushed as before: a move that conflicts is ``settle``'s to handle. This
+        # comes before a rule change asks for the owner's signature: they sign the head that is pushed, not one the
+        # sync then replaces.
+        try:
+            if _int(facts.get("base_syncs")) < MAX_BASE_SYNCS and self._base_moved(ticket, cfg):
+                return self._sync_base(ticket, cfg, running=True, why="")
+        except ForgeTemporaryError as error:
+            return self._wait_resource(ticket, f"could not fetch: {error}")
         if self._mark_rules(ticket, cfg, head, paths):
             protected = [p for p in paths if is_protected(p, cfg.protected)]
             return self._wait_approval(ticket, RULES, head, (
@@ -1575,14 +1589,6 @@ class TicketFlow:
         halted = self._halt(ticket, cfg)  # reviews take long: nothing is pushed for an issue closed meanwhile
         if halted is not None:
             return halted
-        # The base may have moved during the tests and reviews: a change pushed on the old one is only sent back as
-        # conflicting seconds later (app #307, 2026-12-09: twice 13-22 s after the push), so it is brought up first.
-        # A ticket that used up its syncs is pushed as before: a move that conflicts is ``settle``'s to handle.
-        try:
-            if _int(facts.get("base_syncs")) < MAX_BASE_SYNCS and self._base_moved(ticket, cfg):
-                return self._sync_base(ticket, cfg, running=True, why="")
-        except ForgeTemporaryError as error:
-            return self._wait_resource(ticket, f"could not fetch: {error}")
         return self._publish(ticket, cfg, Candidate(ticket, base, head, tuple(paths)), required, writer_family)
 
     def _review(
@@ -2508,13 +2514,31 @@ class TicketFlow:
             return []
         return [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message}" for p in chosen.findings][:40]
 
-    def _stuck_spots(self, ticket: str, rounds_in_a_row: int) -> tuple[list[ReviewRound], set[tuple[str, str]]]:
-        """The last ``rounds_in_a_row`` review rounds since the owner last resumed, and the (file, category) every one
-        of them blocked on; no spots when there are fewer rounds or one of them passed."""
-        rounds = self._review_rounds(ticket, after=self._resume_seq(ticket))[-rounds_in_a_row:]
+    def _stuck_spots(
+        self, ticket: str, rounds_in_a_row: int, *, skip: int = 0
+    ) -> tuple[list[ReviewRound], set[tuple[str, str]]]:  # fmt: skip
+        """The last ``rounds_in_a_row`` review rounds since the owner last resumed (``skip``: before the newest
+        ``skip`` ones), and the (file, category) every one of them blocked on; no spots when there are fewer rounds or
+        one of them passed. A round on the head the ticket held at the resume is left out: that head is judged again
+        as it stands (a narrowed issue may let it pass), and no writer has touched it since (2026-12-09: its failed
+        re-review used up one of the writer's rounds)."""
+        since = self._resume_seq(ticket)
+        old = self._head_at(ticket, since)
+        rounds = [r for r in self._review_rounds(ticket, after=since) if not old or r.head != old]
+        rounds = rounds[: len(rounds) - skip][-rounds_in_a_row:]
         if len(rounds) < rounds_in_a_row or not all(r.findings for r in rounds):
             return rounds, set()
         return rounds, {spot for spot in set.intersection(*(r.spots() for r in rounds)) if spot[0]}
+
+    def _head_at(self, ticket: str, seq: int) -> str:
+        """The candidate head the ticket held at event ``seq`` ("" when none)."""
+        head = ""
+        for event in self.ledger.events(kind=EventKind.FACT, ticket_id=ticket):
+            if event.seq > seq:
+                break
+            if "head" in event.payload:
+                head = str(event.payload["head"] or "")
+        return head
 
     def _family_reset(self, ticket: str, facts: Mapping[str, object], findings: Sequence[str]) -> Step | None:
         """Before a third round on the same place (2026-12-08): once per life of the ticket, a writer of a family
@@ -2548,17 +2572,30 @@ class TicketFlow:
 
     def _stuck(self, ticket: str) -> str:
         """Why the rework does not converge, or "" (SPEC §5.3): the last ``STUCK_ROUNDS`` review rounds since the
-        owner last resumed all have blocking findings, and one file and category is among them in every round."""
+        owner last resumed all have blocking findings, and one file and category is among them in every round. When
+        the blocking findings of those rounds fell each round, down to one, the rework does converge: one more round
+        is given, and when that one does not pass either, the owner decides (2026-12-09: a long file went 3 -> 2 -> 1
+        and was stopped at the last finding)."""
         rounds, spots = self._stuck_spots(ticket, STUCK_ROUNDS)
-        if not spots:
+        if spots and _falling_to_one(rounds):
             return ""
+        extra = False
+        if not spots:
+            earlier, spots = self._stuck_spots(ticket, STUCK_ROUNDS, skip=1)
+            if not spots or not _falling_to_one(earlier) or not rounds or not rounds[-1].findings:
+                return ""
+            rounds, extra = [*earlier, rounds[-1]], True
         lines = []
         for number, r in enumerate(rounds, 1):
-            here = [p.finding for p in r.findings if (locate(p.finding.path)[0], p.finding.category) in spots][:2]
+            here = [p.finding for p in r.findings
+                    if (extra and r is rounds[-1]) or (locate(p.finding.path)[0], p.finding.category) in spots][:2]
             lines += [f"round {number} ({r.head[:8]}): [{f.severity}] {f.path}: {f.message[:200]}" for f in here]
         where = ", ".join(sorted(f"{file} ({category})" for file, category in spots))
+        what = (f"{STUCK_ROUNDS} rounds in a row blocked on the same place, {where}, with fewer findings each time, "
+                "and the one more round given for that did not pass either" if extra else
+                f"each of the last {STUCK_ROUNDS} rounds blocked on the same place, {where}")  # fmt: skip
         return (
-            f"the review does not converge: each of the last {STUCK_ROUNDS} rounds blocked on the same place, {where}, "
+            f"the review does not converge: {what}, "
             "although the writer fixed what was reported each time. " + " | ".join(lines)
             + ". The acceptance criteria may be too open: narrow them in the issue (say which cases are out of scope "
             "or allowed), then resume the ticket"
@@ -3181,6 +3218,12 @@ class ReviewRound:
     def spots(self) -> set[tuple[str, str]]:
         """The (file, category) places its blocking findings are about."""
         return {(locate(p.finding.path)[0], p.finding.category) for p in self.findings}
+
+
+def _falling_to_one(rounds: Sequence[ReviewRound]) -> bool:
+    """The blocking findings of ``rounds`` fell strictly from each round to the next, and the newest has one."""
+    counts = [len(r.findings) for r in rounds]
+    return bool(counts) and counts[-1] == 1 and all(a > b for a, b in zip(counts, counts[1:], strict=False))
 
 
 def _when(moment: float) -> str:

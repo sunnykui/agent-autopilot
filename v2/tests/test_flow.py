@@ -314,6 +314,31 @@ class FlowTest(unittest.TestCase):
                    if e.payload.get("kind") == "approval" and e.payload.get("head_sha") == new]  # fmt: skip
         self.assertEqual((carried[-1]["verdict"], carried[-1].get("carried_from")), ("pass", head))
 
+    def test_a_rule_change_whose_base_moved_during_its_reviews_is_synced_before_the_owner_is_asked(self) -> None:
+        # The owner signed a head, the push found the base moved, and the synced head was signed a second time.
+        self.writer.script = FIX + " && echo 'python3 -m unittest' >> ../repo/.autopilot/verify"
+        flow = self.flow()
+        second = ScriptedReviewer("fam-third", [PASS], name="second")
+        flow.review_agents = [self.review_agent, second]
+        review, moved = second.run, list[str]()
+
+        def review_then_move(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            if not moved:  # another ticket merges while this one is reviewed
+                (self.origin / "README.md").write_text("other work\n")
+                git(self.origin, "add", "-A")
+                git(self.origin, "commit", "-qm", "another ticket")
+                moved.append(git(self.origin, "rev-parse", "HEAD"))
+            return review(sandbox, task, budget)
+
+        second.run = review_then_move  # type: ignore[method-assign]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        head = self.head_of("o/r#1")
+        self.assertEqual(self.mirror.resolve(f"{head}^"), moved[0])  # made on the moved base before the owner was asked
+        self.assertEqual(self.ledger.facts("o/r#1")["needs_approval"], {"category": "rules", "head": head})
+        asked = [n for n in self.notifier.sent if ":approval:" in n.dedupe_key]
+        self.assertEqual(len(asked), 1)
+
     def test_a_rule_file_that_differs_after_the_update_waits_for_a_new_signature(self) -> None:
         flow, head = self.rule_change()
         ticket = "o/r#1"

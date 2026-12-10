@@ -59,6 +59,18 @@ def matching(paths: Sequence[str], globs: Sequence[str]) -> list[str]:
     return [p for p in paths if any(_glob(g).match(p) for g in globs)]
 
 
+def spec_dirs(config: E2eConfig) -> list[str]:
+    """The folders the spec globs fix before their first wildcard (``apps/web/e2e/**/*.spec.ts``: ``apps/web/e2e/``),
+    each once, in order; a glob that starts with a wildcard fixes none."""
+    found: list[str] = []
+    for pattern in config.specs:
+        fixed = re.split(r"[*?\[]", pattern, maxsplit=1)[0]
+        folder = fixed[: fixed.rfind("/") + 1]
+        if folder and folder not in found:
+            found.append(folder)
+    return found
+
+
 def needs_spec(
     analysis: Analysis | None, config: E2eConfig, *, unanalysed: bool = False, changed: Sequence[str] | None = None
 ) -> bool:

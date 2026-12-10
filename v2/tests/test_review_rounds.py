@@ -36,6 +36,13 @@ def verdict(severity: str, path: str, message: str, category: str = "correctness
     return json.dumps({"verdict": "fail" if severity != "low" else "pass", "findings": [found]})
 
 
+def several(count: int) -> str:
+    """A failing verdict with ``count`` high findings in calc.py."""
+    found = [{"severity": "high", "path": "calc.py", "message": f"defect {n}", "category": "correctness"}
+             for n in range(count)]  # fmt: skip
+    return json.dumps({"verdict": "fail", "findings": found})
+
+
 @dataclass
 class QuotaReviewer:
     """Out of quota (with the CLI's words) for the first ``out`` runs, then passes."""
@@ -307,9 +314,60 @@ class StuckTest(Rounds):
         self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
         flow.resume(TICKET)
         flow.run_once()
-        # The candidate was judged again as it stood (round one since the resume), then two more writer runs.
-        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS + STUCK_ROUNDS - 1)
+        # The candidate was judged again as it stood, then three more writer runs (2026-12-09: the re-review of the
+        # head no writer touched since the resume used up one of them).
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS + STUCK_ROUNDS)
+        self.assertEqual(len(self.t.review_agent.seen), STUCK_ROUNDS + 1 + STUCK_ROUNDS)
         self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+
+    def test_a_failed_re_review_of_the_old_head_after_a_plain_resume_is_not_counted(self) -> None:
+        flow = self.t.flow()
+        self.ledger.create_ticket(TICKET, REPO)
+        found = [{"severity": "high", "path": "calc.py", "message": "m", "category": "correctness"}]
+        self.ledger.record(EventKind.FACT, TICKET, {"head": "h1"})
+        self.ledger.record_evidence(TICKET, "review", "h1", Verdict.FAIL, family="f", detail={"findings": found})
+        self.ledger.record(EventKind.HUMAN_ACTION, TICKET, {"action": "resume", "fresh": False})
+        for head in ("h1", "h2", "h3"):  # the old head judged again, then two writer rounds
+            self.ledger.record_evidence(TICKET, "review", head, Verdict.FAIL, family="f", detail={"findings": found})
+        self.assertEqual(flow._stuck(TICKET), "")
+        self.ledger.record_evidence(TICKET, "review", "h4", Verdict.FAIL, family="f", detail={"findings": found})
+        self.assertIn("does not converge", flow._stuck(TICKET))
+
+    def test_blocking_findings_that_fall_to_one_get_one_more_round(self) -> None:
+        # 2026-12-09: in a long file the blocking findings fell 3 -> 2 -> 1 and the ticket was stopped at the last one.
+        self.t.review_agent.answers = [several(3), several(2), several(1), PASS]
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS + 1)
+
+    def test_the_extra_round_that_still_blocks_waits_for_the_owner(self) -> None:
+        self.t.review_agent.answers = [several(3), several(2), several(1)]  # the last repeats
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS + 1)
+        self.assertIn("does not converge", self.notifier_text())
+
+    def test_the_extra_round_that_blocks_elsewhere_still_waits_for_the_owner(self) -> None:
+        self.t.review_agent.answers = [several(3), several(2), several(1), verdict("high", "other.py", "a new place")]
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS + 1)
+        why = self.notifier_text()
+        self.assertIn("one more round given for that did not pass either", why)
+        self.assertIn("round 4", why)
+        self.assertIn("other.py: a new place", why)
+
+    def test_blocking_findings_that_do_not_fall_stop_after_three_rounds(self) -> None:
+        self.t.review_agent.answers = [several(2)]  # 2 -> 2 -> 2
+        self.t.writer.script = self.CHURN
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS)
 
 
     def test_after_a_plain_resume_the_rounds_stay_late_and_a_medium_finding_is_a_follow_up(self) -> None:
