@@ -36,6 +36,13 @@ from autopilot.kernel.redact import redact
 REVIEW = "review"
 BLOCKING = frozenset({"high", "medium"})  # SPEC §5.3: medium blocks until the review exam says otherwise
 
+RUBRICS_NOTE = (
+    "\nRepository AI review rubrics: this repository defines `.github/ai-review.md` and `.github/review-rubrics/*.md`."
+    " Read `.github/ai-review.md` and every rubric under `.github/review-rubrics/` that applies to the changed files,"
+    " and raise any blocking defect those rubrics would reject (correctness, scope-governance, architecture, security,"
+    " reuse/minimal-defense, quality-pass) as high severity so the change passes CI AI review on the first push.\n"
+)
+
 PROMPT = """You are an independent code reviewer. The repository in your working directory is the
 candidate after the change. Do not modify any file.
 
@@ -681,6 +688,11 @@ class Reviewer:
             categories=" | ".join(f'"{c}"' for c in CATEGORIES),
             questions=questions(checklist),
         )
+        try:
+            if self.mirror.file_blob(head, ".github/ai-review.md"):
+                prompt += RUBRICS_NOTE
+        except (GitError, OSError):
+            pass
         precheck_login(self.rooms, Role.REVIEW, agent, Budget(self.timeout_seconds))  # before anything is staged
         room = self.rooms.open(Role.REVIEW)
         try:

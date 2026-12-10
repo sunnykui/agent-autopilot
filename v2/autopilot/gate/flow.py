@@ -1512,13 +1512,23 @@ class TicketFlow:
                     " and do not add test files unless the ticket asks for one)."
                 )
             hints = (analysis.for_writer(), *hints)
+        if self._has_repo_rubrics(mirror, start):
+            instructions += (
+                "\nThis repository enforces `.github/ai-review.md` and `.github/review-rubrics/*.md` in CI."
+                " Read `.github/ai-review.md` and every applicable file under `.github/review-rubrics/` before"
+                " finishing, and verify your change satisfies every blocking check (do NOT modify `AGENTS.md`,"
+                " `.github/`, or any rubric file unless the ticket explicitly asks for it)."
+            )
         pr_template = self._pr_template(mirror, start)
         if pr_template:
+            real_base = str(facts.get("base") or start)[:12]
             instructions += (
                 "\nThis repository defines .github/pull_request_template.md (included in the reference material)."
-                " In your final reply, include the completed template inside <pr-body>...</pr-body> tags matching"
-                " your full diff against the base branch (keep every required heading and Q1-Q5 item if present,"
-                " replace every placeholder, and update it on rework whenever your diff or review feedback asks)."
+                " In your final reply, include the completed template inside <pr-body>...</pr-body> tags describing"
+                f" your COMPLETE cumulative diff against base `{real_base}` (NOT just the latest rework round)."
+                " Keep every required heading and Q1-Q5 item if present, replace every placeholder, NEVER cite"
+                f" ephemeral local sandbox commit SHAs (use `{real_base}` or omit raw commit hashes), and ensure"
+                f" every claim in <pr-body> matches the final diff against `{real_base}`."
             )
             tpl_fence = fence_for(pr_template)
             hints = (*hints, f"Repository pull request template:\n{tpl_fence}\n{pr_template}\n{tpl_fence}")
@@ -2254,15 +2264,15 @@ class TicketFlow:
                 summary += "\n\nFollow-ups the review raised late (not blocking; worth a later ticket):\n" + "\n".join(
                     f"- {line}" for line in later
                 )
+            custom_body = str(earlier.get("pr_body") or "")
             decided = _texts(earlier.get("assumptions"))  # the writer's own choices (autonomy.decide_ambiguities)
-            if decided:
+            if decided and not custom_body:
                 summary += "\n\nDecisions & Assumptions (made by the writer where the ticket left it open):\n" + (
                     "\n".join(f"- {line}" for line in decided)
                 )
             deferred = _texts(earlier.get("deferred_followups"))  # what a stuck review's triage deferred
             if deferred:
                 summary += f"\n\n{DEFERRED_NOTE}\n" + "\n".join(f"- {line}" for line in deferred)
-            custom_body = str(earlier.get("pr_body") or "")
             if custom_body:
                 summary += "\n\n---\n\n" + custom_body
             # A pull request that is already open (a rework pushed to it) has the body of the first candidate: it is
@@ -2642,6 +2652,12 @@ class TicketFlow:
         rules = self.checkers(cfg.repo).rules
         return bool(rules.required or rules.python or rules.projects)
 
+    def _has_repo_rubrics(self, mirror: Mirror, commit: str) -> bool:
+        try:
+            return bool(mirror.file_blob(commit, ".github/ai-review.md"))
+        except (GitError, OSError):
+            return False
+
     def _pr_template(self, mirror: Mirror, commit: str) -> str:
         for path in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md"):
             try:
@@ -2691,11 +2707,6 @@ class TicketFlow:
         if later:
             summary += "\n\nFollow-ups the review raised late (not blocking; worth a later ticket):\n" + "\n".join(
                 f"- {line}" for line in later
-            )
-        decided = _texts(facts.get("published_assumptions"))
-        if decided:
-            summary += "\n\nDecisions & Assumptions (made by the writer where the ticket left it open):\n" + (
-                "\n".join(f"- {line}" for line in decided)
             )
         deferred = _texts(facts.get("published_deferred"))
         if deferred:
