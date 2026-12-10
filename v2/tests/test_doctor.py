@@ -475,6 +475,8 @@ e2e_specs = ["web/e2e/**/*.spec.ts"]
             self.assertEqual(gate.doctor.programs, ("claude",))
             self.assertEqual(gate.flow.checkers("o/r").rules.deps_cache, f"{root}/deps")  # the one the launcher uses
             self.assertEqual(gate.flow.checkers("o/r").rules.live_specs, ("web/e2e/**/*.spec.ts",))  # run at acceptance
+            # A checker is built per use: base-side test results are kept in one cache all of them share.
+            self.assertIs(gate.flow.checkers("o/r").results, gate.flow.checkers("o/r").results)
             self.assertEqual(gate.doctor.deps_cache, root / "deps")
             self.assertIn("WARN  the dependency cache folder", "\n".join(f.line() for f in gate.doctor.host_findings()))
             self.assertEqual(set(gate.doctor.paths), {"ledger folder", "mirrors", "notices", "rooms"})

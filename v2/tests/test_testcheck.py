@@ -9,10 +9,20 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from autopilot.gate.mirror import Identity, Mirror
-from autopilot.gate.testcheck import FAILED, MISSING, PASSED, TestChecker, TestRules, TestRun, judge, same_failure
+from autopilot.gate.testcheck import (
+    FAILED,
+    MISSING,
+    PASSED,
+    RunCache,
+    TestChecker,
+    TestRules,
+    TestRun,
+    judge,
+    same_failure,
+)
 from autopilot.kernel.interfaces import Role, RunOutcome, Sandbox
 from autopilot.kernel.ledger import Ledger, Verdict
-from autopilot.plugins.isolation_local import LocalIsolation
+from autopilot.plugins.isolation_local import LocalIsolation, LocalSandbox
 
 CALC = "def add(a, b):\n    return a - b\n"
 TESTS = "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(add(0, 0), 0)\n"
@@ -24,7 +34,7 @@ def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *who, *args], cwd=cwd, env=env, capture_output=True, check=True).stdout.decode().strip()
 
 
-class CheckerTest(unittest.TestCase):
+class CheckerFixture(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -66,6 +76,8 @@ class CheckerTest(unittest.TestCase):
         judgement = self.checker.check("t1", self.base, head, paths, kind)
         return judgement.verdict, " ".join(judgement.reasons)
 
+
+class CheckerTest(CheckerFixture):
     def test_a_real_regression_test_proves_the_fix(self) -> None:
         good = TESTS + "    def test_two(self):\n        self.assertEqual(add(2, 2), 4)\n"
         head, paths = self.candidate({"calc.py": "def add(a, b):\n    return a + b\n", "test_calc.py": good})
@@ -237,6 +249,130 @@ class CheckerTest(unittest.TestCase):
         self.checker.rules = TestRules(timeout_seconds=60, python=False, projects=(project,))
         one, two = (self.checker._keys(self.mirror.tree_of(c))["web"] for c in (first, second))
         self.assertNotEqual(one, two)
+
+
+class CountingIsolation(LocalIsolation):
+    """A local room that counts the rooms opened and can make every run time out."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.opened = 0
+        self.time_out = False
+
+    def open(self, role: Role) -> LocalSandbox:
+        self.opened += 1
+        room = super().open(role)
+        if self.time_out:  # the test runner times out; staging the snapshot still works
+            stage = room.run
+            room.run = lambda argv, **kw: (  # type: ignore[method-assign]
+                RunOutcome(124, True, b"", b"") if argv[:3] == ["python3", "-I", "-c"] else stage(argv, **kw))
+        return room
+
+
+class BaseResultsCacheTest(CheckerFixture):
+    FIX = "def add(a, b):\n    return a + b\n"
+    PROOF = TESTS + "    def test_two(self):\n        self.assertEqual(add(2, 2), 4)\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.rooms = CountingIsolation()
+        self.checker = TestChecker(self.mirror, self.ledger, self.rooms, TestRules(timeout_seconds=60))
+
+    def runs_for(self, files: Mapping[str, str | None], checker: TestChecker | None = None) -> tuple[int, Verdict]:
+        head, paths = self.candidate(files)
+        before = self.rooms.opened
+        judgement = (checker or self.checker).check("t1", self.base, head, paths, "fix")
+        return self.rooms.opened - before, judgement.verdict
+
+    def test_a_second_check_on_the_same_base_with_the_same_test_files_runs_only_the_candidate(self) -> None:
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.PASS))
+        # Reworked code, the same tests: the base's own run and the proof are what a fresh run would give.
+        reworked = "def add(a, b):\n    return b + a\n"
+        self.assertEqual(self.runs_for({"calc.py": reworked, "test_calc.py": self.PROOF}), (1, Verdict.PASS))
+        # A wrong rework is still judged on its own run.
+        self.assertEqual(self.runs_for({"calc.py": CALC + "\n", "test_calc.py": self.PROOF}), (1, Verdict.FAIL))
+
+    def test_a_checker_built_again_for_the_same_repository_shares_the_results_it_is_given(self) -> None:
+        # The gate builds a checker per use: the results live in a cache the wiring hands to every one of them.
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.PASS))
+        again = TestChecker(self.mirror, self.ledger, self.rooms, TestRules(timeout_seconds=60),
+                            results=self.checker.results)  # fmt: skip
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}, again), (1, Verdict.PASS))
+        fresh = TestChecker(self.mirror, self.ledger, self.rooms, TestRules(timeout_seconds=60))
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}, fresh), (3, Verdict.PASS))
+
+    def test_changed_test_files_run_the_proof_again(self) -> None:
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.PASS))
+        weaker = TESTS + "    def test_two(self):\n        self.assertTrue(callable(add))\n"
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": weaker}), (2, Verdict.FAIL))
+        # A new helper in a test directory goes over the base too: it is part of what the proof reads.
+        helper = {"tests/__init__.py": "", "tests/helpers.py": "VALUE = 4\n"}
+        (self.work / "tests").mkdir()
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF, **helper})[0], 2)
+        helper["tests/helpers.py"] = "VALUE = 5\n"
+        (self.work / "tests").mkdir()  # the work tree went back to the base after the last candidate
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF, **helper})[0], 2)
+
+    def test_another_base_runs_everything(self) -> None:
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.PASS))
+        (self.work / "README").write_text("moved on\n")
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "next")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.PASS))
+
+    def test_other_test_rules_do_not_share_results(self) -> None:
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.PASS))
+        self.checker.rules = TestRules(timeout_seconds=61)
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF})[0], 3)
+
+    def test_a_timed_out_run_is_not_cached(self) -> None:
+        self.rooms.time_out = True
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.FAIL))
+        self.assertEqual(len(self.checker.results), 0)
+        self.rooms.time_out = False
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF}), (3, Verdict.PASS))
+
+    def test_a_failing_class_fixture_is_not_cached(self) -> None:
+        broken = TESTS.replace("class T(unittest.TestCase):\n", "class T(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n        raise RuntimeError('fixture')\n")
+        (self.work / "test_calc.py").write_text(broken)
+        git(self.work, "commit", "-q", "-am", "a fixture that fails")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        for _ in range(2):
+            self.assertEqual(self.runs_for({"calc.py": self.FIX})[0], 2)  # the base's and the candidate's run
+
+    def test_the_cache_keeps_at_most_its_bound_and_forgets_the_least_recently_used(self) -> None:
+        results = RunCache(bound=2)
+        settled = TestRun({"t.T.test_a": (PASSED, "")})
+        for key in ("a", "b"):
+            results.put((key,), settled)
+        self.assertIs(results.get(("a",)), settled)  # "a" is now the most recently used
+        results.put(("c",), settled)
+        self.assertEqual(len(results), 2)
+        self.assertIsNone(results.get(("b",)))
+        self.assertIs(results.get(("a",)), settled)
+        self.assertIs(results.get(("c",)), settled)
+        self.assertEqual(RunCache().bound, 32)
+
+    def test_only_runs_that_finished_normally_are_kept(self) -> None:
+        results = RunCache()
+        unsettled = {
+            "timed out": TestRun({}, ok=False, note="timed out"),
+            "no report": TestRun({}, ok=False, note="no report (exit 1)"),
+            "install or discovery fault": TestRun({"discovery": ("error", "npm ci failed")}),
+            "class fixture": TestRun({"setUpClass (test_calc.T)": ("error", "RuntimeError: fixture")}),
+            "module fixture": TestRun({"tearDownModule (test_calc)": ("error", "RuntimeError: fixture")}),
+            "a file that failed as a whole": TestRun({"module:web/a.test.ts": ("error", "hook failed")}),
+        }
+        for name, run in unsettled.items():
+            with self.subTest(name=name):
+                results.put((name,), run)
+                self.assertIsNone(results.get((name,)))
+        kept = TestRun({"module:test_new": (MISSING, "ImportError: x"), "t.T.test_a": (FAILED, "no")})
+        results.put(("kept",), kept)
+        self.assertIs(results.get(("kept",)), kept)
 
 
 class SameFailureTest(unittest.TestCase):

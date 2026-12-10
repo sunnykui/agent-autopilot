@@ -1232,7 +1232,8 @@ class FlowTest(unittest.TestCase):
         self.assertEqual((figures["outcome"], figures["review_rounds"], figures["rework"]["review"]), ("closed", 2, 1))
         self.assertEqual(figures["defect_categories"], {"other": 1})
         self.assertIn('"review_rounds": 2', teacher.seen[0].instructions)
-        self.assertNotIn("wrong", teacher.seen[0].instructions)  # the reviewer's own words never reach it
+        # The reviewer's blocking finding reaches it as one fenced line of data, so a lesson can name the mechanism.
+        self.assertIn("```\nfinding: [other] calc.py: wrong\n```", teacher.seen[0].instructions)
         # Two tickets taught the same kind of lesson: a report-only check now watches, and the owner hears of it.
         (entry,) = [e for e in checklist.entries(self.ledger, REPO) if e.sources == ("o/r#1", "o/r#77")]  # not a seed
         self.assertEqual((entry.category, entry.status, entry.sources), ("correctness", "report", ("o/r#1", "o/r#77")))

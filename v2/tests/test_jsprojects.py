@@ -429,8 +429,9 @@ class DeclaredProjectTest(unittest.TestCase):
         for _ in range(2):
             verdict, why, _ = self.check(fixed)
             self.assertIs(verdict, Verdict.PASS, why)
-        # The first check: the warm-up room, the candidate's and the base's; the second: no warm-up.
-        self.assertEqual(log.read_text().splitlines(), ["install"] * 5)
+        # The first check: the warm-up room, the candidate's and the base's; the second: no warm-up, and the base's
+        # side comes from the results of the first (the same base, the same test files).
+        self.assertEqual(log.read_text().splitlines(), ["install"] * 4)
 
     def test_a_workspace_with_more_than_one_node_modules_is_not_cached(self) -> None:
         cache = self.work.parent / "cache"

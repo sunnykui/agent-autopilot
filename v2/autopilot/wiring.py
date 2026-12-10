@@ -71,7 +71,7 @@ from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
 from autopilot.gate.routines import Routines
 from autopilot.gate.routines import parse as parse_routines
-from autopilot.gate.testcheck import LIVE_DEPS_CACHE, TestChecker, TestRules
+from autopilot.gate.testcheck import LIVE_DEPS_CACHE, RunCache, TestChecker, TestRules
 from autopilot.gate.verify import Environment, RoomVerifier
 from autopilot.kernel.config import ConfigError, Value
 from autopilot.kernel.interfaces import (
@@ -297,6 +297,9 @@ def build(path: Path) -> Gate:
         )
         return WriteExecutor(mirror(repo), ledger, rules, identity, clock=_now)
 
+    # One cache of base-side test results for every checker built here (a checker is built per use).
+    test_results = RunCache()
+
     def checker(repo: str) -> TestChecker:
         python, projects = tests.get(repo, (True, ()))
         live = accept_raw.get(repo)
@@ -304,7 +307,7 @@ def build(path: Path) -> Gate:
                           projects=projects, required=repo not in no_tests, deps_cache=deps_cache,
                           live_specs=live.e2e_specs if live else ())  # fmt: skip
         size = number(per_repo[repo], "snapshot.max_bytes")
-        return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size)
+        return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size, results=test_results)
 
     def reviewer(repo: str) -> Reviewer:
         return Reviewer(

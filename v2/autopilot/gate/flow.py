@@ -40,7 +40,7 @@ from autopilot.gate.executor import (
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.pagefetch import PageFetcher
 from autopilot.gate.references import TicketContext, collect, load_images
-from autopilot.gate.retro import RETRO, learn, lessons_for, lessons_in
+from autopilot.gate.retro import RETRO, blocking_findings, failed_test_checks, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import BLOCKING, FOLLOW_UP, LATE_ROUND, Finding, Prior, Reviewer, fence_for, locate
 from autopilot.gate.review import Outcome as ReviewOutcome
@@ -497,7 +497,10 @@ class TicketFlow:
                 if self.retro_agent is None:
                     self._fact(ticket, **{RETRO: asdict(figures)})
                 else:
-                    learn(figures, self.retro_agent, self.rooms, self.ledger, seconds=self.retro_seconds)
+                    # What the reviewers and the test check found, so a lesson can name a real mechanism.
+                    learn(figures, self.retro_agent, self.rooms, self.ledger, seconds=self.retro_seconds,
+                          findings=blocking_findings(self.ledger, ticket),
+                          test_failures=failed_test_checks(self.ledger, ticket))  # fmt: skip
                     for entry in checklist.propose(self.ledger, repo, lessons_in(self.ledger, repo)):
                         self._notify(ticket, f"checklist {entry.id}", (
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"

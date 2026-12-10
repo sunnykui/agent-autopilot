@@ -23,8 +23,9 @@ import os
 import posixpath
 import re
 import secrets
+import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -108,6 +109,52 @@ class TestRun:
     results: Mapping[str, tuple[str, str]]  # test id -> (outcome, message)
     ok: bool = True
     note: str = ""
+
+
+RESULTS_KEPT = 32  # base-side runs remembered (RunCache)
+# A class or module fixture that failed (unittest names it "setUpClass (module.Class)"): it may be the room's doing.
+_FIXTURE = re.compile(r"(setUp|tearDown)(Class|Module) \(")
+
+
+def settled(run: TestRun) -> bool:
+    """The run finished normally: a report came back (no time-out), and nothing in it may be a fault of the room
+    rather than of the code (an install or discovery fault, a failing fixture, a test file that failed as a whole)."""
+    return run.ok and not any(
+        key == "discovery" or _FIXTURE.match(key) or (key.startswith("module:") and outcome == ERROR)
+        for key, (outcome, _) in run.results.items()
+    )
+
+
+class RunCache:
+    """The results of base-side test runs (base code with base tests, base code with the candidate's tests), by
+    everything that decides them, so a ticket reworked on the same base with the same test files runs only the
+    candidate. Least recently used first out, at most ``bound`` entries; only settled runs are kept. In memory:
+    shared by the checkers one gate builds, safe across its threads."""
+
+    def __init__(self, bound: int = RESULTS_KEPT) -> None:
+        self.bound = bound
+        self._runs: OrderedDict[tuple[object, ...], TestRun] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._runs)
+
+    def get(self, key: tuple[object, ...]) -> TestRun | None:
+        with self._lock:
+            run = self._runs.get(key)
+            if run is not None:
+                self._runs.move_to_end(key)
+            return run
+
+    def put(self, key: tuple[object, ...], run: TestRun) -> None:
+        if not settled(run):
+            return
+        with self._lock:
+            self._runs[key] = run
+            self._runs.move_to_end(key)
+            while len(self._runs) > self.bound:
+                self._runs.popitem(last=False)
 
 
 @dataclass(frozen=True)
@@ -266,13 +313,22 @@ class TestChecker:
     rules: TestRules = field(default_factory=TestRules)
     snapshot_bytes: int = 200_000_000
     nonce: Callable[[], str] = lambda: secrets.token_hex(16)
+    # Base-side results; the wiring hands one cache to every checker it builds, a bare checker keeps its own.
+    results: RunCache = field(default_factory=RunCache)
+
+    def _result_key(self, *what: object) -> tuple[object, ...]:
+        """A cache key: this repository's mirror, the room backend, the test rules and snapshot limit, and
+        ``what`` (the tree ids, which hash the trees' content, and the exact commands run on them)."""
+        where = (str(self.mirror.git_dir), type(self.rooms).__qualname__, repr(self.rules), self.snapshot_bytes)
+        return (*where, *what)
 
     def _run(
         self, tree: str, paths: Sequence[str] = (), verify: Sequence[Mapping[str, Any]] = (),
-        verified: list[RunOutcome] | None = None, own_tests: Sequence[str] = (),
+        verified: list[RunOutcome] | None = None, own_tests: Sequence[str] = (), keep: bool = False,
     ) -> TestRun:  # fmt: skip
         """One run in a fresh room: Python unittest (unless turned off) and the touched declared projects.
-        With ``verify``: then those projects' verify commands in the same room, the outcome put in ``verified``."""
+        With ``verify``: then those projects' verify commands in the same room, the outcome put in ``verified``.
+        With ``keep`` (a base-side run, never the candidate's): the result is taken from, and kept in, the cache."""
         runners: list[list[str]] = []
         if self.rules.python:
             runners.append(["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern])
@@ -281,6 +337,19 @@ class TestChecker:
         if projects:
             runners.append(["python3", "-I", "-c", jsprojects.RUNNER, REPO_DIR, json.dumps(projects)])
         verify = [{**v, "cache": cached.get(v["dir"], "")} for v in verify]
+        key = self._result_key("run", tree, json.dumps(runners)) if keep and not verify else None
+        hit = self.results.get(key) if key else None
+        if hit is not None:
+            return hit
+        run = self._run_in_room(tree, runners, verify, verified)
+        if key:
+            self.results.put(key, run)
+        return run
+
+    def _run_in_room(
+        self, tree: str, runners: Sequence[Sequence[str]], verify: Sequence[Mapping[str, Any]],
+        verified: list[RunOutcome] | None,
+    ) -> TestRun:  # fmt: skip
         runs: list[TestRun] = []
         room = self.rooms.open(Role.EXEC)
         try:
@@ -342,27 +411,43 @@ class TestChecker:
             module_of(t) for t, (outcome, _) in candidate_run.results.items()
             if t != "discovery" and outcome != PASSED
         }  # fmt: skip
+        # A file the change deletes relates to nothing on the candidate: the tests that used it are found
+        # on the base, where they still pass, and then count as lost when the candidate does not pass them.
+        cached = self._cached(self.mirror.tree_of(base))
+        # Same mode as the candidate's run, project by project: its own test files (and those failing on the
+        # candidate: were they so before?); one not on the base is simply not run there.
+        base_own = sorted({p for p in set(own) | failing if fast(p)})
+        # Both base-side runs share one room (the proof runs after the base's own run, on its install), so they
+        # are taken from the cache together or run together: keyed by the base tree and the exact project specs,
+        # the proof also by the tree of the base with the candidate's test files laid over it.
+        nodes = self.rules.node_root
+        base_spec = json.dumps(jsprojects.spec(self.rules.projects, sorted(set(paths) | failing), nodes, cached,
+                                               base_own))  # fmt: skip
+        base_key = self._result_key("declared", self.mirror.tree_of(base), base_spec)
+        mixed_key = base_key + (
+            self.mirror.overlay(base, head, support),
+            json.dumps(jsprojects.spec(self.rules.projects, changed, nodes, cached, own)),
+        ) if changed else base_key  # fmt: skip
+        base_hit, mixed_hit = self.results.get(base_key), self.results.get(mixed_key)
+        if base_hit is not None and mixed_hit is not None:
+            return base_hit, candidate_run, mixed_hit, early
         room = self.rooms.open(Role.EXEC)
         try:
             stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(base), max_bytes=self.snapshot_bytes))
-            # A file the change deletes relates to nothing on the candidate: the tests that used it are found
-            # on the base, where they still pass, and then count as lost when the candidate does not pass them.
-            cached = self._cached(self.mirror.tree_of(base))
-            # Same mode as the candidate's run, project by project: its own test files (and those failing on the
-            # candidate: were they so before?); one not on the base is simply not run there.
-            base_own = sorted({p for p in set(own) | failing if fast(p)})
             # A project in "related" mode runs the tests related to every changed file on the base too: a candidate
             # that drops a test from collection (a changed vitest or jest config) has it count as lost
             # (2026-12-09 review; SPEC §4.1). A project in "tests" mode runs its own test files, as on the candidate.
-            base_run = self._declared_in(room, sorted(set(paths) | failing), cached, base_own)
-            if not changed:
-                return base_run, candidate_run, base_run, early
-            present = {p: self.mirror.file_blob(head, p) for p in support}
-            files = {p: self.mirror.blob(b, max_bytes=self.snapshot_bytes) for p, b in present.items() if b}
-            overlay_files(room, files, [p for p, b in present.items() if b is None])
-            mixed_run = self._declared_in(room, changed, cached, own)
+            base_run = mixed_run = self._declared_in(room, sorted(set(paths) | failing), cached, base_own)
+            if changed:
+                present = {p: self.mirror.file_blob(head, p) for p in support}
+                files = {p: self.mirror.blob(b, max_bytes=self.snapshot_bytes) for p, b in present.items() if b}
+                overlay_files(room, files, [p for p, b in present.items() if b is None])
+                mixed_run = self._declared_in(room, changed, cached, own)
         finally:
             room.close()
+        self.results.put(base_key, base_run)
+        if settled(base_run):  # the proof ran on what the base's run left in the room
+            self.results.put(mixed_key, mixed_run)
         return base_run, candidate_run, mixed_run, early
 
     def _keys(self, tree: str) -> dict[str, str]:
@@ -569,9 +654,13 @@ class TestChecker:
             if self.rules.projects and not self.rules.python:
                 base_run, candidate_run, mixed_run, early = self._declared_runs(base, head, paths, changed, support)
             else:
-                base_run = self._run(self.mirror.tree_of(base), paths)
+                # The base side comes from the cache when the same base and the same test files (the overlay's
+                # tree id hashes them) were run already: a rework that keeps its tests runs only the candidate.
+                base_run = self._run(self.mirror.tree_of(base), paths, keep=True)
                 candidate_run = self._run(self.mirror.tree_of(head), paths)
-                mixed_run = self._run(self.mirror.overlay(base, head, support), paths) if changed else base_run
+                mixed_run = (
+                    self._run(self.mirror.overlay(base, head, support), paths, keep=True) if changed else base_run
+                )
         except SandboxBusy:
             raise  # a busy room means "wait", not "broken"
         except IsolationError as error:
