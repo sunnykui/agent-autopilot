@@ -196,6 +196,14 @@ BUILTIN = Schema(
             maximum=10000.0,
         ),
         Option(
+            "review.allow_same_family_on_quota",
+            Kind.BOOL,
+            False,
+            "Host-only: when every independent reviewer family is out of quota or benched, allow an available"
+            " reviewer from the writer's family (in a fresh review room) so tickets do not stall for hours.",
+            stricter=Stricter.FALSE,
+        ),
+        Option(
             "review.max_refreshes",
             Kind.INT,
             3,

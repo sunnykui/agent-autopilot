@@ -397,6 +397,7 @@ class Limits:
     max_published_open: int = 3
     review_families: int = 1
     review_families_high_risk: int = 2
+    allow_same_family_on_quota: bool = False
     max_rounds: int = 6
     max_writer_runs: int = 10
     rounds_on_resume: int = 3
@@ -1212,7 +1213,12 @@ class TicketFlow:
         paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
         asked = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, paths))
         required = self._required_families(paths, cfg, self._supply_chain(cfg, base, head), facts=facts)
-        policy = ReviewPolicy(required, self._wrote(facts), asked, self._wrote_all(facts))
+        wrote = self._wrote(facts)
+        wrote_all = self._wrote_all(facts)
+        policy = ReviewPolicy(
+            required, wrote, asked, wrote_all,
+            allow_same_family=self._allow_same_family(cfg, facts, head, wrote, wrote_all),
+        )
         return policy.satisfied_by(checklist.families_passed(self.ledger, ticket, head, set(asked)))
 
     def _host_busy(self, ticket: str, heavy: bool = False) -> Step | None:
@@ -1902,7 +1908,7 @@ class TicketFlow:
         late = len(earlier_rounds) + 1 >= LATE_ROUND and not (
             self._high_risk(paths, cfg, risks) or self._acceptance_assets(facts, cfg, paths))
         raised = tuple(p for r in earlier_rounds for p in r.findings)
-        for agent in self._agents_to_ask(ticket, head, required, family, asked, findings):
+        for agent in self._agents_to_ask(ticket, cfg, head, required, family, asked, findings):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
                 continue
             # Later rounds: what the round before found, and where, as that family saw it (a family that never
@@ -2005,8 +2011,12 @@ class TicketFlow:
             self._fact(ticket, feedback=[note, *([owner_side_note(theirs)] if theirs else [])], hints=findings[:40])
             return Step.AGAIN
         passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
-        policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), self._wrote_all(facts))
+        wrote_all = self._wrote_all(facts)
+        allow_sf = self._allow_same_family(cfg, facts, head, family, wrote_all)
+        policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), wrote_all, allow_same_family=allow_sf)
         if policy.satisfied_by(passed):
+            if allow_sf and not (passed - {family} - wrote_all):
+                self._fact(ticket, review_quota_fallback_head=head)
             return None  # a family out of quota was replaced by one that is not: nothing waits for its reset
         if out_until:  # what the others could do is done; the rest waits for the family whose quota is back first
             return self._wait_resource(ticket, "a reviewer is out of quota or benched until " + _when(min(out_until)),
@@ -2225,7 +2235,11 @@ class TicketFlow:
         if closing_keyword(title):
             title = f"change for issue {number}"
         asked = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, candidate.paths))
-        policy = ReviewPolicy(required, writer_family, asked, self._wrote_all(facts))
+        wrote_all = self._wrote_all(facts)
+        policy = ReviewPolicy(
+            required, writer_family, asked, wrote_all,
+            allow_same_family=self._allow_same_family(cfg, facts, candidate.head_sha, writer_family, wrote_all),
+        )
         # Publications go one at a time, so the repository's allowance of pushed, unfinished tickets holds
         # with several workers too (intake checks it as well, but two claimed tickets may publish at once).
         with locks.held(self.ledger.lock_path("publish")):
@@ -2553,7 +2567,12 @@ class TicketFlow:
             return halted
         if state is State.PUBLISHED:
             self.ledger.move_ticket(ticket, State.ENQUEUED, reason="all four conditions hold")
-        policy = ReviewPolicy(required, self._wrote(facts), frozenset(e.id for e in asked), self._wrote_all(facts))
+        wrote = self._wrote(facts)
+        wrote_all = self._wrote_all(facts)
+        policy = ReviewPolicy(
+            required, wrote, frozenset(e.id for e in asked), wrote_all,
+            allow_same_family=self._allow_same_family(cfg, facts, head, wrote, wrote_all),
+        )
         try:
             merge_sha = self.broker.merge(
                 cfg.repo, number, cfg.base_branch, policy, ticket_id=ticket, generation=self.ledger.generation()
@@ -3399,8 +3418,24 @@ class TicketFlow:
         if _reviewers_only(feedback) and NO_CHANGE_NOTE not in feedback[-1]:
             self._fact(ticket, feedback=[*feedback[:-1], f"{feedback[-1]}\n{NO_CHANGE_NOTE}"])
 
+    def _allow_same_family(
+        self, cfg: RepoConfig, facts: Mapping[str, object], head: str, family: str, wrote_all: frozenset[str]
+    ) -> bool:
+        if not self._lim(cfg).allow_same_family_on_quota:
+            return False
+        if facts.get("review_quota_fallback_head") == head:
+            return True
+        wrote = {family} | wrote_all
+        independents = [a for a in self.review_agents if a.capabilities().family not in wrote]
+        if not independents:
+            return False
+        return all(
+            bool(self._quota_back(a.capabilities().family)) or self._benched(a.name, BENCH_REVIEW)
+            for a in independents
+        )
+
     def _agents_to_ask(
-        self, ticket: str, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
+        self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
         findings: Sequence[str],
     ) -> Iterator[AgentAdapter]:  # fmt: skip
         """The reviewers to ask, each agent once. A family found out of quota, or an agent benched, while asking
@@ -3408,7 +3443,7 @@ class TicketFlow:
         its own family) before the ticket goes to sleep until that family's reset or that bench's end."""
         seen: set[str] = set()
         while not findings:  # defects are going back to the writer anyway: no more rooms for this round
-            batch = [a for a in self._with_stand_ins(ticket, head, required, family, asked) if a.name not in seen]
+            batch = [a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked) if a.name not in seen]
             if not batch:
                 return
             for agent in batch:
@@ -3418,7 +3453,7 @@ class TicketFlow:
                 yield agent
 
     def _with_stand_ins(
-        self, ticket: str, head: str, required: int, family: str, asked: Sequence[checklist.Entry]
+        self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry]
     ) -> list[AgentAdapter]:  # fmt: skip
         """The reviewers to ask: ``_pick_reviewers``, but a family out of quota whose review is still needed gives
         way to another family of the same kind (the writer's or not) that is not out. None to give way to: it stays
@@ -3452,6 +3487,15 @@ class TicketFlow:
                 stand_in = next((a for a in self.review_agents
                                  if a not in wanted and a.name not in benched and a.capabilities().family == family
                                  and family not in used | out), None)  # fmt: skip
+            if stand_in is None and self._allow_same_family(
+                cfg, self.ledger.facts(ticket), head, family, self._wrote_all(self.ledger.facts(ticket))
+            ):
+                stand_in = next(
+                    (a for a in self.review_agents
+                     if a not in wanted and a not in picked and a.name not in benched
+                     and a.capabilities().family not in out),
+                    None,
+                )
             if stand_in is None:
                 picked.append(agent)
                 continue

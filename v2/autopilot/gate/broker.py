@@ -87,9 +87,13 @@ class ReviewPolicy:
     # Other families whose edits are part of the head (a backup writer took over, a rework by another family):
     # the independent review must come from a family that wrote none of it.
     also_wrote: frozenset[str] = frozenset()
+    allow_same_family: bool = False
 
     def satisfied_by(self, passed: frozenset[str]) -> bool:
-        """The one rule for enough reviews: ``required_families`` families passed, one that wrote none of the head."""
+        """The one rule for enough reviews: ``required_families`` families passed, one that wrote none of the head
+        (or at least one fresh review when the host explicitly allows same-family fallback on quota exhaustion)."""
+        if self.allow_same_family:
+            return len(passed) >= 1
         return len(passed) >= self.required_families and bool(passed - {self.writer_family} - self.also_wrote)
 
 
