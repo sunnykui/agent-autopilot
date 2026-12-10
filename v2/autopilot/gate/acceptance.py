@@ -401,6 +401,8 @@ class Acceptance:
                      "acceptance_failed": run_id,
                      "fix_forward_wait": "", "fixed_merge_sha": sha, "protected_warned": None,
                      "family_reset_done": None, "preferred_writer_family": None,
+                     # a new change: the stuck review may be triaged once again, and the old follow-ups were its pull's
+                     "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
                      # the merged pull is done with: its owner-merge and migration marks are not the next one's
                      "owner_merge": None, "migration": None, "head_writer_family": None}  # fmt: skip
         try:

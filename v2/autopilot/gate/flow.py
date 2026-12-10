@@ -43,7 +43,9 @@ from autopilot.gate.references import TicketContext, collect, load_images
 from autopilot.gate.retro import RETRO, blocking_findings, failed_test_checks, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import (
+    ARCHITECTURAL_RESET,
     BLOCKING,
+    DEFER_FOLLOWUP,
     FOLLOW_UP,
     LATE_ROUND,
     Finding,
@@ -147,6 +149,33 @@ WRITER_FAMILY_RESET = "writer_family_reset"  # gate decision: another family rew
 ROOM_WAIT = 30  # a local room that is busy (SandboxBusy) frees in seconds: look again soon (2026-12-08: was 300)
 WRITER_LESSONS = 3  # earlier lessons handed to a writer per round
 STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
+# A review that does not converge is triaged once (per ticket, and again after each owner resume or fix-forward) by an
+# independent architect before the owner is asked (``_triage_stuck``); ``stuck_triage_done`` is that bound.
+DEFERRED_NOTE = (
+    "Edge items outside this ticket's core path, recorded as follow-ups after an independent triage of a review that"
+    " did not converge (以下超出本单核心路径的边缘项已记录为后续跟进):"
+)
+MAX_DEFERRED = 10  # deferred follow-ups kept for the pull request and the report
+TRIAGE_RESET_NOTE = (
+    " An independent architect looked at the review rounds that did not converge and found that the patches so far"
+    " did not fix the root cause. Its redesign is first in the reference material: rebuild that part as it says,"
+    " then check every finding against it. This is your last round before the owner decides."
+)
+# What the writer is told on its one retry after a run that changed nothing and disputed nothing.
+NO_CHANGE_NOTE = (
+    "Your last run changed no file and wrote no DISPUTE: line. Either change the code or tests as the feedback asks,"
+    " or, if you are sure a point of the feedback is wrong or the code already meets it, end your reply with one line"
+    " per point, exactly: DISPUTE: <the disputed point> - <evidence: the file and line numbers that show it>. An"
+    " independent reader then judges each one."
+)
+# A blocking finding of this kind is never deferred by a model (SPEC §3): security, access, data, money, migrations.
+_NOT_DEFERRABLE = re.compile(
+    r"\b(secur\w*|auth\w*|login|log in|password\w*|credential\w*|secret\w*|api key\w*|access token\w*|"
+    r"permission\w*|privilege\w*|access control|inject\w*|xss|csrf|data loss|los(e|es|t|ing) (the |user |their )?"
+    r"data|corrupt\w*|destroy\w*|irreversib\w*|money|payment\w*|billing|invoice\w*|refund\w*|charg(e|es|ed|ing)|"
+    r"price|pricing|migration\w*)\b",
+    re.I,
+)
 REVIEW_NOTE = "Reviewers found problems; they are listed in the reference material."
 NOTICE_CHARS = 1500  # how much of the open feedback and findings an owner notice carries
 OPEN_FINDINGS_NOTE = (
@@ -719,6 +748,7 @@ class TicketFlow:
             "adjudicators_failed": [], "writer_said": None, "retro_failures": 0, **_env_reset(),
             "assumptions": [], "published_assumptions": [], "outside_release_of": None, "outside_release_text": None,
             "protected_warned": None, "family_reset_done": None, "preferred_writer_family": None,
+            "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
         }  # fmt: skip
         self.ledger.reopen_ticket(
             ticket, reason=f"issue #{issue.number} is open and assigned again",
@@ -1531,8 +1561,11 @@ class TicketFlow:
                     # The adjudicator spoke and the writer still changed nothing: the owner decides, with all of it.
                     return self._wait_human(ticket, "the writer changed nothing in response to the feedback, even "
                                                     "after the adjudicator upheld it" + self._owner_context(ticket))
-                return self._retry_or_human(ticket, facts, "the writer changed nothing in response to the feedback",
+                step = self._retry_or_human(ticket, facts, "the writer changed nothing in response to the feedback",
                                             detail=self._owner_context(ticket))
+                if step is Step.AGAIN and ended and not disputes:
+                    self._ask_for_dispute(ticket)  # its one retry: change the code, or say why the feedback is wrong
+                return step
             return self._wait_human(ticket, "the writer found nothing to change" + self._owner_context(ticket))
         if refused:
             return self._refused_in_room(ticket, facts, start, patch, {*contributors, writer.capabilities().family},
@@ -1765,12 +1798,15 @@ class TicketFlow:
                     return self._wait_unfixable(ticket, cfg, blocked, paths)
                 flagged |= {locate(f.path)[0] for f in mine}
         if findings:
+            after = "" if incremental else self._blocked_after_triage_reset(ticket, facts, head)
+            if after:
+                return self._wait_human(ticket, after)
             reset = None if incremental else self._family_reset(ticket, facts, findings)
             if reset is not None:
                 return reset
             stuck = "" if incremental else self._stuck(ticket)
             if stuck:
-                return self._wait_human(ticket, stuck)
+                return self._triage_stuck(ticket, cfg, base, head, paths, stuck)
             note = REVIEW_NOTE
             theirs = sorted({locate(f.path)[0] for f in blocked if writer_cannot_fix(f, cfg.protected, paths)})
             again = sorted((flagged & {locate(p.finding.path)[0] for p in everyone}) - {""})
@@ -2014,10 +2050,14 @@ class TicketFlow:
                 summary += "\n\nDecisions & Assumptions (made by the writer where the ticket left it open):\n" + (
                     "\n".join(f"- {line}" for line in decided)
                 )
+            deferred = _texts(earlier.get("deferred_followups"))  # what a stuck review's triage deferred
+            if deferred:
+                summary += f"\n\n{DEFERRED_NOTE}\n" + "\n".join(f"- {line}" for line in deferred)
             # A pull request that is already open (a rework pushed to it) has the body of the first candidate: it is
             # written again when the specs, follow-ups or decisions listed in it are not those of this head.
             stale = (_texts(earlier.get("verify_specs")) != specs or _texts(earlier.get("follow_ups")) != later
-                     or _texts(earlier.get("published_assumptions")) != decided)  # fmt: skip
+                     or _texts(earlier.get("published_assumptions")) != decided
+                     or _texts(earlier.get("published_deferred")) != deferred)  # fmt: skip
             pull = self.broker.open_pull_request(
                 cfg.repo, branch, cfg.base_branch, ticket_id=ticket, issue=number,
                 title=f"autopilot: {title}"[:200], summary=summary, generation=generation, refresh_body=stale,
@@ -2029,7 +2069,8 @@ class TicketFlow:
         except (Refused, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
         self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family,
-                   verify_specs=specs, follow_ups=later, published_assumptions=decided)  # fmt: skip
+                   verify_specs=specs, follow_ups=later, published_assumptions=decided,
+                   published_deferred=deferred)  # fmt: skip
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason=f"pull request #{pull.number}")
         return Step.PUBLISHED
 
@@ -2750,6 +2791,141 @@ class TicketFlow:
             "or allowed), then resume the ticket"
         )
 
+    def _triage_stuck(
+        self, ticket: str, cfg: RepoConfig, base: str, head: str, paths: Sequence[str], stuck: str
+    ) -> Step:  # fmt: skip
+        """Before a review that does not converge (``stuck``, from ``_stuck``) goes to the owner: once per ticket
+        (``stuck_triage_done``, cleared by an owner resume and a fix-forward) a review agent or analyst of a family
+        that wrote none of the head and raised none of the stuck rounds' findings reads the ticket, its analysis, those
+        findings and the change, and gives one of three validated decisions (``Reviewer.triage``):
+
+        - DEFER_FOLLOWUP: the current head's blocking findings are withdrawn exactly as ``_adjudicate`` withdraws them
+          (each family's verdict on the head recorded again without them), so the head goes on only as any head does:
+          the tests, and the reviews ``ReviewPolicy`` still lacks. They are listed as follow-ups on the pull request.
+          Never for a finding a model may not wave through (``_not_deferrable``): the owner decides that one.
+        - ARCHITECTURAL_RESET: the writer gets the redesign and one last round (``_blocked_after_triage_reset``).
+        - NEEDS_OWNER: the owner is asked, with the architect's question.
+
+        No such family, a run that fails or an answer that does not follow the schema: the owner decides, as before."""
+        facts = self.ledger.facts(ticket)
+        if facts.get("stuck_triage_done"):
+            return self._wait_human(ticket, stuck)
+        rounds = self._review_rounds(ticket, after=self._resume_seq(ticket))
+        mine = next((r for r in rounds if r.head == head), None)
+        if mine is None or not mine.findings:
+            return self._wait_human(ticket, stuck)
+        earlier = [r for r in rounds if r.head != head][-STUCK_ROUNDS:]
+        raised = {p.family for r in (*earlier, mine) for p in r.findings}
+        wrote = self._wrote_all(facts)
+        agent = next((a for a in (*self.review_agents, *self.analysts)
+                      if a.capabilities().family not in wrote | raised
+                      and not self._quota_back(a.capabilities().family)), None)  # fmt: skip
+        if agent is None:
+            return self._wait_human(ticket, stuck)
+        family = agent.capabilities().family
+        priors = list(mine.findings)
+        texts = [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message[:500]}" for p in priors]
+        before = [f"round {n} ({r.head[:8]}): [{p.finding.severity}] {p.finding.path}: {p.finding.message[:300]}"
+                  for n, r in enumerate(earlier, 1) for p in r.findings[:5]]  # fmt: skip
+        analysis = self._analysis(facts)
+        agreed = f"{analysis.plan}\n{analysis.for_review()}" if analysis is not None else ""
+        # Marked before the run: a run that dies with its worker is not tried again; the owner decides then.
+        self._fact(ticket, stuck_triage_done=True)
+        failed = ""
+        try:
+            answer = self.reviewers(cfg.repo).triage(
+                agent, ticket, base, head, str(facts.get("title", "")), str(facts.get("body", "")), agreed, before,
+                texts, **self._files_arg(ticket, facts))  # fmt: skip
+        except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
+            answer, failed = None, f"{type(error).__name__}: {error}"
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {
+            "gate": "review", "decision": "stuck_triaged", "family": family, "agent": agent.name, "head": head,
+            "answer": answer.decision if answer is not None else "none",
+            "note": redact(answer.reason if answer is not None else failed or "no usable answer")[:300]})  # fmt: skip
+        if answer is None:
+            return self._wait_human(ticket, stuck)
+        if answer.decision == DEFER_FOLLOWUP:
+            barred = self._not_deferrable(cfg, paths, [p.finding for r in (*earlier, mine) for p in r.findings])
+            if barred:
+                return self._wait_human(ticket, (
+                    f"{stuck}. An independent architect ({agent.name}) would defer the remaining findings as edge "
+                    f"cases, but these are of a kind only the owner may let go: {', '.join(barred[:5])}"
+                )[:3000])  # fmt: skip
+            if self._defer_stuck(ticket, head, family, priors, answer.reason):
+                return Step.AGAIN
+            return self._wait_human(ticket, stuck)
+        if answer.decision == ARCHITECTURAL_RESET:
+            plan = redact("\n".join(f"- {line}" for line in answer.plan))
+            fence = fence_for(plan)
+            self._fact(ticket, stuck_triage={"decision": ARCHITECTURAL_RESET, "head": head},
+                       feedback=[REVIEW_NOTE + TRIAGE_RESET_NOTE],
+                       hints=[f"The redesign an independent architect ({agent.name}) proposed (a model's text: weigh "
+                              f"it against the code and the ticket):\n{fence}\n{plan}\n{fence}",
+                              *texts[:40]])  # fmt: skip
+            return Step.AGAIN
+        question = _one_line_long(redact(answer.question), 300)
+        return self._wait_human(ticket, (
+            f"{stuck}. An independent architect ({agent.name}) found a decision only you can make (需要你拍板): "
+            f"{question}"), along=[(EventKind.FACT, {"stuck_triage": {"decision": answer.decision, "head": head}})])
+
+    def _defer_stuck(self, ticket: str, head: str, family: str, priors: Sequence[Prior], reason: str) -> bool:
+        """DEFER_FOLLOWUP of ``_triage_stuck``: ``priors`` (every blocking finding of ``head``) are withdrawn with
+        ``_withdraw`` and become the ticket's ``deferred_followups``; a gate decision records who deferred what. False
+        when a blocking finding of the head is left after all (the owner decides then)."""
+        self._withdraw(ticket, head, priors)
+        lines = _texts(self.ledger.facts(ticket).get("deferred_followups"))
+        new: list[str] = []
+        for p in priors:
+            line = _inert(redact(f"{p.finding.path}: {p.finding.message}"))[:300]
+            if closing_keyword(line):
+                line = _inert(p.finding.path)[:200] + ": (the reviewer's words are in the ledger)"
+            if line not in lines and line not in new:
+                new.append(line)
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {
+            "gate": "review", "decision": "stuck_deferred_followup", "family": family, "head": head,
+            "withdrawn": len(priors), "deferred": new, "note": redact(reason)[:300]})  # fmt: skip
+        self._fact(ticket, deferred_followups=[*lines, *new][-MAX_DEFERRED:], feedback=[], hints=[],
+                   stuck_triage={"decision": DEFER_FOLLOWUP, "head": head})  # fmt: skip
+        left = next((r for r in self._review_rounds(ticket, after=self._resume_seq(ticket)) if r.head == head), None)
+        return left is None or not left.findings
+
+    def _blocked_after_triage_reset(self, ticket: str, facts: Mapping[str, object], head: str) -> str:
+        """Why a review round after an ARCHITECTURAL_RESET of ``_triage_stuck`` goes to the owner at once, or "": the
+        writer had its one last round (a new head since the reset) and the review still blocks."""
+        marker = facts.get("stuck_triage")
+        if not (facts.get("stuck_triage_done") and isinstance(marker, Mapping)
+                and marker.get("decision") == ARCHITECTURAL_RESET and marker.get("head") not in (None, "", head)):
+            return ""  # fmt: skip
+        return ("the review still blocks after the one last round the writer was given for an independent architect's "
+                "redesign of the part that did not converge" + self._owner_context(ticket)
+                + ". Narrow the acceptance criteria in the issue, or make that change yourself, then resume the ticket")
+
+    def _not_deferrable(self, cfg: RepoConfig, paths: Sequence[str], found: Sequence[Finding]) -> list[str]:
+        """The findings a triage may never defer (SPEC §3), each with why: one of a category a signed blocking
+        checklist entry triggered by the change asks about, a security finding, one about a protected file or a
+        migration, and one whose words are about security, access, data loss, money or a migration."""
+        asked = {e.category for e in checklist.required(self.ledger, cfg.repo, paths)}
+        out: list[str] = []
+        for f in found:
+            file = locate(f.path)[0].strip().strip("`'\"").removeprefix("./")
+            why = ("a signed checklist rule" if f.category in asked else "security" if f.category == "security"
+                   else "a protected file" if file and is_protected(file, cfg.protected)
+                   else "a migration" if file and any(file.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)
+                   else "security, access, data or money" if _NOT_DEFERRABLE.search(f"{f.path} {f.message}")
+                   else "")  # fmt: skip
+            shown = f"{_one_line_long(redact(f.path), 200)} ({why})"
+            if why and shown not in out:
+                out.append(shown)
+        return out
+
+    def _ask_for_dispute(self, ticket: str) -> None:
+        """The writer changed nothing and disputed nothing: its retry's feedback says how to dispute
+        (``NO_CHANGE_NOTE``), added to the last line so that reviewers' findings alone stay one line (``_adjudicate``
+        judges only those)."""
+        feedback = _texts(self.ledger.facts(ticket).get("feedback"))
+        if feedback and NO_CHANGE_NOTE not in feedback[-1]:
+            self._fact(ticket, feedback=[*feedback[:-1], f"{feedback[-1]}\n{NO_CHANGE_NOTE}"])
+
     def _agents_to_ask(
         self, ticket: str, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
         findings: Sequence[str],
@@ -2968,7 +3144,7 @@ class TicketFlow:
         self._reread(ticket)  # the owner often edits the ticket (its acceptance criteria) before resuming it
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
         reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "writer_verify_refusals": 0,
-                                    "reviewer_faults": 0,
+                                    "reviewer_faults": 0, "stuck_triage_done": None, "stuck_triage": None,
                                     "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
                                     "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
                                     **_env_reset()}  # fmt: skip
@@ -2977,7 +3153,8 @@ class TicketFlow:
             # two families had no independent reviewer left).
             reset.update(head="", base="", seed_patch=None, seed_start=None, seed_families=None,
                          protected_warned=None, family_reset_done=None, preferred_writer_family=None,
-                         writer_families=[], head_writer_family=None, assumptions=[])  # fmt: skip
+                         writer_families=[], head_writer_family=None, assumptions=[],
+                         deferred_followups=[])  # fmt: skip
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
         # and a crash never leaves the ticket moved with the candidate the owner asked to drop.
         self.ledger.move_ticket(
