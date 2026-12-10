@@ -47,7 +47,7 @@ from autopilot.gate.report_render import (
     render_text,
     section,
 )  # fmt: skip
-from autopilot.gate.retro import LESSON, RETRO, numbers
+from autopilot.gate.retro import LESSON, RETRO, numbers, stored_lesson
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Notice, Notifier
 from autopilot.kernel.ledger import Event, EventKind, Ledger
@@ -423,7 +423,7 @@ class Reports:
         out = []
         for event in self.ledger.events(kind=EventKind.FACT):
             raw = event.payload.get(LESSON)
-            if event.ts >= start and isinstance(raw, dict):
+            if event.ts >= start and isinstance(raw, dict) and stored_lesson(raw, str(raw.get("repo"))):
                 kind = CATEGORIES.get(str(raw.get("category")), str(raw.get("category", "")))
                 out.append(f"[{kind}] {raw.get('repo', '')} · {raw.get('scope') or '整个仓库'}："
                            f"{str(raw.get('text', ''))[:200]}")  # fmt: skip
