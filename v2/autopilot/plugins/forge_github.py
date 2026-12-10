@@ -147,8 +147,11 @@ class GitHubForge:
     name: str = "github"
     clock: Callable[[], float] = time.time  # seconds since the epoch: how long ago a required check failed
     extra_required_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    cache_ttl: float = 300.0  # seconds to cache branch required-checks and write-permission lookups
     _claim_texts: dict[str, str] = field(default_factory=dict, repr=False)  # claim commit -> its message
     _lesson_texts: dict[str, str] = field(default_factory=dict, repr=False)  # lesson commit -> its message
+    _req_checks_cache: dict[tuple[str, str], tuple[float, frozenset[str]]] = field(default_factory=dict, repr=False)
+    _may_write_cache: dict[tuple[str, str], tuple[float, bool]] = field(default_factory=dict, repr=False)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -438,13 +441,24 @@ class GitHubForge:
         """Whether ``actor`` has write access to ``repo``; raises when GitHub does not say. ``unknown_is_no``: an
         account GitHub knows nothing about (a deleted user, some bot logins: the lookup answers 404 or 422) is
         simply not a writer; errors of the host itself still raise."""
+        now = self.clock()
+        key = (repo, actor)
+        if self.cache_ttl > 0:
+            cached = self._may_write_cache.get(key)
+            if cached is not None and now - cached[0] < self.cache_ttl:
+                return cached[1]
         who = urllib.parse.quote(actor, safe="")
         access = self._get(f"/repos/{repo}/collaborators/{who}/permission")
         if access is None and unknown_is_no:
+            if self.cache_ttl > 0:
+                self._may_write_cache[key] = (now, False)
             return False
         if not isinstance(access, dict) or not isinstance(access.get("permission"), str):
             raise ForgeTemporaryError(f"cannot tell whether {actor} may write to {repo}")
-        return access["permission"] in ("admin", "write")
+        ok = access["permission"] in ("admin", "write")
+        if self.cache_ttl > 0:
+            self._may_write_cache[key] = (now, ok)
+        return ok
 
     def review_notes(self, repo: str, number: int) -> Sequence[ReviewNote]:
         repo = _repo(repo)
@@ -617,8 +631,14 @@ class GitHubForge:
         """The checks ``base_branch`` requires: classic branch protection and the active rulesets that apply to
         it (both count on GitHub). Raises when either cannot be read, so a check is never taken as not required
         for want of reading the rule."""
+        now = self.clock()
+        key = (repo, base_branch)
+        if self.cache_ttl > 0:
+            cached = self._req_checks_cache.get(key)
+            if cached is not None and now - cached[0] < self.cache_ttl:
+                return set(cached[1]) | {c for c in self.extra_required_checks.get(repo, ()) if c}
         branch = _quote(_branch(base_branch))
-        required: set[str] = {c for c in self.extra_required_checks.get(repo, ()) if c}
+        required: set[str] = set()
         protection = self._get(f"/repos/{repo}/branches/{branch}/protection/required_status_checks")
         if isinstance(protection, dict):
             required |= set(_names(protection.get("checks"), "context"))
@@ -629,7 +649,9 @@ class GitHubForge:
                 given = rule.get("parameters")
                 if isinstance(given, dict):
                     required |= set(_names(given.get("required_status_checks"), "context"))
-        return required
+        if self.cache_ttl > 0:
+            self._req_checks_cache[key] = (now, frozenset(required))
+        return required | {c for c in self.extra_required_checks.get(repo, ()) if c}
 
     def branch_protection(self, repo: str, branch: str) -> BranchProtection:
         """What is enforced on ``branch``: classic protection and the active rulesets that apply to it. Raises
