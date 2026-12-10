@@ -464,7 +464,8 @@ class GitHubForge:
         # A check run and a commit status of one name are two things GitHub counts: a required name needs both
         # to pass when both exist, so they are told apart here.
         runs: dict[str, str] = {}
-        for run in _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs")):
+        latest = _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"))
+        for run in latest:
             name = str(run.get("name", ""))
             if run.get("status") != "completed":
                 state = "pending"
@@ -485,7 +486,9 @@ class GitHubForge:
             told = [d[name] for d in (runs, statuses) if name in d]
             states.append("failed" if "failed" in told else "pending" if "pending" in told or not told else "passed")
         if "failed" in states:
-            return CheckState.FAILED
+            # A failure is judged only once no check run of the commit is still running: a later round of the same
+            # workflow may be under way, and its run of the failed name appears only when its jobs before it end.
+            return CheckState.PENDING if _running(latest) else CheckState.FAILED
         return CheckState.PENDING if "pending" in states else CheckState.PASSED
 
     def _required_checks(self, repo: str, base_branch: str) -> set[str]:
@@ -553,7 +556,10 @@ class GitHubForge:
             raise ValueError("bad commit id")
         required = self._required_checks(repo, base_branch)
         failed: dict[str, FailedCheck] = {}
-        for run in _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs")):
+        latest = _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"))
+        if _running(latest):
+            return ()  # as in ``check_state``: no failure is judged while a check run of the commit still runs
+        for run in latest:
             name = str(run.get("name", ""))
             done = run.get("status") == "completed" and run.get("conclusion") not in ("success", "neutral")
             if name not in required or not done:
@@ -747,6 +753,7 @@ def _pull(body: dict[str, object]) -> PullRequest | None:
         merge_sha if isinstance(merge_sha, str) and _SHA.match(merge_sha) else "",
         closed=(not merged and body.get("state") == "closed"),
         mergeable=mergeable if isinstance(mergeable := body.get("mergeable"), bool) else None,
+        body=text.replace("\r\n", "\n") if isinstance(text := body.get("body"), str) else None,
     )  # fmt: skip
 
 
@@ -813,6 +820,11 @@ def _latest_runs(runs: Iterable[dict[str, object]]) -> list[dict[str, object]]:
         if kept is None or _run_id(run) > _run_id(kept):
             newest[key] = run
     return list(newest.values())
+
+
+def _running(runs: Iterable[Mapping[str, object]]) -> bool:
+    """Whether any of these check runs, required or not, has not completed yet."""
+    return any(run.get("status") != "completed" for run in runs)
 
 
 def _run_id(run: Mapping[str, object]) -> int:

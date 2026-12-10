@@ -273,7 +273,11 @@ class Broker:
         if existing is not None:
             if existing.base_branch != base_branch:
                 raise Refused(f"{branch} already has a pull request into {existing.base_branch!r}")
-            if refresh_body:  # the open request keeps the text of an earlier candidate: an idempotent overwrite
+            # The open request keeps the text of an earlier candidate: an idempotent overwrite. An edit starts another
+            # round of the repository's workflows on the same head, which cancels the round of the push and can
+            # leave a failed summary check behind, so the text the request already has is not written again (only
+            # the body is ever rewritten; the title stays the one it was opened with).
+            if refresh_body and existing.body != body:
                 try:
                     self._forge.update_pull_request(repo, existing.number, body)
                 except ForgeRejected as rejected:

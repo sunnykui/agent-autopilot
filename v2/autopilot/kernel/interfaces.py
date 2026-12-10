@@ -405,6 +405,9 @@ class PullRequest:
     # The host says the change cannot merge into its base as it stands (conflicts): no CI runs on it then.
     # ``None``: the host has not worked it out (or did not say); only ``False`` is acted on.
     mergeable: bool | None = None
+    # The description the pull request has on the host now (line ends as "\n"); ``None``: the host did not say.
+    # It is not part of what a pull request is, so two reads of one request compare equal whatever their bodies.
+    body: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -546,7 +549,8 @@ class Forge(Protocol):
         ...
 
     def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
-        """The checks ``base_branch`` requires, as reported for commit ``sha``."""
+        """The checks ``base_branch`` requires, as reported for commit ``sha``. A failed one reads pending while
+        any check of that commit, required or not, still runs: a later round of the workflow may replace it."""
         ...
 
     def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:

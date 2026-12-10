@@ -454,6 +454,43 @@ class GitHubTest(unittest.TestCase):
                 self.assertIs(forge.check_state("o/r", SHA, "main"), state)
                 self.assertEqual([f.name for f in forge.failed_checks("o/r", SHA, "main")], failing)
 
+    def test_a_failed_required_check_waits_while_another_check_run_of_the_commit_is_still_running(self) -> None:
+        # Seen live: one head got two workflow rounds (a push, then an edit of the pull request). The later round
+        # cancelled the earlier one, whose always-run summary check failed within seconds, while the later round's
+        # summary check appeared only minutes later. Until then the old failure was the newest run of its name.
+        base = "/repos/o/r"
+        protection = ("GET", f"{base}/branches/main/protection/required_status_checks")
+        runs = ("GET", f"{base}/commits/{SHA}/check-runs")
+        app = {"id": 15368}
+        old_ok = {"id": 100, "name": "ci-ok", "app": app, "status": "completed", "conclusion": "failure"}
+        web_running = {"id": 101, "name": "web", "app": app, "status": "in_progress"}
+        web_done = {**web_running, "status": "completed", "conclusion": "success"}
+        new_ok = {"id": 102, "name": "ci-ok", "app": app, "status": "completed", "conclusion": "success"}
+        new_ok_failed = {**new_ok, "conclusion": "failure"}
+        cases = [
+            ([old_ok, web_running], CheckState.PENDING, []),  # the later round is still under way
+            ([old_ok, web_done, new_ok], CheckState.PASSED, []),  # its summary check came and passed
+            ([old_ok, web_done, new_ok_failed], CheckState.FAILED, ["ci-ok"]),  # nothing runs: the newest decides
+        ]  # fmt: skip
+        for listed, state, failing in cases:
+            with self.subTest(state=state):
+                forge = self.forge({protection: Response(200, {"contexts": ["ci-ok"]}, {}),
+                                    runs: Response(200, {"check_runs": listed}, {})})[0]  # fmt: skip
+                self.assertIs(forge.check_state("o/r", SHA, "main"), state)
+                self.assertEqual([f.name for f in forge.failed_checks("o/r", SHA, "main")], failing)
+
+    def test_a_failed_required_status_also_waits_while_a_check_run_is_still_running(self) -> None:
+        base = "/repos/o/r"
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(200, {"contexts": ["lint"]}, {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                {"id": 4, "name": "not-required", "status": "queued"}]}, {}),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": [{"context": "lint", "state": "failure"}]}, {}),
+        }  # fmt: skip
+        forge = self.forge(routes)[0]
+        self.assertIs(forge.check_state("o/r", SHA, "main"), CheckState.PENDING)
+        self.assertEqual(list(forge.failed_checks("o/r", SHA, "main")), [])
+
     def test_checks_required_by_a_ruleset_alone_are_required(self) -> None:
         base = "/repos/o/r"
         routes = {
@@ -636,6 +673,19 @@ class TicketContextReadsTest(GitHubTest):
         forge, stub = self.forge({("PATCH", "/repos/o/r/pulls/5"): Response(200, {"number": 5}, {})})
         forge.update_pull_request("o/r", 5, "new text")
         self.assertEqual([c[0] for c in stub.calls], ["PATCH"])
+
+    def test_a_pull_request_carries_the_body_it_has_on_the_host(self) -> None:
+        forge, _ = self.forge({
+            ("GET", "/repos/o/r/pulls?state=open&head=o%3Aagent%2Ft1"): Response(
+                200, [{**pr(5, "agent/t1", SHA), "body": "written\r\nbefore"}], {}),
+            ("GET", "/repos/o/r/pulls?state=open&head=o%3Aagent%2Ft2"): Response(200, [pr(6, "agent/t2", SHA2)], {}),
+        })  # fmt: skip
+        found = forge.find_pull_request("o/r", "agent/t1")
+        assert found is not None
+        self.assertEqual(found.body, "written\nbefore")  # a body edited on the web has Windows line ends
+        other = forge.find_pull_request("o/r", "agent/t2")
+        assert other is not None
+        self.assertIsNone(other.body)  # the host gave no body: nothing is known about it
 
 
 if __name__ == "__main__":

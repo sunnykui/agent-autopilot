@@ -423,6 +423,23 @@ class BrokerTest(GateCase):
         )
         self.assertEqual(again.number, pull.number)
 
+    def test_a_pull_request_body_is_edited_only_when_its_text_changes(self) -> None:
+        # An edit of a pull request starts another round of the repository's workflows on the same head, which
+        # cancels the round of the push: an edit that writes the text already there is not sent at all.
+        candidate = self.reviewed()
+        self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)
+
+        def publish(summary: str) -> None:
+            self.broker.open_pull_request(REPO, "agent/t1", "main", ticket_id="t1", issue=7, title="change app",
+                                          summary=summary, generation=1, refresh_body=True)  # fmt: skip
+
+        publish("what changed")
+        publish("what changed")
+        self.assertEqual([w for w in self.forge.writes if w.startswith("edit")], [])
+        publish("what changed, and why")
+        self.assertEqual([w for w in self.forge.writes if w.startswith("edit")], [f"edit {REPO} #1"])
+        self.assertIn("and why", self.forge.bodies[(REPO, 1)])
+
     def published(self) -> tuple[Candidate, int]:
         candidate = self.reviewed()
         self.broker.push(REPO, "agent/t1", candidate, POLICY, generation=1)

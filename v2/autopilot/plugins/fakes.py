@@ -320,7 +320,7 @@ class FakeForge:
     def find_pull_request(self, repo: str, head_branch: str) -> PullRequest | None:
         for (owner, _), pull in self.pulls.items():
             if owner == repo and pull.head_branch == head_branch and not pull.merged:
-                return pull
+                return dataclasses.replace(pull, body=self.bodies.get((repo, pull.number)))
         return None
 
     def pull_request(self, repo: str, number: int) -> PullRequest | None:
