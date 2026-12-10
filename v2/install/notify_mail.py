@@ -94,7 +94,8 @@ class _Markup(HTMLParser):
 
     TAGS = frozenset({"div", "span", "p", "h2", "h3", "h4", "table", "thead", "tbody", "tr", "th", "td", "ul", "li",
                       "b", "code", "small", "br"})  # fmt: skip
-    STYLE_WORDS = ("url(", "expression", "@import", "javascript", "\\", "behavior")
+    STYLE_WORDS = ("url(", "expression", "@import", "javascript", "\\", "behavior", "image-set", "image(", "element(",
+                   "src(")  # fmt: skip
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -140,7 +141,9 @@ def label(entry):
 
 
 def command(argv, entry):
-    values = {"{subject}": subject_of(entry), "{body}": body_of(entry)}
+    """The mail command for ``entry``. A NUL character is taken out of the values: no argument of a command may hold
+    one, and the gate's text could (a run that raised on it would stop all mail)."""
+    values = {"{subject}": subject_of(entry).replace("\x00", ""), "{body}": body_of(entry).replace("\x00", "")}
     return [values.get(part, part) for part in argv]
 
 
@@ -223,7 +226,7 @@ def run(cfg, sender=send):
         if isinstance(entry, dict) and wanted(entry, cfg.get("kinds", KINDS)):
             try:
                 ok = sender(cfg["argv"], cfg["run_as"], from_host(entry, cfg.get("host", "")))
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, ValueError):  # ValueError: an argument the system refused
                 ok = False
             if not ok:
                 state["tries"] = int(state.get("tries", 0)) + 1

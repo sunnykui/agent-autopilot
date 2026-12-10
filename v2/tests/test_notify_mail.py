@@ -122,3 +122,28 @@ class MailerTest(unittest.TestCase):
         self.assertEqual(argv[2], "[Autopilot 待你处理] o/r#2: waiting_human")
         self.assertIn("&lt;b&gt;&amp;", argv[4])
         self.assertEqual(argv[5], "x{body}")
+
+    def test_a_nul_character_in_a_notice_never_reaches_the_mail_command(self) -> None:
+        entry = {"key": "daily:d", "title": "t\x00itle", "body": "bo\x00dy", "html": "<div>a\x00b</div>"}
+        argv = mail.command(["/bin/x", "--subject", "{subject}", "--body", "{body}"], entry)
+        self.assertFalse(any("\x00" in part for part in argv))
+        self.assertIn("title", argv[2])
+        self.assertIn("ab", argv[4])
+
+    def test_a_send_that_raises_value_error_is_a_failed_send_tried_again_and_not_a_crash(self) -> None:
+        mail.run(self.cfg, self.sender)
+        self.append(_line("o/r#1:waiting_human:0", True))
+
+        def refuses(argv: list[str], user: str, entry: dict[str, Any]) -> bool:
+            raise ValueError("embedded null byte")
+
+        self.assertEqual(mail.run(self.cfg, refuses), 1)
+        self.assertEqual(json.loads(Path(self.cfg["state"]).read_text())["tries"], 1)
+        self.assertEqual(mail.run(self.cfg, self.sender), 0)
+        self.assertEqual([e["key"] for e in self.sent], ["o/r#1:waiting_human:0"])
+
+    def test_a_style_that_loads_an_image_by_image_set_element_or_src_is_not_passed_on(self) -> None:
+        for style in ("background:image-set('x.png' 1x)", "background:-webkit-image-set(url(x) 1x)",
+                      "background:image('x.png')", "background:element(#x)", "background:src('x.png')"):  # fmt: skip
+            self.assertFalse(mail.plain_markup(f'<div style="{style}">x</div>'), style)
+        self.assertTrue(mail.plain_markup('<div style="color:#333;background:#fafafa">x</div>'))

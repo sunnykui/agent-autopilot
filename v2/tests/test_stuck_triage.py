@@ -3,12 +3,13 @@ that changed nothing is told how to dispute feedback it thinks is wrong."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import unittest
 
 from autopilot.gate.acceptance import Acceptance, AcceptSpec
-from autopilot.gate.flow import STUCK_ROUNDS, Step
-from autopilot.gate.review import parse_triage
+from autopilot.gate.flow import NO_CHANGE_NOTE, REVIEW_NOTE, STUCK_ROUNDS, Step
+from autopilot.gate.review import Finding, parse_triage
 from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeNotifier
@@ -89,6 +90,26 @@ class StuckTriageTest(Rounds):
         self.assertIn("以下超出本单核心路径的边缘项已记录为后续跟进", body)
         self.assertIn("- calc.py: still wrong for a huge input", body)
 
+    def test_a_crash_while_a_defer_withdraws_the_findings_never_leaves_them_withdrawn_without_the_follow_up_note(
+        self,
+    ) -> None:
+        flow = self.stuck_flow([DEFER])
+        withdraw = flow._withdraw
+        seen: list[tuple[object, bool]] = []
+
+        def crash(ticket, head, gone):  # type: ignore[no-untyped-def]
+            # What the note and the decision look like the moment the first finding is withdrawn.
+            decided = any(d.get("decision") == "stuck_deferred_followup" for d in self.decisions())
+            seen.append((self.ledger.facts(ticket).get("deferred_followups"), decided))
+            withdraw(ticket, head, gone)
+            raise RuntimeError("the worker died here")
+
+        flow._withdraw = crash
+        with contextlib.suppress(RuntimeError):  # however the flow reports a crash, the ledger is what is checked
+            flow.run_once()
+        self.assertEqual(seen, [(["calc.py: still wrong for a huge input"], True)])
+        self.assertEqual(self.ledger.facts(TICKET)["deferred_followups"], ["calc.py: still wrong for a huge input"])
+
     def test_a_defer_of_a_security_finding_is_not_accepted_and_the_owner_decides(self) -> None:
         flow = self.stuck_flow([DEFER], [verdict("high", "calc.py", "leaks the session", "security")])
         self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
@@ -124,6 +145,16 @@ class StuckTriageTest(Rounds):
         self.assertIn("last round", last.instructions)
         self.assertIn("redesign", self.notice())
         self.assertIs(self.ledger.facts(TICKET)["stuck_triage_done"], True)
+
+    def test_a_reset_with_no_round_left_asks_the_owner_with_the_architects_plan_instead_of_running_out(self) -> None:
+        flow = self.stuck_flow([RESET], max_rounds=STUCK_ROUNDS)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS)  # no last round was promised and lost
+        self.assertIn("Route every caller through it.", self.notice())
+        self.assertIn("does not converge", self.notice())
+        self.assertEqual(self.ledger.facts(TICKET)["stuck_triage"], {"decision": "NEEDS_OWNER",
+                                                                     "head": self.t.head_of(TICKET)})
 
     def test_a_reset_whose_round_passes_is_published(self) -> None:
         flow = self.stuck_flow([RESET], [STILL_WRONG, STILL_WRONG, STILL_WRONG, PASS])
@@ -179,6 +210,46 @@ class StuckTriageTest(Rounds):
         self.assertEqual(facts["deferred_followups"], [])
 
 
+class NotDeferrableTest(Rounds):
+    """What a triage may never defer (the adversarial review of 2026-12-09): reviewers file data, money and access
+    findings as ``correctness``, so the words decide as well as the category, and a high-risk change defers nothing."""
+
+    def barred(self, message: str, category: str = "correctness", paths: tuple[str, ...] = ("calc.py",)) -> list[str]:
+        flow = self.t.flow()
+        return flow._not_deferrable(flow.repos[REPO], paths, [Finding("high", "calc.py", message, category)])
+
+    def test_data_money_and_access_findings_filed_as_correctness_are_never_deferred(self) -> None:
+        for message in ("deletes every row when the filter is empty", "drops the column", "overwrites existing records",
+                        "credits are deducted twice", "quota check is skipped", "unauthenticated callers reach it",
+                        "the session token is logged", "PII leaks into the export",
+                        "other tenants' videos are readable (IDOR)", "removes the S3 bucket", "未校验用户权限",
+                        "重复扣积分", "a duplicate charge when the user clicks twice"):  # fmt: skip
+            self.assertTrue(self.barred(message), message)
+
+    def test_a_security_or_unknown_category_finding_is_never_deferred_whatever_its_words(self) -> None:
+        for category in ("security", "other", "something-new"):
+            self.assertTrue(self.barred("the empty list renders a blank row", category), category)
+
+    def test_a_plain_edge_case_finding_on_a_plain_change_is_still_deferrable(self) -> None:
+        for category in ("correctness", "edge_cases", "tests", "scope", "complexity"):
+            self.assertEqual(self.barred("the empty list renders a blank row", category), [], category)
+
+    def test_a_high_risk_change_never_has_a_finding_deferred(self) -> None:
+        for paths in (("calc.py", "auth/session_store.py"), ("calc.py", "billing/plan.py"),
+                      ("calc.py", "pyproject.toml")):  # fmt: skip
+            self.assertTrue(self.barred("the empty list renders a blank row", paths=paths), paths)
+        flow = self.t.flow()
+        self.assertTrue(flow._not_deferrable(flow.repos[REPO], ["calc.py"], [
+            Finding("high", "calc.py", "the empty list renders a blank row", "edge_cases")], ["a new dependency"]))
+
+    def test_a_defer_of_a_money_finding_filed_as_correctness_waits_for_the_owner(self) -> None:
+        flow = StuckTriageTest.stuck_flow(self, [DEFER],  # type: ignore[arg-type]
+                                          [verdict("high", "calc.py", "credits are deducted twice on retry")])
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertFalse([d for d in self.decisions() if d.get("decision") == "stuck_deferred_followup"])
+        self.assertIn("only the owner may let go", self.t.notifier.sent[-1].body)
+
+
 class NothingChangedTest(Rounds):
     def test_a_writer_that_changed_nothing_without_a_dispute_is_told_how_to_dispute_on_its_retry(self) -> None:
         self.t.review_agent.answers = [verdict("high", "calc.py", "wrong"), PASS]
@@ -207,6 +278,19 @@ class NothingChangedTest(Rounds):
         flow = self.t.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
         self.assertNotIn("changed no file and wrote no DISPUTE: line", self.t.writer.started[2].instructions)
+
+    def test_the_dispute_guidance_is_given_only_for_feedback_an_adjudicator_would_judge(self) -> None:
+        # The adversarial review of 2026-12-09: a dispute of test or CI feedback was invited and then ignored.
+        flow = self.t.flow()
+        self.ledger.create_ticket(TICKET, REPO)
+        for feedback in (["The tests failed: test_add"], [f"{REVIEW_NOTE} x", "The tests failed: test_add"],
+                         ["CI failed on the head"]):  # fmt: skip
+            self.ledger.record(EventKind.FACT, TICKET, {"feedback": feedback})
+            flow._ask_for_dispute(TICKET)
+            self.assertEqual(self.ledger.facts(TICKET)["feedback"], feedback)
+        self.ledger.record(EventKind.FACT, TICKET, {"feedback": [f"{REVIEW_NOTE} x"]})
+        flow._ask_for_dispute(TICKET)
+        self.assertEqual(self.ledger.facts(TICKET)["feedback"], [f"{REVIEW_NOTE} x\n{NO_CHANGE_NOTE}"])
 
 
 if __name__ == "__main__":

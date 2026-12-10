@@ -160,6 +160,22 @@ class WriterAndGateTest(Harness):
             "apps/web/tests/e2e/fixture.ts", "apps/web/src/b.e2e.ts", "apps/api/src/c.spec.ts"])
         self.assertEqual(e2e.suite_files(paths, ()), [])
 
+    def test_a_glob_whose_fixed_folder_names_no_test_suite_carves_out_only_the_spec_files(self) -> None:
+        # The adversarial review of 2026-12-09: apps/web/src/**/*.e2e.ts made all of apps/web/src the e2e suite.
+        paths = ["apps/web/src/a.ts", "apps/web/src/b.e2e.ts", "src/c.ts", "src/d.e2e.ts"]
+        self.assertEqual(e2e.suite_files(paths, ("apps/web/src/**/*.e2e.ts",), ["apps/web"]), ["apps/web/src/b.e2e.ts"])
+        self.assertEqual(e2e.suite_files(paths, ("src/**/*.e2e.ts",), ["."]), ["src/d.e2e.ts"])
+
+    def test_a_folder_whose_fixed_part_names_a_test_suite_is_carved_out_whole_also_with_the_project_at_the_top(
+        self,
+    ) -> None:
+        paths = ["apps/web/tests/e2e/jp-uat/README.md", "apps/web/tests/e2e/jp-uat/a.spec.ts", "e2e/seed.ts",
+                 "playwright/helpers.ts", "web-e2e/x.ts", "e2e-suite/y.ts", "src/z.ts"]  # fmt: skip
+        globs = ("apps/web/tests/e2e/jp-uat/*.spec.ts", "e2e/*.spec.ts", "playwright/*.spec.ts", "web-e2e/*.ts",
+                 "e2e-suite/*.spec.ts", "src/**/*.spec.ts")  # fmt: skip
+        self.assertEqual(e2e.suite_files(paths, globs, ["."]), paths[:-1])
+        self.assertEqual(e2e.suite_files(paths, globs, ["apps/web"]), paths[:-1])
+
     def test_the_writer_room_of_a_browser_case_has_the_project_of_the_specs(self) -> None:
         # 2026-12-09: the analysis named only back-end files, so the first writer room had no node_modules of the
         # web project the browser spec is written in.
@@ -316,6 +332,27 @@ class FixForwardContextTest(Harness):
         later = [t.instructions for t in self.h.writer.started[started:]]
         self.assertTrue(any("adds or modifies no end-to-end spec" in said for said in later))  # sent back for one
         self.assertIsNot(self.ledger.ticket(TICKET).state, State.PUBLISHED)  # the writer never added one
+
+
+class MergedSpecsOfThisLifeTest(Harness):
+    def test_a_reopened_ticket_takes_merged_specs_only_from_fix_forwards_after_its_last_reopen(self) -> None:
+        # The adversarial review of 2026-12-09: a merge of the life before the reopen was read as this life's.
+        flow, _ = self.flow(BROWSER)
+        self.ledger.create_ticket(TICKET, REPO)
+        old, new = "a" * 40, "b" * 40
+        self.ledger.record(EventKind.FACT, TICKET, {"fix_forwards": 1, "fixed_merge_sha": old})
+        self.ledger.record(EventKind.GATE_DECISION, TICKET, {"gate": "flow", "decision": "reopened", "ticket": TICKET})
+        self.ledger.record(EventKind.FACT, TICKET, {"fix_forwards": 1, "fixed_merge_sha": new})
+        asked: list[str] = []
+
+        class Mirror:
+            def parent(self, sha: str) -> None:
+                asked.append(sha)
+
+        flow.mirrors = lambda repo: Mirror()  # type: ignore[assignment,return-value]
+        facts = self.ledger.facts(TICKET)
+        self.assertEqual(flow._merged_specs(flow.repos[REPO], TICKET, facts, "c" * 40), [])
+        self.assertEqual(asked, [new])
 
 
 class ImagesTest(Harness):

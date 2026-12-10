@@ -71,16 +71,29 @@ def spec_dirs(config: E2eConfig) -> list[str]:
     return found
 
 
+SUITE_FOLDERS = frozenset({"e2e", "playwright", "uat", "cypress"})
+
+
+def _names_suite(folder: str) -> bool:
+    """Whether a folder's path has a segment that names an end-to-end suite: ``e2e``, ``playwright``, ``uat`` or
+    ``cypress`` exactly, or one that starts with ``e2e-`` or ends with ``-e2e``."""
+    return any(s in SUITE_FOLDERS or s.startswith("e2e-") or s.endswith("-e2e")
+               for s in folder.lower().strip("/").split("/"))  # fmt: skip
+
+
 def suite_files(paths: Sequence[str], globs: Sequence[str], roots: Sequence[str] = ()) -> list[str]:
     """The paths that belong to the end-to-end suite, in order: the specs (matching ``globs``) and every other file
     under the folders the globs fix (``spec_dirs``: the suite's fixtures, seed scripts, helpers and notes), which
-    the unit runners never collect either. A folder that is one of ``roots`` or holds one (a test project's own
-    directory: ``apps/web/**/*.spec.ts`` fixes ``apps/web/``) is no suite folder, so a broad glob never takes a whole
-    project out of its unit run: there only the specs themselves count."""
+    the unit runners never collect either. Only a folder whose path names a test suite (``_names_suite``:
+    ``apps/web/tests/e2e/``) counts whole; ``apps/web/src/**/*.e2e.ts`` fixes ``apps/web/src/``, product code, so
+    there only the specs themselves count; with the project at the top (``.``) that rule alone decides. A folder
+    that is one of ``roots`` or holds one (a test project's own directory) is no suite folder either, so a broad
+    glob never takes a whole project out of its unit run."""
     if not globs:
         return []
     homes = [r.rstrip("/") + "/" for r in roots if r and r != "."]
-    folders = [d for d in spec_dirs(E2eConfig(tuple(globs))) if not any(h.startswith(d) for h in homes)]
+    folders = [d for d in spec_dirs(E2eConfig(tuple(globs)))
+               if _names_suite(d) and not any(h.startswith(d) for h in homes)]  # fmt: skip
     specs = set(matching(paths, globs))
     return [p for p in paths if p in specs or any(p.startswith(d) for d in folders)]
 

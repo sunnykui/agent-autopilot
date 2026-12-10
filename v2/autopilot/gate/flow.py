@@ -48,6 +48,7 @@ from autopilot.gate.review import (
     DEFER_FOLLOWUP,
     FOLLOW_UP,
     LATE_ROUND,
+    NEEDS_OWNER,
     Finding,
     FixForward,
     Prior,
@@ -168,14 +169,23 @@ NO_CHANGE_NOTE = (
     " per point, exactly: DISPUTE: <the disputed point> - <evidence: the file and line numbers that show it>. An"
     " independent reader then judges each one."
 )
-# A blocking finding of this kind is never deferred by a model (SPEC §3): security, access, data, money, migrations.
+# A blocking finding whose path or words touch security, access, data, money or a migration is never deferred by a
+# model (SPEC §3). Reviewers file such findings as ``correctness`` too, so this is deliberately broad: a word it
+# catches wrongly only sends the ticket to the owner, as it went before the triage existed.
 _NOT_DEFERRABLE = re.compile(
-    r"\b(secur\w*|auth\w*|login|log in|password\w*|credential\w*|secret\w*|api key\w*|access token\w*|"
-    r"permission\w*|privilege\w*|access control|inject\w*|xss|csrf|data loss|los(e|es|t|ing) (the |user |their )?"
-    r"data|corrupt\w*|destroy\w*|irreversib\w*|money|payment\w*|billing|invoice\w*|refund\w*|charg(e|es|ed|ing)|"
-    r"price|pricing|migration\w*)\b",
+    r"secur|auth|login|log in|sign in|password|passwd|credential|secret|api key|token|session|cookie|permission|"
+    r"privilege|tenant|\bidor|access control|\bacl\b|rbac|pii|personal data|leak|expos|inject|xss|csrf|ssrf|"
+    r"delet|\bdrop|truncat|\bwipe|overwrit|purge|"
+    r"remov\w*\W+(?:\w+\W+){0,3}?(?:rows?|records?|tables?|columns?|buckets?|files?|data)\b|"
+    r"data loss|los(?:e|es|t|ing) (?:the |user |their )?data|corrupt|\blost\b|destroy|"
+    r"(?:duplicat|double|twice)\w*\W+(?:\w+\W+){0,4}?(?:charg|deduct|credit|pay)|"
+    r"credit|quota|billing|charg|deduct|payment|refund|invoice|price|pricing|money|balance|wallet|"
+    r"migrat|irreversib|"
+    r"权限|鉴权|越权|未授权|认证|登录|泄露|泄漏|密钥|令牌|删除|清空|覆盖|丢失|损坏|扣|积分|计费|支付|退款|余额|金额|迁移|不可逆",
     re.I,
 )
+# The review categories a triage may defer; ``security``, ``other`` and any category not known here never are.
+DEFERRABLE_CATEGORIES = frozenset({"correctness", "tests", "scope", "edge_cases", "complexity"})
 REVIEW_NOTE = "Reviewers found problems; they are listed in the reference material."
 NOTICE_CHARS = 1500  # how much of the open feedback and findings an owner notice carries
 OPEN_FINDINGS_NOTE = (
@@ -1059,17 +1069,11 @@ class TicketFlow:
             )
             if step is not None:
                 return step
-            limits = self._lim(cfg)
-            extra = (_int(facts.get("owner_resumes")) + _int(facts.get("fix_forwards"))) * limits.rounds_on_resume
-            extra += _int(facts.get("reopens")) * limits.max_rounds  # a reopened issue: the full allowance again
             # A candidate nobody has objected to yet is judged to the end (after a wait, a crash or the owner's
             # resume) instead of asking the writer to change work that may already be right; the budget is for
             # the work that goes back to the writer.
             pending = bool(facts.get("head")) and not _texts(facts.get("feedback"))
-            if not pending and (
-                self._rounds(ticket) >= limits.max_rounds + extra
-                or _int(facts.get("writer_runs")) >= limits.max_writer_runs + 2 * extra
-            ):
+            if not pending and self._used_up(ticket, cfg, facts):
                 self.ledger.move_ticket(ticket, State.EXHAUSTED, reason="review rounds or writer runs used up")
                 told = self._owner_context(ticket)
                 self._notify(ticket, "exhausted",
@@ -1868,7 +1872,7 @@ class TicketFlow:
         else back to the writer once more with the reasoning."""
         head, feedback = str(facts["head"]), _texts(facts.get("feedback"))
         done = _texts(facts.get("adjudicated_heads"))
-        if head in done or len(feedback) != 1 or not feedback[0].startswith(REVIEW_NOTE):
+        if head in done or not _reviewers_only(feedback):
             # Only reviewers' findings alone: a finding in a file the writer may not change (the owner's side note
             # next to them) is the owner's to judge, never a model's.
             return None
@@ -2103,13 +2107,16 @@ class TicketFlow:
         """In a fix forward: the end-to-end specs the ticket's merged changes added or changed that ``commit`` still
         holds, in order. The merged changes are the merge commits its fix forwards recorded (``fixed_merge_sha``, one
         per fix forward, so at most ``max_fix_forwards`` of them), each read against its first parent in the mirror.
-        Such a spec is on the base already, so the fix need not touch one to have one. Empty outside a fix forward,
-        without end-to-end specs, or for a merge the mirror cannot show (the requirement then stays)."""
+        Such a spec is on the base already, so the fix need not touch one to have one. Only this life of the ticket
+        counts: a fix forward from before its issue was last reopened was another change. Empty outside a fix
+        forward, without end-to-end specs, or for a merge the mirror cannot show (the requirement then stays)."""
         if self._fix_forward_of(facts) is None or not cfg.e2e_rules.on:
             return []
+        life = max((e.seq for e in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket)
+                    if e.payload.get("decision") == "reopened"), default=0)  # fmt: skip
         merges: list[str] = []
         for event in self.ledger.events(kind=EventKind.FACT, ticket_id=ticket):
-            sha = event.payload.get("fixed_merge_sha")
+            sha = event.payload.get("fixed_merge_sha") if event.seq > life else None
             if isinstance(sha, str) and sha and sha not in merges:
                 merges.append(sha)
         mirror = self.mirrors(cfg.repo)
@@ -2847,7 +2854,8 @@ class TicketFlow:
         if answer is None:
             return self._wait_human(ticket, stuck)
         if answer.decision == DEFER_FOLLOWUP:
-            barred = self._not_deferrable(cfg, paths, [p.finding for r in (*earlier, mine) for p in r.findings])
+            barred = self._not_deferrable(cfg, paths, [p.finding for r in (*earlier, mine) for p in r.findings],
+                                          self._supply_chain(cfg, base, head))  # fmt: skip
             if barred:
                 return self._wait_human(ticket, (
                     f"{stuck}. An independent architect ({agent.name}) would defer the remaining findings as edge "
@@ -2856,6 +2864,15 @@ class TicketFlow:
             if self._defer_stuck(ticket, head, family, priors, answer.reason):
                 return Step.AGAIN
             return self._wait_human(ticket, stuck)
+        if answer.decision == ARCHITECTURAL_RESET and self._used_up(ticket, cfg, self.ledger.facts(ticket)):
+            # The rounds are used up, so the last writer round the redesign promises would never run: the owner
+            # gets the plan instead (as NEEDS_OWNER would) rather than an exhausted ticket that lost it.
+            steps = " | ".join(_one_line_long(redact(line), 300) for line in answer.plan[:5])
+            return self._wait_human(ticket, (
+                f"{stuck}. An independent architect ({agent.name}) proposes a redesign of the part that does not "
+                f"converge, but no writer round is left for it (需要你拍板): {steps}. Resume the ticket to give the "
+                "writer a round for it, or narrow the acceptance criteria in the issue"
+            )[:3000], along=[(EventKind.FACT, {"stuck_triage": {"decision": NEEDS_OWNER, "head": head}})])  # fmt: skip
         if answer.decision == ARCHITECTURAL_RESET:
             plan = redact("\n".join(f"- {line}" for line in answer.plan))
             fence = fence_for(plan)
@@ -2873,8 +2890,9 @@ class TicketFlow:
     def _defer_stuck(self, ticket: str, head: str, family: str, priors: Sequence[Prior], reason: str) -> bool:
         """DEFER_FOLLOWUP of ``_triage_stuck``: ``priors`` (every blocking finding of ``head``) are withdrawn with
         ``_withdraw`` and become the ticket's ``deferred_followups``; a gate decision records who deferred what. False
-        when a blocking finding of the head is left after all (the owner decides then)."""
-        self._withdraw(ticket, head, priors)
+        when a blocking finding of the head is left after all (the owner decides then). The note and the decision are
+        written together, before any finding is withdrawn: a crash in between leaves findings that still block,
+        never withdrawn findings the pull request does not list."""
         lines = _texts(self.ledger.facts(ticket).get("deferred_followups"))
         new: list[str] = []
         for p in priors:
@@ -2883,11 +2901,14 @@ class TicketFlow:
                 line = _inert(p.finding.path)[:200] + ": (the reviewer's words are in the ledger)"
             if line not in lines and line not in new:
                 new.append(line)
-        self.ledger.record(EventKind.GATE_DECISION, ticket, {
-            "gate": "review", "decision": "stuck_deferred_followup", "family": family, "head": head,
-            "withdrawn": len(priors), "deferred": new, "note": redact(reason)[:300]})  # fmt: skip
-        self._fact(ticket, deferred_followups=[*lines, *new][-MAX_DEFERRED:], feedback=[], hints=[],
-                   stuck_triage={"decision": DEFER_FOLLOWUP, "head": head})  # fmt: skip
+        self.ledger.record_all([
+            (EventKind.GATE_DECISION, ticket, {
+                "gate": "review", "decision": "stuck_deferred_followup", "family": family, "head": head,
+                "withdrawn": len(priors), "deferred": new, "note": redact(reason)[:300]}),
+            (EventKind.FACT, ticket, {"deferred_followups": [*lines, *new][-MAX_DEFERRED:], "feedback": [], "hints": [],
+                                      "stuck_triage": {"decision": DEFER_FOLLOWUP, "head": head}}),
+        ])  # fmt: skip
+        self._withdraw(ticket, head, priors)
         left = next((r for r in self._review_rounds(ticket, after=self._resume_seq(ticket)) if r.head == head), None)
         return left is None or not left.findings
 
@@ -2902,15 +2923,24 @@ class TicketFlow:
                 "redesign of the part that did not converge" + self._owner_context(ticket)
                 + ". Narrow the acceptance criteria in the issue, or make that change yourself, then resume the ticket")
 
-    def _not_deferrable(self, cfg: RepoConfig, paths: Sequence[str], found: Sequence[Finding]) -> list[str]:
-        """The findings a triage may never defer (SPEC §3), each with why: one of a category a signed blocking
-        checklist entry triggered by the change asks about, a security finding, one about a protected file or a
-        migration, and one whose words are about security, access, data loss, money or a migration."""
+    def _not_deferrable(
+        self, cfg: RepoConfig, paths: Sequence[str], found: Sequence[Finding], risks: Sequence[str] = ()
+    ) -> list[str]:  # fmt: skip
+        """The findings a triage may never defer (SPEC §3), each with why. Every one when the change is high risk
+        (``_high_risk``: the change that needs the high-risk review families). Otherwise one of a category a signed
+        blocking checklist entry triggered by the change asks about, a security finding or one of a category a
+        triage may not defer (``DEFERRABLE_CATEGORIES``), one about a protected file or a migration, and one whose
+        path or words touch security, access, data, money or a migration (``_NOT_DEFERRABLE``)."""
+        if self._high_risk(paths, cfg, risks):
+            return ["every finding (the change is high risk: access, money, data, a migration, a protected file, a "
+                    "build or dependency file, or a large change)"]  # fmt: skip
         asked = {e.category for e in checklist.required(self.ledger, cfg.repo, paths)}
         out: list[str] = []
         for f in found:
             file = locate(f.path)[0].strip().strip("`'\"").removeprefix("./")
             why = ("a signed checklist rule" if f.category in asked else "security" if f.category == "security"
+                   else f"a finding of category {_one_line_long(redact(f.category), 40)!r}"
+                   if f.category not in DEFERRABLE_CATEGORIES
                    else "a protected file" if file and is_protected(file, cfg.protected)
                    else "a migration" if file and any(file.startswith(d.rstrip("/") + "/") for d in cfg.migration_dirs)
                    else "security, access, data or money" if _NOT_DEFERRABLE.search(f"{f.path} {f.message}")
@@ -2922,10 +2952,11 @@ class TicketFlow:
 
     def _ask_for_dispute(self, ticket: str) -> None:
         """The writer changed nothing and disputed nothing: its retry's feedback says how to dispute
-        (``NO_CHANGE_NOTE``), added to the last line so that reviewers' findings alone stay one line (``_adjudicate``
-        judges only those)."""
+        (``NO_CHANGE_NOTE``), added to the line so that reviewers' findings alone stay one line. Only for feedback
+        ``_adjudicate`` judges (``_reviewers_only``): a dispute of failing tests or CI would be ignored, so the writer
+        is not invited to make one."""
         feedback = _texts(self.ledger.facts(ticket).get("feedback"))
-        if feedback and NO_CHANGE_NOTE not in feedback[-1]:
+        if _reviewers_only(feedback) and NO_CHANGE_NOTE not in feedback[-1]:
             self._fact(ticket, feedback=[*feedback[:-1], f"{feedback[-1]}\n{NO_CHANGE_NOTE}"])
 
     def _agents_to_ask(
@@ -3002,8 +3033,14 @@ class TicketFlow:
 
     # -- helpers ------------------------------------------------------------
 
+    def _high_risk(self, paths: Sequence[str], cfg: RepoConfig, risks: Sequence[str] = ()) -> bool:
+        """A change that needs the high-risk review families: a dependency-file signal (``risks``), a high-risk path
+        (``is_high_risk``) or a protected file."""
+        return bool(risks) or is_high_risk(paths, cfg.high_risk_dirs) or any(is_protected(p, cfg.protected)
+                                                                              for p in paths)  # fmt: skip
+
     def _required_families(self, paths: Sequence[str], cfg: RepoConfig, risks: Sequence[str] = ()) -> int:
-        if risks or is_high_risk(paths, cfg.high_risk_dirs) or any(is_protected(p, cfg.protected) for p in paths):
+        if self._high_risk(paths, cfg, risks):
             return (cfg.limits_high_risk or self._lim(cfg)).review_families_high_risk
         return self._lim(cfg).review_families
 
@@ -3035,6 +3072,15 @@ class TicketFlow:
 
     def _reviewed(self, ticket: str, head: str, family: str, asked: Sequence[checklist.Entry]) -> bool:
         return family in checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
+
+    def _used_up(self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object]) -> bool:
+        """No writer round is left: the review rounds or the writer runs are used up (an owner's resume and a fix
+        forward add ``rounds_on_resume``, a reopened issue the full allowance again)."""
+        limits = self._lim(cfg)
+        extra = (_int(facts.get("owner_resumes")) + _int(facts.get("fix_forwards"))) * limits.rounds_on_resume
+        extra += _int(facts.get("reopens")) * limits.max_rounds
+        return (self._rounds(ticket) >= limits.max_rounds + extra
+                or _int(facts.get("writer_runs")) >= limits.max_writer_runs + 2 * extra)  # fmt: skip
 
     def _rounds(self, ticket: str) -> int:
         """Review rounds over the ticket's whole life: each candidate head that got a verdict."""
@@ -3687,6 +3733,12 @@ def _with_evidence(why: str) -> str:
     """``why`` with the end of the failure, unless that is all ``why`` is."""
     shown = diagnosis.evidence(why)
     return why if shown == why.strip() else f"{why[:300]}. The end of the failure: {shown}"
+
+
+def _reviewers_only(feedback: Sequence[str]) -> bool:
+    """The writer's feedback is the reviewers' findings alone (one line that starts with ``REVIEW_NOTE``): the only
+    feedback an adjudicator judges, so the only feedback a writer is asked to dispute."""
+    return len(feedback) == 1 and feedback[0].startswith(REVIEW_NOTE)
 
 
 def _one_line_long(text: str, limit: int) -> str:
