@@ -3453,7 +3453,7 @@ class TicketFlow:
         wrote = {family} | wrote_all
         independents = [a for a in self.review_agents if a.capabilities().family not in wrote]
         if not independents:
-            return False
+            return any(bool(self._quota_back(fam)) for fam in wrote)
         return all(
             bool(self._quota_back(a.capabilities().family)) or self._benched(a.name, BENCH_REVIEW)
             for a in independents
