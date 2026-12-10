@@ -152,6 +152,7 @@ class GitHubForge:
     _lesson_texts: dict[str, str] = field(default_factory=dict, repr=False)  # lesson commit -> its message
     _req_checks_cache: dict[tuple[str, str], tuple[float, frozenset[str]]] = field(default_factory=dict, repr=False)
     _may_write_cache: dict[tuple[str, str], tuple[float, bool]] = field(default_factory=dict, repr=False)
+    _etag_cache: dict[str, tuple[str, Response]] = field(default_factory=dict, repr=False)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -168,13 +169,23 @@ class GitHubForge:
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "autopilot",
         }
+        if method == "GET" and path in self._etag_cache:
+            headers["If-None-Match"] = self._etag_cache[path][0]
         data = None
         if payload is not None:
             data = json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"
         reply = self.transport(method, f"{self.api}{path}", headers, data)
+        if method == "GET" and reply.status == 304 and path in self._etag_cache:
+            return self._etag_cache[path][1]
         if reply.status >= 500 or reply.status == 429 or _rate_limited(reply):
             raise ForgeTemporaryError(f"{method} {path.split('?')[0]}: {reply.status}")
+        if method == "GET" and reply.status == 200:
+            etag = next((v for k, v in reply.headers.items() if k.lower() == "etag"), "")
+            if etag:
+                if len(self._etag_cache) >= 512 and path not in self._etag_cache:
+                    self._etag_cache.pop(next(iter(self._etag_cache)))
+                self._etag_cache[path] = (etag, reply)
         return reply
 
     def _get(self, path: str) -> object | None:
