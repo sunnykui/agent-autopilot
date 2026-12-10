@@ -98,7 +98,8 @@ MAX_BASE_SYNCS = 3
 MAX_BASE_RED_WAITS = 3
 SEED_MAX_BYTES = 100_000  # the largest unfinished edit kept as the starting point of the next writer run
 # The writer room's exit gate (a project's verify command run in the writer's room) sends a patch back while the
-# ticket has fewer writer failures in a row than this; from then on the patch goes on to the test runs, which decide.
+# candidate has had fewer refusals of it in a row (``writer_verify_refusals``, not the writer's failures) than this;
+# from then on the patch goes on to the test runs, which decide.
 WRITER_VERIFY_TRIES = 2
 DIFF_HINT_BYTES = 60_000  # how much of the earlier change a writer is shown when its change must be redone
 
@@ -559,7 +560,7 @@ class TicketFlow:
                 ticket, current.resume_to, slot_limit=self.limits.slots,
                 reason=f"the gate's code changed since its fault: trying again ({tries} of {MAX_FAULT_RETRIES})",
                 along=[(EventKind.FACT, {"fault_retries": tries, "fault_code": None, "writer_failures": 0,
-                                         "reviewer_faults": 0})],
+                                         "writer_verify_refusals": 0, "reviewer_faults": 0})],
             )  # fmt: skip
         except (TransitionError, LedgerError):
             return Step.IDLE  # no slot free now: the next pass tries again
@@ -679,7 +680,8 @@ class TicketFlow:
         reopens = _int(self.ledger.facts(ticket).get("reopens")) + 1
         fresh: dict[str, object] = {
             "reopens": reopens, "head": "", "base": "", "pull": "", "merge_sha": "", "feedback": [], "hints": [],
-            "writer_failures": 0, "writer_families": [], "writer_runs": 0, "reviewer_faults": 0, "base_syncs": 0,
+            "writer_failures": 0, "writer_verify_refusals": 0, "writer_families": [], "writer_runs": 0,
+            "reviewer_faults": 0, "base_syncs": 0,
             "base_red_waits": 0, "ci_base_waits": 0, "fix_forwards": 0, "fix_forward_wait": "",
             "acceptance_failures": 0, "seed_patch": None, "seed_start": None, "seed_families": None,
             "verify_specs": [], "migration": None, "owner_merge": None, "needs_approval": None, "ci_pending": None,
@@ -1415,9 +1417,11 @@ class TicketFlow:
                 result = writer.run(room, run_task, Budget(self._lim(cfg).work_timeout))
                 patch = _collect(room, baseline, result)
                 # The exit gate: the gate type-checks what the writer hands back in this room, before the test runs.
+                # Only a patch that can be kept as the next run's start: a refused one is never thrown away.
                 refused = self.checkers(cfg.repo).writer_verify(room, staged, patch, baseline) if (
                     staged and patch.strip() and result.end_reason is EndReason.COMPLETED and not quota.hit(result)
-                    and _int(facts.get("writer_failures")) < WRITER_VERIFY_TRIES) else ""  # fmt: skip
+                    and len(patch) <= SEED_MAX_BYTES and not looks_secret(patch)
+                    and _int(facts.get("writer_verify_refusals")) < WRITER_VERIFY_TRIES) else ""  # fmt: skip
             except LoginUnavailable as error:
                 missing.append((writer.name, f"model login: {error}"))
                 continue
@@ -1532,7 +1536,8 @@ class TicketFlow:
             shown = _inert(redact(line))[:300]
             if shown and not closing_keyword(shown) and shown not in assumed:
                 assumed.append(shown)
-        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, ci_base_waits=0,
+        self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, writer_verify_refusals=0,
+                   ci_base_waits=0,
                    writer_said=None, adjudication=None, **_env_reset(), assumptions=assumed[-6:],
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}))  # fmt: skip
@@ -1543,17 +1548,18 @@ class TicketFlow:
     ) -> Step:
         """The writer room's exit gate failed the patch (``TestChecker.writer_verify``): no candidate, no test room
         and no review round. The output goes back to the writer as feedback, with the open findings, and its edits
-        stay the starting point of the next run (unless too large or with a credential). The run stays counted and
-        is a writer failure: after ``WRITER_VERIFY_TRIES`` in a row the next patch goes on to the test runs."""
-        keep = len(patch) <= SEED_MAX_BYTES and not looks_secret(patch)
+        stay the starting point of the next run (only a patch that can be kept is verified in the room). The run
+        stays counted; the refusal is counted apart from the writer's failures (``writer_verify_refusals``), so it
+        never uses up the retry a failed run gets: after ``WRITER_VERIFY_TRIES`` in a row the next patch goes on to
+        the test runs."""
         open_findings = self._open_findings(ticket, start)
         said = f"The project's verify command (type check) failed in your room on your change:\n{why}"
         self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "writer", "decision": "verify_failed_in_room",
                                                              "note": why[-300:]})  # fmt: skip
-        self._fact(ticket, writer_failures=_int(facts.get("writer_failures")) + 1,
+        self._fact(ticket, writer_verify_refusals=_int(facts.get("writer_verify_refusals")) + 1,
                    feedback=[said, *([OPEN_FINDINGS_NOTE] if open_findings else [])], hints=open_findings,
-                   seed_start=start if keep else None, seed_families=sorted(made_by) if keep else None,
-                   seed_patch=base64.b64encode(patch).decode("ascii") if keep else None)  # fmt: skip
+                   seed_start=start, seed_families=sorted(made_by),
+                   seed_patch=base64.b64encode(patch).decode("ascii"))  # fmt: skip
         return Step.AGAIN
 
     def _judge(self, ticket: str, cfg: RepoConfig) -> Step | None:
@@ -2262,9 +2268,12 @@ class TicketFlow:
     def _base_checks_failed(self, cfg: RepoConfig) -> bool:
         """The checks the base branch requires fail on the base branch's own head (the code host does not say
         which check, so any failing required check there counts: a failure of the base's own makes the change
-        not the one to blame, and the wait is bounded)."""
+        not the one to blame, and the wait is bounded). Not settled: a failure there counts at once, even while
+        another of the base's runs (a long push job) still runs."""
         head = self.forge.branch_head(cfg.repo, cfg.base_branch)
-        return head is not None and self.forge.check_state(cfg.repo, head, cfg.base_branch) is CheckState.FAILED
+        if head is None:
+            return False
+        return self.forge.check_state(cfg.repo, head, cfg.base_branch, settle=False) is CheckState.FAILED
 
     def _wait_base_red(self, ticket: str, cfg: RepoConfig, counter: str, why: str, *, running: bool) -> Step:
         """A check the base branch fails as well: do not charge the writer and do not call the owner yet. If the
@@ -2359,12 +2368,13 @@ class TicketFlow:
             mode = "incremental"
         update: dict[str, object] = {
             "head": head, "base": new_base, "feedback": [], "hints": [], "writer_failures": 0,
-            "base_syncs": syncs + 1, "ci_base_waits": 0, "base_red_waits": 0,
+            "writer_verify_refusals": 0, "base_syncs": syncs + 1, "ci_base_waits": 0, "base_red_waits": 0,
             "sync": {"head": head, "from": old_head, "mode": mode, "touched": touched[:300]},
         }  # fmt: skip
         if keep_findings:  # the round to come is still the same rework: its findings and its failure count stay
             update.update(feedback=list(_texts(facts.get("feedback"))), hints=list(_texts(facts.get("hints"))),
-                          base_syncs=syncs, writer_failures=_int(facts.get("writer_failures")))  # fmt: skip
+                          base_syncs=syncs, writer_failures=_int(facts.get("writer_failures")),
+                          writer_verify_refusals=_int(facts.get("writer_verify_refusals")))  # fmt: skip
         return self._adopt(ticket, update, f"{cfg.base_branch} moved: change merged into it ({mode} review)", running)
 
     def _adopt(self, ticket: str, update: dict[str, object], reason: str, running: bool) -> Step:
@@ -2398,13 +2408,14 @@ class TicketFlow:
         ]
         hint = f"Your earlier change, as a diff against the old base:\n{shown}"
         hints = [hint]
-        failures = 0
+        failures = refusals = 0
         if keep_findings:  # the findings this round was going to fix are still to be fixed
             feedback += list(_texts(facts.get("feedback")))
             hints = [*_texts(facts.get("hints")), hint]
-            failures = _int(facts.get("writer_failures"))
+            failures, refusals = _int(facts.get("writer_failures")), _int(facts.get("writer_verify_refusals"))
         update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": failures,
-                                     "hints": hints, "ci_base_waits": 0, "base_red_waits": 0}  # fmt: skip
+                                     "writer_verify_refusals": refusals, "hints": hints, "ci_base_waits": 0,
+                                     "base_red_waits": 0}  # fmt: skip
         return self._adopt(ticket, update, f"{new_base[:12]}: the change conflicts with the moved base", running)
 
     def _carry_rules_signature(
@@ -2875,7 +2886,8 @@ class TicketFlow:
             raise ResumeError(f"{ticket} waits at {target.value}; only work in progress can start again")
         self._reread(ticket)  # the owner often edits the ticket (its acceptance criteria) before resuming it
         resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
-        reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "reviewer_faults": 0,
+        reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "writer_verify_refusals": 0,
+                                    "reviewer_faults": 0,
                                     "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
                                     "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
                                     **_env_reset()}  # fmt: skip

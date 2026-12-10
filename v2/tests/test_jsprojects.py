@@ -20,6 +20,7 @@ from autopilot.gate.testcheck import TestChecker, TestRules, module_of, test_pat
 from autopilot.kernel.interfaces import IsolationError, Role
 from autopilot.kernel.ledger import Ledger, Verdict
 from autopilot.plugins.isolation_local import LocalIsolation, LocalSandbox
+from tests.test_testcheck import CountingIsolation
 
 # A test file holds lines "check NAME FILE TEXT": the case passes when FILE contains TEXT. A missing FILE
 # fails the whole file the way a missing import does. Related tests: the test files given, and the test
@@ -470,6 +471,22 @@ class DeclaredProjectTest(unittest.TestCase):
         verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b // =>\n"}, kind="refactor")
         self.assertIs(verdict, Verdict.PASS, why)
         self.assertIn("1 already failing on the base", why)
+
+    def test_a_base_with_a_failing_test_is_run_again_for_the_next_check_without_test_changes(self) -> None:
+        # Without changed test files the proof's cache key is the base run's own: the proof's looser rule (failing
+        # is expected there) must not keep a base run with a failure in it after all.
+        (self.work / "web" / "calc.test.js").write_text(OLD_TEST + "check broken calc.js never\n")
+        git(self.work, "commit", "-qam", "a failing test on main")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        rooms = CountingIsolation()
+        self.checker = TestChecker(self.mirror, self.ledger, rooms, self.checker.rules)
+        for _ in range(2):
+            before = rooms.opened
+            verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b // =>\n"},
+                                         kind="refactor")  # fmt: skip
+            self.assertIs(verdict, Verdict.PASS, why)
+            self.assertEqual(rooms.opened - before, 2)  # the candidate's room and the base's, every time
 
     def test_a_failed_install_means_the_tests_could_not_be_collected(self) -> None:
         self.use(project(install=("exit 3",)))

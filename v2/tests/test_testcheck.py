@@ -13,6 +13,7 @@ from autopilot.gate.testcheck import (
     FAILED,
     MISSING,
     PASSED,
+    SKIPPED,
     RunCache,
     TestChecker,
     TestRules,
@@ -371,8 +372,32 @@ class BaseResultsCacheTest(CheckerFixture):
                 results.put((name,), run)
                 self.assertIsNone(results.get((name,)))
         kept = TestRun({"module:test_new": (MISSING, "ImportError: x"), "t.T.test_a": (FAILED, "no")})
-        results.put(("kept",), kept)
+        results.put(("kept",), kept, proof=True)
         self.assertIs(results.get(("kept",)), kept)
+
+    def test_the_base_s_own_run_is_kept_only_when_every_test_passed_or_was_skipped(self) -> None:
+        # 2026-12-09 review: a flaky failure on the base was cached and shared by every ticket on that base, so a real
+        # regression of the same test read as "already failing on the base".
+        results = RunCache()
+        failed = TestRun({"t.T.test_a": (PASSED, ""), "t.T.test_b": (FAILED, "flaky")})
+        results.put(("base",), failed)
+        self.assertIsNone(results.get(("base",)))
+        results.put(("proof",), failed, proof=True)  # base code with the candidate's tests: failing is expected
+        self.assertIs(results.get(("proof",)), failed)
+        clean = TestRun({"t.T.test_a": (PASSED, ""), "t.T.test_b": (SKIPPED, "not here")})
+        results.put(("clean",), clean)
+        self.assertIs(results.get(("clean",)), clean)
+
+    def test_a_base_with_a_failing_test_is_run_again_for_the_next_check(self) -> None:
+        other = "import unittest\n\nclass O(unittest.TestCase):\n    def test_flaky(self):\n        self.fail('flaky')\n"
+        (self.work / "test_other.py").write_text(other)
+        git(self.work, "add", "-A")
+        git(self.work, "commit", "-q", "-m", "a test that fails now and then")
+        self.base = git(self.work, "rev-parse", "HEAD")
+        git(self.work, "push", "-q", str(self.mirror.git_dir), "main")
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF})[0], 3)
+        # The base's own run again (it was not kept), the candidate's; the proof is taken from the cache.
+        self.assertEqual(self.runs_for({"calc.py": self.FIX, "test_calc.py": self.PROOF})[0], 2)
 
 
 class SameFailureTest(unittest.TestCase):

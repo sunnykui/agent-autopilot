@@ -298,7 +298,7 @@ class FakeForge:
             issue is not None and label.casefold() in present and self.labelled_by.get(number, "") not in self.readers
         )
 
-    def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
+    def check_state(self, repo: str, sha: str, base_branch: str, *, settle: bool = True) -> CheckState:
         return self.checks.get((repo, sha), CheckState.PENDING)
 
     def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:

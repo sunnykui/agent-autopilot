@@ -38,6 +38,7 @@ from autopilot.gate.rooms import REPO_DIR, overlay_files, stage_snapshot
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
+from autopilot.kernel.redact import redact
 
 WORK_DEPS_SECONDS = 300  # copying the cached dependencies into a writer's room
 WRITER_VERIFY_SECONDS = 120  # one project's verify command in the writer's room (the writer stage's exit gate)
@@ -129,7 +130,12 @@ class RunCache:
     """The results of base-side test runs (base code with base tests, base code with the candidate's tests), by
     everything that decides them, so a ticket reworked on the same base with the same test files runs only the
     candidate. Least recently used first out, at most ``bound`` entries; only settled runs are kept. In memory:
-    shared by the checkers one gate builds, safe across its threads."""
+    shared by the checkers one gate builds, safe across its threads.
+
+    The base's own run (base code, base tests) is shared by every ticket on that base, so it is kept only when every
+    test in it passed or was skipped: a failure there may be a flaky test, and kept it would excuse a real regression
+    of that test in every later ticket as "already failing on the base". The proof run (``proof``: base code with the
+    candidate's tests) is expected to fail, so for it settled is enough."""
 
     def __init__(self, bound: int = RESULTS_KEPT) -> None:
         self.bound = bound
@@ -147,8 +153,10 @@ class RunCache:
                 self._runs.move_to_end(key)
             return run
 
-    def put(self, key: tuple[object, ...], run: TestRun) -> None:
+    def put(self, key: tuple[object, ...], run: TestRun, *, proof: bool = False) -> None:
         if not settled(run):
+            return
+        if not proof and any(outcome not in (PASSED, SKIPPED) for outcome, _ in run.results.values()):
             return
         with self._lock:
             self._runs[key] = run
@@ -325,10 +333,12 @@ class TestChecker:
     def _run(
         self, tree: str, paths: Sequence[str] = (), verify: Sequence[Mapping[str, Any]] = (),
         verified: list[RunOutcome] | None = None, own_tests: Sequence[str] = (), keep: bool = False,
+        proof: bool = False,
     ) -> TestRun:  # fmt: skip
         """One run in a fresh room: Python unittest (unless turned off) and the touched declared projects.
         With ``verify``: then those projects' verify commands in the same room, the outcome put in ``verified``.
-        With ``keep`` (a base-side run, never the candidate's): the result is taken from, and kept in, the cache."""
+        With ``keep`` (a base-side run, never the candidate's): the result is taken from, and kept in, the cache
+        (``proof``: it is the proof run, base code with the candidate's tests; see ``RunCache``)."""
         runners: list[list[str]] = []
         if self.rules.python:
             runners.append(["python3", "-I", "-c", RUNNER, REPO_DIR, self.rules.pattern])
@@ -343,7 +353,7 @@ class TestChecker:
             return hit
         run = self._run_in_room(tree, runners, verify, verified)
         if key:
-            self.results.put(key, run)
+            self.results.put(key, run, proof=proof)
         return run
 
     def _run_in_room(
@@ -446,8 +456,10 @@ class TestChecker:
         finally:
             room.close()
         self.results.put(base_key, base_run)
-        if settled(base_run):  # the proof ran on what the base's run left in the room
-            self.results.put(mixed_key, mixed_run)
+        # The proof ran on what the base's run left in the room. Without changed test files there is no proof: its
+        # key is the base run's own, which the proof's looser rule must not overwrite.
+        if changed and settled(base_run):
+            self.results.put(mixed_key, mixed_run, proof=True)
         return base_run, candidate_run, mixed_run, early
 
     def _keys(self, tree: str) -> dict[str, str]:
@@ -529,7 +541,8 @@ class TestChecker:
                 before = room.run(self._room_verify(project), timeout_seconds=WRITER_VERIFY_SECONDS)
                 if before.timed_out or same_failure(outcome, before):
                     continue
-                tail = (outcome.stdout + b"\n" + outcome.stderr).decode("utf-8", "replace").strip()[-1500:]
+                # Masked here, where it is made: it goes into the ledger and the next writer's prompt.
+                tail = redact((outcome.stdout + b"\n" + outcome.stderr).decode("utf-8", "replace")).strip()[-1500:]
                 told.append(f"{project.dir}: `{project.verify}` failed on your change (exit {outcome.exit_code}); "
                             f"the end of its output:\n{tail}")  # fmt: skip
         except IsolationError as error:
@@ -659,8 +672,9 @@ class TestChecker:
                 base_run = self._run(self.mirror.tree_of(base), paths, keep=True)
                 candidate_run = self._run(self.mirror.tree_of(head), paths)
                 mixed_run = (
-                    self._run(self.mirror.overlay(base, head, support), paths, keep=True) if changed else base_run
-                )
+                    self._run(self.mirror.overlay(base, head, support), paths, keep=True, proof=True)
+                    if changed else base_run
+                )  # fmt: skip
         except SandboxBusy:
             raise  # a busy room means "wait", not "broken"
         except IsolationError as error:

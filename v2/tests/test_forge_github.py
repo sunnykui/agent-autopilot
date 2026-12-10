@@ -24,6 +24,8 @@ from autopilot.plugins.forge_github import GitHubForge, Response
 
 TOKEN = "tok_" + "x" * 30
 SHA, SHA2 = "a" * 40, "b" * 40
+NOW = 1796810400.0  # 2026-12-09T10:00:00Z: the forge's clock in these tests
+JUST_NOW = "2026-12-09T09:59:00Z"  # a minute before NOW
 
 
 class Stub:
@@ -54,7 +56,8 @@ class GitHubTest(unittest.TestCase):
 
     def forge(self, routes: Mapping[tuple[str, str], Response], git: str = "git") -> tuple[GitHubForge, Stub]:
         stub = Stub(routes)
-        return GitHubForge(self.token, lambda repo: self.root / "mirror.git", transport=stub, git=git), stub
+        forge = GitHubForge(self.token, lambda repo: self.root / "mirror.git", transport=stub, git=git, clock=lambda: NOW)
+        return forge, stub
 
     def test_is_a_forge(self) -> None:
         self.assertIsInstance(self.forge({})[0], Forge)
@@ -462,7 +465,8 @@ class GitHubTest(unittest.TestCase):
         protection = ("GET", f"{base}/branches/main/protection/required_status_checks")
         runs = ("GET", f"{base}/commits/{SHA}/check-runs")
         app = {"id": 15368}
-        old_ok = {"id": 100, "name": "ci-ok", "app": app, "status": "completed", "conclusion": "failure"}
+        old_ok = {"id": 100, "name": "ci-ok", "app": app, "status": "completed", "conclusion": "failure",
+                  "completed_at": JUST_NOW}
         web_running = {"id": 101, "name": "web", "app": app, "status": "in_progress"}
         web_done = {**web_running, "status": "completed", "conclusion": "success"}
         new_ok = {"id": 102, "name": "ci-ok", "app": app, "status": "completed", "conclusion": "success"}
@@ -485,11 +489,68 @@ class GitHubTest(unittest.TestCase):
             ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(200, {"contexts": ["lint"]}, {}),
             ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
                 {"id": 4, "name": "not-required", "status": "queued"}]}, {}),
-            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": [{"context": "lint", "state": "failure"}]}, {}),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": [
+                {"context": "lint", "state": "failure", "updated_at": JUST_NOW}]}, {}),
         }  # fmt: skip
         forge = self.forge(routes)[0]
         self.assertIs(forge.check_state("o/r", SHA, "main"), CheckState.PENDING)
         self.assertEqual(list(forge.failed_checks("o/r", SHA, "main")), [])
+
+    def test_a_failed_required_check_is_held_only_for_a_while_after_it_failed(self) -> None:
+        # 2026-12-09 review: a check run that never completes (a deployment awaiting approval, a dead runner, a
+        # third-party app) held a required failure as pending forever.
+        base = "/repos/o/r"
+        protection = ("GET", f"{base}/branches/main/protection/required_status_checks")
+        runs = ("GET", f"{base}/commits/{SHA}/check-runs")
+        stuck = {"id": 101, "name": "deploy", "status": "waiting"}
+        cases = [
+            ("2026-12-09T09:41:00Z", CheckState.PENDING, []),  # 19 minutes ago: a later round may replace it
+            ("2026-12-09T09:39:00Z", CheckState.FAILED, ["ci-ok"]),  # 21 minutes ago: it stands
+            ("not a time", CheckState.FAILED, ["ci-ok"]),  # unreadable: never held
+            (None, CheckState.FAILED, ["ci-ok"]),  # not given: never held
+        ]  # fmt: skip
+        for when, state, failing in cases:
+            with self.subTest(when=when):
+                failed = {"id": 100, "name": "ci-ok", "status": "completed", "conclusion": "failure",
+                          **({"completed_at": when} if when else {})}  # fmt: skip
+                forge = self.forge({protection: Response(200, {"contexts": ["ci-ok"]}, {}),
+                                    runs: Response(200, {"check_runs": [failed, stuck]}, {})})[0]  # fmt: skip
+                self.assertIs(forge.check_state("o/r", SHA, "main"), state)
+                self.assertEqual([f.name for f in forge.failed_checks("o/r", SHA, "main")], failing)
+
+    def test_a_failed_required_status_is_held_only_for_a_while_after_it_was_set(self) -> None:
+        base = "/repos/o/r"
+        cases = [
+            ({"updated_at": "2026-12-09T09:50:00Z"}, CheckState.PENDING, []),
+            ({"updated_at": "2026-12-09T09:00:00Z", "created_at": JUST_NOW}, CheckState.FAILED, ["lint"]),
+            ({"created_at": JUST_NOW}, CheckState.PENDING, []),  # no update time: when it was set
+            ({}, CheckState.FAILED, ["lint"]),
+        ]  # fmt: skip
+        for times, state, failing in cases:
+            with self.subTest(times=times):
+                routes = {
+                    ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(
+                        200, {"contexts": ["lint"]}, {}),
+                    ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                        {"id": 4, "name": "not-required", "status": "queued"}]}, {}),
+                    ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": [
+                        {"context": "lint", "state": "failure", **times}]}, {}),
+                }  # fmt: skip
+                forge = self.forge(routes)[0]
+                self.assertIs(forge.check_state("o/r", SHA, "main"), state)
+                self.assertEqual([f.name for f in forge.failed_checks("o/r", SHA, "main")], failing)
+
+    def test_a_failed_required_check_is_never_held_when_settling_is_not_asked_for(self) -> None:
+        # The base branch's own head: any failed required check there is red at once (flow's base-red test).
+        base = "/repos/o/r"
+        failed = {"id": 100, "name": "ci-ok", "status": "completed", "conclusion": "failure", "completed_at": JUST_NOW}
+        forge = self.forge({
+            ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(200, {"contexts": ["ci-ok"]}, {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                failed, {"id": 101, "name": "push-job", "status": "in_progress"}]}, {}),
+        })[0]  # fmt: skip
+        self.assertIs(forge.check_state("o/r", SHA, "main"), CheckState.PENDING)
+        self.assertIs(forge.check_state("o/r", SHA, "main", settle=False), CheckState.FAILED)
 
     def test_checks_required_by_a_ruleset_alone_are_required(self) -> None:
         base = "/repos/o/r"

@@ -1027,6 +1027,7 @@ class Delivery:
                     "feedback": feedback,
                     "hints": [],
                     "writer_failures": 0,
+                    "writer_verify_refusals": 0,
                 },
             )
         if state is State.REVERTING:

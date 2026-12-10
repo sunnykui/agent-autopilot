@@ -169,7 +169,7 @@ class WriterAndGateTest(Harness):
 
         def recording(repo: str):  # type: ignore[no-untyped-def]
             checker = checkers(repo)
-            checker.stage_writer_deps = lambda room, tree, scope=(): seen.append(list(scope)) or ""  # type: ignore[method-assign,func-returns-value]
+            checker.stage_writer_deps = lambda room, tree, scope=(), ready=None: seen.append(list(scope)) or ""  # type: ignore[method-assign,func-returns-value]
             return checker
 
         flow.checkers = recording

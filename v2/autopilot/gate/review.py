@@ -347,9 +347,17 @@ def new_outside_round(
 
 OUTSIDE_ROUND = (
     "The gate, not the writer: F{n} is new in a late review round and about code this round did not change "
-    "(the change since the last round is {since} -> {head}). It stands (UPHELD) only if it breaks a written acceptance "
-    "criterion of the ticket (quote it) or this round's change causes the breakage indirectly (say how); otherwise it "
-    "is outside this round's scope or not a real defect (WITHDRAWN) and is listed as a follow-up instead."
+    "(the change since the last round is {since} -> {head}). Judge it against the ticket's whole change "
+    "({base} -> {head}, the diff above, all its rounds), not just this round: it stands (UPHELD) if it is a real "
+    "defect that this ticket's change introduced or broke, in any round, or if it breaks a written acceptance "
+    "criterion of the ticket (quote it). It is WITHDRAWN, and listed as a follow-up instead, only if it is not a real "
+    "defect, or if it is about code this ticket's change did not introduce or break and breaks no written acceptance "
+    "criterion."
+)
+# Added when the gate itself sees that the finding's place is in the ticket's whole change (``Delta.covers``).
+INSIDE_CHANGE = (
+    " The gate checked: the place F{n} names is inside this ticket's whole change ({base} -> {head}), so this "
+    "ticket wrote that code in an earlier round; WITHDRAW it only if it is not a real defect."
 )
 WITHDRAWN_LATE = "[high, withdrawn by an adjudicator as outside this round: {why}] "  # after FOLLOW_UP on a lowered one
 
@@ -592,7 +600,16 @@ class Reviewer:
         with the withdrawn ones lowered, and what was decided (for the evidence). An adjudicator that cannot run or
         does not answer leaves every one of them high, as the reviewer said; that too is recorded."""
         texts = [f"[{findings[i].severity}] {findings[i].path}: {findings[i].message}" for i in picked]
-        disputes = [OUTSIDE_ROUND.format(n=n, since=since[:12], head=head[:12]) for n in range(1, len(picked) + 1)]
+        try:  # where the ticket's whole change is, all its rounds: a finding there is the ticket's own code
+            whole: Delta | None = parse_delta(self.mirror.diff(base, head, max_bytes=self.max_diff_bytes))
+        except (GitError, TooLarge):
+            whole = None  # unreadable: the adjudicator still has the rule, just not the gate's own check
+        disputes = []
+        for n, i in enumerate(picked, 1):
+            said = OUTSIDE_ROUND.format(n=n, since=since[:12], base=base[:12], head=head[:12])
+            if whole is not None and whole.covers(*locate(findings[i].path)):
+                said += INSIDE_CHANGE.format(n=n, base=base[:12], head=head[:12])
+            disputes.append(said)
         failed = ""
         try:
             outcome = self.adjudicate(adjudicator, ticket_id, base, head, title, issue_text, texts, disputes, files)

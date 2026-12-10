@@ -393,7 +393,8 @@ class Acceptance:
         # The move and the facts that carry the feedback are one transaction: a crash never leaves the ticket
         # working without it, or the feedback written for a ticket that did not move.
         new_facts = {"fix_forwards": done + 1, "merge_sha": "", "head": "", "base": "", "pull": "",
-                     "feedback": [feedback], "hints": [hint], "writer_failures": 0, "writer_families": [],
+                     "feedback": [feedback], "hints": [hint], "writer_failures": 0, "writer_verify_refusals": 0,
+                     "writer_families": [],
                      "seed_patch": None, "seed_start": None, "seed_families": None, "verify_specs": [],
                      "writer_runs": 0, "reviewer_faults": 0, "base_syncs": 0, "base_red_waits": 0, "ci_base_waits": 0,
                      "acceptance_failures": 0, "acceptance_error": redact(reason)[:400], "acceptance_round": run_id,

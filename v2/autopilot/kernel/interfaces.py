@@ -548,9 +548,11 @@ class Forge(Protocol):
         account with write access to ``repo`` (SPEC §3: only they may tighten). Raises when it cannot tell."""
         ...
 
-    def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
-        """The checks ``base_branch`` requires, as reported for commit ``sha``. A failed one reads pending while
-        any check of that commit, required or not, still runs: a later round of the workflow may replace it."""
+    def check_state(self, repo: str, sha: str, base_branch: str, *, settle: bool = True) -> CheckState:
+        """The checks ``base_branch`` requires, as reported for commit ``sha``. ``settle``: a failed one reads
+        pending while any check of that commit, required or not, still runs (a later round of the workflow may
+        replace it), but only for a while after it failed, so a run that never ends cannot hold it forever.
+        ``settle=False``: any failed required check is a failure at once (the base branch's own head)."""
         ...
 
     def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:

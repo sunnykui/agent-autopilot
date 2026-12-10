@@ -21,11 +21,13 @@ import mimetypes
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from autopilot.kernel.interfaces import (
@@ -58,6 +60,9 @@ _UPLOAD_HOSTS = ("github.com", "private-user-images.githubusercontent.com", "use
 _SIGNED_HOST_SUFFIXES = (".githubusercontent.com", ".amazonaws.com")
 _UPLOAD_PATH = re.compile(r"^/(user-attachments/|[\w.-]+/[\w.-]+/assets/)")
 _FAILED_CHECKS = 5  # failing checks reported to the writer
+# How long a failed required check reads pending while another check run of its commit still runs (a later round
+# of the workflow may replace it). Past this it is a failure, so a run that never completes cannot hold it forever.
+FAILURE_SETTLE_SECONDS = 20 * 60
 _LOG_TAIL = 6000  # the end of a log handed on; the gate masks credentials in it, then keeps its last 3000 characters
 _LOG_BYTES = 300_000  # the most of a CI log that is ever read: the end of it
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -136,6 +141,7 @@ class GitHubForge:
     raw: RawTransport = urllib_raw
     git: str = "git"
     name: str = "github"
+    clock: Callable[[], float] = time.time  # seconds since the epoch: how long ago a required check failed
     _claim_texts: dict[str, str] = field(default_factory=dict, repr=False)  # claim commit -> its message
 
     # -- plumbing ---------------------------------------------------------
@@ -454,7 +460,7 @@ class GitHubForge:
                 allowed[note.author] = self._may_write(repo, note.author, unknown_is_no=True)
         return tuple(n for n in found if allowed.get(n.author))
 
-    def check_state(self, repo: str, sha: str, base_branch: str) -> CheckState:
+    def check_state(self, repo: str, sha: str, base_branch: str, *, settle: bool = True) -> CheckState:
         repo = _repo(repo)
         if not _SHA.match(sha):
             raise ValueError("bad commit id")
@@ -464,6 +470,7 @@ class GitHubForge:
         # A check run and a commit status of one name are two things GitHub counts: a required name needs both
         # to pass when both exist, so they are told apart here.
         runs: dict[str, str] = {}
+        failed_at: list[object] = []  # when each failed required check failed, as GitHub wrote it
         latest = _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"))
         for run in latest:
             name = str(run.get("name", ""))
@@ -472,6 +479,8 @@ class GitHubForge:
             else:
                 # A skipped required job did not test this head, so it is not green.
                 state = "passed" if run.get("conclusion") in ("success", "neutral") else "failed"
+            if state == "failed" and name in required:
+                failed_at.append(run.get("completed_at"))
             # Two apps may report one name: the worse stands (failed, then pending, then passed), whatever the order
             # (2026-12-09 review: a passed run hid another app's pending one).
             earlier = runs.get(name, "passed")
@@ -480,16 +489,33 @@ class GitHubForge:
         for status in self._get_pages(f"/repos/{repo}/commits/{sha}/status", "statuses"):
             status_state = status.get("state")
             verdict = {"success": "passed", "pending": "pending"}.get(str(status_state), "failed")
-            statuses.setdefault(str(status.get("context", "")), verdict)
+            context = str(status.get("context", ""))
+            if context not in statuses and verdict == "failed" and context in required:
+                failed_at.append(_status_time(status))
+            statuses.setdefault(context, verdict)
         states = []
         for name in sorted(required):
             told = [d[name] for d in (runs, statuses) if name in d]
             states.append("failed" if "failed" in told else "pending" if "pending" in told or not told else "passed")
         if "failed" in states:
-            # A failure is judged only once no check run of the commit is still running: a later round of the same
-            # workflow may be under way, and its run of the failed name appears only when its jobs before it end.
-            return CheckState.PENDING if _running(latest) else CheckState.FAILED
+            held = settle and self._held(latest, failed_at)
+            return CheckState.PENDING if held else CheckState.FAILED
         return CheckState.PENDING if "pending" in states else CheckState.PASSED
+
+    def _held(self, latest: Iterable[Mapping[str, object]], failed_at: Sequence[object]) -> bool:
+        """Whether the required failures of a commit are not judged yet: some check run of the commit, required
+        or not, still runs (a later round of the same workflow may be under way, and its run of the failed name
+        appears only when its jobs before it end), and every failure is younger than ``FAILURE_SETTLE_SECONDS``.
+        A run that never completes (a deployment awaiting approval, a dead runner) holds nothing past that, and a
+        failure whose time cannot be read is never held."""
+        if not _running(latest):
+            return False
+        times = [_epoch(when) for when in failed_at]
+        known = [when for when in times if when is not None]
+        if not known or len(known) < len(times):
+            return False
+        now = self.clock()
+        return all(now - when < FAILURE_SETTLE_SECONDS for when in known)
 
     def _required_checks(self, repo: str, base_branch: str) -> set[str]:
         """The checks ``base_branch`` requires: classic branch protection and the active rulesets that apply to
@@ -555,22 +581,29 @@ class GitHubForge:
         if not _SHA.match(sha):
             raise ValueError("bad commit id")
         required = self._required_checks(repo, base_branch)
-        failed: dict[str, FailedCheck] = {}
+        failed: dict[str, tuple[Mapping[str, object], object]] = {}  # name -> the failed run, and when it failed
         latest = _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"))
-        if _running(latest):
-            return ()  # as in ``check_state``: no failure is judged while a check run of the commit still runs
         for run in latest:
             name = str(run.get("name", ""))
             done = run.get("status") == "completed" and run.get("conclusion") not in ("success", "neutral")
-            if name not in required or not done:
-                continue
-            failed[name] = FailedCheck(name, self._job_log(repo, run.get("id")) or _run_output(run))
+            if name in required and done:
+                failed[name] = (run, run.get("completed_at"))
+        said: dict[str, str] = {}
         for status in self._get_pages(f"/repos/{repo}/commits/{sha}/status", "statuses"):
             name = str(status.get("context", ""))
             if name in required and name not in failed and status.get("state") in ("failure", "error"):
-                said = f"{status.get('description') or ''} {status.get('target_url') or ''}"
-                failed[name] = FailedCheck(name, said.strip()[-_LOG_TAIL:])
-        return tuple(failed[name] for name in sorted(failed))[:_FAILED_CHECKS]
+                said[name] = f"{status.get('description') or ''} {status.get('target_url') or ''}".strip()
+                failed[name] = (status, _status_time(status))
+        if self._held(latest, [when for _, when in failed.values()]):
+            return ()  # as in ``check_state``: the failures are not judged yet
+        out: list[FailedCheck] = []
+        for name in sorted(failed)[:_FAILED_CHECKS]:
+            if name in said:
+                out.append(FailedCheck(name, said[name][-_LOG_TAIL:]))
+            else:
+                job = failed[name][0]
+                out.append(FailedCheck(name, self._job_log(repo, job.get("id")) or _run_output(job)))
+        return tuple(out)
 
     def _job_log(self, repo: str, job: object) -> str:
         """The end of a job's log, or empty (no log, expired, not reachable). GitHub answers with a redirect to
@@ -765,7 +798,7 @@ def _rate_limited(reply: Response) -> bool:
     return remaining == "0" or "rate limit" in str(message).lower()
 
 
-def _run_output(run: dict[str, object]) -> str:
+def _run_output(run: Mapping[str, object]) -> str:
     """What a check run says about itself (title, summary, text), when its log cannot be had."""
     output = run.get("output")
     if not isinstance(output, dict):
@@ -825,6 +858,22 @@ def _latest_runs(runs: Iterable[dict[str, object]]) -> list[dict[str, object]]:
 def _running(runs: Iterable[Mapping[str, object]]) -> bool:
     """Whether any of these check runs, required or not, has not completed yet."""
     return any(run.get("status") != "completed" for run in runs)
+
+
+def _status_time(status: Mapping[str, object]) -> object:
+    """When a commit status was last set: its update time, else its creation time."""
+    return status.get("updated_at") or status.get("created_at")
+
+
+def _epoch(stamp: object) -> float | None:
+    """A GitHub time (``2026-12-09T10:00:00Z``) as seconds since the epoch; ``None`` when it cannot be read."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        when = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return when.timestamp() if when.tzinfo is not None else None
 
 
 def _run_id(run: Mapping[str, object]) -> int:
