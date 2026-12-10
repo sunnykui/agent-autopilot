@@ -32,12 +32,19 @@ from typing import Any
 from autopilot.gate import e2e, jsprojects
 from autopilot.gate.jsprojects import TestProject
 from autopilot.gate.mirror import Mirror
+from autopilot.gate.review import parse_delta
 from autopilot.gate.rooms import REPO_DIR, overlay_files, stage_snapshot
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 
 WORK_DEPS_SECONDS = 300  # copying the cached dependencies into a writer's room
+WRITER_VERIFY_SECONDS = 120  # one project's verify command in the writer's room (the writer stage's exit gate)
+# Runs a project's verify command in the writer's room: argv = project directory, toolchain bin ("" for none), command.
+_ROOM_VERIFY = 'cd "$1" && export CI=1 PATH="${2:+$2:}$PATH" && exec sh -c "$3" 2>&1'
+# Puts the writer's room back on the tree the writer started from (after its patch was collected): the edits, new
+# files and commits go; ignored files (the staged node_modules, the ticket's files) stay.
+_ROOM_RESET = f'cd {REPO_DIR} && git reset -q --hard "$1" && git clean -fdq'
 log = logging.getLogger(__name__)
 
 TEST_VALIDITY, RUN_RECORD = "test_validity", "run_record"
@@ -380,11 +387,14 @@ class TestChecker:
                 out[directory] = path
         return out
 
-    def stage_writer_deps(self, room: Sandbox, tree: str, scope: Sequence[str] = ()) -> str:
+    def stage_writer_deps(
+        self, room: Sandbox, tree: str, scope: Sequence[str] = (), ready: list[str] | None = None
+    ) -> str:
         """Copy the cached dependencies of ``tree`` (what the writer starts from) into the writer's room, and say
         what the writer may run with them ("" when there is nothing to copy or the copy failed). Never raises
         for the copy itself: without it the writer works as before and the gate's own runs decide. ``scope``: see
-        ``jsprojects.writer_spec``."""
+        ``jsprojects.writer_spec``. ``ready``: the directories of the projects whose copy is in place are put in it
+        (what ``writer_verify`` may check)."""
         if not self.rules.projects or not self.rules.deps_cache:
             return ""
         wanted = jsprojects.writer_spec(self.rules.projects, self.rules.node_root, self._cached(tree), scope)
@@ -398,7 +408,54 @@ class TestChecker:
             return ""
         done = {line.removeprefix("ready ") for line in outcome.stdout.decode("utf-8", "replace").splitlines()
                 if line.startswith("ready ")}  # fmt: skip
+        if ready is not None:
+            ready.extend(p["dir"] for p in wanted if p["dir"] in done)
         return jsprojects.writer_note([p for p in wanted if p["dir"] in done])
+
+    def writer_verify(self, room: Sandbox, ready: Sequence[str], patch: bytes, baseline: str) -> str:
+        """The writer stage's exit gate, run by the gate in the writer's own room after its patch was collected and
+        before the three test runs: the verify command (a type check) of each project in ``ready`` (its dependencies
+        staged by ``stage_writer_deps``) that ``patch`` touches, once each, within ``WRITER_VERIFY_SECONDS``. Returns
+        what goes back to the writer, or "" to go on to the test runs as before.
+
+        A failure is the writer's only when it is not the start tree's: the room is put back on ``baseline`` (the tree
+        the writer started from, in the same room with the same dependencies, so no install and no other room) and
+        the command run again there; failing the same way there (``same_failure``) it is not the writer's to fix.
+        That second run is paid only when the first one failed. A run out of time, a start tree that cannot be
+        checked, or a room that fails leaves the decision to the test runs. A project whose dependency files
+        (``cache_inputs``) the patch changes is not checked: the staged dependencies are the base's."""
+        paths = self._unit_paths(list(parse_delta(patch.decode("utf-8", "replace")).lines))
+        projects = [
+            p for p in self.rules.projects
+            if p.dir in ready and p.verify and any(p.owns(q) for q in paths)
+            and not any(fnmatch.fnmatchcase(f, pattern) for f in p.files(paths) for pattern in p.cache_inputs)
+        ]  # fmt: skip
+        try:
+            failed = []
+            for project in projects:
+                outcome = room.run(self._room_verify(project), timeout_seconds=WRITER_VERIFY_SECONDS)
+                if outcome.exit_code != 0 and not outcome.timed_out:
+                    failed.append((project, outcome))
+            if not failed or room.run(["sh", "-c", _ROOM_RESET, "sh", baseline],
+                                      timeout_seconds=WORK_DEPS_SECONDS).exit_code != 0:  # fmt: skip
+                return ""
+            told = []
+            for project, outcome in failed:
+                before = room.run(self._room_verify(project), timeout_seconds=WRITER_VERIFY_SECONDS)
+                if before.timed_out or same_failure(outcome, before):
+                    continue
+                tail = (outcome.stdout + b"\n" + outcome.stderr).decode("utf-8", "replace").strip()[-1500:]
+                told.append(f"{project.dir}: `{project.verify}` failed on your change (exit {outcome.exit_code}); "
+                            f"the end of its output:\n{tail}")  # fmt: skip
+        except IsolationError as error:
+            log.warning("verify in the writer's room: %s", error)
+            return ""
+        return "\n".join(told)
+
+    def _room_verify(self, project: TestProject) -> list[str]:
+        where = posixpath.join(REPO_DIR, project.dir)
+        path = posixpath.join(self.rules.node_root, project.node, "bin") if project.node else ""
+        return ["sh", "-c", _ROOM_VERIFY, "sh", where, path, project.verify]
 
     def _missing(self, keys: Mapping[str, str], touched: set[str], now: float) -> dict[str, str]:
         return {

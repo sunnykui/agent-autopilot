@@ -116,7 +116,7 @@ class WriterScopeTest(unittest.TestCase):
 
         def recording(repo: str):  # type: ignore[no-untyped-def]
             checker = checkers(repo)
-            checker.stage_writer_deps = lambda room, tree, scope=(): seen.append(list(scope)) or ""  # type: ignore[method-assign,func-returns-value]
+            checker.stage_writer_deps = lambda room, tree, scope=(), ready=None: seen.append(list(scope)) or ""  # type: ignore[method-assign,func-returns-value]
             return checker
 
         flow.checkers = recording
@@ -136,7 +136,8 @@ class WriterGetsTheNoteTest(unittest.TestCase):
 
         def with_deps(repo: str):  # type: ignore[no-untyped-def]
             checker = checkers(repo)
-            checker.stage_writer_deps = lambda room, tree, scope=(): "\n\nThis room has the dependencies installed: web"  # type: ignore[method-assign]
+            note = "\n\nThis room has the dependencies installed: web"
+            checker.stage_writer_deps = lambda room, tree, scope=(), ready=None: note  # type: ignore[method-assign]
             return checker
 
         flow.checkers = with_deps

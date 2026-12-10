@@ -24,6 +24,7 @@ from autopilot.kernel.interfaces import (
     Budget,
     EndReason,
     IsolationBackend,
+    IsolationError,
     LoginUnavailable,
     Role,
     TaskPackage,
@@ -327,6 +328,31 @@ def limit_to_delta(
     return tuple(out), lowered
 
 
+def new_outside_round(
+    findings: Sequence[Finding], delta: Delta, earlier: Sequence[Prior], keep: frozenset[str] = frozenset()
+) -> list[int]:
+    """The positions in ``findings`` of the high findings a late rework round raises for the first time about a place
+    this round did not change: a named file, outside ``delta``, not the file and category of an ``earlier`` finding
+    (one still open is reported again on purpose), and not a category in ``keep`` (a checklist answer needs its
+    blocking finding). These are judged once by an adjudicator before they may block (``Reviewer.review``)."""
+    known = {(locate(p.finding.path)[0], p.finding.category) for p in earlier}
+    out = []
+    for n, f in enumerate(findings):
+        file, line = locate(f.path)
+        if f.severity == "high" and f.category not in keep and file and not delta.covers(file, line) and (
+            file, f.category) not in known:  # fmt: skip
+            out.append(n)
+    return out
+
+
+OUTSIDE_ROUND = (
+    "The gate, not the writer: F{n} is new in a late review round and about code this round did not change "
+    "(the change since the last round is {since} -> {head}). It stands (UPHELD) only if it breaks a written acceptance "
+    "criterion of the ticket (quote it) or this round's change causes the breakage indirectly (say how); otherwise it "
+    "is outside this round's scope or not a real defect (WITHDRAWN) and is listed as a follow-up instead."
+)
+WITHDRAWN_LATE = "[high, withdrawn by an adjudicator as outside this round: {why}] "  # after FOLLOW_UP on a lowered one
+
 CROSS_CUTTING = frozenset({"tests", "scope"})  # about the change as a whole, not a place in it
 SEVERITIES = frozenset({"high", "medium", "low"})
 # What a finding is about. The retrospective learns from these, never from the reviewer's own words.
@@ -446,6 +472,7 @@ class Reviewer:
         checklist: Sequence[Entry] = (), delta: tuple[str, str] | None = None, *,
         previous: Sequence[Prior] = (), since: str = "", files: Mapping[str, bytes] | None = None,
         rework_only: bool = False, late: bool = False, raised: Sequence[Prior] = (),
+        adjudicator: AgentAdapter | None = None,
     ) -> ReviewResult:  # fmt: skip
         """``delta`` (two tree-ish ids): an incremental review of just what changed between them (SPEC §5.1,
         keeping up with the base); the evidence is marked so that it does not count as a review round.
@@ -460,7 +487,12 @@ class Reviewer:
 
         ``late``: this is review round ``LATE_ROUND`` or later of the ticket (``limit_to_delta``), with ``raised``
         the blocking findings of all its earlier rounds. It applies without a readable delta too (a family that
-        missed the earlier rounds, a delta too large to show): the late rule does not look at the delta."""
+        missed the earlier rounds, a delta too large to show): the late rule does not look at the delta.
+
+        ``adjudicator``: in a late round shown just the rework (``rework_only`` with a readable delta), a new high
+        finding about code the round did not change (``new_outside_round``) neither blocks at once nor passes
+        silently: this agent judges them all in one ``adjudicate`` run. Upheld (or not answered) it stays high;
+        withdrawn it is a low follow-up for the pull request, and the evidence and a gate decision say so."""
         family = agent.capabilities().family
         since_text, since_delta = "", None
         if since and since != head and delta is None and not self._base_moved(base, since):
@@ -523,8 +555,16 @@ class Reviewer:
             keep = frozenset(asked[key] for key, a in answers.items() if a["problem"])
             findings, lowered = limit_to_delta(findings, since_delta, previous, keep, late=late,
                                                raised=raised)  # fmt: skip
+        adjudicated: dict[str, object] = {}
+        if adjudicator is not None and late and only and since_delta is not None:
+            keep = frozenset(asked[key] for key, a in answers.items() if a["problem"])
+            picked = new_outside_round(findings, since_delta, (*previous, *raised), keep)
+            if picked:
+                findings, adjudicated = self._judge_outside(
+                    adjudicator, ticket_id, base, head, title, issue_text, findings, picked, since, family, files)
+        withdrawn = int(str(adjudicated.get("withdrawn", 0)))
         blocking = [f for f in findings if f.severity in BLOCKING]
-        passed = (verdict == "pass" or lowered > 0) and not blocking
+        passed = (verdict == "pass" or lowered > 0 or withdrawn > 0) and not blocking
         self.ledger.record_evidence(
             ticket_id,
             REVIEW,
@@ -538,9 +578,42 @@ class Reviewer:
                     **({"checklist": answers} if answers else {}),
                     "base": base,
                     **({"since": since, "lowered": lowered} if later else
-                       {"lowered": lowered} if lowered else {})},  # fmt: skip
+                       {"lowered": lowered} if lowered else {}),
+                    **({"adjudicated": adjudicated} if adjudicated else {})},  # fmt: skip
         )
         return ReviewResult(Outcome.PASSED if passed else Outcome.DEFECTS, family, findings)
+
+    def _judge_outside(
+        self, adjudicator: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
+        findings: Sequence[Finding], picked: Sequence[int], since: str, family: str,
+        files: Mapping[str, bytes] | None,
+    ) -> tuple[tuple[Finding, ...], dict[str, object]]:  # fmt: skip
+        """One ``adjudicate`` run over the findings at ``picked`` (see ``review``'s ``adjudicator``): the findings
+        with the withdrawn ones lowered, and what was decided (for the evidence). An adjudicator that cannot run or
+        does not answer leaves every one of them high, as the reviewer said; that too is recorded."""
+        texts = [f"[{findings[i].severity}] {findings[i].path}: {findings[i].message}" for i in picked]
+        disputes = [OUTSIDE_ROUND.format(n=n, since=since[:12], head=head[:12]) for n in range(1, len(picked) + 1)]
+        failed = ""
+        try:
+            outcome = self.adjudicate(adjudicator, ticket_id, base, head, title, issue_text, texts, disputes, files)
+        except (LoginUnavailable, IsolationError, GitError, TooLarge) as error:
+            outcome, failed = Adjudication(), f"{type(error).__name__}: {error}"[:300]
+        out = list(findings)
+        for n, i in enumerate(picked, 1):
+            if n in outcome.withdrawn:
+                f, why = findings[i], outcome.reasons.get(n, "").removeprefix("WITHDRAWN").strip(" -:")
+                note = f"{FOLLOW_UP}{WITHDRAWN_LATE.format(why=why[:300])}{f.message}"
+                out[i] = Finding("low", f.path, note[:2000], f.category)
+        done: dict[str, object] = {
+            "asked": len(picked), "withdrawn": len(outcome.withdrawn), "ran": outcome.ran,
+            "by": adjudicator.name, "family": adjudicator.capabilities().family,
+            **({"failed": failed} if failed else {}),
+        }  # fmt: skip
+        reasons = " | ".join(f"F{n} {texts[n - 1][:120]}: {why}" for n, why in sorted(outcome.reasons.items()))
+        self.ledger.record(EventKind.GATE_DECISION, ticket_id, {
+            "gate": REVIEW, "decision": "late_new_high_adjudicated", "family": family, **done,
+            "note": (reasons or failed or "no readable answer, so every finding stands")[:300]})  # fmt: skip
+        return tuple(out), done
 
     def adjudicate(
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,

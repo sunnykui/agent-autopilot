@@ -97,6 +97,9 @@ MAX_BASE_SYNCS = 3
 # writer) this many times, each for ``Limits.base_red_wait_seconds``, and then goes to the owner.
 MAX_BASE_RED_WAITS = 3
 SEED_MAX_BYTES = 100_000  # the largest unfinished edit kept as the starting point of the next writer run
+# The writer room's exit gate (a project's verify command run in the writer's room) sends a patch back while the
+# ticket has fewer writer failures in a row than this; from then on the patch goes on to the test runs, which decide.
+WRITER_VERIFY_TRIES = 2
 DIFF_HINT_BYTES = 60_000  # how much of the earlier change a writer is shown when its change must be redone
 
 LARGE_CHANGE_FILES = 25  # v1 never merged more than this by itself; v2 has two families review it
@@ -1354,6 +1357,7 @@ class TicketFlow:
         contributors = set(_texts(facts.get("writer_families"))) | (set(_texts(facts.get("seed_families")))
                                                                     if seed else set())  # fmt: skip
         partial, partial_writer = b"", None  # the latest unfinished edits of a writer that ran out of quota
+        refused = ""  # what the writer room's exit gate sends back ("" to go on)
         writers = [self.writer, *self.backup_writers]
         preferred = facts.get("preferred_writer_family")
         if isinstance(preferred, str) and preferred:  # chosen by a family reset: it goes first
@@ -1392,11 +1396,17 @@ class TicketFlow:
                     seed = b""  # does not apply here: this run starts from the plain snapshot
                 # The base's cached dependencies, so the writer type-checks and runs related tests itself before it
                 # hands the patch back (2026-12-08: rounds were spent on type errors the writer could not see).
+                staged: list[str] = []
                 ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(start),
-                                                                  self._writer_scope(facts, mirror, cfg))  # fmt: skip
+                                                                  self._writer_scope(facts, mirror, cfg),
+                                                                  ready=staged)  # fmt: skip
                 run_task = dataclasses.replace(task, instructions=task.instructions + ready) if ready else task
                 result = writer.run(room, run_task, Budget(self._lim(cfg).work_timeout))
                 patch = _collect(room, baseline, result)
+                # The exit gate: the gate type-checks what the writer hands back in this room, before the test runs.
+                refused = self.checkers(cfg.repo).writer_verify(room, staged, patch, baseline) if (
+                    staged and patch.strip() and result.end_reason is EndReason.COMPLETED and not quota.hit(result)
+                    and _int(facts.get("writer_failures")) < WRITER_VERIFY_TRIES) else ""  # fmt: skip
             except LoginUnavailable as error:
                 missing.append((writer.name, f"model login: {error}"))
                 continue
@@ -1473,6 +1483,9 @@ class TicketFlow:
                 return self._retry_or_human(ticket, facts, "the writer changed nothing in response to the feedback",
                                             detail=self._owner_context(ticket))
             return self._wait_human(ticket, "the writer found nothing to change" + self._owner_context(ticket))
+        if refused:
+            return self._refused_in_room(ticket, facts, start, patch, {*contributors, writer.capabilities().family},
+                                         refused)  # fmt: skip
         executor = self.executors(cfg.repo)
         number = int(str(facts["issue"]))
         try:
@@ -1513,6 +1526,24 @@ class TicketFlow:
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}))  # fmt: skip
         return None
+
+    def _refused_in_room(
+        self, ticket: str, facts: Mapping[str, object], start: str, patch: bytes, made_by: set[str], why: str
+    ) -> Step:
+        """The writer room's exit gate failed the patch (``TestChecker.writer_verify``): no candidate, no test room
+        and no review round. The output goes back to the writer as feedback, with the open findings, and its edits
+        stay the starting point of the next run (unless too large or with a credential). The run stays counted and
+        is a writer failure: after ``WRITER_VERIFY_TRIES`` in a row the next patch goes on to the test runs."""
+        keep = len(patch) <= SEED_MAX_BYTES and not looks_secret(patch)
+        open_findings = self._open_findings(ticket, start)
+        said = f"The project's verify command (type check) failed in your room on your change:\n{why}"
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "writer", "decision": "verify_failed_in_room",
+                                                             "note": why[-300:]})  # fmt: skip
+        self._fact(ticket, writer_failures=_int(facts.get("writer_failures")) + 1,
+                   feedback=[said, *([OPEN_FINDINGS_NOTE] if open_findings else [])], hints=open_findings,
+                   seed_start=start if keep else None, seed_families=sorted(made_by) if keep else None,
+                   seed_patch=base64.b64encode(patch).decode("ascii") if keep else None)  # fmt: skip
+        return Step.AGAIN
 
     def _judge(self, ticket: str, cfg: RepoConfig) -> Step | None:
         facts = self.ledger.facts(ticket)
@@ -1637,21 +1668,25 @@ class TicketFlow:
             # A rework round of a family that reviewed this ticket's earlier head on the same base looks at what
             # the writer changed since, plus the open findings; the whole change is shown again otherwise.
             rework = not delta and self._rework_only(ticket, since, agent.capabilities().family, base)
+            # A late rework round's new high finding about code the round did not change is judged before it blocks.
+            judge = self._late_adjudicator(facts, agent) if late and rework else None
             try:
                 try:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             rework_only=rework, late=late, raised=raised, **files)  # fmt: skip
+                                             rework_only=rework, late=late, raised=raised, adjudicator=judge,
+                                             **files)  # fmt: skip
                 except TooLarge:
                     delta = None  # the update is too large to show alone: a full review, counted as one
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, previous=previous,
                                              since=since, rework_only=rework, late=late, raised=raised,
-                                             **files)  # fmt: skip
+                                             adjudicator=judge, **files)  # fmt: skip
                 incremental = incremental or delta is not None
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             rework_only=rework, late=late, raised=raised, **files)  # fmt: skip
+                                             rework_only=rework, late=late, raised=raised, adjudicator=judge,
+                                             **files)  # fmt: skip
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
@@ -1703,6 +1738,17 @@ class TicketFlow:
         got = ", ".join(sorted(passed)) or "none"
         why = f"needs {required} review families, one not the writer's; passed: {got}"
         return self._wait_human(ticket, why + ": configure more reviewers")
+
+    def _late_adjudicator(self, facts: Mapping[str, object], reviewer: AgentAdapter) -> AgentAdapter | None:
+        """Who judges a late rework round's new high findings about code the round did not change
+        (``Reviewer.review``'s ``adjudicator``): a review agent of a family that wrote none of the head and is not out
+        of quota, one other than the reviewer's when there is one, else a fresh run of the reviewer's own family (as
+        ``_adjudicate`` allows). ``None``: nobody can, and such a finding stays high, as the reviewer said."""
+        wrote = self._wrote_all(facts)
+        free = [a for a in self.review_agents
+                if a.capabilities().family not in wrote and not self._quota_back(a.capabilities().family)]  # fmt: skip
+        other = [a for a in free if a.capabilities().family != reviewer.capabilities().family]
+        return next(iter(other or free), None)
 
     def _rework_only(self, ticket: str, since: str, family: str, base: str) -> bool:
         """Whether ``family`` may be shown just the change since ``since`` (the head it last reviewed): it did
