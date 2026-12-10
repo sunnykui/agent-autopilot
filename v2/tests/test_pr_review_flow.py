@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from autopilot.gate.analysis import parse_tier
 from autopilot.gate.doctor import Doctor, RepoSpec
 from autopilot.gate.flow import Step, parse_pr_body
 from autopilot.gate.testcheck import TestChecker, TestRules
@@ -163,6 +164,11 @@ class BotReviewAndTemplateFlowTest(unittest.TestCase):
         instructions = self.t.writer.started[0].instructions
         self.assertNotIn("add or extend a test", instructions)
         self.assertIn("do not add test files", instructions)
+
+    def test_parse_tier_extracts_valid_complexity(self) -> None:
+        self.assertEqual(parse_tier('{"tier": "simple", "why": "copy fix"}'), "simple")
+        self.assertEqual(parse_tier('```json\n{"tier": "COMPLEX"}\n```'), "complex")
+        self.assertIsNone(parse_tier('{"tier": "unknown"}'))
 
 
 if __name__ == "__main__":

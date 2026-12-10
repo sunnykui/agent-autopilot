@@ -169,6 +169,18 @@ def build(path: Path) -> Gate:
     if not isinstance(named_analysts, list):
         raise ConfigError("team.analysts: a list of agent names")
     analysts = [agent(str(name)) for name in named_analysts]
+    raw_routers = team.get("analyst_routers", [])
+    if not isinstance(raw_routers, list):
+        raise ConfigError("team.analyst_routers: a list of agent names")
+    analyst_routers = [agent(str(name)) for name in raw_routers]
+    raw_tiers = team.get("analyst_tiers", {})
+    if not isinstance(raw_tiers, dict):
+        raise ConfigError("team.analyst_tiers: a table of tier -> list of agent names")
+    analyst_tiers: dict[str, list[AgentAdapter]] = {}
+    for tier_name, tier_list in raw_tiers.items():
+        if tier_name not in ("simple", "medium", "complex") or not isinstance(tier_list, list):
+            raise ConfigError(f"team.analyst_tiers.{tier_name}: expected list under simple|medium|complex")
+        analyst_tiers[str(tier_name)] = [agent(str(name)) for name in tier_list]
     named_triagers = team.get("triagers", [])  # independent models for stuck triage and dispute adjudication
     if not isinstance(named_triagers, list):
         raise ConfigError("team.triagers: a list of agent names")
@@ -368,7 +380,8 @@ def build(path: Path) -> Gate:
         repos=repos,
         notifier=notifier, clock=_now, limits=limits,
         retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
-        code_version=code_version(), analysts=analysts, triagers=triagers,
+        code_version=code_version(), analysts=analysts,
+        analyst_routers=analyst_routers, analyst_tiers=analyst_tiers, triagers=triagers,
         ticket_files=Path(f"{ledger.path}.ticket-files"),
         pressure=pressure.busy, light_pressure=pressure.light, pressure_wait_seconds=number(host, "host.wait_seconds"),
         analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
@@ -519,7 +532,20 @@ def _doctor(
     gate and its rooms keep files in, each a name = "path") and ``[repos."x".doctor] reviews = N``."""
     settings = _table(gate, "doctor", "gate")
     cli = importlib.import_module(_AGENT_PLUGIN)
-    named = {str(n) for key in ("backup_writers", "reviewers", "analysts", "triagers") for n in team.get(key, [])}
+    tier_names = [
+        str(n)
+        for v in (team.get("analyst_tiers") or {}).values()
+        if isinstance(v, list)
+        for n in v
+    ]
+    named = {
+        *(
+            str(n)
+            for key in ("backup_writers", "reviewers", "analysts", "analyst_routers", "triagers")
+            for n in team.get(key, [])
+        ),
+        *tier_names,
+    }
     named.add(str(team.get("writer", "")))
     specs = [cli.spec_from_mapping(n, agents_raw[n]) for n in sorted(named) if n in agents_raw]
     seeds = Path(str(settings["seeds_dir"])) if "seeds_dir" in settings else None

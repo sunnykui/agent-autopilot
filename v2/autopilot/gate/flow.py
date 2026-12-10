@@ -436,6 +436,8 @@ class TicketFlow:
     code_version: str = ""  # the gate's own code; a fault pause is retried once this changes ("": never)
     # Analysis before work (gate/analysis.py): the strongest models first; none: the writer starts at once.
     analysts: Sequence[AgentAdapter] = ()
+    analyst_routers: Sequence[AgentAdapter] = ()  # fast pre-analysis routers (simple|medium|complex)
+    analyst_tiers: Mapping[str, Sequence[AgentAdapter]] = field(default_factory=dict)
     triagers: Sequence[AgentAdapter] = ()  # independent models for stuck-review triage and dispute adjudication
     analyst: Callable[[str], Analyst] | None = None
     pages: Callable[[tuple[str, ...]], PageFetcher] = PageFetcher  # reads the web pages a ticket links to
@@ -1247,15 +1249,38 @@ class TicketFlow:
             if facts.get("edit_woken"):
                 return self._unanalysed_edit(ticket, key)
             return None  # this text could not be analysed: the work goes on without it, as before analysts
+        # Route complexity with a fast model first (when configured), then pick that tier's analyst pool.
+        pool = list(self.analysts)
+        context_text = self._context_text(facts)
+        analyst_runner = self.analyst(cfg.repo)
+        if self.analyst_routers and self.analyst_tiers:
+            routers = [
+                a for a in self.analyst_routers
+                if not self._benched(a.name, BENCH_ANALYSIS) and not self._quota_back(a.capabilities().family)
+            ]
+            try:
+                tier = analyst_runner.tier_of(routers, ticket, title, body, context_text) if routers else None
+            except (SandboxBusy, IsolationError, GitError):
+                tier = None
+            if tier and tier in self.analyst_tiers:
+                seen_a: set[str] = set()
+                ordered: list[AgentAdapter] = []
+                for cand in (*self.analyst_tiers[tier], *self.analysts):
+                    if cand.name not in seen_a:
+                        seen_a.add(cand.name)
+                        ordered.append(cand)
+                pool = ordered
         # An analyst benched for failing again and again is not asked (and paid) again before its bench ends.
-        free = [a for a in self.analysts if not self._benched(a.name, BENCH_ANALYSIS)]
+        # Prefer families that are not out of quota so an exhausted family does not burn a doomed run first.
+        unbenched = [a for a in pool if not self._benched(a.name, BENCH_ANALYSIS)]
+        free = [a for a in unbenched if not self._quota_back(a.capabilities().family)] or unbenched
         if not free:  # every analyst is benched: a wait until the first bench ends, never a failed analysis
-            back = min(self._benched(a.name, BENCH_ANALYSIS) or self.clock() for a in self.analysts)
+            back = min(self._benched(a.name, BENCH_ANALYSIS) or self.clock() for a in pool)
             return self._wait_resource(ticket, "every analyst is benched until " + _when(back),
                                        seconds=self._seconds_until(back))  # fmt: skip
         mark = max((e.seq for e in self.ledger.events(ticket_id=ticket)), default=0)
         try:
-            found = self.analyst(cfg.repo).analyse(free, ticket, str(facts["base"]), title, body,
+            found = analyst_runner.analyse(free, ticket, str(facts["base"]), title, body,
                                                    self._context_text(facts), protected=cfg.protected,
                                                    **self._files_arg(ticket, facts),
                                                    **self._decide_arg(cfg),

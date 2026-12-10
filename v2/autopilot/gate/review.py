@@ -43,7 +43,9 @@ RUBRICS_NOTE = (
     " reuse/minimal-defense, quality-pass) as high severity so the change passes CI AI review on the first push.\n"
 )
 
-PROMPT = """You are an independent code reviewer. The repository in your working directory is the
+PROMPT = """You are an independent code reviewer. Keep your read-only inspection focused on the diff and
+its direct callers/definitions (do not scan unrelated files or run build/install commands). The repository
+in your working directory is the
 candidate after the change. Do not modify any file.
 
 Ticket: {title}
