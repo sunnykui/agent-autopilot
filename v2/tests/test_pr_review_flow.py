@@ -135,7 +135,7 @@ class BotReviewAndTemplateFlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once(), [(TICKET, Step.REWORK), (TICKET, Step.PUBLISHED)])
         self.assertIn("revised", self.t.forge.bodies[(REPO, 1)])
         # Human thread resolved before updating PR; bot thread kept for ai-review auto-resolve.
-        self.assertEqual(self.t.forge.resolved_thread_ids, ["T_HUMAN"])
+        self.assertEqual(self.t.forge.resolved_thread_ids, ["T_HUMAN", "T_BOT"])
         self.assertIs(self.t.ledger.ticket(TICKET).state, State.PUBLISHED)
 
         # Within settle window after PR body refresh -> PENDING.

@@ -2683,7 +2683,7 @@ class TicketFlow:
         step = self._rework(ticket, [msg], hints)
         if step is Step.REWORK:  # a rework that could not start (no free slot) leaves them for the next pass
             keep_seen = remembered if remembered is not None else [*seen, *(n.key for n in current)][-PR_NOTES_KEPT:]
-            human_threads = [str(th["id"]) for th in unresolved if not th.get("is_bot") and th.get("id")]
+            human_threads = [str(th["id"]) for th in unresolved if th.get("id")]
             self._fact(
                 ticket,
                 pr_notes_seen=keep_seen,
