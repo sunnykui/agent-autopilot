@@ -3948,6 +3948,8 @@ class TicketFlow:
     def _intake_failed(self, cfg: RepoConfig, error: Exception) -> None:
         """The issue list of a repository could not be read. A few passes (or minutes) of that is weather; more
         is news, told once with the cause."""
+        if "rate limit" in str(error).lower():
+            return
         now = self.clock()
         since, passes, told = self._trouble.setdefault(cfg.repo, [now, 0.0, 0.0])
         self._trouble[cfg.repo][1] = passes = passes + 1

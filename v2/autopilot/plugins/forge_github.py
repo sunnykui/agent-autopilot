@@ -153,6 +153,7 @@ class GitHubForge:
     _req_checks_cache: dict[tuple[str, str], tuple[float, frozenset[str]]] = field(default_factory=dict, repr=False)
     _may_write_cache: dict[tuple[str, str], tuple[float, bool]] = field(default_factory=dict, repr=False)
     _etag_cache: dict[str, tuple[str, Response]] = field(default_factory=dict, repr=False)
+    _rate_limit_until: float = field(default=0.0, repr=False)
 
     # -- plumbing ---------------------------------------------------------
 
@@ -163,6 +164,11 @@ class GitHubForge:
         return token
 
     def _call(self, method: str, path: str, payload: object | None = None) -> Response:
+        now = self.clock()
+        if self._rate_limit_until > now:
+            raise ForgeTemporaryError(
+                f"rate limit: {method} {path.split('?')[0]} paused until {int(self._rate_limit_until)}"
+            )
         headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {self._token()}",
@@ -178,7 +184,16 @@ class GitHubForge:
         reply = self.transport(method, f"{self.api}{path}", headers, data)
         if method == "GET" and reply.status == 304 and path in self._etag_cache:
             return self._etag_cache[path][1]
-        if reply.status >= 500 or reply.status == 429 or _rate_limited(reply):
+        if reply.status == 429 or _rate_limited(reply):
+            hdrs = {k.lower(): v for k, v in reply.headers.items()}
+            try:
+                reset_at = float(hdrs.get("x-ratelimit-reset") or 0)
+            except ValueError:
+                reset_at = 0.0
+            if reset_at > now:
+                self._rate_limit_until = max(self._rate_limit_until, reset_at + 2.0)
+            raise ForgeTemporaryError(f"rate limit: {method} {path.split('?')[0]}: {reply.status}")
+        if reply.status >= 500:
             raise ForgeTemporaryError(f"{method} {path.split('?')[0]}: {reply.status}")
         if method == "GET" and reply.status == 200:
             etag = next((v for k, v in reply.headers.items() if k.lower() == "etag"), "")
