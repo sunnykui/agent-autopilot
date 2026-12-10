@@ -219,7 +219,11 @@ class Brake:
         armed = float(str(auto["armed"]))
         stored_checked = float(str(auto.get("checked", 0)))
         mem = self._checked.get(repo)
-        last_checked = max(stored_checked, mem[1]) if stored_checked > 0 and mem is not None and mem[0] == armed else stored_checked
+        last_checked = (
+            max(stored_checked, mem[1])
+            if stored_checked > 0 and mem is not None and mem[0] == armed
+            else stored_checked
+        )
         if not force and now - last_checked < EVALUATE_SECONDS:
             return ""
         rules = self.rules(repo)

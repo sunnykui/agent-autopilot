@@ -441,7 +441,10 @@ class FakeForge:
             raise ForgeRejected(f"lessons {repo} {host}: lease mismatch")
         self._claim_seq += 1
         oid = f"{self._claim_seq:040x}"
-        self._write(f"lessons {repo} {host}", lambda: self.lesson_refs_store.__setitem__((repo, host), ClaimRef(oid, text)))
+        self._write(
+            f"lessons {repo} {host}",
+            lambda: self.lesson_refs_store.__setitem__((repo, host), ClaimRef(oid, text)),
+        )
         return oid
 
     def put_claim(self, repo: str, issue: int, text: str, *, expected: str | None) -> str:

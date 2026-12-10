@@ -37,7 +37,9 @@ class LessonSyncTest(unittest.TestCase):
         )
 
     def test_two_hosts_exchange_lessons_idempotently_with_zero_extra_pushes(self) -> None:
-        self._add_lesson(self.ledger_a, f"{REPO}#10", "NestJS POST handlers return 201 so assert res.ok instead of 200.")
+        self._add_lesson(
+            self.ledger_a, f"{REPO}#10", "NestJS POST handlers return 201 so assert res.ok instead of 200."
+        )
         self._add_lesson(self.ledger_b, f"{REPO}#11", "Prisma generate must run before jest unit tests in apps/api.")
 
         notes_a1 = self.sync_a.run_once()
@@ -70,9 +72,19 @@ class LessonSyncTest(unittest.TestCase):
             "lessons": [
                 {"category": "correctness", "scope": "../etc", "text": "Traversal scope.", "source": f"{REPO}#1"},
                 {"category": "unknown", "scope": "web", "text": "Unknown category.", "source": f"{REPO}#2"},
-                {"category": "tests", "scope": "web", "text": "Run the relevant tests before requesting review.", "source": f"{REPO}#3"},
+                {
+                    "category": "tests",
+                    "scope": "web",
+                    "text": "Run the relevant tests before requesting review.",
+                    "source": f"{REPO}#3",
+                },
                 {"category": "correctness", "scope": "web", "text": "Wrong repo source.", "source": "o/other#4"},
-                {"category": "correctness", "scope": "apps/web", "text": "Select UI elements by data-testid instead of visible text.", "source": f"{REPO}#5"},
+                {
+                    "category": "correctness",
+                    "scope": "apps/web",
+                    "text": "Select UI elements by data-testid instead of visible text.",
+                    "source": f"{REPO}#5",
+                },
             ],
         })
         self.forge.lesson_refs_store[(REPO, "host-b")] = ClaimRef("a" * 40, bad_payload)

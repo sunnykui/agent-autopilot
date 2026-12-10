@@ -16,7 +16,7 @@ import json
 import posixpath
 import re
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TypeGuard
 
@@ -477,8 +477,8 @@ class LessonSync:
     ledger: Ledger
     forge: object
     host_id: str
-    repos: object  # Callable[[], Sequence[str]]
-    clock: object  # Callable[[], float]
+    repos: Callable[[], Sequence[str]]
+    clock: Callable[[], float]
     interval: int = SYNC_SECONDS
     _last_sync: dict[str, float] = field(default_factory=dict, repr=False)
     _seen_oids: dict[str, set[str]] = field(default_factory=dict, repr=False)
@@ -491,15 +491,15 @@ class LessonSync:
         if not self.host_id or not hasattr(self.forge, "lesson_refs") or not hasattr(self.forge, "put_lesson_ref"):
             return []
         notes: list[str] = []
-        now = float(self.clock())  # type: ignore[operator]
-        for repo in self.repos():  # type: ignore[operator]
+        now = float(self.clock())
+        for repo in self.repos():
             local = lessons_in(self.ledger, repo)
             changed_locally = len(local) != self._local_counts.get(repo, -1)
             last = self._last_sync.get(repo)
             if not force and not changed_locally and last is not None and now - last < self.interval:
                 continue
             try:
-                refs = self.forge.lesson_refs(repo)  # type: ignore[attr-defined]
+                refs = self.forge.lesson_refs(repo)
             except (ForgeRejected, ForgeTemporaryError, OSError):
                 self._last_sync[repo] = now
                 continue
@@ -528,7 +528,7 @@ class LessonSync:
                         imported.append(cand)
             if imported:
                 self.ledger.record_all(
-                    [(EventKind.FACT, None, {LESSON: {**asdict(l), "repo": repo}}) for l in imported]
+                    [(EventKind.FACT, None, {LESSON: {**asdict(item), "repo": repo}}) for item in imported]
                 )
                 local = lessons_in(self.ledger, repo)
                 checklist.propose(self.ledger, repo, local)
@@ -551,7 +551,9 @@ class LessonSync:
                     separators=(",", ":"),
                 )
                 try:
-                    self.forge.put_lesson_ref(repo, self.host_id, text, expected=mine.oid if mine else None)  # type: ignore[attr-defined]
+                    self.forge.put_lesson_ref(
+                        repo, self.host_id, text, expected=mine.oid if mine else None
+                    )
                     notes.append(f"lessons {repo}: published {len(payload_lessons)}")
                 except (ForgeRejected, ForgeTemporaryError, OSError):
                     pass

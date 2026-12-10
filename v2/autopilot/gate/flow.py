@@ -2030,8 +2030,12 @@ class TicketFlow:
                     texts, disputes, **self._files_arg(ticket, facts))  # fmt: skip
                 break
             except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
-                # A triager-only agent that is temporarily unavailable falls back to the next candidate instead of stalling.
-                if isinstance(error, (LoginUnavailable, SandboxBusy)) and agent.name not in review_names and idx + 1 < len(ordered):
+                # A triager-only agent that is unavailable falls back to the next candidate instead of stalling.
+                if (
+                    isinstance(error, (LoginUnavailable, SandboxBusy))
+                    and agent.name not in review_names
+                    and idx + 1 < len(ordered)
+                ):
                     self._fact(ticket, adjudicators_failed=sorted(failed))
                     continue
                 if isinstance(error, SandboxBusy):  # the room, not the family: the same family may try again
@@ -3011,7 +3015,8 @@ class TicketFlow:
             self.ledger.record(EventKind.GATE_DECISION, ticket, {
                 "gate": "review", "decision": "stuck_triaged", "family": family, "agent": agent.name, "head": head,
                 "independent": independent, "answer": answer.decision if answer is not None else "none",
-                "note": redact(answer.reason if answer is not None else failed or "no usable answer")[:300]})  # fmt: skip
+                "note": redact(answer.reason if answer is not None else failed or "no usable answer")[:300],
+            })
             if answer is not None:
                 self._agent_ok(agent.name, BENCH_REVIEW)
                 break
