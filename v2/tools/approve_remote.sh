@@ -12,7 +12,7 @@
 #   3. on the host, over ssh: autopilot approve give --config CONFIG ID < the signature
 # The host still checks the signature against the owner's public key, the nonce and the expiry; this script
 # only saves typing. Copy it to the device once, for example:
-#   scp HOST:/path/to/agent-autopilot-v2/v2/tools/approve_remote.sh ~/bin/ && chmod +x ~/bin/approve_remote.sh
+#   scp HOST:/path/to/agent-autopilot/v2/tools/approve_remote.sh ~/bin/ && chmod +x ~/bin/approve_remote.sh
 #
 # Environment: AP_CONFIG (host file, default /etc/autopilot/host.toml), AP_APP (installed gate code, default
 # /opt/ap2/app), AP_GATE_USER (default ap2-gate), AP_REMOTE (replaces the whole remote command prefix; tests).
