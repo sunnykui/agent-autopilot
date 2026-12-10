@@ -42,7 +42,17 @@ from autopilot.gate.pagefetch import PageFetcher
 from autopilot.gate.references import TicketContext, collect, load_images
 from autopilot.gate.retro import RETRO, blocking_findings, failed_test_checks, learn, lessons_for, lessons_in
 from autopilot.gate.retro import numbers as retro_numbers
-from autopilot.gate.review import BLOCKING, FOLLOW_UP, LATE_ROUND, Finding, Prior, Reviewer, fence_for, locate
+from autopilot.gate.review import (
+    BLOCKING,
+    FOLLOW_UP,
+    LATE_ROUND,
+    Finding,
+    FixForward,
+    Prior,
+    Reviewer,
+    fence_for,
+    locate,
+)
 from autopilot.gate.review import Outcome as ReviewOutcome
 from autopilot.gate.rooms import apply_seed, collect_patch, precheck_login, stage_ticket_files, stage_workspace
 from autopilot.gate.testcheck import TestChecker
@@ -212,6 +222,23 @@ WRITER_DECIDE = (
     " implementation, UI or UX detail the ticket leaves open; follow the code around it. Keep that line for data,"
     " money and access questions. When you make a notable product or design choice the ticket does not spell out,"
     " end your message with up to 3 lines, each: ASSUMPTION: <the choice> - <one sentence why>"
+)
+
+# A fix forward (``fix_forwards`` > 0): the ticket's change is merged and failed live acceptance.
+FIX_FORWARD_WRITER = (
+    "This is a fix forward: the ticket's main change is already merged into the base branch (merge {merged}), and"
+    " after that merge the acceptance run on the live environment failed. Fixing that failure is the only goal of"
+    " this change; what the run reported is in the reference material. The analysis there describes the merged"
+    " change: it is background and the invariants you must keep, not work still to do. Do not redo merged code that"
+    " works, and never change it only to make a unit test fail on the base branch: here no new test has to fail on"
+    " the base (the next acceptance run on the live environment proves the fix). Every existing test, the type check"
+    " and CI must still pass; add or update tests where the fix changes tested behaviour."
+)
+FIX_FORWARD_BACKGROUND = "Background: the change already merged and the invariants it must keep.\n"
+FIX_FORWARD_SPECS = (
+    "The end-to-end specs of the merged change are on the base branch already ({specs}): the acceptance run drives"
+    " them again after this fix is merged. Change them only when the failure shows that a spec itself is wrong or"
+    " misses a step."
 )
 
 
@@ -1320,14 +1347,23 @@ class TicketFlow:
         if learned:
             hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
         analysis = self._analysis(facts)
-        if analysis is not None:
+        forward = self._fix_forward_of(facts)
+        if forward is not None:
+            # The merged change's analysis is background; the acceptance failure is the goal (it stays with every
+            # run of the fix forward: the acceptance's own feedback and hints go with the first candidate).
+            instructions += "\n" + FIX_FORWARD_WRITER.format(merged=forward.merged[:12] or "not recorded")
+            background = (FIX_FORWARD_BACKGROUND + analysis.for_writer(),) if analysis is not None else ()
+            hints = (*background, forward.reported(), *hints)
+        elif analysis is not None:
             instructions += (
                 "\nFollow the analysis in the reference material and make every acceptance case in it hold;"
                 " for each case checked by a test, add or extend a test that fails without the change."
             )
             hints = (analysis.for_writer(), *hints)
         if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
-            instructions += "\n" + e2e.writer_text(cfg.e2e_rules)
+            merged = self._merged_specs(cfg, ticket, facts, start) if forward is not None else []
+            instructions += "\n" + (FIX_FORWARD_SPECS.format(specs=", ".join(merged[:5])) if merged
+                                    else e2e.writer_text(cfg.e2e_rules))  # fmt: skip
         instructions += "\n" + e2e.touched_features_text()
         if cfg.protected:
             instructions += "\n" + WRITER_PROTECTED.format(paths=", ".join(cfg.protected[:8]))
@@ -1592,7 +1628,7 @@ class TicketFlow:
             analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts), changed=paths
         ) and not e2e.matching(
             [c.path for c in changes if c.status != "D"], cfg.e2e_rules.specs
-        ):
+        ) and not self._merged_specs(cfg, ticket, facts, head):  # a fix forward whose merged change has its spec
             # Not a review round and no test run: a plain check of the candidate's files, so it costs nothing.
             open_findings = self._open_findings(ticket, head)
             self._fact(ticket, feedback=[e2e.missing_feedback(cfg.e2e_rules, analysis),
@@ -1601,7 +1637,10 @@ class TicketFlow:
             return Step.AGAIN
         if self.ledger.latest_evidence(ticket, head).get(("test_validity", None)) is not Verdict.PASS:
             try:
-                judgement = self.checkers(cfg.repo).check(ticket, base, head, paths, str(facts.get("kind", "fix")))
+                # A fix forward works on a base that holds the ticket's merged change: no new test has to fail
+                # there (the next live acceptance run proves the fix), but every test must still pass.
+                judgement = self.checkers(cfg.repo).check(ticket, base, head, paths, str(facts.get("kind", "fix")),
+                                                          needs_proof=self._fix_forward_of(facts) is None)
             except SandboxBusy:
                 return self._wait_resource(ticket, "execution room busy", seconds=ROOM_WAIT)
             except IsolationError as error:
@@ -1678,7 +1717,8 @@ class TicketFlow:
             talk = self._context_text(facts)
             if talk:
                 body = f"{body}\n\n{talk}"
-            files = self._files_arg(ticket, facts)
+            # With the ticket's images, the fix forward's note (``Reviewer.review``'s ``fix_forward``) when it is one.
+            files = {**self._files_arg(ticket, facts), **self._fix_forward_arg(facts)}
             if risks:
                 body = f"{body}\n\n{supplychain.for_review(risks)}"
             delta = self._sync_delta(ticket, head, agent.capabilities().family)
@@ -2000,7 +2040,48 @@ class TicketFlow:
         mirror = self.mirrors(cfg.repo)
         alive = [c.path for c in mirror.changes(candidate.base_sha, mirror.tree_of(candidate.head_sha))
                  if c.status != "D"]  # fmt: skip
-        return e2e.verify_lines(alive, cfg.e2e_rules)
+        # A fix forward names the specs of the merged change too, so the acceptance after its merge drives them again.
+        facts = self.ledger.facts(candidate.ticket_id)
+        merged = self._merged_specs(cfg, candidate.ticket_id, facts, candidate.head_sha)
+        return e2e.verify_lines([*alive, *(p for p in merged if p not in alive)], cfg.e2e_rules)
+
+    def _fix_forward_of(self, facts: Mapping[str, object]) -> FixForward | None:
+        """The fix forward the ticket is in (``fix_forwards`` > 0, written by ``Acceptance._fix_forward`` with the
+        merge commit that failed, ``fixed_merge_sha``, and what the run reported, ``acceptance_error``), or None."""
+        if _int(facts.get("fix_forwards")) <= 0:
+            return None
+        return FixForward(str(facts.get("fixed_merge_sha") or ""), str(facts.get("acceptance_error") or ""))
+
+    def _fix_forward_arg(self, facts: Mapping[str, object]) -> dict[str, Any]:
+        forward = self._fix_forward_of(facts)
+        return {"fix_forward": forward} if forward is not None else {}
+
+    def _merged_specs(self, cfg: RepoConfig, ticket: str, facts: Mapping[str, object], commit: str) -> list[str]:
+        """In a fix forward: the end-to-end specs the ticket's merged changes added or changed that ``commit`` still
+        holds, in order. The merged changes are the merge commits its fix forwards recorded (``fixed_merge_sha``, one
+        per fix forward, so at most ``max_fix_forwards`` of them), each read against its first parent in the mirror.
+        Such a spec is on the base already, so the fix need not touch one to have one. Empty outside a fix forward,
+        without end-to-end specs, or for a merge the mirror cannot show (the requirement then stays)."""
+        if self._fix_forward_of(facts) is None or not cfg.e2e_rules.on:
+            return []
+        merges: list[str] = []
+        for event in self.ledger.events(kind=EventKind.FACT, ticket_id=ticket):
+            sha = event.payload.get("fixed_merge_sha")
+            if isinstance(sha, str) and sha and sha not in merges:
+                merges.append(sha)
+        mirror = self.mirrors(cfg.repo)
+        found: list[str] = []
+        for sha in merges:
+            try:
+                parent = mirror.parent(sha)
+                if parent is None or not mirror.is_ancestor(sha, commit):
+                    continue
+                for path in e2e.matching(mirror.changed_paths(parent, sha), cfg.e2e_rules.specs):
+                    if path not in found and mirror.file_blob(commit, path) is not None:
+                        found.append(path)
+            except GitError:
+                continue
+        return found
 
     # -- after publishing ---------------------------------------------------
 

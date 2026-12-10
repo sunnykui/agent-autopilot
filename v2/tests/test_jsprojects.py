@@ -270,6 +270,52 @@ class DeclaredProjectTest(unittest.TestCase):
         evidence = [e.payload for e in self.ledger.events() if e.payload.get("kind") == "test_validity"]
         self.assertTrue(evidence and evidence[-1].get("deferred"))
 
+    def test_a_support_file_of_the_end_to_end_suite_is_never_sent_to_the_unit_runner(self) -> None:
+        # A fix forward changed a live spec and the suite's README and fixture beside it: only the spec was taken out
+        # of the unit run, the rest went to the web project's runner, which collected nothing ("no tests were
+        # collected on the candidate"). Every file under the folder the spec globs fix belongs to the suite.
+        log = self.work.parent / "runs.log"
+        self.use(project(command=f"echo ran >> {log}; python3 tool.py"))
+        self.checker.rules = replace(self.checker.rules, live_specs=("web/tests/e2e/**/*.spec.js",))
+        suite = {"web/tests/e2e/flow.spec.js": "live only\n", "web/tests/e2e/README.md": "how to run\n",
+                 "web/tests/e2e/fixture.js": "export const user = 1\n", "web/tests/e2e/seed/seed.js": "x\n"}
+        for kind in ("fix", "refactor"):
+            verdict, why, _ = self.check(suite, kind=kind)
+            self.assertIs(verdict, Verdict.PASS, why)
+            self.assertNotIn("no tests were collected", why)
+            self.assertIn("no configured test project covers the changed paths", why)
+        self.assertFalse(log.exists())  # no room ran anything
+        # Beside a code change, the code's tests run and prove the fix; the suite's files are not run with them.
+        fixed = {**suite, "web/calc.js": "export const add = (a, b) => a + b\n",
+                 "web/add.test.js": "check adds calc.js a + b\n"}  # fmt: skip
+        verdict, why, proving = self.check(fixed)
+        self.assertIs(verdict, Verdict.PASS, why)
+        self.assertEqual(proving, ("web/add.test.js::adds",))
+        self.assertNotIn("tests/e2e", log.read_text())
+
+    def test_a_spec_glob_that_fixes_a_whole_project_takes_only_the_specs_out_of_its_unit_run(self) -> None:
+        # ``web/**/*.spec.js`` fixes the folder ``web/``: that is the project itself, not a folder of the suite.
+        self.checker.rules = replace(self.checker.rules, live_specs=("web/**/*.spec.js",))
+        verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n"}, kind="fix")
+        self.assertIs(verdict, Verdict.FAIL)
+        self.assertNotIn("no configured test project covers", why)
+
+    def test_a_fix_forward_needs_no_test_that_fails_on_the_base_but_every_test_must_still_pass(self) -> None:
+        weak = {"web/calc.js": "export const add = (a, b) => a + b\n", "web/add.test.js": "check adds calc.js add\n"}
+        head, paths = self.candidate(weak)
+        judgement = self.checker.check("t1", self.base, head, paths, "fix", needs_proof=False)
+        self.assertIs(judgement.verdict, Verdict.PASS, judgement.reasons)
+        detail = [e.payload for e in self.ledger.events() if e.payload.get("kind") == "test_validity"][-1]
+        self.assertIs(detail["needs_proof"], False)
+        # Waiving the proof never waives a regression.
+        head, paths = self.candidate({"web/calc.js": "export const add = (a, b) -- a + b\n"})
+        judgement = self.checker.check("t1", self.base, head, paths, "fix", needs_proof=False)
+        self.assertIs(judgement.verdict, Verdict.FAIL)
+        self.assertIn("web/calc.test.js::zero", " ".join(judgement.reasons))
+        # Without the waiver the same weak test is still refused.
+        head, paths = self.candidate(weak)
+        self.assertIs(self.checker.check("t1", self.base, head, paths, "fix").verdict, Verdict.FAIL)
+
     def test_code_outside_every_project_is_deferred_not_a_dead_end(self) -> None:
         # No declared runner covers it: a local run could only say "no tests were collected", and a fix ticket
         # would then also miss its proving test, forever. The required CI checks and the reviews judge it.

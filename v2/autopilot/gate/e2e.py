@@ -71,6 +71,20 @@ def spec_dirs(config: E2eConfig) -> list[str]:
     return found
 
 
+def suite_files(paths: Sequence[str], globs: Sequence[str], roots: Sequence[str] = ()) -> list[str]:
+    """The paths that belong to the end-to-end suite, in order: the specs (matching ``globs``) and every other file
+    under the folders the globs fix (``spec_dirs``: the suite's fixtures, seed scripts, helpers and notes), which
+    the unit runners never collect either. A folder that is one of ``roots`` or holds one (a test project's own
+    directory: ``apps/web/**/*.spec.ts`` fixes ``apps/web/``) is no suite folder, so a broad glob never takes a whole
+    project out of its unit run: there only the specs themselves count."""
+    if not globs:
+        return []
+    homes = [r.rstrip("/") + "/" for r in roots if r and r != "."]
+    folders = [d for d in spec_dirs(E2eConfig(tuple(globs))) if not any(h.startswith(d) for h in homes)]
+    specs = set(matching(paths, globs))
+    return [p for p in paths if p in specs or any(p.startswith(d) for d in folders)]
+
+
 def needs_spec(
     analysis: Analysis | None, config: E2eConfig, *, unanalysed: bool = False, changed: Sequence[str] | None = None
 ) -> bool:

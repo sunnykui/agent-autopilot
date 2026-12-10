@@ -90,6 +90,17 @@ class WriterRoomVerifyTest(unittest.TestCase):
         said = self.checker.writer_verify(room, ["web"], patch, baseline)
         self.assertIn("src/b.ts:1:BAD new", said)
 
+    def test_the_files_of_the_end_to_end_suite_are_still_type_checked_in_the_writers_room(self) -> None:
+        # The unit runs leave the suite's files to the acceptance run; its specs and fixtures still have to compile.
+        self.checker.rules = TestRules(python=False, projects=self.checker.rules.projects, timeout_seconds=60,
+                                       live_specs=("web/src/e2e/**/*.spec.ts",))  # fmt: skip
+        for path in ("web/src/e2e/flow.spec.ts", "web/src/e2e/fixture.ts"):
+            with self.subTest(path):
+                edit = f"mkdir -p web/src/e2e && echo 'BAD cast' > {path}"
+                room, baseline, patch = self.room_with({"web/src/a.ts": "ok\n"}, edit)
+                said = self.checker.writer_verify(room, ["web"], patch, baseline)
+                self.assertIn(f"{path.removeprefix('web/')}:1:BAD cast", said)
+
     def test_a_project_without_staged_dependencies_or_not_touched_is_not_checked(self) -> None:
         room, baseline, patch = self.room_with({"web/src/a.ts": "ok\n"}, "echo 'BAD cast' > web/src/a.ts")
         self.assertEqual(self.checker.writer_verify(room, [], patch, baseline), "")  # nothing staged

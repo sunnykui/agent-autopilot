@@ -245,9 +245,12 @@ def test_support_paths(paths: Sequence[str], pattern: str) -> list[str]:
 
 
 def judge(
-    base: TestRun, candidate: TestRun, mixed: TestRun, changed_tests: Sequence[str], kind: str, rules: TestRules
+    base: TestRun, candidate: TestRun, mixed: TestRun, changed_tests: Sequence[str], kind: str, rules: TestRules,
+    *, needs_proof: bool = True,
 ) -> Judgement:
-    """Pure decision from the three runs (base/base, candidate/candidate, base code with candidate tests)."""
+    """Pure decision from the three runs (base/base, candidate/candidate, base code with candidate tests).
+    ``needs_proof`` False: no new or changed test has to fail on the base, whatever the kind (see
+    ``TestChecker.check``); everything else is judged as always."""
     reasons: list[str] = []
     for label, run in (("base", base), ("candidate", candidate), ("base code with the new tests", mixed)):
         if not run.ok:
@@ -292,7 +295,7 @@ def judge(
             own is None and whole_module is not None and whole_module[0] == MISSING
         ):
             proving.append(test)
-    if kind in rules.needs_proof and not proving:
+    if needs_proof and kind in rules.needs_proof and not proving:
         reasons.append(
             "no new or changed test fails on the base and passes on the candidate"
             f" (candidates looked at: {', '.join(targets[:5]) or 'none'})"
@@ -520,8 +523,11 @@ class TestChecker:
         the command run again there; failing the same way there (``same_failure``) it is not the writer's to fix.
         That second run is paid only when the first one failed. A run out of time, a start tree that cannot be
         checked, or a room that fails leaves the decision to the test runs. A project whose dependency files
-        (``cache_inputs``) the patch changes is not checked: the staged dependencies are the base's."""
-        paths = self._unit_paths(list(parse_delta(patch.decode("utf-8", "replace")).lines))
+        (``cache_inputs``) the patch changes is not checked: the staged dependencies are the base's. Unlike the
+        unit runs, the files of the end-to-end suite (``_unit_paths``) count here too."""
+        # Every changed path, the end-to-end suite's too: its specs and fixtures run only at acceptance, but they
+        # must compile, and the staged dependencies make that check cheap here.
+        paths = list(parse_delta(patch.decode("utf-8", "replace")).lines)
         projects = [
             p for p in self.rules.projects
             if p.dir in ready and p.verify and any(p.owns(q) for q in paths)
@@ -643,8 +649,12 @@ class TestChecker:
         }
         return TestRun(results)
 
-    def check(self, ticket_id: str, base: str, head: str, paths: Sequence[str], kind: str) -> Judgement:
-        """Run the three test runs and record ``test_validity`` evidence on ``head``."""
+    def check(
+        self, ticket_id: str, base: str, head: str, paths: Sequence[str], kind: str, *, needs_proof: bool = True
+    ) -> Judgement:
+        """Run the three test runs and record ``test_validity`` evidence on ``head``. ``needs_proof`` False (a fix
+        forward: the base already holds the ticket's merged change, and the next live acceptance run is the proof):
+        no new or changed test has to fail on the base, but every test must still pass; recorded on the evidence."""
         changed = test_paths(paths, self.rules.pattern)
         if not self.rules.required and not self.rules.python and not self.rules.projects:
             why = "this repository has no tests (tests.required = false): its CI checks and the reviews decide"
@@ -679,7 +689,7 @@ class TestChecker:
             raise  # a busy room means "wait", not "broken"
         except IsolationError as error:
             raise IsolationError(f"test runs could not be done: {error}") from error
-        judgement = judge(base_run, candidate_run, mixed_run, changed, kind, self.rules)
+        judgement = judge(base_run, candidate_run, mixed_run, changed, kind, self.rules, needs_proof=needs_proof)
         red_on_base = ""
         if early is not None:
             ok = early.exit_code == 0 and not early.timed_out
@@ -712,7 +722,8 @@ class TestChecker:
             TEST_VALIDITY,
             head,
             judgement.verdict,
-            detail={"reasons": list(judgement.reasons), "proving": list(judgement.proving), "ticket_kind": kind},
+            detail={"reasons": list(judgement.reasons), "proving": list(judgement.proving), "ticket_kind": kind,
+                    **({} if needs_proof else {"needs_proof": False})},
         )
         return judgement
 
@@ -726,25 +737,33 @@ class TestChecker:
         the required CI checks and the reviews judge it)."""
         if self.rules.python or not self.rules.projects:
             return ""
-        live = set(e2e.matching(paths, self.rules.live_specs))
+        live = self._suite(paths)
         if any(project.owns(p) for p in paths if p not in live for project in self.rules.projects):
             return ""
-        what = "only end-to-end specs that run at acceptance" if live else "only paths outside them"
+        what = "only files of the end-to-end suite that runs at acceptance" if live else "only paths outside them"
         return (f"no configured test project covers the changed paths ({what}): deferred to the acceptance run "
                 "and the required CI checks")
 
     def _unit_paths(self, paths: Sequence[str]) -> list[str]:
-        """``paths`` without the end-to-end specs that run only at acceptance (tests.live_specs): what the unit runs
-        and the projects' verify commands are chosen by. Python runs are not affected (their pattern decides)."""
+        """``paths`` without the files of the end-to-end suite that runs only at acceptance (``_suite``): what the
+        unit runs and the projects' verify commands are chosen by. Python runs are not affected (their pattern
+        decides)."""
         if not self.rules.live_specs or self.rules.python:
             return list(paths)
-        live = set(e2e.matching(paths, self.rules.live_specs))
+        live = self._suite(paths)
         return [p for p in paths if p not in live]
+
+    def _suite(self, paths: Sequence[str]) -> set[str]:
+        """The changed files of the end-to-end suite: the specs (tests.live_specs) and every other file under the
+        folders their globs fix (fixtures, seed scripts, a README), which no unit runner collects (``e2e.suite_files``;
+        a folder that is a whole project's is not one)."""
+        roots = [project.dir for project in self.rules.projects]
+        return set(e2e.suite_files(paths, self.rules.live_specs, roots))
 
     def _uncollected(self, head: str, changed: Sequence[str], run: TestRun) -> list[str]:
         """Changed JavaScript test files of a declared project, present on the candidate, with no result."""
         ran = {module_of(test) for test in run.results}
-        live = set(e2e.matching(changed, self.rules.live_specs))
+        live = self._suite(changed)
         return [
             p for p in changed
             if jsprojects.is_test_file(p) and any(project.owns(p) for project in self.rules.projects)
