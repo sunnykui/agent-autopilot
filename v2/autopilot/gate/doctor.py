@@ -457,12 +457,25 @@ class Doctor:
         now = self.clock()
         if not force and isinstance(at, (int, float)) and now - at < REFRESH_SECONDS:
             return
-        problems = [f.what for f in self.host_findings() if not f.ok]
+        problems = [f.what for f in self.host_findings() if not f.ok and not self._runs_anyway(f.what, now)]
         for agent, login in sorted(self.logins.items()):
             expires = self.login_expires(login)  # one that has run out is a failing host finding already
             if expires is not None and now < expires < now + LOGIN_WARN_DAYS * 86400 and not self.login_renews(login):
                 problems.append(f"login {login!r} for agent {agent!r} expires in {int((expires - now) // 86400)} days")
         self.ledger.record(EventKind.FACT, HOST, {KEY: {"at": now, "problems": problems[:MAX_HOST_PROBLEMS]}})
+
+    def _runs_anyway(self, what: str, now: float) -> bool:
+        """Whether the finding ``what`` says a program is missing from this user's PATH although an agent of that
+        program ran in the last week. Agents may be started by the launcher as another user, so the gate user's
+        PATH proves nothing then; a warning that is there every day teaches the owner to skip the report."""
+        for program in set(self.programs):
+            if what != f"agent program {program!r} is on this host's PATH":
+                continue
+            for event in self.ledger.events(kind=EventKind.COST):
+                agent = str(event.payload.get("agent", ""))
+                if event.ts >= now - 7 * 86400 and (agent == program or agent.startswith(f"{program}-")):
+                    return True
+        return False
 
     def run_once(self, *, force: bool = False) -> list[str]:
         """Look again at every repository whose verdict is older than a day (or has none), and at the host."""

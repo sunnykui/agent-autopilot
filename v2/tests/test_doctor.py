@@ -384,6 +384,15 @@ class HostChecks(unittest.TestCase):
         doctor.run_once()
         self.assertEqual(len(doctor.ledger.events()), events + 1)
 
+    def test_a_program_missing_from_the_path_is_no_problem_when_its_agent_ran_this_week(self) -> None:
+        now = [1_000_000.0]
+        doctor = self.doctor(programs=("claude", "codex"), which=lambda name: None, clock=lambda: now[0])
+        # The launcher starts agents as another user: the agent ran, so the gate user's PATH proves nothing.
+        doctor.ledger.record(EventKind.COST, f"{REPO}#7", {"agent": "claude-fable", "stage": "analysis", "usd": 1.0})
+        doctor.run_once(force=True)
+        self.assertEqual(doctor.ledger.facts("doctor:host")["doctor"]["problems"],  # type: ignore[index]
+                         ["agent program 'codex' is on this host's PATH"])  # fmt: skip
+
     def test_a_login_that_renews_itself_is_not_warned_about_however_short_its_access_token(self) -> None:
         now = [1_000_000.0]
         # An hour and ten days left on the access tokens the sync copies every few minutes: no warning. The long-lived
