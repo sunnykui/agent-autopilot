@@ -35,7 +35,7 @@ REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity",
 PURE_REVERT = "pure_revert"  # the gate checked mechanically that a commit only takes a merged change back out
 ABSENT = "absent"
 # The intent kinds this broker writes and reconciles; other kinds belong to other writers (delivery).
-KINDS = frozenset({"push", "open_pr", "comment", "merge", "close_issue", "add_label"})
+KINDS = frozenset({"push", "open_pr", "comment", "merge", "close_issue", "reopen_issue", "add_label"})
 _SLUG_LENGTH = 60
 
 
@@ -428,6 +428,19 @@ class Broker:
         self._ledger.complete_intent(op_id, {})
 
     @_one_writer
+    def reopen_issue(self, repo: str, number: int, *, ticket_id: str, generation: int) -> None:
+        """Open the ticket's issue again: its merged change failed the live acceptance after the issue was closed, and
+        a closed issue reads as accepted to anyone outside the gate (gate/acceptance.py). Only ever toward more
+        visibility: it starts no work by itself (the ticket waits for the owner)."""
+        self._require_repo(ticket_id, repo)
+        op_id = self._ledger.prepare_intent(
+            "reopen_issue", f"{repo}#{number}", generation=generation, ticket_id=ticket_id,
+            detail={"repo": repo, "number": number},
+        )  # fmt: skip
+        self._send(op_id, lambda: self._forge.reopen_issue(repo, number))
+        self._ledger.complete_intent(op_id, {})
+
+    @_one_writer
     def add_label(self, repo: str, number: int, label: str, *, ticket_id: str, generation: int) -> None:
         """Put a hold label on the ticket's issue: a label only ever tightens (SPEC §3), and this one keeps the
         intake from claiming the issue again (option autonomy.release_outside_repo)."""
@@ -472,6 +485,10 @@ class Broker:
             number = detail["number"]
             assert isinstance(number, int)
             return self._forge.issue_closed(repo, number)
+        if intent.kind == "reopen_issue":
+            number = detail["number"]
+            assert isinstance(number, int)
+            return not self._forge.issue_closed(repo, number)
         if intent.kind == "add_label":
             number = detail["number"]
             assert isinstance(number, int)

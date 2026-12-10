@@ -8,8 +8,9 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 
-from autopilot.gate.acceptance import Acceptance, AcceptSpec
+from autopilot.gate.acceptance import REOPEN_TEXT, Acceptance, AcceptSpec
 from autopilot.gate.acceptance import parse as parse_acceptance
+from autopilot.gate.broker import Broker
 from autopilot.gate.routines import Routine, Routines
 from autopilot.gate.routines import parse as parse_routines
 from autopilot.kernel.interfaces import Comment, IssueView, OwnerRunError, RunState
@@ -503,3 +504,109 @@ class FixForwardTest(AcceptanceTest):
                     {"fixture_patterns": [""]}):  # fmt: skip
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_acceptance({"command": "x", **bad}, "w")
+
+
+class ClosedIssueReopenTest(AcceptanceTest):
+    """A closed issue and a failed acceptance never stand together: outside the gate a closed issue reads as accepted
+    (2026-12-08: a production promotion took one whose acceptance the gate had recorded as failed)."""
+
+    def closed_forge(self) -> FakeForge:
+        forge = FakeForge()
+        forge.threads[("o/r", 1)] = IssueView(1, "t", "b", "closed")
+        forge.closed_issues.add(("o/r", 1))
+        return forge
+
+    def writing(self, forge: FakeForge, **more: object) -> Acceptance:
+        acceptance = self.acceptance(forge, **more)
+        acceptance.broker = Broker(forge, self.ledger, settle_seconds=0)
+        return acceptance
+
+    def reopen_comments(self, forge: FakeForge) -> list[str]:
+        return [body for body in forge.notes.get(("o/r", 1), []) if REOPEN_TEXT in body]
+
+    def test_a_failure_after_the_issue_was_closed_reopens_it_and_the_owner_decides(self) -> None:
+        forge = self.closed_forge()
+        ticket = self.merged(1)
+        self.assertIn("its issue is closed", self.round(self.writing(forge, max_fix_forwards=2),
+                                                        failedIssues={"1": "broken"}))  # fmt: skip
+        self.assertFalse(forge.issue_closed("o/r", 1))
+        self.assertEqual(forge.threads[("o/r", 1)].state, "open")
+        self.assertEqual(len(self.reopen_comments(forge)), 1)
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)  # not worked on: the owner decides
+        self.assertIsNone(self.ledger.facts(ticket).get("fix_forwards"))
+        self.assertIn("reopened with a comment", self.notifier.sent[-1].body)
+
+    def test_without_fix_forwards_a_counted_failure_reopens_it_too(self) -> None:
+        forge = self.closed_forge()
+        ticket = self.merged(1)
+        self.assertIn("reopened", self.round(self.writing(forge), failedIssues={"1": "broken"}))
+        self.assertFalse(forge.issue_closed("o/r", 1))
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)  # the first of max_failures=2: checked again
+
+    def test_a_fixture_fault_is_no_verdict_and_reopens_nothing(self) -> None:
+        forge = self.closed_forge()
+        self.merged(1)
+        acceptance = self.writing(forge, max_fix_forwards=2, fixture_patterns=("account locked",))
+        self.assertIn("deferred", self.round(acceptance, failedIssues={"1": "account locked"}))
+        self.assertTrue(forge.issue_closed("o/r", 1))
+
+    def test_a_reopen_that_does_not_go_through_leaves_it_as_it_was_and_the_owner_is_told(self) -> None:
+        forge = self.closed_forge()
+        ticket = self.merged(1)
+        forge.fail_next(after_effect=False)
+        self.round(self.writing(forge, max_fix_forwards=2), failedIssues={"1": "broken"})
+        self.assertTrue(forge.issue_closed("o/r", 1))
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertIn("could not be reopened", self.notifier.sent[-1].body)
+        self.assertIn("still reads as done", self.notifier.sent[-1].body)
+
+    def test_without_a_writer_nothing_is_written_and_the_owner_is_told(self) -> None:
+        forge = self.closed_forge()
+        self.merged(1)
+        self.round(self.acceptance(forge, max_fix_forwards=2), failedIssues={"1": "broken"})
+        self.assertTrue(forge.issue_closed("o/r", 1))
+        self.assertEqual(forge.writes, [])
+        self.assertIn("could not be reopened", self.notifier.sent[-1].body)
+
+    def test_an_issue_the_owner_closed_stays_closed(self) -> None:
+        forge = self.closed_forge()
+        ticket = self.merged(1)
+        self.ledger.record(EventKind.HUMAN_ACTION, ticket, {"action": "close"})
+        self.round(self.writing(forge, max_fix_forwards=2), failedIssues={"1": "broken"})
+        self.assertTrue(forge.issue_closed("o/r", 1))
+        self.assertEqual(forge.writes, [])
+        self.assertIn("closed by the owner and stays closed", self.notifier.sent[-1].body)
+
+    def test_settling_the_round_again_after_a_crash_reopens_and_comments_once(self) -> None:
+        forge = self.closed_forge()
+        ticket = self.merged(1)
+        acceptance = self.writing(forge, max_fix_forwards=2)
+        real = self.ledger.move_ticket
+
+        def crash(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("crash at the move")
+
+        self.ledger.move_ticket = crash  # type: ignore[method-assign,assignment]
+        with self.assertRaises(RuntimeError):
+            self.round(acceptance, failedIssues={"1": "broken"})
+        self.ledger.move_ticket = real  # type: ignore[method-assign]
+        self.assertFalse(forge.issue_closed("o/r", 1))  # reopened before the crash
+        acceptance.run_once()  # the round is still recorded: settled again
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertEqual(len(self.reopen_comments(forge)), 1)
+        self.assertIsNone(self.ledger.facts(ticket).get("fix_forwards"))  # still not worked on after the crash
+
+    def test_after_a_reopen_a_later_pass_closes_the_ticket_as_before(self) -> None:
+        forge = self.closed_forge()
+        ticket = self.merged(1)
+        acceptance = self.writing(forge, max_fix_forwards=2)
+        self.round(acceptance, failedIssues={"1": "broken"})
+        self.ledger.move_ticket(ticket, State.MERGED, reason="owner resumed", by_owner=True)
+        sha = str(self.ledger.facts(ticket)["merge_sha"])
+        forge.talk[("o/r", 1)] = [Comment("owner", f"accepted: {sha[:12]}")]
+        # The receipt alone is not enough while the issue is open: the owner's command closes it on a pass.
+        self.assertIn("no receipt comment", self.round(acceptance, passedIssues=[1]))
+        self.assertIs(self.ledger.ticket(ticket).state, State.MERGED)
+        forge.closed_issues.add(("o/r", 1))
+        self.assertIn("#1 accepted", self.round(acceptance, passedIssues=[1]))
+        self.assertIs(self.ledger.ticket(ticket).state, State.CLOSED)

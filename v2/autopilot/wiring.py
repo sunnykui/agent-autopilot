@@ -213,6 +213,8 @@ def build(path: Path) -> Gate:
             work_timeout=number(values, "work.timeout_seconds"),
             ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
             base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
+            bench_after_faults=number(host, "review.bench_after_faults"),
+            ticket_cost_stop_usd=float(host["work.ticket_cost_stop_usd"]),  # type: ignore[arg-type]
         )
 
     def configure(
@@ -328,6 +330,8 @@ def build(path: Path) -> Gate:
         work_timeout=number(host, "work.timeout_seconds"),
         ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
         base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
+        bench_after_faults=number(host, "review.bench_after_faults"),
+        ticket_cost_stop_usd=float(host["work.ticket_cost_stop_usd"]),  # type: ignore[arg-type]
     )
     disks = gate.get("disk_paths", [str(mirrors_dir)])
     if not isinstance(disks, list) or not all(isinstance(d, str) and d for d in disks):
@@ -453,7 +457,8 @@ def build(path: Path) -> Gate:
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
         acceptance=Acceptance(ledger, owner, runs_here, notifier, _now, forge, number(host, "slots.max"),
-                              **({"landed": delivery.landed} if delivery is not None else {}))  # fmt: skip
+                              **({"landed": delivery.landed} if delivery is not None else {}),
+                              broker=broker)  # fmt: skip
         if runs_here
         else None,
         brake=brake, doctor=doctor,

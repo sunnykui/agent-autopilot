@@ -579,6 +579,16 @@ class BrokerTest(GateCase):
         self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.DONE})
         self.assertTrue(self.forge.issue_closed(REPO, 7))
 
+    def test_reopening_an_issue_whose_answer_was_lost_is_found_open(self) -> None:
+        self.forge.closed_issues.add((REPO, 7))
+        self.forge.fail_next(after_effect=True)
+        with self.assertRaises(OutcomeUnknown):
+            self.broker.reopen_issue(REPO, 7, ticket_id="t1", generation=1)
+        self.assertEqual(set(self.broker.reconcile().values()), {IntentStatus.DONE})
+        self.assertFalse(self.forge.issue_closed(REPO, 7))
+        with self.assertRaises(Refused):  # only the ticket's own repository
+            self.broker.reopen_issue("other/repo", 7, ticket_id="t1", generation=1)
+
     def test_a_revert_is_pushed_only_with_the_pure_revert_check_on_that_commit(self) -> None:
         with self.assertRaises(Refused):
             self.broker.push_revert(REPO, "t1", "abc123", generation=1)

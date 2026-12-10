@@ -258,7 +258,7 @@ class FlowTest(unittest.TestCase):
         gate = self.gate(flow)
         give(gate, ask(gate, argparse.Namespace(what="merge", ticket=ticket)).id, SIGNATURE)
         self.assertEqual(len(apply(gate)), 1)
-        flow._required_families = lambda paths, cfg, risks=(): 3  # type: ignore[method-assign]
+        flow._required_families = lambda paths, cfg, risks=(), **_: 3  # type: ignore[method-assign]
         flow.light_pressure = lambda: "a new version of the gate is being installed"
         self.assertEqual(flow.run_once(), [(ticket, Step.APPROVED), (ticket, Step.WAITING)])
         self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_RESOURCE)

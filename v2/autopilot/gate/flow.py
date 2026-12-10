@@ -24,6 +24,7 @@ from typing import Any
 
 from autopilot.gate import checklist, diagnosis, e2e, irreversible, quota, ramp, seeds, supplychain
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, protected_named, text_key
+from autopilot.gate.analysis import STAGE as ANALYSIS_STAGE
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, MergeHeld, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.claims import CLAIMED, MERGED, Claim, ClaimBook
@@ -192,6 +193,10 @@ OPEN_FINDINGS_NOTE = (
     "Reviewers found problems earlier; they are listed in the reference material and still have to be fixed."
 )
 QUOTA_KEY = "quota"  # the ledger key (with the family) of the time a model family's quota is back: shared by tickets
+# The ledger key (with the role and the agent's name) of an agent's faults in a row and the time its bench ends: shared
+# by tickets like QUOTA_KEY. Roles: who reviews, who analyses before work.
+BENCH_KEY, BENCH_REVIEW, BENCH_ANALYSIS = "bench", "review", "analysis"
+BENCH_SECONDS = 24 * 3600  # how long a bench lasts, and the window its faults in a row must fall in
 MAX_RETRO_TRIES = 3
 KIND_LABELS: Mapping[str, str] = {
     "bug": "fix",
@@ -368,6 +373,11 @@ class Limits:
     resource_wait_seconds: int = 1800
     ci_pending_notice_seconds: int = 7200  # remote checks pending this long: the owner hears once (no state change)
     base_red_wait_seconds: int = 3600  # a check red on the base branch too: how long the ticket waits each time
+    # A reviewer or analyst that failed this many runs in a row within a day is benched for a day in that role
+    # (0: never).
+    bench_after_faults: int = 3
+    # A ticket not merged yet that has cost this much (USD) goes to the owner; a resume gives the same again (0: off).
+    ticket_cost_stop_usd: float = 0.0
 
 
 @dataclass
@@ -761,6 +771,7 @@ class TicketFlow:
             "assumptions": [], "published_assumptions": [], "outside_release_of": None, "outside_release_text": None,
             "protected_warned": None, "family_reset_done": None, "preferred_writer_family": None,
             "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
+            "cost_allowance_base": round(self._ticket_cost(ticket), 4),  # a new life: the full cost allowance again
         }  # fmt: skip
         self.ledger.reopen_ticket(
             ticket, reason=f"issue #{issue.number} is open and assigned again",
@@ -1064,9 +1075,14 @@ class TicketFlow:
             facts = self.ledger.facts(ticket)
             # Each turn starts a writer (heavy: it builds and tests in its room) or, for a candidate nobody has
             # objected to yet, the judging rooms (light: remote models, and tests that wait for their lane).
-            step = None if self._no_room_left(ticket, cfg) else self._host_busy(
+            room = not self._no_room_left(ticket, cfg)
+            step = self._host_busy(
                 ticket, heavy=not (bool(facts.get("head")) and not _texts(facts.get("feedback")))
-            )
+            ) if room else None
+            if step is not None:
+                return step
+            # The hard cost stop: only before something more is spent (a candidate left only to push goes on).
+            step = self._cost_stop(ticket, cfg) if room else None
             if step is not None:
                 return step
             # A candidate nobody has objected to yet is judged to the end (after a wait, a crash or the owner's
@@ -1094,6 +1110,32 @@ class TicketFlow:
             step = self._judge(ticket, cfg)
             if step is not None and step is not Step.AGAIN:
                 return step
+
+    def _ticket_cost(self, ticket: str) -> float:
+        """What the ticket's model runs have cost so far (USD): the sum of its cost events, every stage, every life;
+        a run whose cost is not known counts 0."""
+        return sum(float(usd) for e in self.ledger.events(kind=EventKind.COST, ticket_id=ticket)
+                   if not isinstance(usd := e.payload.get("usd"), bool) and isinstance(usd, (int, float)))  # fmt: skip
+
+    def _cost_stop(self, ticket: str, cfg: RepoConfig) -> Step | None:
+        """The hard cost stop (option work.ticket_cost_stop_usd; 0: off): a ticket whose cost since its allowance
+        began (``cost_allowance_base``, the cost when the owner last resumed it, written with the resume) reaches the
+        stop goes to the owner. A resume gives the same amount again, so the spend is bounded by the stop times the
+        owner's resumes."""
+        limit = self._lim(cfg).ticket_cost_stop_usd
+        if limit <= 0:
+            return None
+        raw = self.ledger.facts(ticket).get("cost_allowance_base")
+        base = float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float)) else 0.0
+        spent = self._ticket_cost(ticket)
+        if spent < base + limit:
+            return None
+        since = f" ({spent - base:.2f} USD since you last resumed it)" if base else ""
+        return self._wait_human(ticket, (
+            f"this ticket has cost {spent:.2f} USD{since}, the cost stop is {limit:.2f} USD and it is not merged yet; "
+            f"resume it to give it the same amount ({limit:.2f} USD) again, or narrow or close the issue"
+        ), along=[(EventKind.FACT, {"cost_stop": {"spent": round(spent, 4), "base": round(base, 4),
+                                                   "limit": limit}})])  # fmt: skip
 
     def _pressure_why(self, heavy: bool = False) -> str:
         """Why a room should not start now, "" when it may: for a heavy one (a writer) host load, steal, disk
@@ -1134,7 +1176,7 @@ class TicketFlow:
         mirror = self.mirrors(cfg.repo)
         paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
         asked = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, paths))
-        required = self._required_families(paths, cfg, self._supply_chain(cfg, base, head))
+        required = self._required_families(paths, cfg, self._supply_chain(cfg, base, head), facts=facts)
         policy = ReviewPolicy(required, self._wrote(facts), asked, self._wrote_all(facts))
         return policy.satisfied_by(checklist.families_passed(self.ledger, ticket, head, set(asked)))
 
@@ -1164,20 +1206,26 @@ class TicketFlow:
             if facts.get("edit_woken"):
                 return self._unanalysed_edit(ticket, key)
             return None  # this text could not be analysed: the work goes on without it, as before analysts
+        # An analyst benched for failing again and again is not asked (and paid) again before its bench ends.
+        free = [a for a in self.analysts if not self._benched(a.name, BENCH_ANALYSIS)]
+        mark = max((e.seq for e in self.ledger.events(ticket_id=ticket)), default=0)
         try:
-            found = self.analyst(cfg.repo).analyse(self.analysts, ticket, str(facts["base"]), title, body,
+            found = self.analyst(cfg.repo).analyse(free, ticket, str(facts["base"]), title, body,
                                                    self._context_text(facts), protected=cfg.protected,
                                                    **self._files_arg(ticket, facts),
                                                    **self._decide_arg(cfg),
-                                                   **self._prior_arg(facts))  # fmt: skip
+                                                   **self._prior_arg(facts)) if free else None  # fmt: skip
         except LoginUnavailable as error:
+            self._analysts_ran(ticket, mark, answered=False)
             return self._wait_login(ticket, self.analysts[0].name, f"analysis: {error}")
         except SandboxBusy as error:
+            self._analysts_ran(ticket, mark, answered=False)
             return self._wait_resource(ticket, f"analysis: {error}", seconds=ROOM_WAIT)
         except (IsolationError, GitError) as error:
             found = None
             self.ledger.record(EventKind.GATE_DECISION, ticket, {"gate": "analysis", "decision": "room_failed",
                                                                  "note": str(error)[:300]})  # fmt: skip
+        self._analysts_ran(ticket, mark, answered=found is not None)
         if not began and self._key(self.ledger.facts(ticket)) != key:
             # The issue changed while it was analysed (an edit, or an edit taken back): this verdict is of text the
             # ticket no longer has, and must not let the current text start (SPEC §3). The current text is analysed.
@@ -1346,6 +1394,22 @@ class TicketFlow:
         if scope and e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
             scope += e2e.spec_dirs(cfg.e2e_rules)
         return scope
+
+    def _analysts_ran(self, ticket: str, mark: int, *, answered: bool) -> None:
+        """Count what the analysts did since event ``mark``: each run without a usable answer (``no_answer``, not one
+        out of quota) is a fault of that analyst (``_agent_fault``); the analyst whose answer was taken (the last one
+        that ran, ``answered``) did its job."""
+        ran = ""
+        for event in self.ledger.events(ticket_id=ticket, after=mark):
+            payload = event.payload
+            if event.kind is EventKind.COST and payload.get("stage") == ANALYSIS_STAGE:
+                ran = str(payload.get("agent") or "")
+            elif (event.kind is EventKind.GATE_DECISION and payload.get("gate") == ANALYSIS_STAGE
+                  and payload.get("decision") == "no_answer" and payload.get("agent")
+                  and not str(payload.get("note", "")).startswith(EndReason.QUOTA.value)):  # fmt: skip
+                self._agent_fault(ticket, str(payload["agent"]), BENCH_ANALYSIS, str(payload.get("note", "")))
+        if answered and ran:
+            self._agent_ok(ran, BENCH_ANALYSIS)
 
     def _analysis(self, facts: Mapping[str, object]) -> Analysis | None:
         """The analysis of the ticket's current text, if it is ready."""
@@ -1691,7 +1755,7 @@ class TicketFlow:
                 self._fact(ticket, feedback=[*judgement.reasons, *([OPEN_FINDINGS_NOTE] if open_findings else [])],
                            hints=open_findings)  # fmt: skip
                 return Step.AGAIN
-        required = self._required_families(paths, cfg, self._supply_chain(cfg, base, head))
+        required = self._required_families(paths, cfg, self._supply_chain(cfg, base, head), facts=facts)
         writer_family = self._wrote(facts)
         step = self._review(ticket, cfg, base, head, required, writer_family, paths)
         if step is not None:
@@ -1734,7 +1798,11 @@ class TicketFlow:
         # fresh start, a reopen, a fix forward or a writer family reset start again at round 1 (2026-12-08).
         restart = self._resume_seq(ticket, fresh=True)
         earlier_rounds = [r for r in self._review_rounds(ticket, after=restart) if r.head != head]
-        late = len(earlier_rounds) + 1 >= LATE_ROUND  # this head is that round: new medium findings become follow-ups
+        # This head is that round: new medium findings become follow-ups. Never for a high-risk change (access, money,
+        # data, a migration, a protected or dependency file) or a fix forward that changes acceptance assets: there
+        # every medium finding keeps blocking however late it comes (2026-12-09 review).
+        late = len(earlier_rounds) + 1 >= LATE_ROUND and not (
+            self._high_risk(paths, cfg, risks) or self._acceptance_assets(facts, cfg, paths))
         raised = tuple(p for r in earlier_rounds for p in r.findings)
         for agent in self._agents_to_ask(ticket, head, required, family, asked, findings):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
@@ -1742,8 +1810,8 @@ class TicketFlow:
             # Later rounds: what the round before found, and where, as that family saw it (a family that never
             # reviewed an earlier head has no earlier round: the delta rules would lower its first findings).
             since, previous = self._earlier_round(ticket, head, agent.capabilities().family)
-            known = self._quota_back(agent.capabilities().family)
-            if known:  # found out of quota (by this or another ticket): not asked again before its reset
+            known = self._quota_back(agent.capabilities().family) or self._benched(agent.name, BENCH_REVIEW)
+            if known:  # out of quota or benched (by this or another ticket): not asked again before it is back
                 out_until.append(known)
                 continue
             reviewer = self.reviewers(cfg.repo)
@@ -1757,7 +1825,7 @@ class TicketFlow:
             if talk:
                 body = f"{body}\n\n{talk}"
             # With the ticket's images, the fix forward's note (``Reviewer.review``'s ``fix_forward``) when it is one.
-            files = {**self._files_arg(ticket, facts), **self._fix_forward_arg(facts)}
+            files = {**self._files_arg(ticket, facts), **self._fix_forward_arg(facts, cfg, paths)}
             if risks:
                 body = f"{body}\n\n{supplychain.for_review(risks)}"
             delta = self._sync_delta(ticket, head, agent.capabilities().family)
@@ -1778,20 +1846,30 @@ class TicketFlow:
                                              since=since, rework_only=rework, late=late, raised=raised,
                                              adjudicator=judge, **files)  # fmt: skip
                 incremental = incremental or delta is not None
+                benched = 0.0
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
+                    benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
+                if result.outcome is ReviewOutcome.REVIEWER_FAULT and not benched:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
                                              rework_only=rework, late=late, raised=raised, adjudicator=judge,
                                              **files)  # fmt: skip
+                    if result.outcome is ReviewOutcome.REVIEWER_FAULT:
+                        benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
             except LoginUnavailable as error:
                 return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
             except SandboxBusy as error:
                 return self._wait_resource(ticket, f"reviewer {agent.name}: {error}", seconds=ROOM_WAIT)
             except IsolationError as error:
                 return self._reviewer_fault(ticket, f"reviewer {agent.name}: room failed: {error}")
+            if result.outcome is ReviewOutcome.REVIEWER_FAULT and benched:
+                out_until.append(benched)  # benched now: skipped like a family out of quota, a stand-in may take over
+                continue
             if result.outcome is ReviewOutcome.REVIEWER_FAULT:
                 return self._reviewer_fault(ticket, f"reviewer {agent.name} keeps failing: {result.note}")
             self._login_ok(ticket, agent.name)
+            if result.outcome is not ReviewOutcome.OUT_OF_QUOTA:
+                self._agent_ok(agent.name, BENCH_REVIEW)
             if result.outcome is ReviewOutcome.OUT_OF_QUOTA:  # a wait for the reset, never a fault of the reviewer
                 out_until.append(self._quota_out(agent.capabilities().family, result.note))
                 continue
@@ -1830,7 +1908,7 @@ class TicketFlow:
         if policy.satisfied_by(passed):
             return None  # a family out of quota was replaced by one that is not: nothing waits for its reset
         if out_until:  # what the others could do is done; the rest waits for the family whose quota is back first
-            return self._wait_resource(ticket, "a reviewer family is out of quota until " + _when(min(out_until)),
+            return self._wait_resource(ticket, "a reviewer is out of quota or benched until " + _when(min(out_until)),
                                        seconds=self._seconds_until(min(out_until)))  # fmt: skip
         # Too few reviewer families configured for what this change now needs: no caller may go on as if
         # it passed (the migration branch would tell the owner it passed every check).
@@ -1845,7 +1923,8 @@ class TicketFlow:
         ``_adjudicate`` allows). ``None``: nobody can, and such a finding stays high, as the reviewer said."""
         wrote = self._wrote_all(facts)
         free = [a for a in self.review_agents
-                if a.capabilities().family not in wrote and not self._quota_back(a.capabilities().family)]  # fmt: skip
+                if a.capabilities().family not in wrote and not self._quota_back(a.capabilities().family)
+                and not self._benched(a.name, BENCH_REVIEW)]  # fmt: skip
         other = [a for a in free if a.capabilities().family != reviewer.capabilities().family]
         return next(iter(other or free), None)
 
@@ -1888,7 +1967,8 @@ class TicketFlow:
         failed = set(_texts(facts.get("adjudicators_failed")))
         agent = next((a for a in self.review_agents
                       if a.capabilities().family not in wrote | failed
-                      and not self._quota_back(a.capabilities().family)), None)  # fmt: skip
+                      and not self._quota_back(a.capabilities().family)
+                      and not self._benched(a.name, BENCH_REVIEW)), None)  # fmt: skip
         if not priors:
             return None
         if agent is None:
@@ -1896,7 +1976,8 @@ class TicketFlow:
             if not others:
                 return None  # no family that could (still) judge it: the owner decides, as before
             # Every other family is out of quota: a wait for the reset, not a failure of the writer.
-            back = min(self._quota_back(a.capabilities().family) for a in others)
+            back = min(self._quota_back(a.capabilities().family) or self._benched(a.name, BENCH_REVIEW)
+                       for a in others)  # fmt: skip
             return self._wait_resource(ticket, "waiting for an adjudicator's quota", seconds=self._seconds_until(back))
         texts = [f"[{p.finding.severity}] {p.finding.path}: {p.finding.message}" for p in priors]
         family = agent.capabilities().family
@@ -2074,9 +2155,13 @@ class TicketFlow:
             return self._wait_resource(ticket, f"the code host did not answer: {error}"[:300])
         except (Refused, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
+        # What stays to do after the merge, for the report (the pull request body is not read again once merged):
+        # written once per published head, in the same write as the rest of what was published.
+        kept = ({} if earlier.get("followups_head") == candidate.head_sha else
+                {"followups": _followups_fact([*later, *deferred]), "followups_head": candidate.head_sha})
         self._fact(ticket, pull=pull.number, branch=branch, review_families=required, writer_family=writer_family,
                    verify_specs=specs, follow_ups=later, published_assumptions=decided,
-                   published_deferred=deferred)  # fmt: skip
+                   published_deferred=deferred, **kept)  # fmt: skip
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason=f"pull request #{pull.number}")
         return Step.PUBLISHED
 
@@ -2099,9 +2184,21 @@ class TicketFlow:
             return None
         return FixForward(str(facts.get("fixed_merge_sha") or ""), str(facts.get("acceptance_error") or ""))
 
-    def _fix_forward_arg(self, facts: Mapping[str, object]) -> dict[str, Any]:
+    def _fix_forward_arg(self, facts: Mapping[str, object], cfg: RepoConfig, paths: Sequence[str]) -> dict[str, Any]:
         forward = self._fix_forward_of(facts)
-        return {"fix_forward": forward} if forward is not None else {}
+        if forward is None:
+            return {}
+        assets = self._acceptance_assets(facts, cfg, paths)
+        return {"fix_forward": dataclasses.replace(forward, specs=tuple(assets)) if assets else forward}
+
+    def _acceptance_assets(self, facts: Mapping[str, object], cfg: RepoConfig, paths: Sequence[str]) -> list[str]:
+        """In a fix forward: the acceptance assets among ``paths`` (the end-to-end specs and the files under their
+        folders, ``e2e.suite_files``). A fix forward that changes them may make a failing live acceptance pass by
+        loosening its test, so its reviewers are told to compare the specs (``FixForward.specs``) and it needs the
+        review families of a high-risk change (``_required_families``). Empty outside a fix forward."""
+        if self._fix_forward_of(facts) is None or not cfg.e2e_rules.on:
+            return []
+        return e2e.suite_files(paths, cfg.e2e_rules.specs)
 
     def _merged_specs(self, cfg: RepoConfig, ticket: str, facts: Mapping[str, object], commit: str) -> list[str]:
         """In a fix forward: the end-to-end specs the ticket's merged changes added or changed that ``commit`` still
@@ -2220,7 +2317,8 @@ class TicketFlow:
         if self._mark_rules(ticket, cfg, head, paths):
             return self._wait_approval(ticket, RULES, head, "the change touches the rules and was not approved")
         required = max(int(str(facts["review_families"])),
-                       self._required_families(paths, cfg, self._supply_chain(cfg, base, head)))  # fmt: skip
+                       self._required_families(paths, cfg, self._supply_chain(cfg, base, head),
+                                               facts=facts))  # fmt: skip
         asked = checklist.required(self.ledger, cfg.repo, paths)
         # More families now, or checklist questions signed in since the reviews: review again before merging
         # (or before telling the owner a migration passed every check).
@@ -2826,9 +2924,15 @@ class TicketFlow:
         earlier = [r for r in rounds if r.head != head][-STUCK_ROUNDS:]
         raised = {p.family for r in (*earlier, mine) for p in r.findings}
         wrote = self._wrote_all(facts)
-        agent = next((a for a in (*self.review_agents, *self.analysts)
-                      if a.capabilities().family not in wrote | raised
-                      and not self._quota_back(a.capabilities().family)), None)  # fmt: skip
+        candidates = [a for a in (*self.review_agents, *self.analysts)
+                      if not self._quota_back(a.capabilities().family) and not self._benched(a.name)]
+        agent = next((a for a in candidates if a.capabilities().family not in wrote | raised), None)  # fmt: skip
+        independent = agent is not None
+        if agent is None:
+            # With two families configured, both wrote or blocked: an agent that itself did neither (another model of
+            # a family already involved) may still triage, but only to redesign or to ask the owner (no defer).
+            involved = self._involved_agents(ticket, {r.head for r in (*earlier, mine)})
+            agent = next((a for a in candidates if a.name not in involved), None)
         if agent is None:
             return self._wait_human(ticket, stuck)
         family = agent.capabilities().family
@@ -2849,10 +2953,16 @@ class TicketFlow:
             answer, failed = None, f"{type(error).__name__}: {error}"
         self.ledger.record(EventKind.GATE_DECISION, ticket, {
             "gate": "review", "decision": "stuck_triaged", "family": family, "agent": agent.name, "head": head,
-            "answer": answer.decision if answer is not None else "none",
+            "independent": independent, "answer": answer.decision if answer is not None else "none",
             "note": redact(answer.reason if answer is not None else failed or "no usable answer")[:300]})  # fmt: skip
         if answer is None:
             return self._wait_human(ticket, stuck)
+        if answer.decision == DEFER_FOLLOWUP and not independent:
+            # A triager of a family that wrote or blocked the change may not wave its findings through: NEEDS_OWNER.
+            return self._wait_human(ticket, (
+                f"{stuck}. An architect of a family already involved in the change ({agent.name}) would defer the "
+                "remaining findings as edge cases; only an independent family may defer, so you decide (需要你拍板)"
+            )[:3000], along=[(EventKind.FACT, {"stuck_triage": {"decision": NEEDS_OWNER, "head": head}})])  # fmt: skip
         if answer.decision == DEFER_FOLLOWUP:
             barred = self._not_deferrable(cfg, paths, [p.finding for r in (*earlier, mine) for p in r.findings],
                                           self._supply_chain(cfg, base, head))  # fmt: skip
@@ -2886,6 +2996,21 @@ class TicketFlow:
         return self._wait_human(ticket, (
             f"{stuck}. An independent architect ({agent.name}) found a decision only you can make (需要你拍板): "
             f"{question}"), along=[(EventKind.FACT, {"stuck_triage": {"decision": answer.decision, "head": head}})])
+
+    def _involved_agents(self, ticket: str, heads: set[str]) -> set[str]:
+        """The names of every agent that wrote for the ticket (its writer runs, any life) or gave one of ``heads`` a
+        review with a blocking finding: none of them may triage it, even when its family is the only one left."""
+        names: set[str] = set()
+        for event in self.ledger.events(kind=EventKind.COST, ticket_id=ticket):
+            if event.payload.get("stage") == "write" and event.payload.get("agent"):
+                names.add(str(event.payload["agent"]))
+        for event in self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+            payload = event.payload
+            items = payload.get("findings")
+            if (payload.get("kind") == "review" and payload.get("head_sha") in heads and isinstance(items, list)
+                    and any(isinstance(i, dict) and i.get("severity") in BLOCKING for i in items)):
+                names.add(str(payload.get("agent") or ""))
+        return names - {""}
 
     def _defer_stuck(self, ticket: str, head: str, family: str, priors: Sequence[Prior], reason: str) -> bool:
         """DEFER_FOLLOWUP of ``_triage_stuck``: ``priors`` (every blocking finding of ``head``) are withdrawn with
@@ -2984,7 +3109,8 @@ class TicketFlow:
         way to another family of the same kind (the writer's or not) that is not out. None to give way to: it stays
         in the list, and the review waits for its reset."""
         wanted = self._pick_reviewers(required, family, self._wrote_all(self.ledger.facts(ticket)))
-        out = {a.capabilities().family for a in self.review_agents if self._quota_back(a.capabilities().family)}
+        out = {a.capabilities().family for a in self.review_agents
+               if self._quota_back(a.capabilities().family) or self._benched(a.name, BENCH_REVIEW)}  # fmt: skip
         used = {a.capabilities().family for a in wanted}
         wrote = {family} | self._wrote_all(self.ledger.facts(ticket))
         picked: list[AgentAdapter] = []
@@ -3028,6 +3154,48 @@ class TicketFlow:
         self.ledger.record(EventKind.FACT, f"{QUOTA_KEY}:{family}", {QUOTA_KEY: until, "said": said[-300:]})
         return until
 
+    # -- agents that keep failing ------------------------------------------------
+
+    def _benched(self, name: str, role: str = "") -> float:
+        """When agent ``name``'s bench in ``role`` (any role when "") ends, or 0 when it is not benched."""
+        out = 0.0
+        for one in (role,) if role else (BENCH_REVIEW, BENCH_ANALYSIS):
+            until = self.ledger.facts(f"{BENCH_KEY}:{one}:{name}").get("until")
+            if not isinstance(until, bool) and isinstance(until, (int, float)) and until > self.clock():
+                out = max(out, float(until))
+        return out
+
+    def _agent_fault(self, ticket: str, name: str, role: str, why: str) -> float:
+        """Count one failed run of agent ``name`` in ``role`` (a timeout, a crash, no usable answer). The
+        ``bench_after_faults``-th in a row within ``BENCH_SECONDS`` benches it for ``BENCH_SECONDS``, for every ticket
+        on this host, with a gate decision ``agent_benched``; returns when the bench ends (0: not benched). Only the
+        last ``bench_after_faults`` faults are kept, so the record stays small."""
+        limit = self.limits.bench_after_faults
+        if limit <= 0:
+            return 0.0
+        now, key = self.clock(), f"{BENCH_KEY}:{role}:{name}"
+        raw = self.ledger.facts(key).get("faults")
+        kept = [float(t) for t in (raw if isinstance(raw, list) else [])
+                if not isinstance(t, bool) and isinstance(t, (int, float)) and now - t < BENCH_SECONDS]  # fmt: skip
+        faults = [*kept, now][-limit:]
+        if len(faults) < limit:
+            self.ledger.record(EventKind.FACT, key, {"faults": faults})
+            return 0.0
+        until = now + BENCH_SECONDS
+        self.ledger.record_all([
+            (EventKind.FACT, key, {"faults": [], "until": until}),
+            (EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "agent_benched", "agent": name,
+                                               "role": role, "until": until, "faults": len(faults),
+                                               "note": redact(why)[:300]}),
+        ])  # fmt: skip
+        return until
+
+    def _agent_ok(self, name: str, role: str) -> None:
+        """Agent ``name`` gave a usable answer in ``role``: its faults in a row start again from none."""
+        key = f"{BENCH_KEY}:{role}:{name}"
+        if self.ledger.facts(key).get("faults"):
+            self.ledger.record(EventKind.FACT, key, {"faults": []})
+
     def _seconds_until(self, moment: float) -> int:
         return max(1, math.ceil(moment - self.clock()))
 
@@ -3039,8 +3207,13 @@ class TicketFlow:
         return bool(risks) or is_high_risk(paths, cfg.high_risk_dirs) or any(is_protected(p, cfg.protected)
                                                                               for p in paths)  # fmt: skip
 
-    def _required_families(self, paths: Sequence[str], cfg: RepoConfig, risks: Sequence[str] = ()) -> int:
-        if self._high_risk(paths, cfg, risks):
+    def _required_families(
+        self, paths: Sequence[str], cfg: RepoConfig, risks: Sequence[str] = (), *,
+        facts: Mapping[str, object] | None = None,
+    ) -> int:  # fmt: skip
+        """The review families the change needs. With ``facts``: a fix forward that changes acceptance assets
+        (``_acceptance_assets``) needs as many as a high-risk change."""
+        if self._high_risk(paths, cfg, risks) or (facts is not None and self._acceptance_assets(facts, cfg, paths)):
             return (cfg.limits_high_risk or self._lim(cfg)).review_families_high_risk
         return self._lim(cfg).review_families
 
@@ -3195,6 +3368,8 @@ class TicketFlow:
                                     "reviewer_faults": 0, "stuck_triage_done": None, "stuck_triage": None,
                                     "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
                                     "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
+                                    # a fresh cost allowance of the same size (``_cost_stop``), with the resume
+                                    "cost_allowance_base": round(self._ticket_cost(ticket), 4),
                                     **_env_reset()}  # fmt: skip
         if fresh:
             # A new candidate from the base: nobody wrote it yet (2026-12-09: the old writers stayed and a host with
@@ -3602,6 +3777,22 @@ class ReviewRound:
     def spots(self) -> set[tuple[str, str]]:
         """The (file, category) places its blocking findings are about."""
         return {(locate(p.finding.path)[0], p.finding.category) for p in self.findings}
+
+
+FOLLOWUPS_MAX, FOLLOWUP_CHARS = 10, 200  # the ``followups`` fact: at most this many lines of this many characters
+
+
+def _followups_fact(lines: Sequence[str]) -> list[str]:
+    """The ``followups`` fact of a published head: the late review round's lowered findings and the deferred items,
+    masked, inert (no mention, link or closing keyword) and bounded, each once, in order."""
+    out: list[str] = []
+    for line in lines:
+        shown = _inert(redact(line.replace("\u200b", "")))[:FOLLOWUP_CHARS]  # inert once, also for inert lines
+        if closing_keyword(shown):
+            shown = "(a follow-up whose words are in the ledger)"
+        if shown and shown not in out:
+            out.append(shown)
+    return out[:FOLLOWUPS_MAX]
 
 
 def _falling_to_one(rounds: Sequence[ReviewRound]) -> bool:

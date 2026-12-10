@@ -634,6 +634,10 @@ class Forge(Protocol):
 
     def close_issue(self, repo: str, number: int) -> None: ...
 
+    def reopen_issue(self, repo: str, number: int) -> None:
+        """Open issue ``number`` again (a closed issue whose merged change failed its live acceptance). Idempotent."""
+        ...
+
     def add_label(self, repo: str, number: int, label: str) -> None:
         """Put ``label`` on issue ``number`` (created on the repository if it has none of that name). Idempotent."""
         ...

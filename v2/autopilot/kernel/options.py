@@ -176,6 +176,26 @@ BUILTIN = Schema(
             settable_in=ANY_LAYER,
         ),
         Option(
+            "review.bench_after_faults",
+            Kind.INT,
+            3,
+            "A reviewer or analyst whose runs failed this many times in a row (timeout, crash, no answer) within 24 h"
+            " is benched for 24 h in that role: skipped when reviewers and analysts are chosen, as an agent out of"
+            " quota is, so the review-family rules decide whether a ticket goes on or waits. A success resets the"
+            " count. 0: never benched.",
+            minimum=0,
+            maximum=20,
+        ),
+        Option(
+            "work.ticket_cost_stop_usd",
+            Kind.FLOAT,
+            0.0,
+            "A ticket not merged yet whose recorded model cost reaches this many USD goes to the owner once; a resume"
+            " gives it the same amount again. 0: no cost stop.",
+            minimum=0.0,
+            maximum=10000.0,
+        ),
+        Option(
             "review.max_refreshes",
             Kind.INT,
             3,

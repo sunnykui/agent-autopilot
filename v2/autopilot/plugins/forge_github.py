@@ -680,6 +680,9 @@ class GitHubForge:
     def close_issue(self, repo: str, number: int) -> None:
         self._write("PATCH", f"/repos/{_repo(repo)}/issues/{int(number)}", {"state": "closed"})
 
+    def reopen_issue(self, repo: str, number: int) -> None:
+        self._write("PATCH", f"/repos/{_repo(repo)}/issues/{int(number)}", {"state": "open"})
+
     # -- claims (gate/claims.py): refs/autopilot/claims/<issue> -------------------------------------------------
 
     def claim_refs(self, repo: str) -> Mapping[int, ClaimRef]:

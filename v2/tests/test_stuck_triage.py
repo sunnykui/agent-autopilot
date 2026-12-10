@@ -8,7 +8,7 @@ import json
 import unittest
 
 from autopilot.gate.acceptance import Acceptance, AcceptSpec
-from autopilot.gate.flow import NO_CHANGE_NOTE, REVIEW_NOTE, STUCK_ROUNDS, Step
+from autopilot.gate.flow import NO_CHANGE_NOTE, REVIEW_NOTE, STUCK_ROUNDS, Step, TicketFlow
 from autopilot.gate.review import Finding, parse_triage
 from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.states import State
@@ -83,6 +83,8 @@ class StuckTriageTest(Rounds):
         decided = [d for d in self.decisions() if d.get("decision") == "stuck_deferred_followup"]
         self.assertEqual(len(decided), 1)
         self.assertEqual(decided[0]["family"], "third-family")
+        triaged = [d for d in self.decisions() if d.get("decision") == "stuck_triaged"]
+        self.assertEqual([(d["agent"], d["independent"]) for d in triaged], [("architect", True)])
         self.assertEqual(decided[0]["deferred"], ["calc.py: still wrong for a huge input"])
         pull = self.forge.find_pull_request(REPO, str(facts["branch"]))
         assert pull is not None
@@ -174,14 +176,45 @@ class StuckTriageTest(Rounds):
         self.assertIn("does not converge", self.notice())
         self.assertIs(self.ledger.facts(TICKET)["stuck_triage_done"], True)
 
-    def test_without_a_family_that_neither_wrote_nor_raised_the_findings_the_owner_decides_as_before(self) -> None:
+    def test_without_any_agent_that_neither_wrote_nor_raised_the_findings_the_owner_decides_as_before(self) -> None:
         flow = self.stuck_flow([DEFER])
-        writer_family = ScriptedReviewer("writer-family", [DEFER], name="same-as-writer")
-        flow.review_agents = [self.t.review_agent, writer_family]
+        the_writer = ScriptedReviewer("writer-family", [DEFER], name=self.t.writer.name)  # the writer itself
+        flow.review_agents = [self.t.review_agent, the_writer]
         self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
-        self.assertEqual((len(self.triager.seen), len(writer_family.seen)), (0, 0))
+        self.assertEqual((len(self.triager.seen), len(the_writer.seen)), (0, 0))
         self.assertIn("does not converge", self.notice())
         self.assertNotIn("stuck_triage_done", self.ledger.facts(TICKET))
+
+    def two_families(self, answers: list[str]) -> tuple[TicketFlow, ScriptedReviewer]:
+        """Only the writer's family and the blocking reviewer's family are configured (2026-12-09: the triage then
+        never ran): another model of the writer's family that neither wrote nor blocked is the triager left."""
+        flow = self.stuck_flow(answers)
+        analyst = ScriptedReviewer("writer-family", answers, name="writer-family-analyst")
+        flow.review_agents = [self.t.review_agent, analyst]
+        return flow, analyst
+
+    def test_a_triager_of_a_family_already_involved_may_not_defer_and_the_owner_decides(self) -> None:
+        flow, analyst = self.two_families([DEFER])
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertEqual(len(analyst.seen), 1)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        triaged = [d for d in self.decisions() if d.get("decision") == "stuck_triaged"]
+        self.assertEqual([(d["agent"], d["independent"], d["answer"]) for d in triaged],
+                         [("writer-family-analyst", False, "DEFER_FOLLOWUP")])  # fmt: skip
+        self.assertFalse([d for d in self.decisions() if d.get("decision") == "stuck_deferred_followup"])
+        self.assertNotIn("deferred_followups", self.ledger.facts(TICKET))
+        self.assertEqual(self.ledger.facts(TICKET)["stuck_triage"], {"decision": "NEEDS_OWNER",
+                                                                     "head": self.t.head_of(TICKET)})
+        self.assertIn("only an independent family may defer", " ".join(self.notice().split()))
+        self.assertEqual(self.ledger.review_families_passed(TICKET, self.t.head_of(TICKET)), set())
+
+    def test_a_triager_of_a_family_already_involved_may_still_give_the_writer_a_redesign(self) -> None:
+        flow, analyst = self.two_families([RESET])
+        flow.run_once()
+        self.assertEqual(len(analyst.seen), 1)
+        self.assertEqual(len(self.t.writer.started), STUCK_ROUNDS + 1)  # the one last round of the redesign
+        triaged = [d for d in self.decisions() if d.get("decision") == "stuck_triaged"]
+        self.assertEqual([(d["independent"], d["answer"]) for d in triaged], [(False, "ARCHITECTURAL_RESET")])
 
     def test_an_owner_resume_clears_the_mark_and_allows_one_more_triage(self) -> None:
         flow = self.stuck_flow([OWNER])

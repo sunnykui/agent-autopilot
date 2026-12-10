@@ -735,6 +735,12 @@ class TicketContextReadsTest(GitHubTest):
         forge.update_pull_request("o/r", 5, "new text")
         self.assertEqual([c[0] for c in stub.calls], ["PATCH"])
 
+    def test_an_issue_is_reopened_by_setting_its_state_open(self) -> None:
+        forge, stub = self.forge({("PATCH", "/repos/o/r/issues/7"): Response(200, {"number": 7}, {})})
+        forge.reopen_issue("o/r", 7)
+        self.assertEqual([c[0] for c in stub.calls], ["PATCH"])
+        self.assertIn('"state": "open"', str(stub.calls[0]))
+
     def test_a_pull_request_carries_the_body_it_has_on_the_host(self) -> None:
         forge, _ = self.forge({
             ("GET", "/repos/o/r/pulls?state=open&head=o%3Aagent%2Ft1"): Response(

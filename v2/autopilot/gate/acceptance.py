@@ -26,6 +26,12 @@ Three additions (SPEC §4.3):
   after ``max_failures`` rounds the owner gets it); when the bound is used up the owner gets it at once. The
   ledger move and the facts that carry the feedback are one transaction, so a crash never leaves a ticket
   moved without its feedback. A closed issue is never worked on again (the owner decides).
+* A closed issue and a failed acceptance never stand together. Outside the gate a closed issue reads as accepted (a
+  production promotion took one for that on 2026-12-08), so a counted failure of a ticket whose issue is closed
+  reopens it through the broker, with a short comment, before the owner gets the ticket. Not when the ledger records
+  that the owner closed it (``OWNER_CLOSE_ACTIONS``): that is the owner's decision. A reopen the code host refuses
+  leaves it as it was and the owner notice says so. A later pass closes it again as before: the owner's command
+  posts the receipt and closes the issue, and only then does the ticket close.
 * Fixture faults. A reason that matches ``fixture_patterns`` (credits exhausted, an account locked, ...) is
   the test account's fault, not the change's: no failure is counted, the ticket waits for the next round and
   the owner is told once.
@@ -39,6 +45,7 @@ The same table also carries the end-to-end test requirement the writer works und
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -46,6 +53,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from autopilot.gate.broker import Broker, OutcomeUnknown, Refused
 from autopilot.gate.review import fence_for
 from autopilot.kernel.interfaces import (
     Forge,
@@ -58,7 +66,7 @@ from autopilot.kernel.interfaces import (
     RunState,
     new_run_id,
 )
-from autopilot.kernel.ledger import EventKind, Ledger, SlotsFull
+from autopilot.kernel.ledger import EventKind, Ledger, LedgerError, SlotsFull
 from autopilot.kernel.redact import redact
 from autopilot.kernel.states import State
 
@@ -66,6 +74,12 @@ KEY = "acceptance"
 STALE_SECONDS = 6 * 3600  # a recorded round whose state cannot be read is given up after this
 TRY_LATER = 75  # an owner command's exit code for "could not start its check yet" (its account lock was busy)
 SETTLING = (State.MERGED, State.DEPLOYED, State.VERIFIED)
+# The owner's own actions (``EventKind.HUMAN_ACTION`` ``action``) that close a ticket's issue: such an issue stays
+# closed when its acceptance fails. No command records one today, so an issue closed by the owner's acceptance command,
+# by the host the acceptance was handed to, or by nobody known is reopened.
+OWNER_CLOSE_ACTIONS = frozenset({"close", "close_issue"})
+REOPEN_TEXT = ("The live acceptance check failed after this issue was closed, so it is open again: the merged change "
+               "is not accepted. The owner decides what happens next.")
 
 
 @dataclass(frozen=True)
@@ -142,6 +156,8 @@ class Acceptance:
     # What the repository's first deployment target last verified ("" when unknown): a change in it means a new
     # version is live, so a round that deferred its tickets (the site did not have them yet) need not wait the interval.
     landed: Callable[[str], str] = lambda repo: ""
+    # Writes to the code host (reopening a closed issue whose acceptance failed); None: nothing is written.
+    broker: Broker | None = None
 
     def run_once(self) -> list[str]:
         notes = []
@@ -344,15 +360,17 @@ class Acceptance:
             return f"#{issue} deferred (test fixture fault)"
         if spec.max_fix_forwards > 0:
             return self._fix_forward(ticket, spec, reason, run_id)
+        closed = self._closed_failure(ticket, facts, run_id)
         tries = int(str(facts.get("acceptance_failures") or 0)) + 1
         record = {"acceptance_failures": tries, "acceptance_round": run_id, "acceptance_failed": run_id,
                   "acceptance_error": redact(reason)[:400]}
+        also = f"; {closed}" if closed else ""
         if tries >= spec.max_failures:  # the round is counted in the same transaction as the move
-            self._to_owner(ticket, f"failed acceptance on the live environment {tries} times: {redact(reason)[:300]}",
-                           tries, record)  # fmt: skip
+            self._to_owner(ticket, f"failed acceptance on the live environment {tries} times{also}: "
+                                   f"{redact(reason)[:300]}", tries, record)  # fmt: skip
         else:
             self.ledger.record(EventKind.FACT, ticket, record)
-        return f"#{issue} failed ({tries}/{spec.max_failures})"
+        return f"#{issue} failed ({tries}/{spec.max_failures}){also}"
 
     def _to_owner(self, ticket: str, why: str, count: int, facts: Mapping[str, Any] | None = None) -> None:
         """The ticket goes to the owner; ``facts`` (the round just settled) are written in the same transaction, so
@@ -364,17 +382,21 @@ class Acceptance:
 
     def _fix_forward(self, ticket: str, spec: AcceptSpec, reason: str, run_id: str) -> str:
         """Send the ticket back to work from the new base with the failure as feedback; the owner gets it
-        when the fixes allowed are used up or its issue was closed (a closed issue is never reopened)."""
+        when the fixes allowed are used up or its issue was closed (then reopened, ``_closed_failure``, but not
+        worked on: the owner decides)."""
         facts = self.ledger.facts(ticket)
         done = int(str(facts.get("fix_forwards") or 0))
         if done >= spec.max_fix_forwards:
-            self._to_owner(ticket, f"failed acceptance on the live environment after {done} fix(es): "
+            closed = self._closed_failure(ticket, facts, run_id)
+            also = f"; {closed}" if closed else ""
+            self._to_owner(ticket, f"failed acceptance on the live environment after {done} fix(es){also}: "
                                    f"{redact(reason)[:300]}", done + 1,
                            {**_failed_round(run_id), "fix_forward_wait": ""})  # fmt: skip
             return f"{ticket} failed again after {done} fix(es): the owner decides"
-        if self._issue_closed(ticket, facts):
-            self._to_owner(ticket, f"failed acceptance on the live environment, and its issue is closed (not "
-                                   f"reopened, not worked on): {redact(reason)[:300]}", done + 1,
+        closed = self._closed_failure(ticket, facts, run_id)
+        if closed:
+            self._to_owner(ticket, f"failed acceptance on the live environment, and {closed}: "
+                                   f"{redact(reason)[:300]}", done + 1,
                            {**_failed_round(run_id), "fix_forward_wait": ""})  # fmt: skip
             return f"{ticket} failed and its issue is closed: the owner decides"
         sha = str(facts.get("merge_sha") or "")
@@ -418,6 +440,47 @@ class Acceptance:
                                                           "acceptance_round": run_id, "acceptance_failed": run_id})
             return f"{ticket} failed acceptance; fixing it waits for a free slot"
         return f"{ticket} failed acceptance: sent back to work ({done + 1}/{spec.max_fix_forwards})"
+
+    def _closed_failure(self, ticket: str, facts: Mapping[str, Any], run_id: str) -> str:
+        """A counted acceptance failure of a ticket whose issue is closed: the issue is reopened (a closed issue reads
+        as accepted outside the gate), unless the ledger records that the owner closed it. "" when the issue is open
+        (or cannot be read); otherwise what was done, for the owner notice. That the issue was closed in this round is
+        written before the reopen, so settling the round again after a crash does the same (the reopen and its comment
+        are each done once)."""
+        if facts.get("acceptance_reopen") != run_id:
+            if not self._issue_closed(ticket, facts):
+                return ""
+            self.ledger.record(EventKind.FACT, ticket, {"acceptance_reopen": run_id})
+        if self._owner_closed(ticket):
+            return "its issue was closed by the owner and stays closed (not worked on)"
+        trouble = self._reopen(ticket, int(facts["issue"]), run_id)
+        if trouble:
+            return (f"its issue is closed and could not be reopened ({trouble}): it still reads as done on the code "
+                    "host (not worked on)")
+        return "its issue had been closed and is reopened with a comment saying so (not worked on)"
+
+    def _owner_closed(self, ticket: str) -> bool:
+        return any(e.payload.get("action") in OWNER_CLOSE_ACTIONS
+                   for e in self.ledger.events(kind=EventKind.HUMAN_ACTION, ticket_id=ticket))  # fmt: skip
+
+    def _reopen(self, ticket: str, issue: int, run_id: str) -> str:
+        """Reopen the ticket's issue through the broker, then say why on it (once: its tag shows an earlier one).
+        "" when it is open again; otherwise why not (nothing else is changed then)."""
+        if self.broker is None or self.forge is None:
+            return "no writer to the code host is configured here"
+        repo, generation = self.ledger.ticket_repo(ticket), self.ledger.generation()
+        try:
+            self.broker.reopen_issue(repo, issue, ticket_id=ticket, generation=generation)
+        except (ForgeTemporaryError, ForgeRejected, OutcomeUnknown, Refused, LedgerError) as error:
+            return redact(f"{type(error).__name__}: {error}")[:200]
+        digest = hashlib.sha256(f"{ticket}:acceptance-reopen:{run_id}".encode()).hexdigest()[:16]
+        tag = f"<!-- ap-notice:{digest} -->"
+        try:
+            if not any(tag in body for body in self.forge.comments(repo, issue)):
+                self.broker.comment(repo, issue, f"{REOPEN_TEXT}\n\n{tag}", ticket_id=ticket, generation=generation)
+        except (ForgeTemporaryError, ForgeRejected, OutcomeUnknown, Refused, LedgerError):
+            pass  # the issue is open again, which is what counts; the comment only says why
+        return ""
 
     def _issue_closed(self, ticket: str, facts: Mapping[str, Any]) -> bool:
         if self.forge is None or not isinstance(facts.get("issue"), int):

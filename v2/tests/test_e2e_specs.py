@@ -325,6 +325,16 @@ class FixForwardContextTest(Harness):
         first_review = self.h.review_agent.seen[0]
         self.assertNotIn("fix forward", first_review.instructions)  # an ordinary ticket is told nothing of it
 
+    def test_a_fix_forward_that_edits_its_spec_is_not_passed_by_one_family(self) -> None:
+        flow, _, _ = self.merged_then_failed(with_spec=True)
+        self.h.writer.script = "sed -i 's/test(1)/test(2)/' e2e/help.spec.ts && echo '# guard' >> calc.py"
+        flow.run_once()
+        self.assertIsNot(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        review = self.h.review_agent.seen[-1].instructions
+        self.assertIn("this fix forward changes acceptance assets", review)
+        self.assertIn('"e2e/help.spec.ts"', review)
+        self.assertIn("needs 2 review families", self.h.notifier.sent[-1].body)
+
     def test_a_fix_forward_whose_merged_change_has_no_spec_still_needs_one(self) -> None:
         flow, _, _ = self.merged_then_failed(with_spec=False)
         started = len(self.h.writer.started)
@@ -332,6 +342,28 @@ class FixForwardContextTest(Harness):
         later = [t.instructions for t in self.h.writer.started[started:]]
         self.assertTrue(any("adds or modifies no end-to-end spec" in said for said in later))  # sent back for one
         self.assertIsNot(self.ledger.ticket(TICKET).state, State.PUBLISHED)  # the writer never added one
+
+
+class SpecLooseningTest(Harness):
+    """A fix forward that changes acceptance assets may make the failing live acceptance pass by loosening its test:
+    its reviewers are told to compare the specs, and it needs the review families of a high-risk change."""
+
+    FORWARD = {"fix_forwards": 1, "fixed_merge_sha": "m" * 40, "acceptance_error": "timed out after 2400000 ms"}
+
+    def test_a_fix_forward_touching_specs_or_their_folders_needs_the_high_risk_families_and_the_note(self) -> None:
+        flow, _ = self.flow(UNIT_ONLY)
+        cfg = flow.repos[REPO]
+        need = flow._required_families
+        self.assertEqual(need(["e2e/login.spec.ts"], cfg, facts=self.FORWARD), 2)
+        self.assertEqual(need(["calc.py", "e2e/fixtures/wait.json"], cfg, facts=self.FORWARD), 2)
+        self.assertEqual(need(["calc.py"], cfg, facts=self.FORWARD), 1)  # product code only: as before
+        self.assertEqual(need(["e2e/login.spec.ts"], cfg, facts={}), 1)  # not a fix forward: as before
+        self.assertEqual(need(["e2e/login.spec.ts"], cfg), 1)
+        given = flow._fix_forward_arg(self.FORWARD, cfg, ["calc.py", "e2e/login.spec.ts"])["fix_forward"]
+        self.assertEqual(given.specs, ("e2e/login.spec.ts",))
+        self.assertIn("Compare each of them before and after", given.note())
+        self.assertEqual(flow._fix_forward_arg(self.FORWARD, cfg, ["calc.py"])["fix_forward"].specs, ())
+        self.assertEqual(flow._fix_forward_arg({}, cfg, ["e2e/login.spec.ts"]), {})
 
 
 class MergedSpecsOfThisLifeTest(Harness):

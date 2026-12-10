@@ -412,6 +412,15 @@ class FakeForge:
     def close_issue(self, repo: str, number: int) -> None:
         self._write(f"close {repo} #{number}", lambda: self.closed_issues.add((repo, number)))
 
+    def reopen_issue(self, repo: str, number: int) -> None:
+        def effect() -> None:
+            self.closed_issues.discard((repo, number))
+            view = self.threads.get((repo, number))
+            if view is not None:
+                self.threads[(repo, number)] = dataclasses.replace(view, state="open")
+
+        self._write(f"reopen {repo} #{number}", effect)
+
     def issue_closed(self, repo: str, number: int) -> bool:
         return (repo, number) in self.closed_issues
 
