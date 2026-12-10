@@ -779,5 +779,30 @@ class TicketContextReadsTest(GitHubTest):
         # On the base branch itself (settle=False), PR-only checks complete as skipped on push and do not mark base red.
         self.assertIs(forge.check_state("o/r", SHA, "main", settle=False), CheckState.PASSED)
 
+    def test_pr_only_check_failure_on_base_branch_is_ignored(self) -> None:
+        base = "/repos/o/r"
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(
+                200, {"contexts": ["typecheck", "ai-review"]}, {}
+            ),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(
+                200,
+                {
+                    "check_runs": [
+                        {"name": "typecheck", "status": "completed", "conclusion": "success", "id": 1},
+                        {"name": "ai-review", "status": "completed", "conclusion": "failure", "id": 2},
+                    ]
+                },
+                {},
+            ),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": []}, {}),
+        }
+        forge = self.forge(routes)[0]
+        forge.pr_only_checks = {"o/r": ("ai-review",)}
+        # On a PR head (settle=True), ai-review failure still fails.
+        self.assertIs(forge.check_state("o/r", SHA, "main", settle=True), CheckState.FAILED)
+        # On the base branch (settle=False), PR-only ai-review failure from pull_request_target is ignored.
+        self.assertIs(forge.check_state("o/r", SHA, "main", settle=False), CheckState.PASSED)
+
 if __name__ == "__main__":
     unittest.main()

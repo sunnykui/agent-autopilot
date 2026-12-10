@@ -401,6 +401,14 @@ BUILTIN = Schema(
             stricter=Stricter.SUPERSET,
         ),
         Option(
+            "checks.pr_only",
+            Kind.STR_LIST,
+            (),
+            "Required CI check names that only validate pull requests (e.g. pull_request_target review workflows)"
+            " and must be ignored when checking whether the base branch itself is red.",
+            stricter=Stricter.SUBSET,
+        ),
+        Option(
             "doctor.gate_merges",
             Kind.BOOL,
             True,

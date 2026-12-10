@@ -147,6 +147,7 @@ class GitHubForge:
     name: str = "github"
     clock: Callable[[], float] = time.time  # seconds since the epoch: how long ago a required check failed
     extra_required_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    pr_only_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     cache_ttl: float = 300.0  # seconds to cache branch required-checks and write-permission lookups
     _claim_texts: dict[str, str] = field(default_factory=dict, repr=False)  # claim commit -> its message
     _lesson_texts: dict[str, str] = field(default_factory=dict, repr=False)  # lesson commit -> its message
@@ -601,6 +602,8 @@ class GitHubForge:
         if not _SHA.match(sha):
             raise ValueError("bad commit id")
         required = self._required_checks(repo, base_branch)
+        if not settle:
+            required = required - {c for c in self.pr_only_checks.get(repo, ()) if c}
         if not required:
             return CheckState.NONE_REQUIRED
         # A check run and a commit status of one name are two things GitHub counts: a required name needs both

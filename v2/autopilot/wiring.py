@@ -418,6 +418,12 @@ def build(path: Path) -> Gate:
     }
     if hasattr(forge, "extra_required_checks"):
         forge.extra_required_checks = extra_checks
+    pr_only_checks = {
+        name: tuple(str(c) for c in per_repo[name]["checks.pr_only"] if str(c))  # type: ignore[union-attr]
+        for name in repos
+    }
+    if hasattr(forge, "pr_only_checks"):
+        forge.pr_only_checks = pr_only_checks
     runs_here = {name: spec for name, spec in accept_raw.items() if not spec.handoff}  # the rest: another host's
     brake = Brake(
         ledger,
