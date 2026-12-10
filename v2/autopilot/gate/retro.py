@@ -11,6 +11,7 @@ advice is dropped, whatever the model says.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import re
@@ -395,3 +396,30 @@ def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float 
             if len(found) >= limit:
                 break
     return found
+
+
+GIVEN = "lessons_given"  # a ticket's fact per writer round: the ids of the lessons handed to that round
+MIN_SOURCES = 2  # a whole-repository lesson reaches a writer only when its kind was learned from this many tickets
+
+
+def lesson_id(lesson: Lesson) -> str:
+    """A short, stable name of one lesson, for counting how often writers were handed it."""
+    text = "\n".join((lesson.category, lesson.scope, lesson.text, lesson.source))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+
+
+def lessons_for_writer(ledger: Ledger, repo: str, paths: Sequence[str], limit: int, now: float) -> list[Lesson]:
+    """The lessons a writer round gets, newest first: those about a folder the round works in (a folder that is, or
+    holds, one of ``paths``), then whole-repository ones whose kind came from at least ``MIN_SOURCES`` tickets.
+    Nothing else: a lesson about somewhere else, or advice learned once, is read instead of the ticket (2026-12-09)."""
+    alive = lessons_for(ledger, repo, limit=10**6, now=now)
+    sources: defaultdict[str, set[str]] = defaultdict(set)
+    for lesson in alive:
+        if not lesson.scope:
+            sources[lesson.category].add(lesson.source)
+    def here(scope: str) -> bool:
+        return any(p == scope or p.startswith(scope + "/") for p in paths)
+
+    scoped = [x for x in alive if x.scope and here(x.scope)]
+    general = [x for x in alive if not x.scope and len(sources[x.category]) >= MIN_SOURCES]
+    return (scoped + general)[:limit]

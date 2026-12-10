@@ -3,7 +3,10 @@
 Each routine names allow-listed owner commands (plugins/owner_run.py): an optional ``probe`` and the
 ``run``. Every ``interval`` seconds the probe runs; exit 0 means there is work and the run starts, anything
 else means not now. Without a probe the run starts every interval. One run of a routine at a time, at most
-``max_per_day`` runs a day (UTC), a failed run is tried again after ``retry_seconds``. Everything is kept in
+``max_per_day`` runs a day (UTC), a failed run is tried again after ``retry_seconds``. A failed run does not count
+toward ``max_per_day`` (a routine that fails every few minutes would otherwise use up its day and stop until UTC
+midnight); instead, from the ``BACKOFF_AFTER``-th failure in a row the wait doubles each time, up to
+``MAX_RETRY_SECONDS``, and a success resets it. Everything is kept in
 the ledger (pseudo ticket ``routine:<name>``), so a restart picks up a run that is still going.
 
 A probe answers with its exit code: 0 there is work, 1 (or 75: account busy) not now, anything else (or no
@@ -27,6 +30,8 @@ from autopilot.kernel.ledger import EventKind, Ledger
 EX_TEMPFAIL = 75  # the owner helper: the shared account's lock was not free within the wait (try at the next look)
 KEY = "routine"
 STALE_SECONDS = 6 * 3600  # a recorded run whose state cannot be read is given up after this
+BACKOFF_AFTER = 3  # failures in a row after which the wait before the next try doubles
+MAX_RETRY_SECONDS = 3600  # ... up to this (or retry_seconds, when that is longer): a failing routine is tried hourly
 
 
 @dataclass(frozen=True)
@@ -132,8 +137,14 @@ class Routines:
         failing = bool(state.get("failing"))
         changes: dict[str, Any] = {"phase": "", "last_result": "ok" if ok else seen.state, "failing": not ok,
                                    "last_exit": seen.exit, "last_tail": seen.tail[-600:]}  # fmt: skip
-        if not ok:
-            changes["next_at"] = self.clock() + routine.retry_seconds
+        if ok:
+            changes.update(failures=0, failing_since=None)
+        else:
+            failures = _whole(state.get("failures")) + 1
+            changes.update(failures=failures, failing_since=state.get("failing_since") or self.clock(),
+                           next_at=self.clock() + retry_after(routine, failures))  # fmt: skip
+            if what_ran == "run":  # a failed run does not use up the day's runs
+                changes["runs_today"] = max(0, _whole(state.get("runs_today")) - 1)
         self._fact(routine, **changes)
         if not ok and not failing:
             what = (
@@ -149,3 +160,14 @@ class Routines:
             self.notifier.notify(Notice(f"routine:{routine.name}:{state.get('run_id')}", f"routine {routine.name}",
                                         "works again", False))  # fmt: skip
         return "done" if ok else f"{what_ran} failed ({seen.state}, exit {seen.exit})"
+
+
+def retry_after(routine: Routine, failures: int) -> int:
+    """Seconds before the next try after ``failures`` failures in a row: ``retry_seconds``, doubled for each failure
+    from the ``BACKOFF_AFTER``-th on, never more than an hour (unless ``retry_seconds`` itself is longer)."""
+    doubled = routine.retry_seconds << min(max(0, failures - BACKOFF_AFTER + 1), 16)
+    return max(routine.retry_seconds, min(MAX_RETRY_SECONDS, doubled))
+
+
+def _whole(value: object) -> int:
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0

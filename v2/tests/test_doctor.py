@@ -361,6 +361,36 @@ class HostChecks(unittest.TestCase):
         self.assertIn("PASS  mirrors (/data/ap2/mirrors) is on disk", text)
         self.assertIn("PASS  ok (/srv/ap2) is on disk", text)
 
+    def test_the_host_is_looked_at_once_a_day_and_a_login_expiring_within_two_weeks_is_recorded(self) -> None:
+        now = [1_000_000.0]
+        expiry = {"claude": now[0] + 5 * 86400 + 60, "codex": now[0] + 30 * 86400}
+        doctor = self.doctor(
+            programs=("claude",), which=lambda name: None, logins={"claude": "claude", "codex": "codex"},
+            login_expires=lambda login: expiry.get(login), clock=lambda: now[0],
+        )  # fmt: skip
+        doctor.run_once(force=True)
+        found = doctor.ledger.facts("doctor:host")["doctor"]
+        self.assertEqual(found["at"], now[0])  # type: ignore[index]
+        self.assertEqual(found["problems"], [  # type: ignore[index]
+            "agent program 'claude' is on this host's PATH",
+            "login 'claude' for agent 'claude' expires in 5 days",
+        ])  # fmt: skip
+        events = len(doctor.ledger.events())
+        now[0] += 3600
+        doctor.run_once()
+        self.assertEqual(len(doctor.ledger.events()), events)  # not again within the day
+        now[0] += 86400
+        doctor.run_once()
+        self.assertEqual(len(doctor.ledger.events()), events + 1)
+
+    def test_a_host_look_that_raises_keeps_the_repositories_checked(self) -> None:
+        def broken() -> list[tuple[str, str]]:
+            raise OSError("no /proc")
+
+        doctor = self.doctor(paths={"x": Path("/srv/x")}, mounts=broken)
+        self.assertEqual(doctor.run_once(force=True), [])
+        self.assertEqual(doctor.ledger.facts("doctor:host"), {})
+
     def test_memory_and_hidden_helpers(self) -> None:
         self.assertTrue(memory_disk(Path("/dev/shm/x"), []))
         self.assertTrue(memory_disk(Path("/var/tmp"), []))

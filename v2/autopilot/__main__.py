@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
+import traceback
+from collections.abc import Callable
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
@@ -201,9 +204,6 @@ def _shadow(args: argparse.Namespace) -> int:
 
 
 def _run(config: Path, *, once: bool, interval: int) -> int:
-    import time
-
-    from autopilot.gate.approve import apply as apply_approvals
     from autopilot.wiring import build
 
     gate = build(config)
@@ -220,53 +220,103 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
             print(f"doctor: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
     if not _any_ticket_worked(gate):
         _clean_rooms(gate.rooms, gate.ledger)  # safe only now: no scheduler or worker can own a room
+    return _serve(gate, workers, once=once, interval=interval)
+
+
+PASS_BACKOFF_FIRST = 60  # seconds before the pass after one that raised; doubled while passes keep raising
+PASS_BACKOFF_MAX = 900
+
+
+def _serve(
+    gate: Gate, workers: Workers, *, once: bool, interval: int, sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.time,
+) -> int:  # fmt: skip
+    """Passes until the service is stopped. A pass that raises something unexpected is logged and told to the owner
+    (once an hour), and the next one comes after a wait that doubles up to ``PASS_BACKOFF_MAX``: one bad pass no
+    longer kills the service after five restarts. Stopping (a signal, ``Interrupted``, ``SystemExit``) is not
+    caught, and neither is anything with ``once``."""
+    failures = 0
     while True:
-        for ticket, step in gate.flow.reap_workers():  # first: nothing below may wait on a hung worker
-            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
-        gate.flow.ramp_step()  # before the approvals, which may fill slots too
-        gate.refresh()
         try:
-            for note in apply_approvals(gate):
-                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
-        except Exception as error:  # noqa: BLE001 - applied on a later pass; the gate goes on
-            print(f"approvals: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
-        for guard in (gate.doctor, gate.brake):  # before the tickets: what stops merging is known first
-            if guard is None:
-                continue
-            try:
-                for note in guard.run_once():
-                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
-            except Exception as error:  # noqa: BLE001 - the last verdict stays; tickets go on
-                print(f"{type(guard).__name__}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
-        if gate.acceptance is not None:  # before intake: a slot a worker freed goes to a failing live change first
-            try:
-                for note in gate.acceptance.fix_waiting():
-                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
-            except Exception as error:  # noqa: BLE001 - tried again on the next pass; tickets go on
-                print(f"acceptance: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
-        for ticket, step in gate.flow.run_once():
-            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
-        if once:  # one pass: the workers it started finish within it
-            for ticket, what in workers.wait_all():
-                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
-        if gate.delivery is not None:
-            gate.delivery.run_once()
-        for part in (gate.acceptance, gate.routines):
-            if part is None:
-                continue
-            try:
-                for note in part.run_once():
-                    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
-            except Exception as error:  # noqa: BLE001 - tried again on the next pass; tickets go on
-                print(f"{type(part).__name__}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
-        if gate.reports is not None:
-            try:
-                gate.reports.run_once()
-            except Exception as error:  # noqa: BLE001 - a report that cannot be written never stops the gate
-                print(f"report: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+            _pass(gate, workers, once=once)
+        except Exception as error:
+            if once:
+                raise
+            failures += 1
+            delay = min(PASS_BACKOFF_MAX, PASS_BACKOFF_FIRST * 2 ** min(failures - 1, 16))
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} pass failed ({failures} in a row); next in {delay}s",
+                  file=sys.stderr, flush=True)  # fmt: skip
+            traceback.print_exc(file=sys.stderr)
+            _tell_pass_failed(gate, error, failures, delay, clock())
+            sleep(delay)
+            continue
+        failures = 0
         if once:
             return 0
-        time.sleep(interval)
+        sleep(interval)
+
+
+def _tell_pass_failed(gate: Gate, error: Exception, failures: int, delay: int, now: float) -> None:
+    """One urgent notice an hour while passes fail (the digest keeps the hour's key once)."""
+    from autopilot.kernel.interfaces import Notice
+
+    hour = time.strftime("%Y-%m-%dT%H", time.localtime(now))
+    body = (f"A pass of the gate raised {type(error).__name__}: {str(error)[:300]}\n{failures} pass(es) in a row "
+            f"failed; the next comes in {delay}s (the wait doubles up to {PASS_BACKOFF_MAX // 60} minutes while "
+            "passes keep failing). The traceback is in journalctl -u autopilot-gate.")  # fmt: skip
+    try:
+        gate.flow.notifier.notify(Notice(f"gate:pass_failed:{hour}", "gate: a pass failed", body, True))
+    except Exception as told:  # noqa: BLE001 - the loop goes on; the journal has it
+        print(f"pass failure not told: {type(told).__name__}: {told}", file=sys.stderr, flush=True)
+
+
+def _pass(gate: Gate, workers: Workers, *, once: bool) -> None:
+    """One pass of the scheduler."""
+    from autopilot.gate.approve import apply as apply_approvals
+
+    for ticket, step in gate.flow.reap_workers():  # first: nothing below may wait on a hung worker
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
+    gate.flow.ramp_step()  # before the approvals, which may fill slots too
+    gate.refresh()
+    try:
+        for note in apply_approvals(gate):
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+    except Exception as error:  # noqa: BLE001 - applied on a later pass; the gate goes on
+        print(f"approvals: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+    for guard in (gate.doctor, gate.brake):  # before the tickets: what stops merging is known first
+        if guard is None:
+            continue
+        try:
+            for note in guard.run_once():
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+        except Exception as error:  # noqa: BLE001 - the last verdict stays; tickets go on
+            print(f"{type(guard).__name__}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+    if gate.acceptance is not None:  # before intake: a slot a worker freed goes to a failing live change first
+        try:
+            for note in gate.acceptance.fix_waiting():
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+        except Exception as error:  # noqa: BLE001 - tried again on the next pass; tickets go on
+            print(f"acceptance: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+    for ticket, step in gate.flow.run_once():
+        print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} {step.value}", flush=True)
+    if once:  # one pass: the workers it started finish within it
+        for ticket, what in workers.wait_all():
+            print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
+    if gate.delivery is not None:
+        gate.delivery.run_once()
+    for part in (gate.acceptance, gate.routines):
+        if part is None:
+            continue
+        try:
+            for note in part.run_once():
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {note}", flush=True)
+        except Exception as error:  # noqa: BLE001 - tried again on the next pass; tickets go on
+            print(f"{type(part).__name__}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+    if gate.reports is not None:
+        try:
+            gate.reports.run_once()
+        except Exception as error:  # noqa: BLE001 - a report that cannot be written never stops the gate
+            print(f"report: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
 
 
 def _doctor(config: Path) -> int:

@@ -26,6 +26,9 @@ from autopilot.kernel.interfaces import BranchProtection, ForgeRejected, ForgeTe
 from autopilot.kernel.ledger import EventKind, Ledger
 
 KEY = "doctor"
+HOST = f"{KEY}:host"  # the host's own findings (a repository's are under doctor:<owner/name>)
+LOGIN_WARN_DAYS = 14  # a login that runs out sooner than this is in the daily report
+MAX_HOST_PROBLEMS = 20
 REFRESH_SECONDS = 24 * 3600
 UNCHECKED_PASSES = 3  # passes without a verdict before the owner is told
 WORKFLOWS = ".github/workflows"
@@ -257,6 +260,7 @@ class Doctor:
     logins: Mapping[str, str] = field(default_factory=dict)  # agent -> login name its room needs
     which: Callable[[str], str | None] = lambda name: None
     login_problem: Callable[[str], str] = lambda name: ""  # "" good; else what is wrong (empty: cannot tell)
+    login_expires: Callable[[str], float | None] = lambda name: None  # when a login's copy runs out (None: unknown)
     token_file: Path | None = None
     paths: Mapping[str, Path] = field(default_factory=dict)  # what the gate keeps where: label -> folder or file
     # where the gate looks for the launcher's dependency cache (None: no project keeps one)
@@ -426,10 +430,28 @@ class Doctor:
             return ""
         return "doctor: " + "; ".join(str(p) for p in problems[:3])[:300] + " (autopilot doctor shows the fix)"
 
+    def host_once(self, *, force: bool = False) -> None:
+        """Once a day (and with ``force``), what is wrong on this host, kept for the daily report only: the host
+        findings that do not pass, and logins whose copy runs out within ``LOGIN_WARN_DAYS``. Reads files and the
+        mount table; runs no agent and holds nothing."""
+        stored = self.ledger.facts(HOST).get(KEY)
+        at = stored.get("at") if isinstance(stored, dict) else None
+        now = self.clock()
+        if not force and isinstance(at, (int, float)) and now - at < REFRESH_SECONDS:
+            return
+        problems = [f.what for f in self.host_findings() if not f.ok]
+        for agent, login in sorted(self.logins.items()):
+            expires = self.login_expires(login)
+            if expires is not None and now < expires < now + LOGIN_WARN_DAYS * 86400:
+                problems.append(f"login {login!r} for agent {agent!r} expires in {int((expires - now) // 86400)} days")
+        self.ledger.record(EventKind.FACT, HOST, {KEY: {"at": now, "problems": problems[:MAX_HOST_PROBLEMS]}})
+
     def run_once(self, *, force: bool = False) -> list[str]:
-        """Look again at every repository whose verdict is older than a day (or has none)."""
+        """Look again at every repository whose verdict is older than a day (or has none), and at the host."""
         notes = []
         now = self.clock()
+        with contextlib.suppress(Exception):  # the host look only feeds the report; the repositories hold merges
+            self.host_once(force=force)
         for spec in self.repos():
             try:
                 stored = self.ledger.facts(f"{KEY}:{spec.repo}").get(KEY)

@@ -30,6 +30,8 @@ from typing import Any
 from autopilot.gate import checklist
 from autopilot.gate.approvals import GIVE_COMMAND, SIGN_COMMAND, approve_command
 from autopilot.gate.brake import KEY as BRAKE
+from autopilot.gate.claims import CLAIMED, UNKNOWN
+from autopilot.gate.doctor import HOST as DOCTOR_HOST
 from autopilot.gate.doctor import KEY as DOCTOR
 from autopilot.gate.flow import TicketFlow
 from autopilot.gate.report_render import (
@@ -47,7 +49,8 @@ from autopilot.gate.report_render import (
     render_text,
     section,
 )  # fmt: skip
-from autopilot.gate.retro import LESSON, RETRO, numbers, stored_lesson
+from autopilot.gate.retro import GIVEN, LESSON, RETRO, numbers, stored_lesson
+from autopilot.gate.routines import KEY as ROUTINE
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Notice, Notifier
 from autopilot.kernel.ledger import Event, EventKind, Ledger
@@ -87,7 +90,15 @@ MAX_NOTICE_ITEMS = 3  # notices shown per subject
 MAX_BURNING = 5  # tickets listed that spent money and never opened a pull request
 MAX_FINISHED = 40  # tickets listed as finished in the last day
 DEFERRED = "deferred_followups"  # a ticket's follow-ups the review let wait (a list of strings; absent: none)
+FOLLOWUPS = "followups"  # a ticket's follow-ups its merged pull request left (a list of short strings; absent: none)
 STUCK_DEFERRED = "stuck_deferred_followup"  # the gate's decision when deferred follow-ups did not converge
+BENCHED = "agent_benched"  # the gate's decision when it stops using a model for a while
+MAX_BENCHED = 8
+# What fails with nobody watching: the owner reads it under ① and the banner is amber (never the green all-clear).
+HEALTH_WAIT_HOURS = 12  # a ticket waiting for a resource this long
+STALE_CLAIM_HOURS = 2  # another host's claim without a heartbeat this long
+MAX_HEALTH = 20
+MAX_GIVEN = 10  # lesson ids read from one writer round's record
 
 # What the owner reads for the gate's names.
 SEGMENTS = {"write": "写手", "tests": "测试", "review": "审查", "ci": "CI", "waiting": "等待（人/资源）",
@@ -215,10 +226,14 @@ class Reports:
         waiting += self._checklist_due(now)
         waiting += self._brakes(now)
         asks = len(pinned) + len(waiting)
+        health = self._health(now)
         date = time.strftime("%Y-%m-%d", time.localtime(now))
         delivered = len(self._closed_within(now - DAY, now))
-        title = f"{date} · 24h 交付 {delivered} 单 · " + (f"待你处理 {asks} 项" if asks else "无需你介入")
-        if not asks:
+        parts = [f"待你处理 {asks} 项"] * bool(asks) + [f"系统异常 {len(health)} 项"] * bool(health)
+        title = f"{date} · 24h 交付 {delivered} 单 · " + (" · ".join(parts) or "无需你介入")
+        if not asks and health:
+            banner, tone = f"⚠️ 有 {len(health)} 项系统异常需要你看一下（不用签名），见 ①", WARN
+        elif not asks:
             banner, tone = "✅ 今日系统全自动平稳运行，无需你介入", OK
         elif pinned:
             banner = (f"⛔ 有 {asks} 项等你处理，其中 {len(pinned)} 项已等超过 {self.pin_days} 天"
@@ -232,6 +247,8 @@ class Reports:
         signs = any("approve ask" in row[-1] for row in pinned + waiting)
         note = SIGN_NOTE if signs else ""
         mine.append(section(f"等你处理（{len(waiting)} 项）", table=_owner_table(waiting), note=note))
+        if health:
+            mine.append(section("系统异常（不用签名，需要你看一下）", health))
         stopped = self._intake_stopped()
         if stopped:
             mine.append(section("暂停接新单", stopped))
@@ -246,9 +263,10 @@ class Reports:
                     ("工单", "标题", "结果", "PR", "耗时", "写手轮数", "花费 USD"), tuple(self._finished(now)))),
             )),  # fmt: skip
             Module("③ 自进化与流程优化", (
-                section("新增实战教训（近 24h）", [*lesson_lines, _REUSE_NO_DATA]),
+                section("新增实战教训（近 24h）", [*lesson_lines, self._reuse(now)]),
                 section("Checklist 规则演进", self._checklist_state(now)),
                 section("自动收敛的延后项（近 7 日）", self._deferred(now), empty="近 7 日没有自动延后的事项"),
+                section("已合并 PR 留下的后续项（近 7 日）", self._followups(now), empty="近 7 日没有记录"),
                 section("近 7 日瓶颈与优化建议", self._bottlenecks(now)),
             )),  # fmt: skip
             Module("④ 异常、返工热点与成本预警", (
@@ -258,6 +276,7 @@ class Reports:
                 section(f"近 7 日最慢 Top {TOP}", self._rework_top(now, slowest=True), empty=NO_DATA),
                 section("近 7 日因线上验收失败或审查不收敛而交给你的工单", self._stuck(now)),
                 section("等待与夹具故障", self._waits_and_faults(now)),
+                section("被停用的模型（近 7 日）", self._benched(now), empty="近 7 日没有模型被停用"),
                 section("近 7 日打扰归因与花费", self._numbers(now)),
                 section("自上次日报以来的通知", self._notices_since(window)),
             )),  # fmt: skip
@@ -433,21 +452,22 @@ class Reports:
         """How many checklist entries report or block now, and how often they were triggered this week."""
         entries = checklist.entries(self.ledger)
         status = Counter(e.status for e in entries)
+        named = {e.id: e for e in entries}
         hits = relevant = 0
         per_entry: Counter[str] = Counter()
         for event in self.ledger.events(kind=EventKind.FACT):
             hit = event.payload.get("hit")
             of_entry = (event.ticket_id or "").startswith(checklist.PREFIX)
-            if of_entry and isinstance(hit, dict) and event.ts >= now - WEEK:
+            entry_id = str(event.ticket_id)[len(checklist.PREFIX) :]
+            if of_entry and isinstance(hit, dict) and event.ts >= now - WEEK and entry_id in named:  # still there
                 hits += 1
                 relevant += bool(hit.get("relevant"))
-                per_entry[str(event.ticket_id)[len(checklist.PREFIX) :]] += 1
+                per_entry[entry_id] += 1
         lines = [
             f"当前生效：报告级 {status[checklist.REPORT]} 条，阻断级 {status[checklist.BLOCK]} 条"
             f"（已退役 {status[checklist.RETIRED]} 条）",
             f"近 7 日命中 {hits} 次，其中 {relevant} 次被判为相关",
         ]
-        named = {e.id: e for e in entries}
         for entry_id, count in per_entry.most_common(TOP):
             entry = named.get(entry_id)
             if entry is not None:
@@ -457,11 +477,26 @@ class Reports:
 
     def _deferred(self, now: float) -> list[str]:
         """Follow-ups a ticket's review let wait, as last recorded this week, and how often they got stuck."""
+        out = self._ticket_lists(now, DEFERRED)
+        stuck = [e for e in self.ledger.events(kind=EventKind.GATE_DECISION)
+                 if e.payload.get("decision") == STUCK_DEFERRED and e.ts >= now - WEEK]  # fmt: skip
+        if stuck:
+            names = sorted({str(e.ticket_id or e.payload.get("ticket") or "") for e in stuck} - {""})
+            out.append(f"延后项未能收敛 {len(stuck)} 次：{', '.join(names[:MAX_DEFERRED])}")
+        return out
+
+    def _followups(self, now: float) -> list[str]:
+        """Follow-ups the merged pull requests left (another part of the gate records them), as last recorded."""
+        return self._ticket_lists(now, FOLLOWUPS)
+
+    def _ticket_lists(self, now: float, key: str) -> list[str]:
+        """One line per ticket whose fact ``key`` (a list of strings; anything else reads as none) was last set this
+        week: the latest value wins; cut to ``MAX_DEFERRED`` tickets of ``MAX_DEFERRED_ITEMS`` items each."""
         latest: dict[str, list[str]] = {}
         for event in self.ledger.events(kind=EventKind.FACT):
-            if event.ticket_id is None or DEFERRED not in event.payload:
+            if event.ticket_id is None or key not in event.payload:
                 continue
-            value = event.payload[DEFERRED]
+            value = event.payload[key]
             items = [str(x) for x in value if isinstance(x, str) and x.strip()] if isinstance(value, list) else []
             latest.pop(event.ticket_id, None)  # the latest value wins, and moves the ticket to the end
             if items and event.ts >= now - WEEK:
@@ -470,11 +505,76 @@ class Reports:
         for ticket, items in list(latest.items())[-MAX_DEFERRED:]:
             more = f"（另 {len(items) - MAX_DEFERRED_ITEMS} 项）" if len(items) > MAX_DEFERRED_ITEMS else ""
             out.append(f"{ticket}：{'；'.join(x[:160] for x in items[:MAX_DEFERRED_ITEMS])}{more}")
-        stuck = [e for e in self.ledger.events(kind=EventKind.GATE_DECISION)
-                 if e.payload.get("decision") == STUCK_DEFERRED and e.ts >= now - WEEK]  # fmt: skip
-        if stuck:
-            names = sorted({str(e.ticket_id or e.payload.get("ticket") or "") for e in stuck} - {""})
-            out.append(f"延后项未能收敛 {len(stuck)} 次：{', '.join(names[:MAX_DEFERRED])}")
+        return out
+
+    def _reuse(self, now: float) -> str:
+        """How often writers were handed earlier lessons this week, from the record of each writer round."""
+        rounds = total = 0
+        ids: set[str] = set()
+        for event in self.ledger.events(kind=EventKind.FACT):
+            value = event.payload.get(GIVEN)
+            if event.ticket_id is None or event.ts < now - WEEK or not isinstance(value, list):
+                continue
+            given = [x for x in value[:MAX_GIVEN] if isinstance(x, str) and x]
+            rounds += bool(given)
+            total += len(given)
+            ids.update(given)
+        more = f"（{len(ids)} 条不同教训，{rounds} 轮写手）" if total else ""
+        return f"被写手复用次数（近 7 日）：{total} 次{more}"
+
+    def _health(self, now: float) -> list[str]:
+        """What fails with nobody watching: a routine that keeps failing, a ticket waiting for a resource for half a
+        day, another host's claim without a heartbeat, and what the doctor found wrong on this host."""
+        out: list[str] = []
+        names = dict.fromkeys(str(e.ticket_id) for e in self.ledger.events(kind=EventKind.FACT)
+                              if str(e.ticket_id or "").startswith(f"{ROUTINE}:"))  # fmt: skip
+        for key in names:
+            state = self.ledger.facts(key).get(ROUTINE)
+            if not isinstance(state, dict) or state.get("failing") is not True:
+                continue
+            since = _number(state.get("failing_since"))
+            when = f"从 {time.strftime('%m-%d %H:%M', time.localtime(since))} 起" if since else "开始时间未记录"
+            count = f"连续失败 {_int(state.get('failures'))} 次" if _int(state.get("failures")) else "失败次数未记录"
+            code = f"（上次退出码 {state['last_exit']}）" if _int(state.get("last_exit")) else ""
+            out.append(f"例行任务 {key[len(ROUTINE) + 1 :]} 失败中：{when}，{count}{code}")
+        for ticket, seconds, reason in self._resource_waits(now, HEALTH_WAIT_HOURS):
+            out.append(f"{ticket} 等资源已 {_age(seconds)}：{reason[:200]}")
+        claims = getattr(self.flow, "claims", None)
+        known = getattr(claims, "known", None)
+        for repo, found in sorted((known() if callable(known) else {}).items()):  # this pass's reading only
+            for issue, claim in sorted(found.items()):
+                if claim.host == claims.host or claim.state != CLAIMED:  # type: ignore[union-attr]
+                    continue
+                if claim.host == UNKNOWN:
+                    out.append(f"{repo}#{issue} 的认领无法读取（不知道是哪台主机的）")
+                elif now - claim.heartbeat_at > STALE_CLAIM_HOURS * 3600:
+                    pull = f"（PR #{claim.pull}）" if claim.pull else ""
+                    age = _age(now - claim.heartbeat_at)
+                    out.append(f"{repo}#{issue} 被主机 {claim.host} 认领，心跳已停 {age}{pull}")
+        host = self.ledger.facts(DOCTOR_HOST).get(DOCTOR)
+        problems = host.get("problems") if isinstance(host, dict) else None
+        for problem in problems if isinstance(problems, list) else []:
+            out.append(f"宿主机体检：{str(problem)[:200]}")
+        return out[:MAX_HEALTH]
+
+    def _benched(self, now: float) -> list[str]:
+        """Models the gate stopped using this week (``agent_benched``), the latest per model and role."""
+        latest: dict[tuple[str, str], dict[str, Any]] = {}
+        for event in self.ledger.events(kind=EventKind.GATE_DECISION):
+            if event.payload.get("decision") == BENCHED and event.ts >= now - WEEK:
+                key = (str(event.payload.get("agent") or "?")[:40], str(event.payload.get("role") or "?")[:20])
+                latest.pop(key, None)
+                latest[key] = event.payload
+        out = []
+        for (agent, role), payload in list(latest.items())[-MAX_BENCHED:]:
+            until, faults = payload.get("until"), payload.get("faults")
+            if _number(until):
+                when = time.strftime("%m-%d %H:%M", time.localtime(_number(until)))
+                when += "（已恢复）" if _number(until) <= now else ""
+            else:
+                when = str(until or "未记录")[:40]
+            count = len(faults) if isinstance(faults, list) else _int(faults)
+            out.append(f"{agent}（{role}）：停用到 {when}" + (f"，故障 {count} 次" if count else ""))
         return out
 
     def _bottlenecks(self, now: float) -> list[str]:
@@ -496,8 +596,6 @@ class Reports:
         if listed:
             lines.append(f"最近一次巡检建议（{listed[-1].get('period', '')}）：{listed[-1].get('text', '')}")
         lines += self._recheck(now)
-        if not any(isinstance(p.get("adopted_at"), (int, float)) for p in listed):
-            lines.append(f"已采纳优化的前后中位数对比：{NO_DATA}（还没有被采纳的建议）")
         return lines
 
     def _rework_top(self, now: float, *, slowest: bool) -> list[str]:
@@ -540,7 +638,7 @@ class Reports:
                 continue
             title = str(event.payload.get("title", ""))
             subject, _, rest = title.partition(": ")
-            mark = "（已即时发送）" if event.payload.get("urgent") else ""
+            mark = "（紧急）" if event.payload.get("urgent") else ""  # sent at once only if the mailer takes urgent
             first = str(event.payload.get("body", "")).splitlines()[0:1]
             grouped[subject].append(f"· {mark}{rest or title}：{(first[0] if first else '')[:240]}")
         out = []
@@ -627,6 +725,11 @@ class Reports:
 
     def _long_resource_waits(self, now: float) -> list[str]:
         """Tickets that have waited for a resource for hours on one cause. A short wait is a normal refresh."""
+        return [f"{ticket}［已等 {_age(seconds)}］：{reason[:300]}"
+                for ticket, seconds, reason in self._resource_waits(now, LONG_WAIT_HOURS)]  # fmt: skip
+
+    def _resource_waits(self, now: float, hours: float) -> list[tuple[str, float, str]]:
+        """(ticket, seconds, reason) of each ticket waiting for a resource longer than ``hours`` on one cause."""
         out = []
         for ticket in self.ledger.tickets(State.WAITING_RESOURCE):
             events = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)
@@ -639,8 +742,8 @@ class Reports:
                     since = event.ts
                 elif target not in ("claimed", "running", "waiting_resource"):
                     break
-            if now - since > LONG_WAIT_HOURS * 3600:
-                out.append(f"{ticket}［已等 {_age(now - since)}］：{str(last.payload.get('reason', ''))[:300]}")
+            if now - since > hours * 3600:
+                out.append((ticket, now - since, str(last.payload.get("reason", ""))))
         return out
 
     def _stuck(self, now: float) -> list[str]:
@@ -755,9 +858,10 @@ class Reports:
             )),  # fmt: skip
             Module("③ 自进化", (
                 section("新增实战教训（近 7 日）",
-                        [*(self._lessons(now - WEEK) or ["近 7 日没有新教训"]), _REUSE_NO_DATA]),
+                        [*(self._lessons(now - WEEK) or ["近 7 日没有新教训"]), self._reuse(now)]),
                 section("Checklist 规则演进", self._checklist_state(now)),
                 section("自动收敛的延后项（近 7 日）", self._deferred(now), empty="近 7 日没有自动延后的事项"),
+                section("已合并 PR 留下的后续项（近 7 日）", self._followups(now), empty="近 7 日没有记录"),
             )),  # fmt: skip
         )
         if record and proposal is not None:
@@ -890,7 +994,6 @@ class Reports:
 
 
 ASK_CAUSES = ("approval", "system fault", "stuck work")
-_REUSE_NO_DATA = f"被写手复用次数：{NO_DATA}（账本没有记录每次交给写手的是哪几条教训）"
 
 
 def _owner_table(rows: Sequence[Row]) -> Table:

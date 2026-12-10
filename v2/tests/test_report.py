@@ -100,7 +100,8 @@ class ReportTest(unittest.TestCase):
         again.notify(Notice("a", "x", "y", False))
         report = self.reports.daily()
         self.assertIn(f"- {REPO}#1\n    · waiting_human：the writer found nothing to change", report)
-        self.assertIn("（已即时发送）prod frozen (outside)", report)
+        self.assertIn("（紧急）prod frozen (outside)", report)
+        self.assertNotIn("已即时发送", report)  # the mailer may send only the daily report: claim nothing
         self.assertEqual(report.count("the writer found nothing"), 1)
 
     def test_what_waits_for_the_owner_comes_with_its_command_and_old_waits_are_pinned(self) -> None:

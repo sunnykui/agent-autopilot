@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -64,16 +65,33 @@ class MailerTest(unittest.TestCase):
         mail.run(self.cfg, self.sender)
         self.assertEqual([e["key"] for e in self.sent], ["a:1", "b:1", "c:1"])
 
-    def test_a_report_that_never_goes_out_is_given_up_and_does_not_block_the_rest(self) -> None:
+    def test_a_report_that_never_goes_out_is_given_up_after_a_day_and_does_not_block_the_rest(self) -> None:
         mail.run(self.cfg, self.sender)
-        self.append(_line("daily:stuck", False) + _line("next:1", True))
+        self.append(_line("daily:stuck", False) + _line("weekly:stuck", False) + _line("next:1", True))
         self.ok = False
-        for _ in range(mail.MAX_TRIES - 1):
+        for _ in range(mail.MAX_TRIES + 5):  # a mail tool down for half an hour does not lose the report
             self.assertEqual(mail.run(self.cfg, self.sender), 1)
-        mail.run(self.cfg, self.sender)  # the last try gives it up
         self.ok = True
         mail.run(self.cfg, self.sender)
-        self.assertEqual([e["key"] for e in self.sent], ["next:1"])
+        self.assertEqual([e["key"] for e in self.sent], ["daily:stuck", "weekly:stuck", "next:1"])
+        self.sent.clear()
+        self.append(_line("daily:stuck2", False) + _line("next:2", True))
+        self.ok = False
+        for _ in range(mail.MAX_URGENT_TRIES - 1):
+            self.assertEqual(mail.run(self.cfg, self.sender), 1)
+        mail.run(self.cfg, self.sender)  # the last try of the day's bound gives it up
+        self.ok = True
+        mail.run(self.cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["next:2"])
+
+    def test_kinds_daily_and_weekly_mail_both_reports_and_nothing_else(self) -> None:
+        cfg = {**self.cfg, "kinds": ["daily", "weekly"]}
+        mail.run(cfg, self.sender)
+        self.append(_line("o/r#1:waiting_human:0", True) + _line("weekly:w", False) + _line("daily:d", False))
+        mail.run(cfg, self.sender)
+        self.assertEqual([e["key"] for e in self.sent], ["weekly:w", "daily:d"])
+        self.assertEqual(mail.subject_of(self.sent[0]), "[Autopilot 周报] weekly:w")
+
 
     def test_a_notice_that_waits_for_the_owner_is_never_given_up(self) -> None:
         mail.run(self.cfg, self.sender)
@@ -147,3 +165,93 @@ class MailerTest(unittest.TestCase):
                       "background:image('x.png')", "background:element(#x)", "background:src('x.png')"):  # fmt: skip
             self.assertFalse(mail.plain_markup(f'<div style="{style}">x</div>'), style)
         self.assertTrue(mail.plain_markup('<div style="color:#333;background:#fafafa">x</div>'))
+
+
+class DeadManTest(unittest.TestCase):
+    """No daily report in the log by mid-morning: the gate is probably down, and the owner hears it once a day."""
+
+    def setUp(self) -> None:
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.cfg: dict[str, Any] = {
+            "log": os.path.join(self.dir, "notices.log"), "state": os.path.join(self.dir, "st", "s.json"),
+            "run_as": "nobody", "argv": ["/bin/true"], "host": "box1",
+        }  # fmt: skip
+        Path(self.cfg["log"]).write_text("")
+        self.sent: list[dict[str, Any]] = []
+        self.ok = True
+        self.now = [self.at(2026, 12, 8, 23, 0)]  # the mailer starts the evening before
+
+    @staticmethod
+    def at(year: int, month: int, day: int, hour: int, minute: int = 0) -> float:
+        return time.mktime((year, month, day, hour, minute, 0, 0, 0, -1))
+
+    def sender(self, argv: list[str], user: str, entry: dict[str, Any]) -> bool:
+        if self.ok:
+            self.sent.append(entry)
+        return self.ok
+
+    def go(self) -> int:
+        return int(mail.run(self.cfg, self.sender, clock=lambda: self.now[0]))
+
+    def append(self, text: str) -> None:
+        with open(self.cfg["log"], "a") as handle:
+            handle.write(text)
+
+    def test_no_daily_report_by_ten_sends_one_fixed_mail_that_day_and_never_on_the_first_day(self) -> None:
+        self.now[0] = self.at(2026, 12, 8, 23, 0)
+        self.go()  # the first day is not checked: the mailer did not watch the morning
+        self.assertEqual(self.sent, [])
+        self.now[0] = self.at(2026, 12, 9, 9, 59)
+        self.go()
+        self.assertEqual(self.sent, [])  # not yet ten
+        self.now[0] = self.at(2026, 12, 9, 10, 1)
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 10, 2)
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 18, 0)
+        self.go()
+        self.assertEqual(len(self.sent), 1)  # once that day
+        self.assertEqual(self.sent[0]["title"], "主机 box1：今天还没有日报，网关可能已停止")
+        self.assertTrue(self.sent[0]["urgent"])
+        self.now[0] = self.at(2026, 12, 10, 10, 30)
+        self.go()
+        self.assertEqual(len(self.sent), 2)  # and again the next day it is still missing
+
+    def test_a_daily_report_in_the_log_today_is_enough_even_when_it_is_not_mailed_or_not_sent_yet(self) -> None:
+        self.go()
+        self.cfg["kinds"] = ["urgent"]  # the daily report is not mailed here: seeing it in the log is what counts
+        self.now[0] = self.at(2026, 12, 9, 9, 5)
+        self.append(_line("daily:2026-12-09", False))
+        self.go()
+        self.now[0] = self.at(2026, 12, 9, 11, 0)
+        self.go()
+        self.assertEqual(self.sent, [])
+        # The next day the report is in the log behind a notice the mail tool keeps refusing: still seen.
+        self.cfg["kinds"] = ["urgent", "daily"]
+        self.append(_line("o/r#1:waiting_human:0", True) + _line("daily:2026-12-10", False))
+        self.ok = False
+        self.now[0] = self.at(2026, 12, 10, 10, 30)
+        self.assertEqual(self.go(), 1)
+        self.ok = True
+        self.now[0] = self.at(2026, 12, 10, 10, 31)
+        self.go()
+        self.assertEqual([e["key"] for e in self.sent], ["o/r#1:waiting_human:0", "daily:2026-12-10"])
+
+    def test_yesterdays_report_does_not_count_for_today_and_a_failed_alert_is_tried_again(self) -> None:
+        self.go()
+        self.append(_line("daily:2026-12-08", False))
+        self.now[0] = self.at(2026, 12, 9, 10, 5)
+        self.ok = False
+        self.go()
+        self.ok = True
+        self.now[0] = self.at(2026, 12, 9, 10, 6)
+        self.go()
+        self.assertEqual([e["key"] for e in self.sent], ["daily:2026-12-08", "deadman:2026-12-09"])
+
+    def test_a_state_file_from_before_the_check_does_not_alert_on_the_day_of_the_upgrade(self) -> None:
+        self.go()
+        Path(self.cfg["state"]).write_text(json.dumps({"offset": 0, "tries": 0}))
+        self.now[0] = self.at(2026, 12, 9, 15, 0)
+        self.go()
+        self.assertEqual(self.sent, [])

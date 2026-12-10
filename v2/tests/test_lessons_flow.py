@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import time
 import unittest
+from typing import Any
 from unittest import mock
 
 from autopilot.gate import checklist, seeds
 from autopilot.gate.flow import MAX_REVIEWER_FAULTS, RepoConfig, Step
 from autopilot.gate.mirror import GitError
 from autopilot.gate.report import Reports
-from autopilot.gate.retro import LESSON
+from autopilot.gate.retro import GIVEN, LESSON
 from autopilot.kernel.interfaces import CheckState
 from autopilot.kernel.ledger import EventKind
 from autopilot.kernel.states import State
@@ -150,19 +151,53 @@ class SeedsInFlowTest(FlowCase):
 
 
 class WriterLessonsTest(FlowCase):
-    def test_a_writer_gets_at_most_three_lessons_the_ones_about_a_folder_first_then_the_newest(self) -> None:
-        h = self.h
-        lessons = [("", "general one"), ("api", "about api"), ("", "general two"), ("", "general three"),
-                   ("web/e2e", "about e2e"), ("", "general four")]  # fmt: skip
-        for scope, text in lessons:  # oldest first
-            h.ledger.record(EventKind.FACT, "retro", {LESSON: {
-                "repo": REPO, "category": "tests", "scope": scope, "text": text, "source": "o/r#9"}})
-        h.flow().run_once()
-        hints = "\n".join(h.writer.started[0].hints)
+    def lessons(self, *lessons: tuple[str, str, str, str]) -> None:
+        for category, scope, text, source in lessons:  # oldest first
+            self.h.ledger.record(EventKind.FACT, "retro", {LESSON: {
+                "repo": REPO, "category": category, "scope": scope, "text": text, "source": source}})  # fmt: skip
+
+    def given(self, run: int = 0) -> list[str]:
+        hints = "\n".join(self.h.writer.started[run].hints)
+        if "Lessons from earlier tickets" not in hints:
+            return []
         block = hints.split("Lessons from earlier tickets in this repository:\n", 1)[1].split("\n\n", 1)[0]
-        lines = [line for line in block.splitlines() if line.startswith("- ")]
-        self.assertEqual(lines, ["- [tests] web/e2e: about e2e", "- [tests] api: about api",
-                                 "- [tests] whole repository: general four"])  # fmt: skip
+        return [line for line in block.splitlines() if line.startswith("- ")]
+
+    def test_a_writer_gets_only_lessons_about_where_it_works_and_whole_repo_ones_learned_twice(self) -> None:
+        h = self.h
+        self.lessons(("tests", "", "general once", "o/r#9"), ("tests", "api", "about api", "o/r#9"),
+                     ("scope", "", "scope one", "o/r#7"), ("scope", "", "scope two", "o/r#8"),
+                     ("tests", "web/e2e", "about e2e", "o/r#9"), ("tests", "web", "about web", "o/r#9"),
+                     ("tests", "", "general again", "o/r#9"))  # fmt: skip
+        flow = h.flow()
+        with mock.patch.object(type(flow), "_writer_scope", return_value=["web/e2e/a.spec.ts", "calc.py"]):
+            flow.run_once()
+        # api is not where this round works; "tests" whole-repository advice came from one ticket only.
+        self.assertEqual(self.given(), ["- [tests] web: about web", "- [tests] web/e2e: about e2e",
+                                        "- [scope] whole repository: scope two"])  # fmt: skip
+        given: list[Any] = [e.payload[GIVEN] for e in h.ledger.events(kind=EventKind.FACT, ticket_id=TICKET)
+                            if GIVEN in e.payload]  # fmt: skip
+        self.assertEqual(len(given), 1)  # one fact for the one round
+        self.assertEqual(len(given[0]), 3)
+        self.assertTrue(all(isinstance(x, str) and len(x) == 12 for x in given[0]))
+
+    def test_a_round_whose_files_are_unknown_gets_only_whole_repo_lessons_learned_twice(self) -> None:
+        h = self.h
+        self.lessons(("tests", "api", "about api", "o/r#9"), ("scope", "", "one", "o/r#7"),
+                     ("scope", "", "two", "o/r#8"))  # fmt: skip
+        flow = h.flow()
+        with mock.patch.object(type(flow), "_writer_scope", return_value=[]):
+            flow.run_once()
+        self.assertEqual(self.given(), ["- [scope] whole repository: two", "- [scope] whole repository: one"])
+
+    def test_no_lesson_that_fits_gives_none_and_records_none(self) -> None:
+        h = self.h
+        self.lessons(("tests", "api", "about api", "o/r#9"), ("scope", "", "once", "o/r#7"))
+        flow = h.flow()
+        with mock.patch.object(type(flow), "_writer_scope", return_value=["web/a.ts"]):
+            flow.run_once()
+        self.assertEqual(self.given(), [])
+        self.assertFalse(any(GIVEN in e.payload for e in h.ledger.events(kind=EventKind.FACT, ticket_id=TICKET)))
 
 
 class ReportFilterTest(FlowCase):

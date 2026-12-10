@@ -521,6 +521,14 @@ def _doctor(
             return "the copied login is unreadable"
         return "" if expires > time.time() else "the login has expired"
 
+    def login_expires(login: str) -> float | None:
+        """When the copied login runs out, from its seed (no agent is run); None when that cannot be read."""
+        assert seeds is not None
+        try:
+            return float(json.loads((seeds / f"{login}.json").read_text(encoding="utf-8"))["expires_at"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
     forge_table = _table(gate, "forge", "gate")
     token = forge_table.get("token_file")
     keep: dict[str, Path] = {"ledger folder": Path(str(gate["ledger"])).parent, "mirrors": Path(str(gate["mirrors"]))}
@@ -553,7 +561,7 @@ def _doctor(
         ledger, specs_of, notifier,
         programs=tuple(s.write[0] for s in specs),
         logins=_by_login(specs) if seeds is not None else {},
-        which=shutil.which, login_problem=login_problem,
+        which=shutil.which, login_problem=login_problem, login_expires=login_expires,
         token_file=Path(str(token)) if token else None, paths=keep, deps_cache=deps_cache, mounts=read_mounts,
         protection=getattr(forge, "branch_protection", None),
         environment_protected=getattr(forge, "environment_protected", None),

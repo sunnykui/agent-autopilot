@@ -13,6 +13,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 
+from autopilot.gate.claims import CLAIMED, Claim
 from autopilot.gate.flow import Limits, RepoConfig
 from autopilot.gate.report import Digest, Fanout, Reports
 from autopilot.gate.report_render import NO_DATA, render_html, render_text
@@ -274,7 +275,7 @@ class DailyHtmlTest(HtmlReportCase):
         self.ledger.record(EventKind.GATE_DECISION, name, {"gate": "flow", "decision": "stuck_deferred_followup"})
         _, text, markup = self.daily()
         self.assertIn("web/e2e：Assert the visible result.", text)
-        self.assertIn(f"被写手复用次数：{NO_DATA}", text)
+        self.assertIn("被写手复用次数（近 7 日）：0 次", text)
         self.assertIn(f"{name}：rename the helper；split the module", text)
         self.assertIn("延后项未能收敛 1 次", text)
         self.assertEqual(balanced(markup).problems, [])
@@ -302,6 +303,84 @@ class DailyHtmlTest(HtmlReportCase):
         self.assertEqual(weekly.title, "2026-12-07 · 近 7 日完成 1 单")
         self.assertEqual(balanced(weekly.html).problems, [])
         self.assertEqual(balanced(daily.html).roots, 1)
+
+
+class HealthTest(HtmlReportCase):
+    """What fails without anybody watching: listed under ① and the banner turns amber, not the green all-clear."""
+
+    def section(self, text: str, title: str) -> str:
+        return text.split(f"▌{title}", 1)[1].split("\n▌", 1)[0].split("\n━━", 1)[0]
+
+    def test_a_failing_routine_a_long_resource_wait_a_stale_claim_and_a_host_finding_are_for_the_owner(self) -> None:
+        self.now[0] = MONDAY_10 - 14 * 3600
+        self.move(1, (State.WAITING_RESOURCE, "model login missing for writer", "at:1"))
+        self.now[0] = MONDAY_10 - 3600
+        self.move(2, (State.WAITING_RESOURCE, "no work room free", "at:2"))  # an hour: a normal wait
+        self.ledger.record(EventKind.FACT, "routine:pin", {"routine": {
+            "failing": True, "failing_since": MONDAY_10 - 3 * 3600, "failures": 5, "last_exit": 2}})  # fmt: skip
+        self.ledger.record(EventKind.FACT, "routine:sync", {"routine": {"failing": False, "failures": 0}})
+        stale = Claim("peer-1", REPO, 7, CLAIMED, int(MONDAY_10 - 9 * 3600), int(MONDAY_10 - 3 * 3600), pull=55)
+        live = Claim("peer-1", REPO, 8, CLAIMED, int(MONDAY_10 - 9 * 3600), int(MONDAY_10 - 600))
+        mine = Claim("me-host", REPO, 9, CLAIMED, int(MONDAY_10 - 9 * 3600), int(MONDAY_10 - 5 * 3600))
+        self.flow.claims = SimpleNamespace(host="me-host", known=lambda: {REPO: {7: stale, 8: live, 9: mine}})
+        self.ledger.record(EventKind.FACT, "doctor:host", {"doctor": {
+            "at": MONDAY_10 - 3600, "problems": ["login 'claude' for agent 'writer' expires in 5 days"]}})  # fmt: skip
+        title, text, markup = self.daily()
+        self.assertEqual(title, "2026-12-07 · 24h 交付 0 单 · 系统异常 4 项")
+        self.assertIn("#fff4e5", markup)  # amber
+        self.assertNotIn("无需你介入", text)
+        part = self.section(text, "系统异常（不用签名，需要你看一下）")
+        self.assertIn("例行任务 pin 失败中：从 12-07 07:00 起，连续失败 5 次", part)
+        self.assertNotIn("sync", part)
+        self.assertIn(f"{REPO}#1 等资源已 13.", part)
+        self.assertNotIn(f"{REPO}#2", part)
+        self.assertIn(f"{REPO}#7 被主机 peer-1 认领，心跳已停 3.0 小时（PR #55）", part)
+        self.assertNotIn("#8", part)
+        self.assertNotIn("#9", part)
+        self.assertIn("宿主机体检：login 'claude' for agent 'writer' expires in 5 days", part)
+        self.assertEqual(balanced(markup).problems, [])
+        self.assertTrue(mail.plain_markup(markup))
+
+    def test_nothing_wrong_keeps_the_green_banner_and_a_host_that_cannot_know_claims_says_nothing(self) -> None:
+        self.flow.claims = SimpleNamespace(host="me-host", known=dict)
+        title, text, _ = self.daily()
+        self.assertEqual(title, "2026-12-07 · 24h 交付 0 单 · 无需你介入")
+        self.assertNotIn("系统异常", text)
+
+    def test_follow_ups_of_merged_prs_benched_models_and_the_reuse_of_lessons_are_shown(self) -> None:
+        old = self.move(1)
+        self.ledger.record(EventKind.FACT, old, {"followups": ["too old to show"]})
+        self.now[0] = MONDAY_10 + 6 * 86400
+        name = self.move(2)
+        self.ledger.record(EventKind.FACT, name, {"followups": ["add the index", "", 3, "drop the flag"]})
+        self.ledger.record(EventKind.FACT, f"{REPO}#3", {"followups": "not a list"})
+        self.ledger.record(EventKind.GATE_DECISION, None, {"gate": "flow", "decision": "agent_benched",
+                           "agent": "gemini", "role": "reviewer", "until": MONDAY_10 + 8 * WEEK_S, "faults": 4})
+        self.ledger.record(EventKind.FACT, name, {"lessons_given": ["aaaaaaaaaaaa", "bbbbbbbbbbbb"]})
+        self.ledger.record(EventKind.FACT, name, {"lessons_given": ["aaaaaaaaaaaa"]})
+        self.ledger.record(EventKind.FACT, name, {"lessons_given": "junk"})
+        self.now[0] = MONDAY_10 + 7 * 86400
+        page = self.reports.daily_page()
+        text, markup = render_text(page), render_html(page)
+        part = self.section(text, "已合并 PR 留下的后续项（近 7 日）")
+        self.assertIn(f"{name}：add the index；drop the flag", part)
+        self.assertNotIn("too old", part)
+        self.assertIn("被写手复用次数（近 7 日）：3 次（2 条不同教训，2 轮写手）", text)
+        benched = self.section(text, "被停用的模型（近 7 日）")
+        self.assertIn("gemini（reviewer）：停用到 ", benched)
+        self.assertIn("故障 4 次", benched)
+        self.assertEqual(balanced(markup).problems, [])
+
+    def test_checklist_hits_count_only_entries_that_still_exist_and_no_dead_comparison_line(self) -> None:
+        from autopilot.gate import checklist
+
+        self.ledger.record(EventKind.FACT, f"{checklist.PREFIX}gone", {"hit": {"relevant": True}})
+        _, text, _ = self.daily()
+        self.assertIn("近 7 日命中 0 次，其中 0 次被判为相关", text)
+        self.assertNotIn("已采纳优化的前后中位数对比", text)
+
+
+WEEK_S = 7 * 86400
 
 
 if __name__ == "__main__":

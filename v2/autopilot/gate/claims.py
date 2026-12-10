@@ -91,6 +91,11 @@ class ClaimBook:
             self._seen[repo] = {n: decode(repo, n, ref) for n, ref in refs.items()}
         return self._seen[repo]
 
+    def known(self) -> dict[str, dict[int, Claim]]:
+        """The claims as last read this pass (repository -> issue -> claim), without reading anything: empty in a
+        process that has run no pass (the report then cannot say which claims went stale)."""
+        return {repo: dict(found) for repo, found in (self._seen or {}).items()}
+
     def fresh(self, claim: Claim) -> bool:
         """A heartbeat within the lease. One far in the future counts as none (it would hold the issue forever)."""
         if claim.host == UNKNOWN:

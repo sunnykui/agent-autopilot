@@ -114,6 +114,39 @@ class RoutinesTest(Base):
             self.now[0] += 61
         self.assertEqual(self.owner.names().count("promote"), 2)
 
+    def test_failed_runs_do_not_use_up_the_day_and_back_off_to_hourly_after_three(self) -> None:
+        runner = self.runner(Routine("promote", run="promote", interval=300, max_per_day=2, retry_seconds=180))
+        self.owner.results["promote"] = 2
+        gaps: list[float] = []
+        last = None
+        for _ in range(24 * 60):  # one look a minute for a day
+            started = len(self.owner.started)
+            runner.run_once()
+            if len(self.owner.started) > started:
+                if last is not None:
+                    gaps.append(self.now[0] - last)
+                last = self.now[0]
+            self.now[0] += 60
+        # A failure is seen a minute after its start; tried again 180 s later twice, then 360, 720, ... and never
+        # less often than hourly: the failures do not use up the day.
+        self.assertEqual([round(g / 60) for g in gaps[:7]], [4, 4, 7, 13, 25, 49, 61])
+        self.assertTrue(all(g <= 3600 + 60 for g in gaps))
+        self.assertGreater(len(gaps), 20)
+        state = self.ledger.facts("routine:promote")["routine"]
+        self.assertEqual(state["failures"], len(gaps) + 1)  # type: ignore[index]
+        self.assertEqual(state["failing_since"], 1_000_000.0 + 60)  # type: ignore[index]
+        self.assertEqual(len(self.notifier.sent), 1)  # the start of the failing, once
+        self.owner.results["promote"] = 0  # a success resets the backoff and the count
+        self.now[0] += 3600
+        runner.run_once()
+        runner.run_once()
+        state = self.ledger.facts("routine:promote")["routine"]
+        self.assertEqual((state["failures"], state["failing_since"]), (0, None))  # type: ignore[index]
+        self.assertEqual(self.notifier.sent[-1].body, "works again")
+        self.now[0] += 301
+        runner.run_once()  # the next run comes after the interval again, and counts toward the day
+        self.assertEqual(self.owner.names().count("promote"), len(gaps) + 3)
+
     def test_a_restart_picks_up_the_run_still_going(self) -> None:
         self.runner(Routine("long", run="long", interval=600)).run_once()
         again = self.runner(Routine("long", run="long", interval=600))

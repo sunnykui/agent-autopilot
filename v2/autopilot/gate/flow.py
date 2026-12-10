@@ -41,7 +41,16 @@ from autopilot.gate.executor import (
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.pagefetch import PageFetcher
 from autopilot.gate.references import TicketContext, collect, load_images
-from autopilot.gate.retro import RETRO, blocking_findings, failed_test_checks, learn, lessons_for, lessons_in
+from autopilot.gate.retro import (
+    GIVEN,
+    RETRO,
+    blocking_findings,
+    failed_test_checks,
+    learn,
+    lesson_id,
+    lessons_for_writer,
+    lessons_in,
+)
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import (
     ARCHITECTURAL_RESET,
@@ -1439,13 +1448,14 @@ class TicketFlow:
             instructions = "Your previous attempt was not accepted. Fix all of this, every instance:\n- " + "\n- ".join(
                 feedback
             )
-        earlier = lessons_for(self.ledger, cfg.repo, limit=4 * WRITER_LESSONS, now=self.clock())
-        # At most WRITER_LESSONS: the ones about a named folder before whole-repository advice, newest first in each
-        # group. The newest three alone were often general advice the writer reads instead of the ticket (2026-12-09).
-        chosen = sorted(earlier, key=lambda x: not x.scope)[:WRITER_LESSONS]
+        # At most WRITER_LESSONS, and only about where this round works (or whole-repository advice learned from two
+        # tickets): the newest three alone were often about elsewhere, read instead of the ticket (2026-12-09).
+        chosen = lessons_for_writer(self.ledger, cfg.repo, self._writer_scope(facts, mirror, cfg), WRITER_LESSONS,
+                                    self.clock())  # fmt: skip
         learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in chosen]
         if learned:
             hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
+        given = {GIVEN: [lesson_id(x) for x in chosen]} if chosen else {}  # recorded with the round: the report counts
         analysis = self._analysis(facts)
         forward = self._fix_forward_of(facts)
         if forward is not None:
@@ -1480,7 +1490,7 @@ class TicketFlow:
         # Counted before the run (a crash during it still counts); handed back when it never started or the
         # gate was stopped during it (a restart is not the writer's doing).
         runs = _int(facts.get("writer_runs"))
-        self._fact(ticket, writer_runs=runs + 1)
+        self._fact(ticket, writer_runs=runs + 1, **given)
         # The writer, then each backup in turn when its login or quota is out: a missing login is no reason
         # to wait while another family can write (reviews then come from a family other than the one that wrote).
         try:
