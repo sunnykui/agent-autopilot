@@ -52,13 +52,21 @@ WHAT_CHARS = {"checklist": 6000}
 _KEY = "approval:"
 
 
-def approve_hint(action: str, *args: str) -> str:
-    """The one place the approval command is spelled; a contract test checks the command exists."""
+SIGN_COMMAND = "ssh-keygen -Y sign -n autopilot-approval"
+GIVE_COMMAND = "autopilot approve give --config <host file> ID < signature"
+
+
+def approve_command(action: str, *args: str) -> str:
+    """The one place the approval request command is spelled; a contract test checks the command exists."""
     words = " ".join(f"'{a}'" if "#" in a or " " in a else a for a in args)
+    return f"autopilot approve ask --config <host file> {action} {words}"
+
+
+def approve_hint(action: str, *args: str) -> str:
+    """The request command with how to sign and give it."""
     return (
-        f"To approve: autopilot approve ask --config <host file> {action} {words}, sign the text it prints "
-        "on your own device (ssh-keygen -Y sign -n autopilot-approval), then: autopilot approve give "
-        "--config <host file> ID < signature"
+        f"To approve: {approve_command(action, *args)}, sign the text it prints on your own device ({SIGN_COMMAND}),"
+        f" then: {GIVE_COMMAND}"
     )
 
 

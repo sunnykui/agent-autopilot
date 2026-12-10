@@ -22,6 +22,7 @@ REPO = "o/r"
 os.environ["TZ"] = "UTC"
 time.tzset()
 MONDAY_10 = 1_796_637_600.0
+NOT_COSTLY = "▌成本远高于本仓库常态的工单\n  无"
 
 
 class ReportCase(unittest.TestCase):
@@ -65,10 +66,8 @@ class OwnerAskTest(ReportCase):
         self.move(6, (State.EXHAUSTED, "review rounds or writer runs used up", None))
         self.ledger.spend_once("approval:x", None, {"action": "approval"})
         report = self.week()
-        self.assertIn(
-            "- owner asked 6 times: approval 2, system fault 2, stuck work 2 (system faults are the gate's to fix,"
-            " they are not approvals)", report)  # fmt: skip
-        self.assertIn("- owner actions: 1 (goal: at most 2 a week)", report)  # the signed ones, as before
+        self.assertIn("- 叫你 6 次：审批 2、系统故障 2、未收敛 2（系统故障是网关自己要修的，不算审批）", report)
+        self.assertIn("- 你的操作：1 次（目标：每周不超过 2 次）", report)  # the signed ones, as before
 
     def test_the_cause_is_read_from_the_gates_own_words_at_their_start(self) -> None:
         self.assertEqual(ask_cause("owner:t", "merge refused: 405", "waiting_human"), "system fault")
@@ -81,7 +80,7 @@ class OwnerAskTest(ReportCase):
     def test_asks_older_than_a_week_are_not_counted(self) -> None:
         self.move(1, (State.WAITING_HUMAN, "could not publish: x", "owner:o/r#1"))
         self.now[0] += 8 * DAY
-        self.assertNotIn("owner asked", self.reports.daily())
+        self.assertIn("- 叫你 0 次\n", self.reports.daily())
 
 
 class OnlyOwnersOpenIssuesTest(ReportCase):
@@ -94,14 +93,14 @@ class OnlyOwnersOpenIssuesTest(ReportCase):
         self.gone[names[0]] = "its issue was closed"
         self.gone[names[1]] = "its issue is no longer assigned to me"
         report = self.week()
-        listed = [n for n in names if f"- {n} [waiting_human" in report]
+        listed = [n for n in names if f"- {n} ｜ 争议拍板" in report]
         self.assertEqual(listed, names[2:])  # the filter comes first, so all 38 that remain are there
-        self.assertNotIn(f"- {names[0]} ", report)
+        self.assertNotIn(f"- {names[0]} ｜", report)
 
     def test_when_nothing_can_be_told_about_the_issues_everything_is_shown(self) -> None:
         names = self.waiting(5)
         report = self.week()  # issue_gone says "" for all: not knowing is never a reason to hide a ticket
-        self.assertEqual(sum(1 for n in names if f"- {n} [waiting_human" in report), 5)
+        self.assertEqual(sum(1 for n in names if f"- {n} ｜ 争议拍板" in report), 5)
 
 
 class LongWaitTest(ReportCase):
@@ -117,12 +116,12 @@ class LongWaitTest(ReportCase):
         self.move(2, (r, "waiting for the base branch to recover", f"at:{MONDAY_10}"))
         self.now[0] = MONDAY_10 + 3 * 3600
         report = self.reports.daily()
-        self.assertIn(f"== Waiting for a resource more than {LONG_WAIT_HOURS} h", report)
-        self.assertIn(f"- {long_one} [", report)
+        self.assertIn(f"- 超过 {LONG_WAIT_HOURS} 小时的资源等待：1 单", report)
+        self.assertIn(f"- {long_one}［已等", report)
         self.assertIn("reviewer claude: login missing", report)
-        self.assertNotIn(f"- {REPO}#2 [", report)
+        self.assertNotIn(f"{REPO}#2［", report)
         self.now[0] = MONDAY_10 + 1  # an hour or two in: still a normal refresh
-        self.assertNotIn("Waiting for a resource", self.reports.daily())
+        self.assertIn(f"- 超过 {LONG_WAIT_HOURS} 小时的资源等待：0 单", self.reports.daily())
 
 
 class BurningTest(ReportCase):
@@ -131,28 +130,29 @@ class BurningTest(ReportCase):
         self.now[0] += 10 * 3600  # ten hours in a slot
         self.ledger.record(EventKind.COST, name, {"stage": "write", "usd": 3.5, "tokens": 100})
         report = self.reports.daily()  # still running, ten hours on
-        self.assertRegex(report, r"- slot hours used: 10\.\d h, tickets delivered: 0  <- burning without output")
-        self.assertIn("- model cost on 1 ticket(s) that never made a candidate: 3.50 USD", report)
+        self.assertRegex(report, r"- 占用执行槽 10\.\d 小时，交付 0 单  ← 只烧钱没产出")
+        self.assertIn("- 1 个工单花了模型费用却始终没开出 PR：共 3.50 USD", report)
+        self.assertIn(f"- {name}：3.50 USD，至今没有 PR（现在 running）", report)
 
     def test_a_ticket_that_published_is_not_burning(self) -> None:
         name = self.move(1, (State.PUBLISHED, "opened", None))
         self.ledger.record(EventKind.COST, name, {"stage": "write", "usd": 3.5, "tokens": 100})
         report = self.week()
-        self.assertNotIn("never made a candidate", report)
-        self.assertNotIn("burning", report)
+        self.assertNotIn("始终没开出 PR", report)
+        self.assertNotIn("只烧钱没产出", report)
 
     def test_a_cost_that_misses_some_calls_says_it_is_at_least(self) -> None:
         name = self.move(1)
         self.ledger.record(EventKind.COST, name, {"stage": "write", "usd": 1.0, "tokens": 10})
         self.ledger.record(EventKind.COST, name, {"stage": "review", "usd": None, "tokens": 10})
-        self.assertIn("- model cost: 1.00 USD (at least: 1 model call(s) reported no cost)", self.week())
+        self.assertIn("- 模型花费：1.00 USD（至少：1 次模型调用未报告花费）", self.week())
 
     def test_an_estimated_cost_counts_and_says_it_is_an_estimate(self) -> None:
         name = self.move(1)
         self.ledger.record(EventKind.COST, name, {"stage": "write", "usd": 1.0, "tokens": 10})
         estimated = {"stage": "review", "usd": 0.5, "tokens": 10, "cost_source": "list_price"}
         self.ledger.record(EventKind.COST, name, estimated)
-        self.assertIn("- model cost: 1.50 USD (of which 0.50 USD estimated at list prices)", self.week())
+        self.assertIn("- 模型花费：1.50 USD（其中 0.50 USD 按公开价估算）", self.week())
 
 
 class PatrolFindingTest(ReportCase):
@@ -174,37 +174,38 @@ class PatrolFindingTest(ReportCase):
             self.finished(n, cost=2.0)
         odd = self.finished(7, cost=12.0)
         report = self.patrol()
-        self.assertIn("== Tickets far more expensive than their repository's usual", report)
-        self.assertIn(f"- {odd}: 12.00 USD, 6.0x the median 2.00 USD of the 6 other tickets of {REPO}", report)
-        self.assertEqual(report.count("x the median"), 1)
+        self.assertIn("▌成本远高于本仓库常态的工单", report)
+        self.assertIn(f"- {odd}：12.00 USD，是 {REPO} 其余 6 单中位数 2.00 USD 的 6.0 倍", report)
+        self.assertEqual(report.count("单中位数"), 1)
 
     def test_a_dear_ticket_without_enough_company_is_not_a_finding(self) -> None:
         for n in range(1, 4):
             self.finished(n, cost=2.0)
         self.finished(4, cost=20.0)  # only three others: no median worth the name
-        self.assertNotIn("more expensive", self.patrol())
+        self.assertIn(NOT_COSTLY, self.patrol())
 
     def test_a_cheap_ticket_doubling_its_price_is_not_a_finding(self) -> None:
         for n in range(1, 8):
             self.finished(n, cost=0.1)
         self.finished(8, cost=0.9)  # nine times the median, but under the floor
-        self.assertNotIn("more expensive", self.patrol())
+        self.assertIn(NOT_COSTLY, self.patrol())
 
     def test_one_rework_then_approval_is_not_a_finding(self) -> None:
         for n in range(1, 5):
             self.finished(n, rework={"review": 1})
         report = self.patrol()
-        self.assertNotIn("sent back by", report)
-        self.assertNotIn("review findings", report)
-        self.assertNotIn("== Proposal", report)  # review took the time, but nothing recurring explains it
-        self.assertNotIn("== Reviewers", report)
+        self.assertNotIn("退回 ", report)
+        self.assertNotIn("审查发现「", report)
+        # Review took the time, but nothing recurring explains it.
+        self.assertIn("▌本周建议（只针对最大环节）\n  无", report)
+        self.assertIn("▌需要关注的审查员（SPEC §5.3）\n  无", report)
 
     def test_rework_that_recurs_within_tickets_is_a_finding_and_gets_a_proposal(self) -> None:
         for n in range(1, 5):
             self.finished(n, rework={"review": 2})
         report = self.patrol()
-        self.assertIn("- sent back by: review (8x)", report)
-        self.assertIn("== Proposal (the largest segment only)", report)
+        self.assertIn("- 被审查退回 8 次", report)
+        self.assertIn("▌本周建议（只针对最大环节）\n  - 减少审查返工", report)
 
 
 if __name__ == "__main__":

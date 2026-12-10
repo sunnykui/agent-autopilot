@@ -74,20 +74,21 @@ class ReportTest(unittest.TestCase):
         lessons = [{"category": "tests", "scope": "", "text": "Assert the result.", "source": f"{REPO}#{n}"}
                    for n in (1, 2)]  # fmt: skip
         checklist.propose(self.ledger, REPO, lessons)
-        self.assertNotIn("checklist batch", self.reports.daily())  # report only, nothing ready yet
+        self.assertNotIn("checklist 批次", self.reports.daily())  # report only, nothing ready yet
         for n in range(3, 6):
             self.reviewed(n, "tests")
         report = self.reports.daily()
-        self.assertIn(f"- {REPO}: this month's checklist batch, 1 change(s), one signature for all", report)
+        self.assertIn(f"- {REPO} checklist 批次 ｜ 审批签名：本月 checklist 批次，1 项规则变更，一次签名全部生效",
+                      report)  # fmt: skip
         self.assertIn(f"approve ask --config <host file> checklist {REPO}", report)
         changes = checklist.batch(self.ledger, REPO)
         checklist.apply_batch(self.ledger, REPO, checklist.subject(changes), "req1")
         checklist.propose(self.ledger, REPO, [{**lessons[0], "category": "scope"}, {**lessons[1], "category": "scope"}])
         for n in range(6, 9):
             self.reviewed(n, "scope")
-        self.assertNotIn("checklist batch", self.reports.daily())  # signed less than a month ago: it collects
+        self.assertNotIn("checklist 批次", self.reports.daily())  # signed less than a month ago: it collects
         self.now[0] += checklist.BATCH_DAYS * DAY
-        self.assertIn("this month's checklist batch, 1 change(s)", self.reports.daily())
+        self.assertIn("本月 checklist 批次，1 项规则变更", self.reports.daily())
 
     def test_urgent_notices_go_out_at_once_and_the_rest_wait_for_the_report(self) -> None:
         digest = Digest(self.ledger, self.channel)
@@ -98,8 +99,8 @@ class ReportTest(unittest.TestCase):
         again = Digest(self.ledger, self.channel)  # after a restart the same cause is still known
         again.notify(Notice("a", "x", "y", False))
         report = self.reports.daily()
-        self.assertIn(f"- {REPO}#1\n  waiting_human: the writer found nothing to change", report)
-        self.assertIn("(sent at once) prod frozen (outside)", report)
+        self.assertIn(f"- {REPO}#1\n    · waiting_human：the writer found nothing to change", report)
+        self.assertIn("（已即时发送）prod frozen (outside)", report)
         self.assertEqual(report.count("the writer found nothing"), 1)
 
     def test_what_waits_for_the_owner_comes_with_its_command_and_old_waits_are_pinned(self) -> None:
@@ -108,16 +109,16 @@ class ReportTest(unittest.TestCase):
         new = self.ticket(2, State.CLAIMED, State.RUNNING, State.WAITING_HUMAN, reason="tests keep failing")
         self.reports.delivery = Frozen({"outside": {"why": "prod changed by hand", "since": self.now[0] - DAY}})
         report = self.reports.daily()
-        pinned, rest = report.split("== Waiting for you\n")
-        self.assertIn(f"{old} [waiting_human", pinned)
+        pinned, rest = report.split("▌等你处理（")
+        self.assertIn(f"- {old} ｜ 争议拍板", pinned)
         self.assertNotIn(new, pinned)
-        self.assertIn(f"{new} [waiting_human", rest)
+        self.assertIn(f"- {new} ｜ 争议拍板", rest)
         self.assertIn(f"autopilot approve ask --config <host file> resume '{new}'", rest)
         self.assertIn("approve ask --config <host file> release o/r prod outside", rest)
 
     def test_intake_stopped_by_the_allowance_is_listed_apart(self) -> None:
         self.ticket(1, State.CLAIMED, State.RUNNING, State.PUBLISHED)
-        self.assertIn("== Not taking new tickets\n- o/r: 1 pushed tickets", self.reports.daily())
+        self.assertIn("▌暂停接新单\n  - o/r：已推送但未关闭的工单 1 个", self.reports.daily())
 
     def test_the_report_goes_out_once_a_day_after_its_hour(self) -> None:
         self.now[0] = MONDAY_10 - 2 * 3600  # 08:00
@@ -136,9 +137,9 @@ class ReportTest(unittest.TestCase):
         self.closed(1, {"write": 600})
         self.ledger.spend_once("approval:x", None, {"action": "approval"})
         report = self.reports.daily()
-        self.assertIn(f"- {REPO}#1 closed after", report)
-        self.assertIn("- tickets closed: 1", report)
-        self.assertIn("- owner actions: 1 (goal: at most 2 a week)", report)
+        self.assertIn(f"- {REPO}#1 ｜ — ｜ 已交付 ｜", report)
+        self.assertIn("- 近 7 日关闭工单：1 单", report)
+        self.assertIn("- 你的操作：1 次（目标：每周不超过 2 次）", report)
 
     def test_the_patrol_names_the_largest_segment_and_checks_its_proposal_a_week_later(self) -> None:
         self.now[0] = MONDAY_10 - 3 * DAY
@@ -147,20 +148,20 @@ class ReportTest(unittest.TestCase):
         self.now[0] = MONDAY_10
         first = self.reports.weekly(record=True, period="w1")
         self.reports.weekly(record=True, period="w1")  # sent again after a failed send: still one proposal
-        self.assertIn("- review: ", first)
-        self.assertIn("cut review rework (sent back by: review (6x))", first)
-        self.assertIn("now 50 min; expected: down 25% or more", first)
+        self.assertIn("- 审查 ｜ ", first)
+        self.assertIn("减少审查返工（被审查退回 6 次）", first)
+        self.assertIn("现为 50 分钟；预期下降 25% 或更多", first)
         proposals = self.ledger.facts("patrol")["proposals"]
         self.assertEqual(len(proposals), 1)  # type: ignore[arg-type]
         self.now[0] = MONDAY_10 + WEEK - 2 * DAY
         for n in range(3):
             self.closed(n + 10, {"write": 300, "review": 2900, "waiting": 100})
         self.now[0] = MONDAY_10 + WEEK
-        self.assertIn("not adopted; adopting it is a rule change", self.reports.weekly())
+        self.assertIn("尚未采纳；采纳它属于规则变更", self.reports.weekly())
         adopted = [{**proposals[0], "adopted_at": MONDAY_10 + DAY}]  # type: ignore[index]
         self.ledger.record(EventKind.FACT, "patrol", {"proposals": adopted})
         second = self.reports.weekly(record=True, period="w2")
-        self.assertIn("did not help: median review 50 min -> 48 min; take it back", second)
+        self.assertIn("无效：审查中位数 50 分钟 → 48 分钟；撤回", second)
 
     def test_a_crash_after_sending_the_report_loses_no_notice(self) -> None:
         digest = Digest(self.ledger, self.channel)
@@ -219,13 +220,13 @@ class ReportTest(unittest.TestCase):
         circling = self.ticket(3, State.CLAIMED, State.WAITING_HUMAN, reason=why)
         self.ledger.record(EventKind.FACT, circling, {"head": "h2", "base": "b"})
         other = self.ticket(4, State.CLAIMED, State.WAITING_HUMAN, reason="a migration: the owner merges it")
-        both = ((self.reports.daily(), "for failed acceptance"), (self.reports.weekly(), "Stuck hot spots"))
+        both = ((self.reports.daily(), "因线上验收失败或审查不收敛而交给你"), (self.reports.weekly(), "卡点热点"))
         for report, title in both:
-            section = report.split(title, 1)[1].split("\n== ", 1)[0]
-            self.assertIn(f"{failed} [failed acceptance", section)
-            self.assertIn("touched: e2e/helpers.ts, e2e/run.spec.ts", section)
-            self.assertIn(f"{circling} [review does not converge", section)
-            self.assertIn("folders in more than one of them: e2e (2)", section)
+            section = report.split(title, 1)[1].split("\n▌", 1)[0].split("\n━━", 1)[0]
+            self.assertIn(f"{failed}［线上验收失败", section)
+            self.assertIn("涉及文件：e2e/helpers.ts, e2e/run.spec.ts", section)
+            self.assertIn(f"{circling}［审查不收敛", section)
+            self.assertIn("在多张工单里出现的目录：e2e（2）", section)
             self.assertNotIn(old, section)
             self.assertNotIn(other, section)
             self.assertNotIn("hunter2hunter2", report)
@@ -236,7 +237,7 @@ class ReportTest(unittest.TestCase):
             self.ledger.record_evidence(name, "review", f"{n:040x}", Verdict.PASS, family="lenient")
         self.ledger.record_evidence(name, "review", "f" * 40, Verdict.FAIL, family="fair")
         report = self.reports.weekly()
-        self.assertIn("- lenient: the last 10 reviews all passed", report)
+        self.assertIn("- 审查员 lenient：最近 10 次审查全部通过", report)
         self.assertNotIn("fair", report)
 
 

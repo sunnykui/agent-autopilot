@@ -208,8 +208,15 @@ class CallPathsTest(unittest.TestCase):
 
     def test_the_digest_and_the_reports_mask(self) -> None:
         tree = ast.parse((PACKAGE / "gate/report.py").read_text(encoding="utf-8"))
-        for owner, method in (("Digest", "notify"), ("Reports", "daily"), ("Reports", "weekly")):
-            self.assertTrue(mentions(tree, owner, method, "redact"), f"{owner}.{method}")
+        self.assertTrue(mentions(tree, "Digest", "notify", "redact"))
+        # The reports are written out by the renderer, which masks the whole text and every string in the HTML.
+        for method in ("daily", "weekly", "run_once"):
+            self.assertTrue(mentions(tree, "Reports", method, "render_text"), method)
+        self.assertTrue(mentions(tree, "Reports", "run_once", "render_html"))
+        render = ast.parse((PACKAGE / "gate/report_render.py").read_text(encoding="utf-8"))
+        for function in ("render_text", "esc"):
+            body = next(n for n in render.body if isinstance(n, ast.FunctionDef) and n.name == function)
+            self.assertTrue(any(isinstance(n, ast.Name) and n.id == "redact" for n in ast.walk(body)), function)
 
     def test_the_owner_comment_text_is_masked_in_the_flow_too(self) -> None:
         tree = ast.parse((PACKAGE / "gate/flow.py").read_text(encoding="utf-8"))

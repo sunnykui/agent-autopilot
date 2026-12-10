@@ -17,7 +17,9 @@ Configuration: /etc/autopilot/notify-mail.json, root-owned (the recipient lives 
 
 ``host`` (optional) leads each title, for an owner several hosts mail. ``kinds`` (optional, default all three)
 names what is mailed: "urgent" (sent at once), "daily", "weekly"; ["daily"] mails only the daily report.
-``{subject}`` and ``{body}`` are replaced in whole arguments only (never a shell line). The body is HTML.
+``{subject}`` and ``{body}`` are replaced in whole arguments only (never a shell line). The body is HTML: the
+report's own (the gate escaped everything in it) when the line carries one of at most ``MAX_HTML`` bytes, else the
+text, escaped, in a ``<pre>``.
 A notice that cannot be sent stops the pass and is tried again on the next one, so the order holds; after
 ``MAX_TRIES`` failed tries a report is given up, after ``MAX_URGENT_TRIES`` an urgent notice (and that is
 printed, so the journal shows it). The first run
@@ -33,11 +35,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+from html.parser import HTMLParser
 
 CONFIG_PATH = "/etc/autopilot/notify-mail.json"
 MAX_TRIES = 30
 MAX_URGENT_TRIES = 1440  # a day of passes: a notice the mail tool always refuses must not hold the rest forever
 MAX_BODY = 6000
+MAX_HTML = 65536  # bytes of a report's HTML mailed as it is; one argument may hold 128 KiB, the HTML stays well under
 TIMEOUT = 60
 MAX_READ = 4 << 20
 
@@ -73,10 +77,61 @@ def subject_of(entry):
 
 
 def body_of(entry):
+    """The report's own HTML when it has one that fits, else the text, escaped. The HTML is never cut: half a page
+    could leave a tag open. It is measured in bytes, since one argument of a command is limited in bytes."""
+    page = entry.get("html")
+    if isinstance(page, str) and page and len(page.encode("utf-8")) <= MAX_HTML and plain_markup(page):
+        return page
     body = str(entry.get("body", ""))
     if len(body) > MAX_BODY:
         body = body[:MAX_BODY] + "\n…"
     return f"<pre style=\"white-space:pre-wrap;font-family:monospace\">{html.escape(body)}</pre>"
+
+
+class _Markup(HTMLParser):
+    """Finds anything the report's HTML never holds: a tag outside its few, an attribute other than ``style``, a
+    style that loads or runs something, a comment or a declaration."""
+
+    TAGS = frozenset({"div", "span", "p", "h2", "h3", "h4", "table", "thead", "tbody", "tr", "th", "td", "ul", "li",
+                      "b", "code", "small", "br"})  # fmt: skip
+    STYLE_WORDS = ("url(", "expression", "@import", "javascript", "\\", "behavior")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.bad = False
+
+    def handle_starttag(self, tag, attrs):
+        self.bad |= tag not in self.TAGS
+        for name, value in attrs:
+            words = str(value or "").lower()
+            self.bad |= name != "style" or any(word in words for word in self.STYLE_WORDS)
+
+    def handle_endtag(self, tag):
+        self.bad |= tag not in self.TAGS
+
+    def handle_comment(self, data):
+        self.bad = True
+
+    def handle_decl(self, decl):
+        self.bad = True
+
+    def handle_pi(self, data):
+        self.bad = True
+
+    def unknown_decl(self, data):
+        self.bad = True
+
+
+def plain_markup(page):
+    """The HTML uses only what the gate's report uses. Root mails it as the owner, and the gate's account wrote it:
+    a link, an image or a script in it is never passed on (the text is mailed instead)."""
+    parser = _Markup()
+    try:
+        parser.feed(page)
+        parser.close()
+    except Exception:  # noqa: BLE001 - markup the parser cannot read is not passed on
+        return False
+    return not parser.bad
 
 
 def label(entry):

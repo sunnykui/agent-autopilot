@@ -174,11 +174,11 @@ class ReportFilterTest(FlowCase):
         for state in (State.CLAIMED, State.RUNNING, State.EXHAUSTED):
             h.ledger.move_ticket(TICKET, state, reason="review rounds or writer runs used up", slot_limit=9)
         reports = Reports(h.ledger, flow, FakeNotifier(), clock=lambda: time.time())
-        self.assertIn(f"- {TICKET} [exhausted", reports.daily())
+        self.assertIn(f"- {TICKET} ｜ 争议拍板（轮次用尽）", reports.daily())
         h.forge.closed_issues.add((REPO, 1))
         flow._views = {}  # the next pass reads the issue again
         self.assertEqual(flow.issue_gone(TICKET), "its issue was closed")
-        self.assertNotIn(f"- {TICKET} [", reports.daily())
+        self.assertNotIn(f"- {TICKET} ｜", reports.daily())
 
     def test_a_merged_ticket_is_still_listed_whatever_its_issue_says(self) -> None:
         h = self.h

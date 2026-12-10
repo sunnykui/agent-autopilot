@@ -78,4 +78,5 @@ class RedactingNotifier:
     name: str = "redacting"
 
     def notify(self, notice: Notice) -> None:
-        self.inner.notify(Notice(notice.dedupe_key, redact(notice.title), redact(notice.body), notice.urgent))
+        self.inner.notify(Notice(notice.dedupe_key, redact(notice.title), redact(notice.body), notice.urgent,
+                                 html=redact(notice.html)))  # fmt: skip

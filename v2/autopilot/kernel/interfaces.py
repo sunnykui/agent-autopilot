@@ -366,12 +366,14 @@ class IsolationBackend(Protocol):
 
 @dataclass(frozen=True)
 class Notice:
-    """``dedupe_key`` identifies the cause; the same cause is notified once."""
+    """``dedupe_key`` identifies the cause; the same cause is notified once. ``html`` is an optional e-mail version
+    of ``body`` (the reports); a channel that cannot show it uses ``body``, which always says the same."""
 
     dedupe_key: str
     title: str
     body: str
     urgent: bool = False
+    html: str = ""
 
 
 @runtime_checkable

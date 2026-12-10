@@ -28,7 +28,9 @@ class LogNotifier:
                     continue
         if notice.dedupe_key in seen:
             return
-        entry = {"at": int(time.time()), "key": notice.dedupe_key, "title": notice.title, "body": notice.body,
-                 "urgent": notice.urgent}  # fmt: skip
+        entry: dict[str, object] = {"at": int(time.time()), "key": notice.dedupe_key, "title": notice.title,
+                                    "body": notice.body, "urgent": notice.urgent}  # fmt: skip
+        if notice.html:  # the mailer sends it as the mail's body (install/notify_mail.py)
+            entry["html"] = notice.html
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")

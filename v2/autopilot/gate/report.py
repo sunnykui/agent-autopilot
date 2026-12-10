@@ -3,10 +3,13 @@
 * ``Digest`` stands in front of the real notification channel. Every notice is kept in the ledger once
   per cause; an urgent one (anything at the production stage) goes out at once, the others wait for the
   daily report, merged by ticket.
-* The daily report puts first what has waited for the owner longer than ``pin_days`` (it stays safe and
-  is not approved by default, and nobody is nagged twice), then everything else that waits for the
-  owner with the one command that moves it, intake stopped by the per-repository allowance, what was
-  finished, the notices since the last report, and the week's numbers.
+* The daily report is written in Chinese, as text (``Notice.body``) and as an e-mail page (``Notice.html``), both
+  from one structured page (``report_render``). It puts first what waits for the owner, as a table with why, for
+  how long and the one command that moves it (what has waited longer than ``pin_days`` apart: it stays safe and is
+  not approved by default, and nobody is nagged twice); then the headline numbers, delivery per repository and the
+  tickets finished in the last day, self-evolution (lessons, checklist entries, deferred follow-ups, the week's
+  bottlenecks), and anomalies (money without output, rework, stuck tickets, long waits, why the owner was called,
+  the notices since the last report). Every number is read from the ledger; one it does not record says so.
 * The weekly patrol adds up the segment times of the tickets finished that week, names the largest one
   or two and their recurring causes, proposes one improvement for the largest with the number it should
   move and by how much, and checks earlier proposals against the same number. It also names reviewers
@@ -21,13 +24,30 @@ import statistics
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from autopilot.gate import checklist
-from autopilot.gate.approvals import approve_hint
+from autopilot.gate.approvals import GIVE_COMMAND, SIGN_COMMAND, approve_command
+from autopilot.gate.brake import KEY as BRAKE
+from autopilot.gate.doctor import KEY as DOCTOR
 from autopilot.gate.flow import TicketFlow
-from autopilot.gate.retro import RETRO
+from autopilot.gate.report_render import (
+    ALERT,
+    NO_DATA,
+    OK,
+    PLAIN,
+    WARN,
+    Metric,
+    Module,
+    Page,
+    Section,
+    Table,
+    render_html,
+    render_text,
+    section,
+)  # fmt: skip
+from autopilot.gate.retro import LESSON, RETRO, numbers
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Notice, Notifier
 from autopilot.kernel.ledger import Event, EventKind, Ledger
@@ -57,6 +77,38 @@ _FAULT_PREFIXES = (
     "merge refused", "work room failed", "test runs failed", "reviewer ", "cannot be withdrawn", "needs ",
     "pull request #",
 )  # fmt: skip
+# Lists that grow with the ledger are cut to these lengths (the HTML may show fewer still, and says so).
+TOP = 3  # tickets in each "most rework" and "slowest" list
+MAX_LESSONS_SHOWN = 8
+MAX_DEFERRED = 6  # tickets with deferred follow-ups
+MAX_DEFERRED_ITEMS = 3  # follow-ups shown per ticket
+MAX_NOTICE_SUBJECTS = 15
+MAX_NOTICE_ITEMS = 3  # notices shown per subject
+MAX_BURNING = 5  # tickets listed that spent money and never opened a pull request
+MAX_FINISHED = 40  # tickets listed as finished in the last day
+DEFERRED = "deferred_followups"  # a ticket's follow-ups the review let wait (a list of strings; absent: none)
+STUCK_DEFERRED = "stuck_deferred_followup"  # the gate's decision when deferred follow-ups did not converge
+
+# What the owner reads for the gate's names.
+SEGMENTS = {"write": "写手", "tests": "测试", "review": "审查", "ci": "CI", "waiting": "等待（人/资源）",
+            "deliver": "合并到线上验收"}  # fmt: skip
+SENT_BACK = {"review": "审查", "tests": "测试", "ci": "CI", "main_flow": "主流程", "patch_gate": "补丁闸门"}
+CATEGORIES = {"correctness": "正确性", "tests": "测试", "scope": "范围", "edge_cases": "边界情况",
+              "complexity": "复杂度", "security": "安全"}  # fmt: skip
+ASK_NAMES = {"approval": "审批", "system fault": "系统故障", "stuck work": "未收敛"}
+STUCK_NAMES = {"failed acceptance": "线上验收失败", "review does not converge": "审查不收敛"}
+OUTCOMES = {"closed": "已交付", "released": "已释放（不再处理）", "exhausted": "轮次用尽，等你"}
+OWNER_HEADERS = ("工单/批次", "为什么需要你", "等待时长", "处理命令")
+SIGN_NOTE = f"签名方法：运行处理命令，在你自己的设备上签名它打印的文本（{SIGN_COMMAND}），再运行 {GIVE_COMMAND}"
+# Where a ticket is, by its state, for the per-repository table.
+_STAGES = {
+    State.CLAIMED: "writing", State.RUNNING: "writing", State.PUBLISHED: "ci", State.ENQUEUED: "ci",
+    State.MERGED: "verify", State.DEPLOYED: "verify", State.VERIFIED: "verify", State.ROLLED_BACK: "verify",
+    State.REVERTING: "verify", State.ELIGIBLE: "queued", State.WAITING_RESOURCE: "queued",
+    State.WAITING_HUMAN: "owner", State.EXHAUSTED: "owner",
+}  # fmt: skip
+
+Row = tuple[str, ...]
 
 
 @dataclass
@@ -71,7 +123,8 @@ class Digest:
     def notify(self, notice: Notice) -> None:
         if self._seen is not None and notice.dedupe_key in self._seen:
             return
-        notice = Notice(notice.dedupe_key, redact(notice.title), redact(notice.body), notice.urgent)
+        notice = Notice(notice.dedupe_key, redact(notice.title), redact(notice.body), notice.urgent,
+                        html=redact(notice.html))  # fmt: skip
         # The scheduler and its ticket workers each have a digest: the check and the record are made under
         # one lock, against the ledger as it is now, so a notice goes out once whoever sends it.
         with locks.held(self.ledger.lock_path("notice")):
@@ -137,89 +190,208 @@ class Reports:
                 self.ledger.record(EventKind.FACT, REPORTS, {"due_day": day, "due_upto": self._last_seq()})
                 sent = self.ledger.facts(REPORTS)
             upto = _int(sent.get("due_upto"))
-            body = self.daily(upto=upto)
-            self.channel.notify(Notice(f"daily:{day}", f"autopilot daily report {day}", body, False))
+            page = self.daily_page(upto=upto)
+            self.channel.notify(Notice(f"daily:{day}", page.title, render_text(page), False, html=render_html(page)))
             self.ledger.record(EventKind.FACT, REPORTS, {"daily": day, "daily_seq": upto})
         # Due once a patrol day (at or before today) has passed without a patrol: a missed day is caught up.
         patrol_day = (datetime.date.fromisoformat(day) - datetime.timedelta((local.tm_wday - self.weekday) % 7))
         if str(sent.get("weekly") or "") < patrol_day.isoformat():
-            body = self.weekly(record=True, period=day)
-            self.channel.notify(Notice(f"weekly:{day}", f"autopilot weekly patrol {day}", body, False))
+            page = self.weekly_page(record=True, period=day)
+            self.channel.notify(Notice(f"weekly:{day}", page.title, render_text(page), False, html=render_html(page)))
             self.ledger.record(EventKind.FACT, REPORTS, {"weekly": day, "weekly_at": now})
 
     # -- the daily report ----------------------------------------------------
 
     def daily(self, *, upto: int | None = None) -> str:
-        """The report as of now; notices and finished tickets after the last report (up to ``upto``)."""
+        """The report as of now, as text; notices after the last report (up to ``upto``)."""
+        return render_text(self.daily_page(upto=upto))
+
+    def daily_page(self, *, upto: int | None = None) -> Page:
+        """The report as of now: what waits for the owner, the numbers, delivery, self-evolution and anomalies."""
         now = self.clock()
         since_seq = _int(self.ledger.facts(REPORTS).get("daily_seq"))
         window = (since_seq, upto if upto is not None else self._last_seq())
         pinned, waiting = self._waiting(now)
-        lines = [f"autopilot daily report {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}"]
-        if pinned:
-            lines += ["", f"== Waiting for you more than {self.pin_days} days (kept safe, not approved)"]
-            lines += pinned
         waiting += self._checklist_due(now)
-        lines += ["", "== Waiting for you"] + (waiting or ["- nothing"])
+        waiting += self._brakes(now)
+        asks = len(pinned) + len(waiting)
+        date = time.strftime("%Y-%m-%d", time.localtime(now))
+        delivered = len(self._closed_within(now - DAY, now))
+        title = f"{date} · 24h 交付 {delivered} 单 · " + (f"待你处理 {asks} 项" if asks else "无需你介入")
+        if not asks:
+            banner, tone = "✅ 今日系统全自动平稳运行，无需你介入", OK
+        elif pinned:
+            banner = (f"⛔ 有 {asks} 项等你处理，其中 {len(pinned)} 项已等超过 {self.pin_days} 天"
+                      "（保持安全，不会默认批准）")  # fmt: skip
+            tone = ALERT
+        else:
+            banner, tone = f"⚠️ 有 {asks} 项等你处理，见下表", WARN
+        mine: list[Section] = []
+        if pinned:
+            mine.append(section(f"等你超过 {self.pin_days} 天（保持安全，不会默认批准）", table=_owner_table(pinned)))
+        signs = any("approve ask" in row[-1] for row in pinned + waiting)
+        note = SIGN_NOTE if signs else ""
+        mine.append(section(f"等你处理（{len(waiting)} 项）", table=_owner_table(waiting), note=note))
         stopped = self._intake_stopped()
         if stopped:
-            lines += ["", "== Not taking new tickets"] + stopped
-        long_waits = self._long_resource_waits(now)
-        if long_waits:
-            lines += ["", f"== Waiting for a resource more than {LONG_WAIT_HOURS} h (not yours to approve)"]
-            lines += long_waits
-        lines += ["", "== Finished since the last report"] + (self._finished(window) or ["- nothing"])
-        lines += ["", "== Notices since the last report"] + (self._notices_since(window) or ["- none"])
-        stuck = self._stuck(now)
-        if stuck:
-            lines += ["", "== Sent to you in the last 7 days for failed acceptance or review that does not converge"]
-            lines += stuck
-        lines += ["", "== The last 7 days"] + self._numbers(now)
-        return redact("\n".join(lines) + "\n")
+            mine.append(section("暂停接新单", stopped))
+        lesson_lines = self._lessons(now - DAY) or ["近 24h 没有新教训"]
+        modules = (
+            Module("① 需你处理的事项", tuple(mine)),
+            Module("② 各仓库交付与流转", (
+                section("各仓库明细", table=Table(
+                    ("仓库", "24h 关闭", "7d 关闭", "编写中", "等 CI/合并", "等上线验收", "排队/等资源", "等你",
+                     "7d 花费 USD"), tuple(self._repo_rows(now)))),
+                section("过去 24h 结束的工单", table=Table(
+                    ("工单", "标题", "结果", "PR", "耗时", "写手轮数", "花费 USD"), tuple(self._finished(now)))),
+            )),  # fmt: skip
+            Module("③ 自进化与流程优化", (
+                section("新增实战教训（近 24h）", [*lesson_lines, _REUSE_NO_DATA]),
+                section("Checklist 规则演进", self._checklist_state(now)),
+                section("自动收敛的延后项（近 7 日）", self._deferred(now), empty="近 7 日没有自动延后的事项"),
+                section("近 7 日瓶颈与优化建议", self._bottlenecks(now)),
+            )),  # fmt: skip
+            Module("④ 异常、返工热点与成本预警", (
+                section("烧钱无产出预警（近 7 日）", self._burning(now)),
+                section(f"近 7 日返工最多 Top {TOP}", self._rework_top(now, slowest=False),
+                        empty="没有写手超过 1 轮的工单"),
+                section(f"近 7 日最慢 Top {TOP}", self._rework_top(now, slowest=True), empty=NO_DATA),
+                section("近 7 日因线上验收失败或审查不收敛而交给你的工单", self._stuck(now)),
+                section("等待与夹具故障", self._waits_and_faults(now)),
+                section("近 7 日打扰归因与花费", self._numbers(now)),
+                section("自上次日报以来的通知", self._notices_since(window)),
+            )),  # fmt: skip
+        )
+        heading = f"Autopilot 日报 · {time.strftime('%Y-%m-%d %H:%M', time.localtime(now))}"
+        return Page(title, heading, banner, tone, self._metrics(now), modules)
 
-    def _checklist_due(self, now: float) -> list[str]:
+    def _checklist_due(self, now: float) -> list[Row]:
         """A repository's checklist batch, when one is ready and none was signed in the last month (SPEC §7)."""
-        out = []
+        out: list[Row] = []
         for repo in sorted({e.repo for e in checklist.entries(self.ledger)}):
             last = checklist.last_batch_at(self.ledger, repo)
             if last is not None and now - last < checklist.BATCH_DAYS * DAY:
                 continue  # signed this month: no need to count anything
             changes = checklist.batch(self.ledger, repo)
             if changes:
-                out.append(f"- {repo}: this month's checklist batch, {len(changes)} change(s), one signature for all:"
-                           f" {checklist.describe(changes)}. {approve_hint('checklist', repo)}")  # fmt: skip
+                why = (f"审批签名：本月 checklist 批次，{len(changes)} 项规则变更，一次签名全部生效："
+                       f"{checklist.describe(changes)}")  # fmt: skip
+                since = "从未签批" if last is None else f"上次签批 {_age(now - last)} 前"
+                out.append((f"{repo} checklist 批次", why[:600], since, approve_command("checklist", repo)))
         return out
 
-    def _waiting(self, now: float) -> tuple[list[str], list[str]]:
-        pinned: list[str] = []
-        waiting: list[str] = []
+    def _waiting(self, now: float) -> tuple[list[Row], list[Row]]:
+        """Rows (item, why the owner is needed, how long, what moves it); the first list waited over ``pin_days``."""
+        pinned: list[Row] = []
+        waiting: list[Row] = []
         for ticket in self.ledger.tickets(State.WAITING_HUMAN, State.EXHAUSTED):
             current = self.ledger.ticket(ticket)
             if self.flow.issue_gone(ticket):
                 continue  # its issue was closed or taken from the owner: nothing here is the owner's to do
             moved = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[-1]
             why = str(moved.payload.get("reason", ""))[:300]
-            wants = self.ledger.facts(ticket).get("needs_approval")
-            if current.state is State.WAITING_HUMAN and isinstance(wants, dict):
-                hint = approve_hint("merge", ticket)
-            else:
-                hint = approve_hint("resume", ticket)
-            line = f"- {ticket} [{current.state.value}, {_age(now - moved.ts)}]: {why}\n  {hint}"
-            (pinned if now - moved.ts > self.pin_days * DAY else waiting).append(line)
-        for row in self.delivery.status() if self.delivery is not None else []:
-            for reason, entry in (row.get("freezes") or {}).items():
+            facts = self.ledger.facts(ticket)
+            wake = str(moved.payload.get("wake") or current.wake or "")
+            need, command = _owner_need(ticket, current.state, wake, why, facts)
+            item = f"{ticket} {str(facts.get('title') or '')[:60]}".strip()
+            row = (item, f"{need}：{why}", _age(now - moved.ts), command)
+            (pinned if now - moved.ts > self.pin_days * DAY else waiting).append(row)
+        for status in self.delivery.status() if self.delivery is not None else []:
+            for reason, entry in (status.get("freezes") or {}).items():
                 since = float(entry.get("since") or now)
-                how = (
-                    "lifts by itself once each environment records the migration"
-                    if reason == "migration"
-                    else approve_hint("release", row["repo"], row["target"], reason)
-                )
-                line = (
-                    f"- {row['repo']} {row['target']} frozen ({reason}, {_age(now - since)}): "
-                    f"{str(entry.get('why', ''))[:300]}\n  {how}"
-                )
-                (pinned if now - since > self.pin_days * DAY else waiting).append(line)
+                if reason == "migration":
+                    need, how = "人工执行 Migration", "在每个环境执行迁移；各环境记录该迁移后自动解除"
+                else:
+                    need, how = f"部署冻结（{reason}），需审批放行", approve_command("release", status["repo"],
+                                                                                 status["target"], reason)
+                row = (f"{status['repo']} {status['target']}", f"{need}：{str(entry.get('why', ''))[:300]}",
+                       _age(now - since), how)  # fmt: skip
+                (pinned if now - since > self.pin_days * DAY else waiting).append(row)
         return pinned, waiting
+
+    def _brakes(self, now: float) -> list[Row]:
+        """Repositories whose merging the quality brake or the owner stopped (SPEC §6.5), read from the ledger."""
+        out: list[Row] = []
+        for repo in self._repos():
+            facts = self.ledger.facts(f"{BRAKE}:{repo}")
+            auto, hold = facts.get("auto"), facts.get("hold")
+            mode = hold.get("mode") if isinstance(hold, dict) else ""
+            if mode == "stop":
+                at = _number(hold.get("at")) if isinstance(hold, dict) else 0.0
+                out.append((f"{repo} 合并", "你手动暂停了合并", _age(now - at) if at else "—",
+                            approve_command("brake-auto", repo)))  # fmt: skip
+            elif isinstance(auto, dict) and auto.get("paused") is True and mode != "go":
+                since = _number(auto.get("since")) or now
+                out.append((f"{repo} 合并", f"质量刹车暂停了合并：{auto.get('reason', '')}", _age(now - since),
+                            f"信号恢复后自动放行；要强制放行：{approve_command('brake-go', repo)}"))  # fmt: skip
+        return out
+
+    def _repos(self) -> list[str]:
+        """The configured repositories and every repository the ledger has a ticket of."""
+        found = {cfg.repo for cfg in self.flow.repos.values()}
+        found.update(self.ledger.ticket_repo(t) for t in self.ledger.tickets())
+        return sorted(found)
+
+    def _metrics(self, now: float) -> tuple[Metric, ...]:
+        """The headline numbers; one the ledger has nothing for says so."""
+        day = self._closed_within(now - DAY, now)
+        week = self._closed_within(now - WEEK, now)
+        figures = [self._figures(ticket) for ticket, _ in week]
+        runs = [_int(f.get("writer_runs")) for f in figures if _int(f.get("writer_runs")) > 0]
+        if runs:
+            once = sum(1 for r in runs if r == 1) / len(runs)
+            rounds = f"平均写手 {statistics.mean(runs):.1f} 轮 · 近 7 日 {len(runs)} 单"
+            first = Metric("一次过率", f"{once:.0%}", rounds, OK if once >= 0.5 else WARN)
+        else:
+            first = Metric("一次过率", NO_DATA, "近 7 日没有写手完成的结单")
+        durations = [d for _, d in week]
+        timing = (
+            Metric("端到端耗时", f"中位 {_age(statistics.median(durations))}", f"P90 {_age(_p90(durations))} · 近 7 日")
+            if durations
+            else Metric("端到端耗时", NO_DATA, "近 7 日没有结单")
+        )
+        day_usd, day_unpriced = self._spent(now - DAY, now)
+        week_usd, week_unpriced = self._spent(now - WEEK, now)
+        priced = [_number(f.get("cost_usd")) for f in figures if "cost_usd" in f]
+        per = f"单均结单 {statistics.mean(priced):.2f} USD" if priced else f"单均结单 {NO_DATA}"
+        cost = Metric("24h 花费", f"{'至少 ' if day_unpriced else ''}{day_usd:.2f} USD",
+                      f"近 7 日 {'至少 ' if week_unpriced else ''}{week_usd:.2f} USD · {per}")  # fmt: skip
+        paused = self._brakes(now)
+        blocking = [r for r in self._repos() if _doctor_blocks(self.ledger.facts(f"{DOCTOR}:{r}").get(DOCTOR))]
+        health = Metric(
+            "质量刹车 / 宿主机", f"{len(paused)} 仓暂停合并" if paused else "正常",
+            f"体检 {len(blocking)} 仓有阻塞项" if blocking else "体检无阻塞项",
+            ALERT if paused else WARN if blocking else OK,
+        )  # fmt: skip
+        return (Metric("24h 解决工单", f"{len(day)} 单", f"近 7 日 {len(week)} 单"), first, timing, cost, health)
+
+    def _figures(self, ticket: str) -> dict[str, Any]:
+        """The ticket's retrospective numbers: the recorded ones, else counted from its events now (no model)."""
+        recorded = self.ledger.facts(ticket).get(RETRO)
+        return recorded if isinstance(recorded, dict) else asdict(numbers(self.ledger, ticket))
+
+    def _spent(self, start: float, end: float) -> tuple[float, int]:
+        """Model cost in the window, and how many calls reported none (the cost is then a lower bound)."""
+        costs = [e.payload.get("usd") for e in self.ledger.events(kind=EventKind.COST) if start <= e.ts <= end]
+        return sum(_number(usd) for usd in costs), sum(1 for usd in costs if usd is None)
+
+    def _repo_rows(self, now: float) -> list[Row]:
+        """Per repository: closed in a day and a week, where its open tickets are, and the week's model cost."""
+        repo_of = {t: self.ledger.ticket_repo(t) for t in self.ledger.tickets()}
+        stages: dict[str, Counter[str]] = defaultdict(Counter)
+        for ticket, repo in repo_of.items():
+            stages[repo][_STAGES.get(self.ledger.ticket(ticket).state, "done")] += 1
+        day = Counter(repo_of.get(t, "") for t, _ in self._closed_within(now - DAY, now))
+        week = Counter(repo_of.get(t, "") for t, _ in self._closed_within(now - WEEK, now))
+        spent: defaultdict[str, float] = defaultdict(float)
+        for event in self.ledger.events(kind=EventKind.COST):
+            if event.ts >= now - WEEK and event.ticket_id in repo_of:
+                spent[repo_of[event.ticket_id]] += _number(event.payload.get("usd"))
+        return [
+            (repo, str(day[repo]), str(week[repo]), *(str(stages[repo][s]) for s in ("writing", "ci", "verify",
+             "queued", "owner")), f"{spent[repo]:.2f}")
+            for repo in self._repos()
+        ]  # fmt: skip
 
     def _intake_stopped(self) -> list[str]:
         out = []
@@ -227,19 +399,139 @@ class Reports:
             limit = (cfg.limits or self.flow.limits).max_published_open
             count = self.ledger.published_open(cfg.repo)
             if count >= limit:
-                out.append(f"- {cfg.repo}: {count} pushed tickets are not closed yet (allowance {limit})")
+                out.append(f"{cfg.repo}：已推送但未关闭的工单 {count} 个（上限 {limit}），暂停接新单")
         return out
 
-    def _finished(self, window: tuple[int, int]) -> list[str]:
-        out = []
+    def _finished(self, now: float) -> list[Row]:
+        """Tickets that ended in the last day: delivered, given back, or out of rounds."""
+        out: list[Row] = []
         for event in self.ledger.events(kind=EventKind.TICKET):
-            ended = event.payload.get("to") in ("closed", "released", "exhausted")
-            if not ended or not window[0] < event.seq <= window[1]:
+            to = str(event.payload.get("to"))
+            if to not in OUTCOMES or not now - DAY <= event.ts <= now:
                 continue
             ticket = str(event.ticket_id)
             first = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[0]
-            out.append(f"- {ticket} {event.payload.get('to')} after {_age(event.ts - first.ts)}")
+            facts, figures = self.ledger.facts(ticket), self._figures(ticket)
+            pull = str(facts.get("pull") or "")
+            out.append((ticket, str(facts.get("title") or "—")[:40], OUTCOMES[to], f"#{pull}" if pull else "—",
+                        _age(event.ts - first.ts), str(_int(figures.get("writer_runs"))),
+                        f"{_number(figures.get('cost_usd')):.2f}"))  # fmt: skip
+        return out[-MAX_FINISHED:]
+
+    def _lessons(self, start: float) -> list[str]:
+        """Lessons the retrospectives learned since ``start``, newest last (model text: masked when rendered)."""
+        out = []
+        for event in self.ledger.events(kind=EventKind.FACT):
+            raw = event.payload.get(LESSON)
+            if event.ts >= start and isinstance(raw, dict):
+                kind = CATEGORIES.get(str(raw.get("category")), str(raw.get("category", "")))
+                out.append(f"[{kind}] {raw.get('repo', '')} · {raw.get('scope') or '整个仓库'}："
+                           f"{str(raw.get('text', ''))[:200]}")  # fmt: skip
+        return out[-MAX_LESSONS_SHOWN:]
+
+    def _checklist_state(self, now: float) -> list[str]:
+        """How many checklist entries report or block now, and how often they were triggered this week."""
+        entries = checklist.entries(self.ledger)
+        status = Counter(e.status for e in entries)
+        hits = relevant = 0
+        per_entry: Counter[str] = Counter()
+        for event in self.ledger.events(kind=EventKind.FACT):
+            hit = event.payload.get("hit")
+            of_entry = (event.ticket_id or "").startswith(checklist.PREFIX)
+            if of_entry and isinstance(hit, dict) and event.ts >= now - WEEK:
+                hits += 1
+                relevant += bool(hit.get("relevant"))
+                per_entry[str(event.ticket_id)[len(checklist.PREFIX) :]] += 1
+        lines = [
+            f"当前生效：报告级 {status[checklist.REPORT]} 条，阻断级 {status[checklist.BLOCK]} 条"
+            f"（已退役 {status[checklist.RETIRED]} 条）",
+            f"近 7 日命中 {hits} 次，其中 {relevant} 次被判为相关",
+        ]
+        named = {e.id: e for e in entries}
+        for entry_id, count in per_entry.most_common(TOP):
+            entry = named.get(entry_id)
+            if entry is not None:
+                lines.append(f"命中较多：[{CATEGORIES.get(entry.category, entry.category)}] {entry.repo} "
+                             f"{entry.scope or '整个仓库'}（{count} 次）")  # fmt: skip
+        return lines
+
+    def _deferred(self, now: float) -> list[str]:
+        """Follow-ups a ticket's review let wait, as last recorded this week, and how often they got stuck."""
+        latest: dict[str, list[str]] = {}
+        for event in self.ledger.events(kind=EventKind.FACT):
+            if event.ticket_id is None or DEFERRED not in event.payload:
+                continue
+            value = event.payload[DEFERRED]
+            items = [str(x) for x in value if isinstance(x, str) and x.strip()] if isinstance(value, list) else []
+            latest.pop(event.ticket_id, None)  # the latest value wins, and moves the ticket to the end
+            if items and event.ts >= now - WEEK:
+                latest[event.ticket_id] = items
+        out = []
+        for ticket, items in list(latest.items())[-MAX_DEFERRED:]:
+            more = f"（另 {len(items) - MAX_DEFERRED_ITEMS} 项）" if len(items) > MAX_DEFERRED_ITEMS else ""
+            out.append(f"{ticket}：{'；'.join(x[:160] for x in items[:MAX_DEFERRED_ITEMS])}{more}")
+        stuck = [e for e in self.ledger.events(kind=EventKind.GATE_DECISION)
+                 if e.payload.get("decision") == STUCK_DEFERRED and e.ts >= now - WEEK]  # fmt: skip
+        if stuck:
+            names = sorted({str(e.ticket_id or e.payload.get("ticket") or "") for e in stuck} - {""})
+            out.append(f"延后项未能收敛 {len(stuck)} 次：{', '.join(names[:MAX_DEFERRED])}")
         return out
+
+    def _bottlenecks(self, now: float) -> list[str]:
+        """The week's segment times, reviewers that always say the same, and the patrol's proposals."""
+        tickets = self._week_segments(now - WEEK, now)
+        totals: Counter[str] = Counter()
+        for segments in tickets.values():
+            totals.update(segments)
+        whole = sum(totals.values())
+        if whole > 0:
+            parts = "，".join(f"{SEGMENTS.get(n, n)} {_age(s)}（{s / whole:.0%}）" for n, s in totals.most_common())
+            top = totals.most_common(1)[0][0]
+            lines = [f"耗时拆解（近 7 日结束的 {len(tickets)} 单合计）：{parts}", f"最慢环节：{SEGMENTS.get(top, top)}"]
+        else:
+            lines = [f"环节耗时拆解：{NO_DATA}（近 7 日没有结束的工单）"]
+        lines += self._reviewer_streaks() or ["审查员：没有连续全过或全拒的异常"]
+        proposals = self.ledger.facts("patrol").get("proposals")
+        listed = [p for p in proposals if isinstance(p, dict)] if isinstance(proposals, list) else []
+        if listed:
+            lines.append(f"最近一次巡检建议（{listed[-1].get('period', '')}）：{listed[-1].get('text', '')}")
+        lines += self._recheck(now)
+        if not any(isinstance(p.get("adopted_at"), (int, float)) for p in listed):
+            lines.append(f"已采纳优化的前后中位数对比：{NO_DATA}（还没有被采纳的建议）")
+        return lines
+
+    def _rework_top(self, now: float, *, slowest: bool) -> list[str]:
+        """The tickets active this week with the most writer rounds, or the longest time, and what held them up."""
+        active = {str(e.ticket_id) for e in self.ledger.events(kind=EventKind.TICKET) if e.ts >= now - WEEK}
+        figures = [(t, self._figures(t)) for t in sorted(active)]
+        out = []
+        if slowest:
+            ranked = sorted((x for x in figures if _number(x[1].get("seconds_total")) > 0),
+                            key=lambda x: -_number(x[1].get("seconds_total")))  # fmt: skip
+            for ticket, f in ranked[:TOP]:
+                seconds = {str(k): _number(v) for k, v in (f.get("seconds") or {}).items()}
+                big = max(seconds, key=lambda k: seconds[k], default="")
+                most = f"，最大环节 {SEGMENTS.get(big, big)} {_age(seconds[big])}" if big else ""
+                out.append(f"{ticket}：总耗时 {_age(_number(f.get('seconds_total')))}{most}")
+            return out
+        ranked = sorted((x for x in figures if _int(x[1].get("writer_runs")) > 1),
+                        key=lambda x: -_int(x[1].get("writer_runs")))  # fmt: skip
+        for ticket, f in ranked[:TOP]:
+            back = {str(k): _int(v) for k, v in (f.get("rework") or {}).items() if _int(v) > 0}
+            found = {str(k): _int(v) for k, v in (f.get("defect_categories") or {}).items() if _int(v) > 0}
+            why = "、".join(f"{SENT_BACK.get(k, k)} {v} 次" for k, v in sorted(back.items(), key=lambda x: -x[1]))
+            kinds = "、".join(f"{CATEGORIES.get(k, k)} {v}" for k, v in sorted(found.items(), key=lambda x: -x[1]))
+            out.append(f"{ticket}：写手 {_int(f.get('writer_runs'))} 轮、审查 {_int(f.get('review_rounds'))} 轮"
+                       + (f"；退回：{why}" if why else "") + (f"；高危发现：{kinds}" if kinds else ""))  # fmt: skip
+        return out
+
+    def _waits_and_faults(self, now: float) -> list[str]:
+        waits = self._long_resource_waits(now)
+        # The acceptance records a fixture fault once per round, as the masked reason of the failure.
+        faults = sum(1 for e in self.ledger.events(kind=EventKind.FACT)
+                     if e.ts >= now - WEEK and e.ticket_id and e.payload.get("acceptance_error"))  # fmt: skip
+        return [f"超过 {LONG_WAIT_HOURS} 小时的资源等待：{len(waits)} 单（不需要你审批）", *waits,
+                f"线上验收夹具故障（fixture fault）近 7 日：{faults} 次"]  # fmt: skip
 
     def _notices_since(self, window: tuple[int, int]) -> list[str]:
         grouped: dict[str, list[str]] = defaultdict(list)
@@ -248,10 +540,16 @@ class Reports:
                 continue
             title = str(event.payload.get("title", ""))
             subject, _, rest = title.partition(": ")
-            mark = "(sent at once) " if event.payload.get("urgent") else ""
+            mark = "（已即时发送）" if event.payload.get("urgent") else ""
             first = str(event.payload.get("body", "")).splitlines()[0:1]
-            grouped[subject].append(f"  {mark}{rest or title}: {(first[0] if first else '')[:240]}")
-        return [line for subject, items in grouped.items() for line in [f"- {subject}", *items]]
+            grouped[subject].append(f"· {mark}{rest or title}：{(first[0] if first else '')[:240]}")
+        out = []
+        for subject, items in list(grouped.items())[:MAX_NOTICE_SUBJECTS]:
+            more = [f"· 另 {len(items) - MAX_NOTICE_ITEMS} 条"] if len(items) > MAX_NOTICE_ITEMS else []
+            out.append("\n".join([subject, *items[:MAX_NOTICE_ITEMS], *more]))
+        if len(grouped) > MAX_NOTICE_SUBJECTS:
+            out.append(f"另有 {len(grouped) - MAX_NOTICE_SUBJECTS} 个对象的通知未列出")
+        return out
 
     def _numbers(self, now: float) -> list[str]:
         durations = [d for _, d in self._closed_within(now - WEEK, now)]
@@ -262,21 +560,21 @@ class Reports:
         unpriced = sum(1 for usd in costs if usd is None)
         # Subscription runs have no bill: their cost is the gate's estimate at the configured public list prices.
         estimated = sum(_number(p.get("usd")) for p in recent if p.get("cost_source") == "list_price")
-        lines = [f"- tickets closed: {len(durations)}"]
+        lines = [f"近 7 日关闭工单：{len(durations)} 单"]
         if durations:
-            lines.append(f"- issue to production verified: median {_age(statistics.median(durations))}, "
+            lines.append(f"从 Issue 到线上验收通过：中位 {_age(statistics.median(durations))}，"
                          f"P90 {_age(_p90(durations))}")  # fmt: skip
-        lines.append(f"- owner actions: {actions} (goal: at most 2 a week)")
+        lines.append(f"你的操作：{actions} 次（目标：每周不超过 2 次）")
         asks = self._owner_asks(now - WEEK)
         if asks:
-            parts = ", ".join(f"{name} {asks[name]}" for name in ASK_CAUSES if asks.get(name))
-            lines.append(f"- owner asked {sum(asks.values())} times: {parts}"
-                         " (system faults are the gate's to fix, they are not approvals)")  # fmt: skip
+            parts = "、".join(f"{ASK_NAMES[name]} {asks[name]}" for name in ASK_CAUSES if asks.get(name))
+            lines.append(f"叫你 {sum(asks.values())} 次：{parts}（系统故障是网关自己要修的，不算审批）")
+        else:
+            lines.append("叫你 0 次")
         # A cost that leaves out calls whose price the CLI did not report is a lower bound, and says so.
-        partial = f" (at least: {unpriced} model call(s) reported no cost)" if unpriced else ""
-        guess = f" (of which {estimated:.2f} USD estimated at list prices)" if estimated else ""
-        lines.append(f"- model cost: {cost:.2f} USD{guess}{partial}")
-        lines += self._burning(now)
+        partial = f"（至少：{unpriced} 次模型调用未报告花费）" if unpriced else ""
+        guess = f"（其中 {estimated:.2f} USD 按公开价估算）" if estimated else ""
+        lines.append(f"模型花费：{cost:.2f} USD{guess}{partial}")
         return lines
 
     def _owner_asks(self, start: float) -> Counter[str]:
@@ -312,12 +610,15 @@ class Reports:
             if event.ts >= start and event.ticket_id is not None:
                 spent[event.ticket_id] += _number(event.payload.get("usd"))
         wasted = {t: usd for t, usd in spent.items() if usd > 0 and not self._made_candidate(t)}
-        out = [f"- slot hours used: {hours:.1f} h, tickets delivered: {delivered}"]
+        out = [f"占用执行槽 {hours:.1f} 小时，交付 {delivered} 单"]
         if hours >= 1 and delivered == 0:
-            out[0] += "  <- burning without output"
+            out[0] += "  ← 只烧钱没产出"
         if wasted:
-            out.append(f"- model cost on {len(wasted)} ticket(s) that never made a candidate: "
-                       f"{sum(wasted.values()):.2f} USD  <- burning without output")  # fmt: skip
+            out.append(f"{len(wasted)} 个工单花了模型费用却始终没开出 PR：共 {sum(wasted.values()):.2f} USD"
+                       "  ← 只烧钱没产出")  # fmt: skip
+            dear = sorted(((t, usd) for t, usd in wasted.items() if usd >= COST_FLOOR_USD), key=lambda x: -x[1])
+            for ticket, usd in dear[:MAX_BURNING]:
+                out.append(f"{ticket}：{usd:.2f} USD，至今没有 PR（现在 {self.ledger.ticket(ticket).state.value}）")
         return out
 
     def _made_candidate(self, ticket: str) -> bool:
@@ -339,7 +640,7 @@ class Reports:
                 elif target not in ("claimed", "running", "waiting_resource"):
                     break
             if now - since > LONG_WAIT_HOURS * 3600:
-                out.append(f"- {ticket} [{_age(now - since)}]: {str(last.payload.get('reason', ''))[:300]}")
+                out.append(f"{ticket}［已等 {_age(now - since)}］：{str(last.payload.get('reason', ''))[:300]}")
         return out
 
     def _stuck(self, now: float) -> list[str]:
@@ -360,14 +661,14 @@ class Reports:
             paths = self._touched(ticket)
             folders.update({posixpath.dirname(p) or "." for p in paths})
             when = time.strftime("%m-%d %H:%M", time.localtime(event.ts))
-            line = f"- {ticket} [{kind}, {when}]: {redact(str(event.payload.get('reason', '')))[:240]}"
+            line = f"{ticket}［{STUCK_NAMES[kind]}，{when}］：{redact(str(event.payload.get('reason', '')))[:240]}"
             if paths:
-                more = f" (+{len(paths) - STUCK_PATHS})" if len(paths) > STUCK_PATHS else ""
-                line += f"\n  touched: {', '.join(paths[:STUCK_PATHS])}{more}"
+                more = f"（另 {len(paths) - STUCK_PATHS} 个）" if len(paths) > STUCK_PATHS else ""
+                line += f"\n涉及文件：{', '.join(paths[:STUCK_PATHS])}{more}"
             out.append(line)
-        repeated = [f"{folder} ({n})" for folder, n in folders.most_common(5) if n > 1]
+        repeated = [f"{folder}（{n}）" for folder, n in folders.most_common(5) if n > 1]
         if repeated:
-            out.append(f"- folders in more than one of them: {', '.join(repeated)}")
+            out.append(f"在多张工单里出现的目录：{', '.join(repeated)}")
         return out
 
     def _touched(self, ticket: str) -> list[str]:
@@ -408,43 +709,60 @@ class Reports:
     # -- the weekly patrol ---------------------------------------------------
 
     def weekly(self, *, record: bool = False, period: str = "") -> str:
+        """The patrol as text; with ``record`` its proposal is kept to be checked a week later."""
+        return render_text(self.weekly_page(record=record, period=period))
+
+    def weekly_page(self, *, record: bool = False, period: str = "") -> Page:
         now = self.clock()
         tickets = self._week_segments(now - WEEK, now)
-        lines = [f"autopilot weekly patrol {time.strftime('%Y-%m-%d', time.localtime(now))}",
-                 f"tickets finished in the last 7 days: {len(tickets)}"]  # fmt: skip
         totals: Counter[str] = Counter()
         for segments in tickets.values():
             totals.update(segments)
         whole = sum(totals.values())
         proposal: dict[str, Any] | None = None
+        rows: list[Row] = []
+        causes: list[str] = []
+        proposed: list[str] = []
         if whole > 0:
-            lines += ["", "== Where the time went"]
-            for name, seconds in totals.most_common():
-                lines.append(f"- {name}: {_age(seconds)} ({seconds / whole:.0%})")
+            rows = [(SEGMENTS.get(name, name), _age(seconds), f"{seconds / whole:.0%}")
+                    for name, seconds in totals.most_common()]  # fmt: skip
             biggest = [name for name, _ in totals.most_common(2)]
             causes = self._causes(set(tickets), now - WEEK)
-            lines += ["", "== Recurring causes"] + (causes or ["- none recorded"])
             proposal = self._propose(biggest[0], tickets, now, causes)
             if proposal is not None:
-                lines += ["", "== Proposal (the largest segment only)", f"- {proposal['text']}",
-                          f"  measured by: median {proposal['segment']} time per ticket, now "
-                          f"{_age(proposal['baseline'])}; expected: down {EXPECTED_GAIN:.0%} or more"]  # fmt: skip
-        costly = self._costly(now)
-        if costly:
-            lines += ["", "== Tickets far more expensive than their repository's usual"] + costly
-        checked = self._recheck(now)
-        if checked:
-            lines += ["", "== Earlier proposals, same measure"] + checked
-        stuck = self._stuck(now)
-        if stuck:
-            lines += ["", "== Stuck hot spots: failed acceptance or review that does not converge (last 7 days)"]
-            lines += stuck
-        streaks = self._reviewer_streaks()
-        if streaks:
-            lines += ["", "== Reviewers to look at (SPEC §5.3)"] + streaks
+                name = SEGMENTS.get(proposal["segment"], proposal["segment"])
+                proposed = [proposal["text"], f"衡量：每单{name}耗时中位数，现为 {_age(proposal['baseline'])}；"
+                            f"预期下降 {EXPECTED_GAIN:.0%} 或更多"]  # fmt: skip
+        date = time.strftime("%Y-%m-%d", time.localtime(now))
+        if whole > 0:
+            top = totals.most_common(1)[0]
+            banner = f"本周最慢环节：{SEGMENTS.get(top[0], top[0])}（占 {top[1] / whole:.0%}）"
+        else:
+            banner = "近 7 日没有结束的工单，暂无环节耗时"
+        modules = (
+            Module("① 瓶颈与优化建议", (
+                section("时间去向", table=Table(("环节", "合计耗时", "占比"), tuple(rows)), empty=NO_DATA),
+                section("反复出现的原因", causes, empty="没有记录到"),
+                section("本周建议（只针对最大环节）", proposed, empty="无：最大环节没有反复出现的原因"),
+                section("早前建议复核（同一指标）", self._recheck(now)),
+            )),  # fmt: skip
+            Module("② 异常与热点", (
+                section("成本远高于本仓库常态的工单", self._costly(now)),
+                section("卡点热点：线上验收失败或审查不收敛（近 7 日）", self._stuck(now)),
+                section("需要关注的审查员（SPEC §5.3）", self._reviewer_streaks()),
+                section(f"返工最多 Top {TOP}", self._rework_top(now, slowest=False), empty="没有写手超过 1 轮的工单"),
+                section(f"最慢 Top {TOP}", self._rework_top(now, slowest=True), empty=NO_DATA),
+            )),  # fmt: skip
+            Module("③ 自进化", (
+                section("新增实战教训（近 7 日）",
+                        [*(self._lessons(now - WEEK) or ["近 7 日没有新教训"]), _REUSE_NO_DATA]),
+                section("Checklist 规则演进", self._checklist_state(now)),
+                section("自动收敛的延后项（近 7 日）", self._deferred(now), empty="近 7 日没有自动延后的事项"),
+            )),  # fmt: skip
+        )
         if record and proposal is not None:
             # One proposal per patrol: a patrol sent again (after a failed send) replaces its own proposal.
-            proposal["period"] = period or time.strftime("%Y-%m-%d", time.localtime(now))
+            proposal["period"] = period or date
             earlier = self.ledger.facts("patrol").get("proposals")
             kept = (
                 [p for p in earlier if isinstance(p, dict) and p.get("period") != proposal["period"]]
@@ -452,7 +770,8 @@ class Reports:
                 else []
             )
             self.ledger.record(EventKind.FACT, "patrol", {"proposals": [*kept, proposal][-20:]})
-        return redact("\n".join(lines) + "\n")
+        return Page(f"{date} · 近 7 日完成 {len(tickets)} 单", f"Autopilot 周巡检 · {date}", banner, PLAIN,
+                    self._metrics(now), modules)  # fmt: skip
 
     def _week_segments(self, start: float, end: float) -> dict[str, dict[str, float]]:
         """Segment seconds of each ticket finished in the window: the retrospective's numbers, plus the time
@@ -486,9 +805,9 @@ class Reports:
                 if sum(sent_back.values()) > NORMAL_REWORK:  # one rework and then approval is not a finding
                     rework.update(sent_back)
                     defects.update({str(k): int(v) for k, v in (retro.get("defect_categories") or {}).items()})
-        out = [f"- waited on: {reason} ({n}x)" for reason, n in waits.most_common(3) if n > 1]
-        out += [f"- sent back by: {reason} ({n}x)" for reason, n in rework.most_common(3) if n > 1]
-        out += [f"- review findings: {category} ({n}x)" for category, n in defects.most_common(3) if n > 1]
+        out = [f"等待「{reason}」{n} 次" for reason, n in waits.most_common(3) if n > 1]
+        out += [f"被{SENT_BACK.get(reason, reason)}退回 {n} 次" for reason, n in rework.most_common(3) if n > 1]
+        out += [f"审查发现「{CATEGORIES.get(c, c)}」{n} 次" for c, n in defects.most_common(3) if n > 1]
         return out
 
     def _propose(
@@ -499,15 +818,15 @@ class Reports:
         values = [t.get(segment, 0.0) for t in tickets.values()]
         if segment in ("write", "review") and not causes:
             return None
-        cause = next((c[2:] for c in causes), "no single cause stood out")
+        cause = next(iter(causes), "没有突出的单一原因")
         text = {
-            "waiting": f"cut the most common wait ({cause}): make the resource it waits for available sooner",
-            "review": f"cut review rework ({cause}): add a report-only checklist item for the most common finding",
-            "write": f"shorten writing ({cause}): hand the writer the repository's lessons and feature map first",
-            "ci": "shorten CI: look at the slowest required check of these tickets",
-            "tests": "shorten the gate's test runs: look at the slowest test files of these tickets",
-            "deliver": f"shorten merge to production verified ({cause}): look at convergence and verification time",
-        }.get(segment, f"look at {segment}")
+            "waiting": f"缩短最常见的等待（{cause}）：让它等的资源更早就绪",
+            "review": f"减少审查返工（{cause}）：为最常见的发现加一条只报告的 checklist 规则",
+            "write": f"缩短写手时间（{cause}）：先把仓库的教训和功能地图交给写手",
+            "ci": "缩短 CI：查看这些工单最慢的必需检查",
+            "tests": "缩短网关自己的测试：查看这些工单最慢的测试文件",
+            "deliver": f"缩短合并到线上验收（{cause}）：查看收敛与验证耗时",
+        }.get(segment, f"查看 {segment}")
         return {"segment": segment, "text": text, "baseline": statistics.median(values) if values else 0.0,
                 "made_at": now, "tickets": len(values)}  # fmt: skip
 
@@ -529,8 +848,8 @@ class Reports:
                     continue
                 usual = statistics.median(others)
                 if costs[ticket] >= COST_FLOOR_USD and costs[ticket] >= COST_FACTOR * usual:
-                    out.append(f"- {ticket}: {costs[ticket]:.2f} USD, {costs[ticket] / usual:.1f}x the median"
-                               f" {usual:.2f} USD of the {len(others)} other tickets of {repo}")  # fmt: skip
+                    out.append(f"{ticket}：{costs[ticket]:.2f} USD，是 {repo} 其余 {len(others)} 单中位数"
+                               f" {usual:.2f} USD 的 {costs[ticket] / usual:.1f} 倍")  # fmt: skip
         return out
 
     def _recheck(self, now: float) -> list[str]:
@@ -540,20 +859,20 @@ class Reports:
             if not isinstance(proposal, dict) or now - float(proposal.get("made_at", now)) < WEEK:
                 continue
             segment, baseline = str(proposal.get("segment")), float(proposal.get("baseline") or 0)
+            name = SEGMENTS.get(segment, segment)
             adopted = proposal.get("adopted_at")
             if not isinstance(adopted, (int, float)):
                 # Only a change that went live can be judged by what followed it (SPEC §7).
-                out.append(f"- {proposal.get('text')}: not adopted; adopting it is a rule change the owner approves")
+                out.append(f"{proposal.get('text')}：尚未采纳；采纳它属于规则变更，需要你批准")
                 continue
             after = [t.get(segment, 0.0) for t in self._week_segments(float(adopted), now).values()]
             if len(after) < MIN_TICKETS:
-                verdict = f"too few tickets since ({len(after)}); no conclusion yet"
+                verdict = f"采纳后结束的工单太少（{len(after)}），暂无结论"
             elif statistics.median(after) <= baseline * (1 - EXPECTED_GAIN):
-                verdict = f"helped: median {segment} {_age(baseline)} -> {_age(statistics.median(after))}; keep it"
+                verdict = f"有效：{name}中位数 {_age(baseline)} → {_age(statistics.median(after))}；保留"
             else:
-                verdict = (f"did not help: median {segment} {_age(baseline)} -> {_age(statistics.median(after))};"
-                           " take it back")  # fmt: skip
-            out.append(f"- {proposal.get('text')}: {verdict}")
+                verdict = f"无效：{name}中位数 {_age(baseline)} → {_age(statistics.median(after))}；撤回"
+            out.append(f"{proposal.get('text')}：{verdict}")
         return out
 
     def _reviewer_streaks(self) -> list[str]:
@@ -565,12 +884,38 @@ class Reports:
         for family, seen in sorted(verdicts.items()):
             last = seen[-STREAK:]
             if len(last) == STREAK and len(set(last)) == 1:
-                kind = "passed" if last[0] == "pass" else "rejected"
-                out.append(f"- {family}: the last {STREAK} reviews all {kind}; check whether it still judges")
+                kind = "通过" if last[0] == "pass" else "拒绝"
+                out.append(f"审查员 {family}：最近 {STREAK} 次审查全部{kind}，请检查它是否还在认真判断")
         return out
 
 
 ASK_CAUSES = ("approval", "system fault", "stuck work")
+_REUSE_NO_DATA = f"被写手复用次数：{NO_DATA}（账本没有记录每次交给写手的是哪几条教训）"
+
+
+def _owner_table(rows: Sequence[Row]) -> Table:
+    return Table(OWNER_HEADERS, tuple(rows), mono=(3,), nowrap=(2,), own_line=True)
+
+
+def _owner_need(ticket: str, state: State, wake: str, reason: str, facts: Mapping[str, object]) -> tuple[str, str]:
+    """Why a ticket waits for the owner and what moves it, from the gate's own records (the wake it set, the facts
+    it wrote, the start of its reason), never from the ticket's text."""
+    if state is State.WAITING_HUMAN and isinstance(facts.get("needs_approval"), dict):
+        return "审批签名（合并）", approve_command("merge", ticket)
+    if wake.startswith("owner-merge:"):
+        pull = str(facts.get("pull") or "")
+        what = "人工合并 Migration" if facts.get("migration") else "人工合并"
+        return what, f"在代码托管上审阅并合并 {f'PR #{pull}' if pull else '它的 PR'}（不要这个改动就关闭它）"
+    if state is State.EXHAUSTED:
+        return "争议拍板（轮次用尽）", approve_command("resume", ticket)
+    need = {"approval": "审批签名", "system fault": "系统故障（需排查）"}.get(
+        ask_cause(wake, reason, state.value), "争议拍板（未收敛）"
+    )
+    return need, approve_command("resume", ticket)
+
+
+def _doctor_blocks(record: object) -> bool:
+    return isinstance(record, dict) and isinstance(record.get("blocking"), list) and bool(record["blocking"])
 
 
 def ask_cause(wake: str, reason: str, to: str) -> str:
@@ -598,10 +943,10 @@ def _cause(reason: str) -> str:
 def _age(seconds: float) -> str:
     seconds = max(0.0, seconds)
     if seconds < 3600:
-        return f"{seconds / 60:.0f} min"
+        return f"{seconds / 60:.0f} 分钟"
     if seconds < 2 * DAY:
-        return f"{seconds / 3600:.1f} h"
-    return f"{seconds / DAY:.1f} days"
+        return f"{seconds / 3600:.1f} 小时"
+    return f"{seconds / DAY:.1f} 天"
 
 
 def _p90(values: Sequence[float]) -> float:
