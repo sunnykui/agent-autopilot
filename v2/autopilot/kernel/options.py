@@ -385,6 +385,14 @@ BUILTIN = Schema(
             maximum=100,
         ),
         Option(
+            "checks.required",
+            Kind.STR_LIST,
+            (),
+            "Additional CI check names the gate requires on the pull request head before merging, unioned with"
+            " the base branch's own branch-protection checks.",
+            stricter=Stricter.SUPERSET,
+        ),
+        Option(
             "doctor.gate_merges",
             Kind.BOOL,
             True,

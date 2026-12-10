@@ -261,6 +261,7 @@ class RepoSpec:
     gate_merges: bool = True  # option doctor.gate_merges
     owner_merges: bool = False  # option merge.by_owner: the owner merges, so the host's approvals are theirs to give
     admin_merge: bool = False  # [repos."x".doctor] admin_merge: the owner allows the gate's token to merge past them
+    required_checks: tuple[str, ...] = ()  # option checks.required: gate-enforced status check names
 
 
 @dataclass
@@ -355,7 +356,8 @@ class Doctor:
 
     def _protection(self, spec: RepoSpec, rules: BranchProtection) -> list[Finding]:
         base = spec.base_branch
-        out = [Finding(bool(rules.required_checks), f"{spec.repo}: {base} requires status checks",
+        has_checks = bool(rules.required_checks or spec.required_checks)
+        out = [Finding(has_checks, f"{spec.repo}: {base} requires status checks",
                        f"in the repository's branch protection or ruleset for {base}, require the CI checks "
                        "(the gate merges only what the host says passed)",
                        blocking=spec.gate_merges and not spec.owner_merges)]  # fmt: skip

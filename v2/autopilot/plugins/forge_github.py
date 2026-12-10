@@ -50,6 +50,7 @@ from autopilot.kernel.interfaces import (
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _CLAIMS = "refs/autopilot/claims/"
+TRUSTED_REVIEW_BOTS = frozenset({"github-actions[bot]", "github-actions"})
 _LESSONS = "refs/autopilot/lessons/"
 _HOST_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 _LESSON_TEXT_LIMIT = 32_000
@@ -145,6 +146,7 @@ class GitHubForge:
     git: str = "git"
     name: str = "github"
     clock: Callable[[], float] = time.time  # seconds since the epoch: how long ago a required check failed
+    extra_required_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     _claim_texts: dict[str, str] = field(default_factory=dict, repr=False)  # claim commit -> its message
     _lesson_texts: dict[str, str] = field(default_factory=dict, repr=False)  # lesson commit -> its message
 
@@ -461,8 +463,98 @@ class GitHubForge:
         allowed: dict[str, bool] = {}
         for note in found:
             if note.author and note.author not in allowed:
-                allowed[note.author] = self._may_write(repo, note.author, unknown_is_no=True)
+                allowed[note.author] = (
+                    note.author in TRUSTED_REVIEW_BOTS or self._may_write(repo, note.author, unknown_is_no=True)
+                )
         return tuple(n for n in found if allowed.get(n.author))
+
+    def changes_requested(self, repo: str, number: int, head_sha: str) -> list[ReviewNote]:
+        """Active CHANGES_REQUESTED reviews on ``head_sha`` from writers or trusted GitHub Actions bots."""
+        repo = _repo(repo)
+        reviews = self._get_all(f"/repos/{repo}/pulls/{int(number)}/reviews")
+        latest: dict[str, dict[str, object]] = {}
+        allowed: dict[str, bool] = {}
+        for item in reviews:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), int):
+                continue
+            state = str(item.get("state") or "")
+            if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                continue
+            author = str((item.get("user") or {}).get("login") or "")
+            if not author:
+                continue
+            if author not in allowed:
+                allowed[author] = author in TRUSTED_REVIEW_BOTS or self._may_write(repo, author, unknown_is_no=True)
+            if allowed[author]:
+                latest[author] = item
+        blocking: list[ReviewNote] = []
+        for author, item in latest.items():
+            if str(item.get("state") or "") != "CHANGES_REQUESTED":
+                continue
+            commit = str(item.get("commit_id") or "")
+            if commit and commit != head_sha:
+                continue
+            body = str(item.get("body") or "").strip() or "Changes requested."
+            blocking.append(ReviewNote(f"review:{item['id']}", author, body, commit or head_sha, ""))
+        return blocking
+
+    def unresolved_review_threads(self, repo: str, number: int) -> list[dict[str, object]]:
+        """Unresolved GraphQL review threads started by writers or trusted bots."""
+        owner, name = _repo(repo).split("/", 1)
+        query = (
+            "query($owner: String!, $name: String!, $number: Int!) {"
+            " repository(owner: $owner, name: $name) {"
+            " pullRequest(number: $number) {"
+            " reviewThreads(first: 50) { nodes { id isResolved path line"
+            " comments(first: 5) { nodes { databaseId body author { __typename login } } } } } } } }"
+        )
+        variables = {"owner": owner, "name": name, "number": int(number)}
+        reply = self._call("POST", "/graphql", {"query": query, "variables": variables})
+        if reply.status >= 400 or not isinstance(reply.body, dict):
+            return []
+        pr = (((reply.body.get("data") or {}).get("repository") or {}).get("pullRequest")) or {}
+        nodes = (pr.get("reviewThreads") or {}).get("nodes") or []
+        out: list[dict[str, object]] = []
+        allowed: dict[str, bool] = {}
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("isResolved"):
+                continue
+            tid = str(node.get("id") or "")
+            comments = (node.get("comments") or {}).get("nodes") or []
+            if not tid or not comments or not isinstance(comments[0], dict):
+                continue
+            first = comments[0]
+            author_obj = first.get("author") or {}
+            login = str(author_obj.get("login") or "") if isinstance(author_obj, dict) else ""
+            if not login:
+                continue
+            is_bot = login in TRUSTED_REVIEW_BOTS or (
+                isinstance(author_obj, dict) and author_obj.get("__typename") == "Bot"
+            )
+            if login not in allowed:
+                allowed[login] = login in TRUSTED_REVIEW_BOTS or self._may_write(repo, login, unknown_is_no=True)
+            if not allowed[login]:
+                continue
+            out.append({
+                "id": tid,
+                "path": str(node.get("path") or ""),
+                "line": node.get("line"),
+                "author": login,
+                "body": str(first.get("body") or ""),
+                "is_bot": is_bot,
+            })
+        return out
+
+    def resolve_review_threads(self, repo: str, thread_ids: Sequence[str]) -> None:
+        """Resolve addressed GitHub review threads via GraphQL."""
+        _repo(repo)
+        mutation = (
+            "mutation($threadId: ID!) {"
+            " resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }"
+        )
+        for tid in thread_ids:
+            if tid:
+                self._call("POST", "/graphql", {"query": mutation, "variables": {"threadId": str(tid)}})
 
     def check_state(self, repo: str, sha: str, base_branch: str, *, settle: bool = True) -> CheckState:
         repo = _repo(repo)
@@ -526,7 +618,7 @@ class GitHubForge:
         it (both count on GitHub). Raises when either cannot be read, so a check is never taken as not required
         for want of reading the rule."""
         branch = _quote(_branch(base_branch))
-        required: set[str] = set()
+        required: set[str] = {c for c in self.extra_required_checks.get(repo, ()) if c}
         protection = self._get(f"/repos/{repo}/branches/{branch}/protection/required_status_checks")
         if isinstance(protection, dict):
             required |= set(_names(protection.get("checks"), "context"))

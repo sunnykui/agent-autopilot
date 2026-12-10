@@ -254,6 +254,9 @@ class FakeForge:
     claims: dict[tuple[str, int], ClaimRef] = field(default_factory=dict)  # refs/autopilot/claims/<issue>
     claim_error: Exception | None = None  # what reading the claims raises, when set
     lesson_refs_store: dict[tuple[str, str], ClaimRef] = field(default_factory=dict)  # refs/autopilot/lessons/<host>
+    blocking_reviews: dict[tuple[str, int, str], list[ReviewNote]] = field(default_factory=dict)
+    unresolved_threads: dict[tuple[str, int], list[dict[str, object]]] = field(default_factory=dict)
+    resolved_thread_ids: list[str] = field(default_factory=list)
     _claim_seq: int = 0
     _fail: tuple[bool, bool] = (False, False)
 
@@ -359,6 +362,24 @@ class FakeForge:
         if self.read_error is not None:
             raise self.read_error
         return tuple(n for n in self.reviews.get((repo, number), ()) if n.author not in self.readers)
+
+    def changes_requested(self, repo: str, number: int, head_sha: str) -> list[ReviewNote]:
+        if self.read_error is not None:
+            raise self.read_error
+        return list(self.blocking_reviews.get((repo, number, head_sha), ()))
+
+    def unresolved_review_threads(self, repo: str, number: int) -> list[dict[str, object]]:
+        if self.read_error is not None:
+            raise self.read_error
+        return [
+            t for t in self.unresolved_threads.get((repo, number), ()) if t.get("id") not in self.resolved_thread_ids
+        ]
+
+    def resolve_review_threads(self, repo: str, thread_ids: Sequence[str]) -> None:
+        del repo
+        for tid in thread_ids:
+            if tid and tid not in self.resolved_thread_ids:
+                self.resolved_thread_ids.append(str(tid))
 
     def may_write(self, repo: str, actor: str) -> bool:
         if self.read_error is not None:

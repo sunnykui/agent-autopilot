@@ -397,6 +397,12 @@ def build(path: Path) -> Gate:
             held=lambda repo: repos[repo].hold if repo in repos else "unknown repository",
         )
 
+    extra_checks = {
+        name: tuple(str(c) for c in per_repo[name]["checks.required"] if str(c))  # type: ignore[union-attr]
+        for name in repos
+    }
+    if hasattr(forge, "extra_required_checks"):
+        forge.extra_required_checks = extra_checks
     runs_here = {name: spec for name, spec in accept_raw.items() if not spec.handoff}  # the rest: another host's
     brake = Brake(
         ledger,
@@ -567,10 +573,16 @@ def _doctor(
         out = []
         for name, cfg in repos.items():
             block = _table(_table(raw, "repos", "").get(name, {}), "doctor", f'repos."{name}"')
-            out.append(RepoSpec(name, cfg.base_branch, int(block.get("reviews", 0)),
-                                bool(per_repo[name]["doctor.gate_merges"]),
-                                bool(per_repo[name]["merge.by_owner"]),
-                                block.get("admin_merge") is True))  # fmt: skip
+            checks_req = tuple(
+                str(c) for c in per_repo[name]["checks.required"] if str(c)  # type: ignore[union-attr]
+            )
+            out.append(RepoSpec(
+                name, cfg.base_branch, int(block.get("reviews", 0)),
+                bool(per_repo[name]["doctor.gate_merges"]),
+                bool(per_repo[name]["merge.by_owner"]),
+                block.get("admin_merge") is True,
+                checks_req,
+            ))
         return out
 
     return Doctor(
