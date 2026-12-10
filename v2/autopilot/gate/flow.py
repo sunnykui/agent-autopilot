@@ -17,7 +17,7 @@ import hashlib
 import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -396,6 +396,8 @@ class TicketFlow:
     ticket_files: Path | None = None  # where the images attached to tickets are saved (None: they are not fetched)
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
     _context_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # ticket -> last refresh
+    # ticket -> when its linked material was last read, when that read changed nothing and so was not written
+    _context_read: dict[str, float] = field(default_factory=dict, init=False, repr=False)
     _views: dict[tuple[str, int], IssueView | None] = field(default_factory=dict, init=False, repr=False)
     # repo -> [first failure at, failed passes, told (0 or 1)]
     _trouble: dict[str, list[float]] = field(default_factory=dict, init=False, repr=False)
@@ -1312,11 +1314,11 @@ class TicketFlow:
         return {"decide": True} if cfg.decide_ambiguities else {}  # only when on: analysts without it keep working
 
     def _prior_arg(self, facts: Mapping[str, object]) -> dict[str, Any]:
-        """The earlier analysis of this ticket, when it holds evidence of an investigation: a new analysis (an
-        edit, a comment) builds on it instead of looking into the same things again. Only when there is one:
-        analysts without the parameter keep working."""
+        """The earlier analysis of this ticket, with or without evidence of an investigation: a new analysis (an
+        edit, a comment) revises its plan and cases instead of starting over, and does not look into the same
+        things again. Only when there is one: analysts without the parameter keep working."""
         found = Analysis.from_fact(facts.get("analysis"))
-        return {"prior": found} if found is not None and found.evidence else {}
+        return {"prior": found} if found is not None else {}
 
     def _files_arg(self, ticket: str, facts: Mapping[str, object]) -> dict[str, Any]:
         found = self._images(ticket, facts)
@@ -3186,12 +3188,21 @@ class TicketFlow:
             return
         self._context_seen[ticket] = now
         before = TicketContext.from_fact(facts.get("context"))
+        # The last read that changed nothing was not written: its time still decides when to read the links again.
+        read = before
+        if before is not None:
+            read = replace(before, read_at=max(before.read_at, self._context_read.get(ticket, 0.0)))
         pages = self.pages(cfg.read_hosts) if cfg.read_hosts else None
-        found = collect(self.forge, cfg.repo, number, body, pages=pages, now=now, previous=before,
+        found = collect(self.forge, cfg.repo, number, body, pages=pages, now=now, previous=read,
                         image_dir=self._image_dir(ticket), readable=(*self.repos, *cfg.read_repos),
                         protected=cfg.protected)  # fmt: skip
-        if found != before:
-            self._fact(ticket, context=found.to_fact())
+        # Only what the context says counts: reading the same comments, links and images again (a new ``read_at``
+        # alone) wrote a new fact every half hour per ticket and grew the ledger for nothing.
+        if before is not None and replace(found, read_at=0.0) == replace(before, read_at=0.0):
+            self._context_read[ticket] = found.read_at
+            return
+        self._context_read.pop(ticket, None)
+        self._fact(ticket, context=found.to_fact())
 
     def _refresh_running(self, cfg: RepoConfig) -> None:
         """With every slot taken nothing is claimed, but edits to the tickets being worked still count: the issues

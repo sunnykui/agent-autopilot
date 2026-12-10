@@ -17,6 +17,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from typing import TypeGuard
 
 from autopilot.gate.review import BLOCKING, CATEGORIES, fence_for
 from autopilot.kernel.interfaces import (
@@ -341,12 +342,20 @@ def learn(
     return lessons
 
 
+def stored_lesson(raw: object, repo: str) -> TypeGuard[dict[str, object]]:
+    """Whether a lesson fact ``raw`` belongs to ``repo`` and is still worth reading back. Lessons stored before
+    :func:`process_platitude` existed may be generic process advice: those are left out wherever lessons are read
+    (the writer's hints, the checklist, the report), so they never reach a model or the owner again."""
+    return isinstance(raw, dict) and raw.get("repo") == repo and not process_platitude(str(raw.get("text", "")))
+
+
 def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
-    """Every lesson learned in ``repo``, oldest first (for the checklist, SPEC §7 upgrade ladder)."""
+    """Every lesson learned in ``repo``, oldest first (for the checklist, SPEC §7 upgrade ladder, and the report),
+    generic process advice left out (:func:`stored_lesson`)."""
     out = []
     for event in ledger.events(kind=EventKind.FACT):
         raw = event.payload.get(LESSON)
-        if isinstance(raw, dict) and raw.get("repo") == repo:
+        if stored_lesson(raw, repo):
             out.append({k: str(raw[k]) for k in ("category", "scope", "text", "source")})
     return out
 
@@ -356,16 +365,17 @@ def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float 
 
     With ``now``: a lesson whose kind (category and scope) has not come up again for ``LESSON_DAYS`` days is left
     out, so the list stays short. A new lesson of the same kind is the recurrence that keeps the older ones alive.
+    Generic process advice is neither shown nor counted as a recurrence (:func:`stored_lesson`).
     """
     found: list[Lesson] = []
     latest: dict[tuple[str, str], float] = {}
     for event in ledger.events(kind=EventKind.FACT):
         raw = event.payload.get(LESSON)
-        if isinstance(raw, dict) and raw.get("repo") == repo:
+        if stored_lesson(raw, repo):
             latest[(str(raw["category"]), str(raw["scope"]))] = event.ts
     for event in reversed(ledger.events(kind=EventKind.FACT)):
         raw = event.payload.get(LESSON)
-        if isinstance(raw, dict) and raw.get("repo") == repo:
+        if stored_lesson(raw, repo):
             kind = (str(raw["category"]), str(raw["scope"]))
             if now is not None and now - latest[kind] > LESSON_DAYS * 86400:
                 continue

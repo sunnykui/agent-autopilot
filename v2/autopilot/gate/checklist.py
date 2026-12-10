@@ -187,7 +187,20 @@ def entries(ledger: Ledger, repo: str | None = None) -> list[Entry]:
             to = str(change["to"])
             question = str(change.get("question") or "") if to == BLOCK else old.question
             found[old.id] = replace(old, status=to, question=question)
-    return sorted(found.values(), key=lambda e: (e.repo, e.category))
+    return sorted(filter(None, map(_without_platitudes, found.values())), key=lambda e: (e.repo, e.category))
+
+
+def _without_platitudes(entry: Entry) -> Entry | None:
+    """An unsigned entry made from lessons, without the examples that are generic process advice; ``None`` when
+    every example was (an entry written before ``retro.process_platitude`` existed: nothing to check, so nothing
+    to offer the owner). A signed entry (blocking or retired) and a seeded one (its own question) stay as they are:
+    only a signature changes those."""
+    from autopilot.gate.retro import process_platitude  # here: retro imports review, which imports this module
+
+    if entry.status != REPORT or entry.check or not entry.examples:
+        return entry
+    kept = tuple(x for x in entry.examples if not process_platitude(x))
+    return replace(entry, examples=kept) if kept else None
 
 
 def _batches(ledger: Ledger) -> list[tuple[float, dict[str, object]]]:
@@ -214,9 +227,13 @@ def propose(ledger: Ledger, repo: str, lessons: Sequence[Mapping[str, str]]) -> 
     ``lessons``: every lesson of ``repo`` (category, scope, text, source), oldest first. An entry the
     owner made blocking or retired is never changed here: only a signed batch changes it.
     """
+    from autopilot.gate.retro import process_platitude  # here: retro imports review, which imports this module
+
     current = {e.id: e for e in entries(ledger, repo)}
     by_category: dict[str, list[Mapping[str, str]]] = {}
     for lesson in lessons:
+        if process_platitude(lesson["text"]):  # generic process advice is no source and no example
+            continue
         if lesson["category"] in QUESTIONS:  # "other" has no class, so nothing to check for
             by_category.setdefault(lesson["category"], []).append(lesson)
     new = []

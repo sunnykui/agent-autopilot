@@ -156,6 +156,36 @@ class ContextReachesTheModelsTest(Harness):
         assert found is not None
         self.assertEqual([c.body for c in found.comments], ["Use the new helper instead"])
 
+    def test_a_refresh_that_only_reads_the_same_material_again_writes_no_new_context_fact(self) -> None:
+        self.set_issue("Fix add(), see #7")
+        self.forge.threads[(REPO, 7)] = self.view(7)
+        flow, _ = self.analysed()
+        flow.run_once()
+
+        def written() -> int:
+            return sum("context" in e.payload for e in self.ledger.events(kind=EventKind.FACT, ticket_id=TICKET))
+
+        start = written()
+        for _ in range(3):  # each time the linked material is read again and has not changed
+            self.h.now[0] += references.REFRESH_SECONDS + 1
+            flow._refresh_context(TICKET, "Fix add(), see #7", force=True)
+        self.assertEqual(written(), start)
+        self.forge.threads[(REPO, 7)] = self.view(7, "closed")
+        self.h.now[0] += 60
+        flow._refresh_context(TICKET, "Fix add(), see #7", force=True)
+        self.assertEqual(written(), start)  # read a minute ago (not stored): not read again yet
+        self.h.now[0] += references.REFRESH_SECONDS
+        flow._refresh_context(TICKET, "Fix add(), see #7", force=True)
+        self.assertEqual(written(), start + 1)  # the linked issue changed: written
+        self.forge.talk[(REPO, 1)] = [Comment("me", "Only integers")]
+        self.h.now[0] += 1
+        flow._refresh_context(TICKET, "Fix add(), see #7", force=True)
+        self.assertEqual(written(), start + 2)  # a new comment: written
+        found = TicketContext.from_fact(self.ledger.facts(TICKET).get("context"))
+        assert found is not None
+        self.assertIn("closed", found.sources[0].text)
+        self.assertEqual([c.body for c in found.comments], ["Only integers"])
+
     def test_a_link_that_could_not_be_read_is_listed_and_the_analysis_is_told_what_to_do(self) -> None:
         self.set_issue("Do what https://example.org/design says, and see o/other#4")
         flow, analyst = self.analysed()

@@ -12,7 +12,7 @@ from pathlib import Path
 
 from autopilot.gate import checklist, seeds, tuning
 from autopilot.gate.flow import is_high_risk
-from autopilot.gate.retro import LESSON, LESSON_DAYS, Numbers, learn, lessons_for, parse_lessons
+from autopilot.gate.retro import LESSON, LESSON_DAYS, Numbers, learn, lessons_for, lessons_in, parse_lessons
 from autopilot.kernel.config import ConfigError
 from autopilot.kernel.interfaces import EndReason
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
@@ -69,6 +69,21 @@ class LessonLifeTest(LedgerCase):
         self.assertEqual(lessons_for(self.ledger, "o/three", now=self.now[0]), [])
         # What the checklist is made from is per repository too: o/one's lesson counts nowhere else.
         self.assertEqual(len(checklist.propose(self.ledger, "o/two", [])), 0)
+
+    def test_generic_advice_stored_before_the_filter_is_never_read_back(self) -> None:
+        self.lesson(REPO, "Assert the 422 body of POST /orders, not only the status.")
+        self.lesson(REPO, "Walk through the changed behavior against the ticket requirements before handing in.")
+        self.lesson(REPO, "Run the tests and review your changes.", scope="")
+        concrete = ["Assert the 422 body of POST /orders, not only the status."]
+        self.assertEqual([x.text for x in lessons_for(self.ledger, REPO, now=self.now[0])], concrete)
+        self.assertEqual([x["text"] for x in lessons_in(self.ledger, REPO)], concrete)
+
+    def test_generic_advice_does_not_keep_an_older_lesson_of_its_kind_alive(self) -> None:
+        self.lesson(REPO, "Assert the 422 body of POST /orders.")
+        self.now[0] += 25 * DAY
+        self.lesson(REPO, "Double-check the requirements before you push.")  # same kind, but says nothing
+        self.now[0] += 25 * DAY
+        self.assertEqual(lessons_for(self.ledger, REPO, now=self.now[0]), [])
 
     def test_every_lesson_keeps_the_folder_its_change_was_in(self) -> None:
         text = json.dumps({"lessons": [{"category": "tests", "text": "Cover the empty list."}]})

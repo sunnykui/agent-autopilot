@@ -390,6 +390,31 @@ class FlowTest(unittest.TestCase):
         assert stored is not None
         self.assertEqual((stored.plan, "step 3 returns null" in stored.evidence), ("p2", True))
 
+    def test_an_edited_ticket_without_investigation_evidence_still_gets_its_earlier_analysis_as_prior(self) -> None:
+        h = test_flow.FlowTest("test_issue_to_merge")
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        blocked = verdict(verdict="blocked", reasons=["the criteria contradict each other"], cases=[], plan="p1")
+        agent = test_flow.ScriptedReviewer("analyst-family", [blocked, verdict(plan="p2")], name="analyst")
+        flow = h.flow()
+        flow.analysts = [agent]
+        flow.analyst = lambda repo: Analyst(h.mirror, h.ledger, h.rooms, timeout_seconds=60, sleep=lambda s: None)
+        flow.run_once()
+        self.assertEqual(len(agent.seen), 1)
+        first = Analysis.from_fact(h.ledger.facts("o/r#1")["analysis"])
+        assert first is not None
+        self.assertEqual(first.evidence, "")  # no investigation ran: nothing but the plan and the reasons
+        old = h.forge.open_issues[REPO][0]
+        h.forge.open_issues[REPO][0] = Issue(old.number, old.title, "narrowed", old.labels, old.assignees)
+        flow.resume("o/r#1")
+        flow.run_once()
+        self.assertEqual(len(agent.seen), 2)
+        hints = "\n".join(agent.seen[1].hints)
+        self.assertIn("Earlier analysis", hints)
+        self.assertIn("the criteria contradict each other", hints)
+        self.assertIn("EARLIER ANALYSIS", agent.seen[1].instructions)
+        self.assertNotIn("INVESTIGATE calls", agent.seen[1].instructions)  # no evidence: no word about lookups
+
     def test_a_blocked_ticket_carries_the_findings_to_the_issue(self) -> None:
         h = test_flow.FlowTest("test_issue_to_merge")
         h.setUp()

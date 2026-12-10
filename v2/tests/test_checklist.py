@@ -82,6 +82,38 @@ class LadderTest(unittest.TestCase):
                            lesson("o/r#2", "api", text="Check empty lists."))  # fmt: skip
         self.assertEqual(entry.examples, ("Check empty lists.",))
 
+    def test_generic_process_advice_neither_counts_as_a_source_nor_becomes_an_example(self) -> None:
+        vague = "Walk through the changed behavior against the ticket requirements before handing in."
+        self.assertEqual(checklist.propose(self.ledger, REPO, [lesson("o/r#1", "api", text=vague),
+                                                               lesson("o/r#2", "api", text=vague)]), [])  # fmt: skip
+        self.assertEqual(checklist.entries(self.ledger, REPO), [])
+        entry = self.entry(lesson("o/r#1", "api", text=vague), lesson("o/r#2", "api", text="Check empty lists."),
+                           lesson("o/r#3", "api", text="An empty cart_items list must answer 422."))  # fmt: skip
+        self.assertEqual(entry.sources, ("o/r#2", "o/r#3"))
+        self.assertEqual(entry.examples, ("An empty cart_items list must answer 422.", "Check empty lists."))
+
+    def test_a_stored_proposal_made_of_generic_advice_is_never_offered_for_signing(self) -> None:
+        vague = ("Walk through the changed behavior against the ticket requirements.", "Run the tests before you push.")
+        old = checklist.Entry("vague1", REPO, "edge_cases", "api", vague, ("o/r#1", "o/r#2"))
+        self.ledger.record(EventKind.FACT, checklist.PREFIX + old.id, {"entry": asdict(old)})
+        mixed = checklist.Entry("mixed1", REPO, "tests", "api", (vague[0], "Assert the 422 body."), ("o/r#1", "o/r#2"))
+        self.ledger.record(EventKind.FACT, checklist.PREFIX + mixed.id, {"entry": asdict(mixed)})
+        for n in range(3, 6):  # enough hits that both would be ready to block
+            self.hit(f"o/r#{n}", "api/a.py", *([finding("api/a.py"), finding("api/a.py", "tests")] if n == 3 else []))
+        (kept,) = checklist.entries(self.ledger, REPO)
+        self.assertEqual((kept.id, kept.examples), ("mixed1", ("Assert the 422 body.",)))
+        self.assertEqual([c["id"] for c in checklist.batch(self.ledger, REPO)], ["mixed1"])
+
+    def test_a_signed_blocking_check_keeps_its_examples_even_when_they_are_generic(self) -> None:
+        vague = ("Walk through the changed behavior against the ticket requirements.",)
+        signed = checklist.Entry("signed1", REPO, "edge_cases", "api", vague, ("o/r#1", "o/r#2"))
+        self.ledger.record(EventKind.FACT, checklist.PREFIX + signed.id, {"entry": asdict(signed)})
+        batch_ = {"approval": "req1", "repo": REPO,
+                  "changes": [{"id": "signed1", "to": BLOCK, "question": checklist.QUESTIONS["edge_cases"]}]}
+        self.ledger.record(EventKind.FACT, checklist.BATCH, {"batch": batch_})
+        (blocking,) = checklist.required(self.ledger, REPO, ["api/a.py"])
+        self.assertEqual((blocking.id, blocking.status, blocking.examples), ("signed1", BLOCK, vague))
+
     def test_a_hit_needs_a_reviewed_change_and_says_whether_it_mattered(self) -> None:
         entry = self.entry(lesson("o/r#1", "api"), lesson("o/r#2", "api/x"))
         self.hit("o/r#1", "api/a.py", finding("api/a.py"))  # its own source
