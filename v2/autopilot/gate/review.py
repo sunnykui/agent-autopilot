@@ -375,6 +375,54 @@ class Delta:
 _HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
+PROMPT_DIFF_MAX_CHARS = 350_000
+REWORK_DIFF_MAX_CHARS = 120_000
+ISSUE_HINT_MAX_CHARS = 100_000
+
+
+def _fit_diff_for_prompt(diff: str, limit: int = PROMPT_DIFF_MAX_CHARS) -> str:
+    """Keep an inline diff within reviewer CLI input limits while preserving the full file-level stat."""
+    if len(diff) <= limit:
+        return diff
+    files: list[tuple[str, int, int]] = []
+    cur: str | None = None
+    added = removed = 0
+    for row in diff.splitlines():
+        if row.startswith("diff "):
+            if cur is not None:
+                files.append((cur, added, removed))
+            cur = _diff_target(row) or row
+            added = removed = 0
+        elif cur is not None:
+            if row.startswith("+") and not row.startswith("+++"):
+                added += 1
+            elif row.startswith("-") and not row.startswith("---"):
+                removed += 1
+    if cur is not None:
+        files.append((cur, added, removed))
+    stat_lines = [f"  {path} (+{a}/-{r})" for path, a, r in files[:200]]
+    if len(files) > 200:
+        stat_lines.append(f"  ... ({len(files) - 200} more files)")
+    header = (
+        f"[inline diff truncated to fit reviewer input limit: {len(diff):,} chars total across {len(files)} files; "
+        f"inspect remaining files directly in the read-only repository]\n"
+        + "\n".join(stat_lines)
+        + "\n\n"
+    )
+    budget = max(1000, limit - len(header) - 120)
+    cut = diff[:budget]
+    nl = cut.rfind("\n")
+    if nl > budget // 2:
+        cut = cut[:nl]
+    return header + cut + f"\n\n[... diff truncated ({len(diff) - len(cut):,} more chars) ...]"
+
+
+def _fit_issue_hint(issue_text: str, limit: int = ISSUE_HINT_MAX_CHARS) -> str:
+    if len(issue_text) <= limit:
+        return issue_text
+    return issue_text[:limit] + f"\n\n[... issue text truncated ({len(issue_text) - limit:,} more chars) ...]"
+
+
 def parse_delta(diff: str) -> Delta:
     """The changed places of a unified diff (as ``Mirror.diff`` prints it)."""
     lines: dict[str, set[int]] = {}
@@ -710,13 +758,15 @@ class Reviewer:
         prompt = (INCREMENTAL_NOTE if delta else REWORK_NOTE.format(since=since[:12], head=head[:12]) if only else "")
         if fix_forward is not None:
             prompt = fix_forward.note() + prompt
+        shown_prompt = _fit_diff_for_prompt(shown, PROMPT_DIFF_MAX_CHARS)
+        since_prompt = "" if only else _fit_diff_for_prompt(since_text, REWORK_DIFF_MAX_CHARS)
         prompt += PROMPT.format(
             title=title.replace("\n", " ")[:300],
             base=(delta[0] if delta else since if only else base)[:12],
             head=head[:12],
-            diff=shown,
-            fence=fence_for(shown),
-            earlier=self._earlier(previous, since, head, "" if only else since_text) if later else "",
+            diff=shown_prompt,
+            fence=fence_for(shown_prompt),
+            earlier=self._earlier(previous, since, head, since_prompt) if later else "",
             categories=" | ".join(f'"{c}"' for c in CATEGORIES),
             questions=questions(checklist),
         )
@@ -732,7 +782,7 @@ class Reviewer:
             stage_ticket_files(room, files or {})  # the ticket's images, next to the repository
             result = agent.run(
                 room,
-                TaskPackage(ticket_id, prompt, hints=(f"The ticket as filed:\n{issue_text}",), read_only=True),
+                TaskPackage(ticket_id, prompt, hints=(f"The ticket as filed:\n{_fit_issue_hint(issue_text)}",), read_only=True),
                 Budget(self.timeout_seconds),
             )
         finally:
@@ -845,8 +895,9 @@ class Reviewer:
         diff = _prompt_diff(self.mirror.diff(base, head, max_bytes=self.max_diff_bytes))
         listing = "\n".join(f"F{n}: {text}" for n, text in enumerate(findings, 1))
         said = "\n".join(f"- {d}" for d in disputes)
+        diff_prompt = _fit_diff_for_prompt(diff, PROMPT_DIFF_MAX_CHARS)
         prompt = ADJUDICATION.format(
-            title=title.replace("\n", " ")[:300], base=base[:12], head=head[:12], diff=diff, fence=fence_for(diff),
+            title=title.replace("\n", " ")[:300], base=base[:12], head=head[:12], diff=diff_prompt, fence=fence_for(diff_prompt),
             findings=listing, disputes=said,
         )  # fmt: skip
         room = self.rooms.open(Role.REVIEW)
@@ -855,7 +906,7 @@ class Reviewer:
             stage_ticket_files(room, files or {})
             result = agent.run(
                 room,
-                TaskPackage(ticket_id, prompt, hints=(f"The ticket as filed:\n{issue_text}",), read_only=True),
+                TaskPackage(ticket_id, prompt, hints=(f"The ticket as filed:\n{_fit_issue_hint(issue_text)}",), read_only=True),
                 Budget(self.timeout_seconds),
             )
         finally:
@@ -890,9 +941,10 @@ class Reviewer:
         shown_analysis = redact(analysis) or "(no analysis was made before work)"
         shown_earlier = redact("\n".join(earlier)) or "(none)"
         listing = redact("\n".join(f"F{n}: {text}" for n, text in enumerate(findings, 1)))
+        diff_prompt = _fit_diff_for_prompt(diff, PROMPT_DIFF_MAX_CHARS)
         prompt = TRIAGE.format(
-            title=" ".join(redact(title).split())[:300], base=base[:12], head=head[:12], diff=diff,
-            fence=fence_for(diff), analysis=shown_analysis, analysis_fence=fence_for(shown_analysis),
+            title=" ".join(redact(title).split())[:300], base=base[:12], head=head[:12], diff=diff_prompt,
+            fence=fence_for(diff_prompt), analysis=shown_analysis, analysis_fence=fence_for(shown_analysis),
             earlier=shown_earlier, earlier_fence=fence_for(shown_earlier), findings=listing,
             findings_fence=fence_for(listing),
         )  # fmt: skip

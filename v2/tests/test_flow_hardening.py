@@ -85,5 +85,23 @@ class VerifyOnlyProjectTest(unittest.TestCase):
             self.assertIn("/node_modules/", excl)
             self.assertIn("/apps/api/node_modules/", excl)
 
+    def test_fit_diff_for_prompt_caps_large_diff_with_file_stat(self) -> None:
+        from autopilot.gate.review import _fit_diff_for_prompt
+
+        small = "diff --git a/a.ts b/a.ts\n+hello\n"
+        self.assertEqual(_fit_diff_for_prompt(small, limit=1000), small)
+
+        big = (
+            "diff --git a/src/a.ts b/src/a.ts\n"
+            + ("-old line\n" * 500)
+            + "diff --git a/src/b.ts b/src/b.ts\n"
+            + ("+new line\n" * 500)
+        )
+        capped = _fit_diff_for_prompt(big, limit=2000)
+        self.assertLessEqual(len(capped), 2200)
+        self.assertIn("src/a.ts (+0/-500)", capped)
+        self.assertIn("src/b.ts (+500/-0)", capped)
+        self.assertIn("diff truncated", capped)
+
 if __name__ == "__main__":
     unittest.main()
