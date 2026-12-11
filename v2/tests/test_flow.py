@@ -1667,6 +1667,56 @@ class FlowTest(unittest.TestCase):
         self.assertIs(results[ticket], Step.PUBLISHED)  # reworked in the same pass and pushed again
         self.assertIn("CI checks failed", self.writer.started[-1].instructions)
 
+    def test_a_body_only_answer_after_the_base_moved_pushes_the_brought_up_head(self) -> None:
+        # A field ticket (2026-12-10): CI failed, main had moved, the writer round first brought the
+        # change up to it (a new head, not pushed), then the writer only rewrote the PR body. The gate refreshed the
+        # body as if that head were on the pull request and the next look called the old head an outside change.
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        old = self.head_of(ticket)
+        self.forge.checks[(REPO, old)] = CheckState.FAILED
+        (self.origin / "README.md").write_text("other work\n")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-qm", "another ticket")
+        self.writer.script = "true"  # no code change: the CI failure was the PR body's
+        self.writer.final_text = "Only the body.\n<pr-body>\n## 改了什么\nthe body the CI gate asked for\n</pr-body>"
+        self.assertEqual(dict(flow.run_once())[ticket], Step.PUBLISHED)
+        new = self.head_of(ticket)
+        self.assertNotEqual(new, old)  # brought up to the moved base
+        pull = self.forge.find_pull_request(REPO, branch_of(ticket))
+        assert pull is not None
+        self.assertEqual(pull.head_sha, new)  # what the ledger calls published is what is on the pull request
+        self.assertIn("the body the CI gate asked for", self.forge.bodies[(REPO, pull.number)])
+        self.forge.checks[(REPO, new)] = CheckState.PASSED
+        self.now[0] += 60.0
+        self.assertEqual(flow.run_once(), [(ticket, Step.MERGED)])
+
+    def test_a_published_ticket_holding_a_candidate_never_pushed_pushes_it_instead_of_asking(self) -> None:
+        # The state that field ticket was left in: published, its pull request at the gate's own last push, the
+        # ledger at a newer candidate brought up to a moved base and never pushed; the owner's resume brought it
+        # back to the same "changed outside the gate". Not an outside change: the candidate is pushed.
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        old = self.head_of(ticket)
+        (self.origin / "README.md").write_text("other work\n")
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-qm", "another ticket")
+        self.assertIs(flow._sync_base(ticket, flow.repos[REPO], running=True, why="", keep_findings=True), Step.AGAIN)
+        new = self.head_of(ticket)
+        self.assertNotEqual(new, old)
+        flow._wait_human(ticket, "pull request #1 changed outside the gate")  # what the old code did
+        self.assertIs(flow.resume(ticket), State.PUBLISHED)
+        self.assertEqual(flow.run_once(), [(ticket, Step.REWORK), (ticket, Step.PUBLISHED)])
+        pull = self.forge.find_pull_request(REPO, branch_of(ticket))
+        assert pull is not None
+        self.assertEqual(pull.head_sha, new)
+        # A head on the pull request that the gate never pushed is still somebody else's change.
+        self.forge.pulls[(REPO, pull.number)] = replace(pull, head_sha="f" * 40)
+        self.assertIs(flow.settle(ticket), Step.WAITING)
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+
     def test_intake_honours_labels_and_slots(self) -> None:
         self.forge.open_issues[REPO] = []
         self.issue(3, "no label")

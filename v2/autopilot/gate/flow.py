@@ -2450,6 +2450,19 @@ class TicketFlow:
             if pull is not None and pull.closed and not pull.merged:
                 # Someone closed it without merging: say so once; never merge into it or push to it again.
                 return self._wait_human(ticket, f"pull request #{number} was closed without merging")
+            if (
+                state is State.PUBLISHED and pull is not None and not pull.merged and pull.head_sha != head
+                and pull.head_sha == self.ledger.last_pushed(ticket, f"{cfg.repo}:{pull.head_branch}")
+            ):
+                # The pull request shows the gate's own last push, the ticket a candidate made after it and never
+                # pushed (brought up to a moved base, then only the body was rewritten): nobody changed anything
+                # outside; the candidate goes back to be judged and pushed.
+                try:
+                    self.ledger.move_ticket(ticket, State.RUNNING, reason=f"candidate {head[:12]} was never pushed",
+                                            slot_limit=self.limits.slots)  # fmt: skip
+                except SlotsFull:
+                    return Step.PENDING
+                return Step.REWORK
             if pull is None or pull.merged or pull.head_sha != head:
                 return self._wait_human(ticket, f"pull request #{number} changed outside the gate")
             checks = self.forge.check_state(cfg.repo, head, cfg.base_branch)
@@ -2748,6 +2761,16 @@ class TicketFlow:
             title = f"change for issue {number}"
         branch = str(facts.get("branch") or branch_of(ticket))
         head = str(facts["head"])
+        try:
+            shown = self.forge.branch_head(cfg.repo, branch)
+        except ForgeTemporaryError as error:
+            return self._wait_resource(ticket, f"the code host did not answer: {error}"[:300])
+        if shown != head:
+            # The head is not the one on the pull request (the round brought the change up to a moved base, with
+            # no agent, before the writer only rewrote the body): it is judged and pushed like any candidate, the
+            # new body with it (``_push_and_open``). Only a pushed head is ever called published.
+            self._fact(ticket, pr_body=pr_body, feedback=[], hints=[])
+            return Step.AGAIN
         base = str(facts.get("base") or "")
         required = _int(facts.get("review_families")) or 1
         test_line = (

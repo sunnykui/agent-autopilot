@@ -681,6 +681,16 @@ class Ledger:
             raise LedgerError(f"no such intent: {op_id}")
         return _intent(row)
 
+    def last_pushed(self, ticket_id: str, target: str) -> str | None:
+        """The head the ticket's latest push to ``target`` (``repo:branch``) that is known to have happened put
+        there, or None: what the gate itself last showed on that branch."""
+        row = self._db.execute(
+            "SELECT op_id FROM intents WHERE ticket_id = ? AND kind = 'push' AND target = ? AND status = ?"
+            " ORDER BY updated_seq DESC LIMIT 1",
+            (ticket_id, target, IntentStatus.DONE.value),
+        ).fetchone()
+        return None if row is None else str(self.intent_detail(row[0]).get("sha") or "") or None
+
     def intent_detail(self, op_id: str) -> dict[str, object]:
         """What was recorded when the intent was prepared (needed to reconcile it)."""
         self.intent(op_id)
