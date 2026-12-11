@@ -2877,11 +2877,14 @@ class TicketFlow:
         if self.ledger.facts(ticket).get("checks_triggered") == head:
             return
         generation = self.ledger.generation()
-        try:
+        try:  # reading is not asking: a read refused or lost is tried again, never taken for a refused comment
             waiting = self.forge.unstarted_pr_checks(cfg.repo, head, cfg.base_branch)
-            if not waiting:
-                return
-            posted = self.forge.comments(cfg.repo, number)
+            posted = self.forge.comments(cfg.repo, number) if waiting else []
+        except (ForgeTemporaryError, ForgeRejected):
+            return
+        if not waiting:
+            return
+        try:
             for index, text in enumerate(cfg.trigger_comments):
                 tag = f"<!-- ap-trigger:{index}:{head} -->"
                 if not any(tag in body for body in posted):

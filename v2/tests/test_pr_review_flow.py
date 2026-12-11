@@ -10,14 +10,13 @@ from autopilot.gate.analysis import parse_tier
 from autopilot.gate.doctor import Doctor, RepoSpec
 from autopilot.gate.flow import Step, TicketFlow, parse_pr_body
 from autopilot.gate.testcheck import TestChecker, TestRules
-from autopilot.kernel.interfaces import BranchProtection, CheckState, ReviewNote
 from autopilot.kernel.config import ConfigError, Layer, LayerInput
+from autopilot.kernel.interfaces import BranchProtection, CheckState, ForgeRejected, ReviewNote
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeNotifier
 from autopilot.plugins.forge_github import GitHubForge, Response
-
 from tests import test_flow
 from tests.test_owner_comments import FlowFixture
 
@@ -124,6 +123,18 @@ class TriggerChecksTest(FlowFixture):
         self.assertEqual(self.pr_notes(), [])  # typecheck still running: nothing to ask for yet
         self.forge.unstarted[(REPO, head)] = ("ai-review",)
         self.flow().run_once()  # the same published ticket, followed by a flow without the option
+        self.assertEqual(self.pr_notes(), [])
+
+    def test_a_refused_read_is_tried_again_and_never_breaks_the_pass(self) -> None:
+        # Review 2026-12-11: a 401/403 on the read hit an unbound name in the refusal branch and broke settle.
+        flow, head = self.published(trigger_comments=("/review",))
+
+        def refused(repo: str, sha: str, base: str) -> tuple[str, ...]:
+            raise ForgeRejected("GET check-runs: 403")
+
+        self.forge.unstarted_pr_checks = refused  # type: ignore[method-assign, assignment]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertNotEqual(self.ledger.facts(TICKET).get("checks_triggered"), head)  # asked again next pass
         self.assertEqual(self.pr_notes(), [])
 
     def test_the_option_is_off_by_default_and_only_the_host_sets_it(self) -> None:
