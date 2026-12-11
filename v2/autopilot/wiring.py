@@ -685,8 +685,10 @@ def tests_config(raw: Mapping[str, object]) -> tuple[dict[str, tuple[bool, tuple
                 tests[name] = parse_tests(table, f'repos."{name}".tests')
             except ProjectError as error:
                 raise ConfigError(str(error)) from error
-            if not isinstance(required, bool) or (not required and (tests[name][0] or tests[name][1])):
-                raise ConfigError(f'repos."{name}".tests.required: false only with python = false and no projects')
+            python, projects = tests[name]
+            if not isinstance(required, bool) or (not required and (python or any(p.tool != "none" for p in projects))):
+                raise ConfigError(f'repos."{name}".tests.required: false only with python = false and no projects '
+                                  'other than verify-only ones (tool = "none")')
             if not required:
                 no_tests.add(name)
     return tests, no_tests
