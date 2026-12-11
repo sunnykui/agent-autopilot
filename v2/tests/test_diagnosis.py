@@ -3,10 +3,11 @@ retrying), plus the flow's use of it: waits that grow, a budget per class, signa
 
 from __future__ import annotations
 
+import tomllib
 import unittest
 from collections.abc import Callable
 
-from autopilot.gate import diagnosis
+from autopilot.gate import diagnosis, quota
 from autopilot.gate.diagnosis import FailureClass, classify, evidence, signature_of, wait_seconds, writer_signal
 from autopilot.gate.flow import Step, TicketFlow
 from autopilot.kernel.interfaces import (
@@ -272,6 +273,24 @@ class EnvironmentWaitTest(Harness):
         self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
         self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
         self.assertIn("out of quota", self.reason())
+        # Until the reset it named, with no run spent, no failure counted and nothing sent to the owner.
+        reset = quota.reset_time("resets 10:10am (America/Los_Angeles)", self.h.now[0])
+        self.assertIsNotNone(reset)
+        self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{reset:.0f}")
+        self.assertIn(self.facts().get("writer_runs"), (0, None))
+        self.assertIn(self.facts().get("writer_failures"), (0, None))
+        self.assertEqual(self.h.notifier.sent, [])
+
+    def test_a_claude_five_hour_limit_through_the_shipped_cli_rules_is_quota(self) -> None:
+        # The same incident one step earlier: claude -p reports the limit in its result (is_error, exit 1). The
+        # quota rule shipped in agents.example.toml read "hit your (\\w+ ){0,3}limit" and missed "5-hour".
+        from autopilot.plugins.agent_cli import spec_from_mapping
+        from tests.test_agent_cli import EXAMPLE
+
+        spec = spec_from_mapping("claude", tomllib.loads(EXAMPLE.read_text())["agents"]["claude"])
+        said = "You've hit your 5-hour limit \u00b7 resets 10:10am (America/Los_Angeles)"
+        own = [rule.reason for rule in spec.errors if rule.pattern.search(said)]
+        self.assertEqual(own[:1], [EndReason.QUOTA])
 
     def test_an_unknown_failure_is_tried_once_more_then_the_owner_hears_the_end_of_it(self) -> None:
         self.writer_fails("boom: an odd thing nobody has seen")
