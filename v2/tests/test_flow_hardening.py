@@ -23,5 +23,35 @@ class ScopeTokensTest(unittest.TestCase):
         self.assertGreaterEqual(MAX_BASE_SYNCS, 5)
 
 
+
+class VerifyOnlyProjectTest(unittest.TestCase):
+    def test_parse_verify_only_project_and_writer_note(self) -> None:
+        from autopilot.gate import jsprojects
+
+        python, projects = jsprojects.parse(
+            {
+                "python": False,
+                "projects": [
+                    {
+                        "dir": ".",
+                        "tool": "none",
+                        "node": "22",
+                        "install": ["pnpm install --frozen-lockfile"],
+                        "cache_inputs": ["package.json", "pnpm-lock.yaml"],
+                        "verify": "pnpm typecheck",
+                    }
+                ],
+            },
+            "tests",
+        )
+        self.assertFalse(python)
+        self.assertEqual(len(projects), 1)
+        self.assertEqual(projects[0].tool, "none")
+        self.assertEqual(projects[0].command, "")
+        note = jsprojects.writer_note([{"dir": ".", "tool": "none", "path": "", "verify": "pnpm typecheck"}])
+        self.assertIn("pnpm typecheck", note)
+        self.assertNotIn("jest", note)
+        self.assertNotIn("vitest", note)
+
 if __name__ == "__main__":
     unittest.main()

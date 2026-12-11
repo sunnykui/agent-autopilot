@@ -42,7 +42,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-TOOLS = ("vitest", "jest")
+TOOLS = ("vitest", "jest", "none")
 _TEST_FILE = re.compile(r"(^|/)(__tests__/.*\.|[^/]*\.(test|spec)\.)(ts|tsx|mts|cts|js|jsx|mjs|cjs)$")
 _DIR = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
 
@@ -112,7 +112,11 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
             raise ProjectError(f"{at}.dir: a relative directory such as apps/web, or . for the repository root")
         if tool not in TOOLS:
             raise ProjectError(f"{at}.tool: one of {TOOLS}")
-        if not isinstance(command, str) or not command.strip():
+        if tool == "none":
+            command = "" if command is None else command
+            if not isinstance(command, str):
+                raise ProjectError(f"{at}.command: text")
+        elif not isinstance(command, str) or not command.strip():
             raise ProjectError(f"{at}.command: the test runner, such as node_modules/.bin/{tool}")
         install = item.get("install", [])
         if not isinstance(install, list) or not all(isinstance(c, str) and c.strip() for c in install):
@@ -123,6 +127,8 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
         for key in ("verify", "hint"):
             if not isinstance(item.get(key, ""), str):
                 raise ProjectError(f"{at}.{key}: text")
+        if tool == "none" and not str(item.get("verify", "")).strip():
+            raise ProjectError(f"{at}.verify: required when tool is none")
         inputs = item.get("cache_inputs", [])
         if not isinstance(inputs, list) or not all(
             isinstance(i, str) and i.strip() and not i.startswith("/") and ".." not in i.split("/") for i in inputs
@@ -154,6 +160,8 @@ def spec(
     ``cached``: project dir -> a cache tree to copy instead of installing."""
     out = []
     for project in projects:
+        if project.tool == "none":
+            continue
         files = project.files(paths)
         tests = project.files([t for t in own_tests if is_test_file(t)])
         if files:
@@ -419,8 +427,9 @@ def writer_note(ready: Sequence[Mapping[str, Any]]) -> str:
     for p in ready:
         path = f"PATH={p['path']}:$PATH " if p["path"] else ""
         checks = [f"`cd {p['dir']} && {path}{p['verify']}`"] if p["verify"] else []
-        related = "vitest related --run FILES" if p["tool"] == "vitest" else "jest --findRelatedTests FILES"
-        checks.append(f"the unit tests related to your files (`cd {p['dir']} && {path}node_modules/.bin/{related}`)")
+        if p["tool"] != "none":
+            related = "vitest related --run FILES" if p["tool"] == "vitest" else "jest --findRelatedTests FILES"
+            checks.append(f"the unit tests related to your files (`cd {p['dir']} && {path}node_modules/.bin/{related}`)")
         lines.append(f"- {p['dir']}: " + "; ".join(checks))
     return (
         "\n\nThis room has the dependencies installed (copied from the base branch, no network needed) for:\n"

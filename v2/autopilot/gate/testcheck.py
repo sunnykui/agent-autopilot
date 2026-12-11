@@ -656,7 +656,7 @@ class TestChecker:
         forward: the base already holds the ticket's merged change, and the next live acceptance run is the proof):
         no new or changed test has to fail on the base, but every test must still pass; recorded on the evidence."""
         changed = test_paths(paths, self.rules.pattern)
-        if not self.rules.required and not self.rules.python and not self.rules.projects:
+        if not self.rules.required and not self.rules.python and not any(p.tool != "none" for p in self.rules.projects):
             why = "this repository has no tests (tests.required = false): its CI checks and the reviews decide"
             self.ledger.record_evidence(ticket_id, TEST_VALIDITY, head, Verdict.PASS,
                                         detail={"reasons": [why], "proving": [], "ticket_kind": kind})  # fmt: skip
