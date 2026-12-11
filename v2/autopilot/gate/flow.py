@@ -115,7 +115,7 @@ HIGH_RISK_PATHS = (
 
 # Keeping up with the base (SPEC §5.1): the gate merges the moved base into a ticket's change itself, at most this
 # many times per ticket (an owner's resume allows as many again); after that the owner is asked.
-MAX_BASE_SYNCS = 3
+MAX_BASE_SYNCS = 5
 # A check that fails on the base branch as well is the base's fault: the ticket waits (not sent back to the
 # writer) this many times, each for ``Limits.base_red_wait_seconds``, and then goes to the owner.
 MAX_BASE_RED_WAITS = 3
@@ -719,6 +719,13 @@ class TicketFlow:
             self._intake_failed(cfg, error)
             return None
         self._intake_worked(cfg)
+        active_scopes: set[str] = set()
+        repo_prefix = f"{cfg.repo}#"
+        for active_tid in self.ledger.tickets(State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED):
+            if not active_tid.startswith(repo_prefix):
+                continue
+            af = self.ledger.facts(active_tid)
+            active_scopes.update(_scope_tokens(str(af.get("title", "")), str(af.get("body", ""))))
         for issue in issues:
             if cfg.require_label and cfg.require_label not in issue.labels:
                 continue
@@ -734,6 +741,8 @@ class TicketFlow:
             if known is not None and known is not State.ELIGIBLE and not reopening:
                 self._refresh_text(ticket, issue)
                 continue  # already being handled (or finished, and its issue not reopened)
+            if active_scopes and (_scope_tokens(issue.title, issue.body) & active_scopes):
+                continue  # serialize issues touching the same module/directory to prevent merge-conflict cascades
             if self.claims is not None and not self._claim_remote(cfg, issue.number):
                 continue  # another host works it (or the claims cannot be read this pass)
             if reopening:
@@ -795,7 +804,7 @@ class TicketFlow:
             "reopens": reopens, "head": "", "base": "", "pull": "", "merge_sha": "", "feedback": [], "hints": [],
             "writer_failures": 0, "writer_verify_refusals": 0, "writer_families": [], "writer_runs": 0,
             "reviewer_faults": 0, "base_syncs": 0,
-            "base_red_waits": 0, "ci_base_waits": 0, "fix_forwards": 0, "fix_forward_wait": "",
+            "base_red_waits": 0, "ci_base_waits": 0, "merge_suite_heals": 0, "base_redo": False, "fix_forwards": 0, "fix_forward_wait": "",
             "acceptance_failures": 0, "seed_patch": None, "seed_start": None, "seed_families": None,
             "verify_specs": [], "migration": None, "owner_merge": None, "needs_approval": None, "ci_pending": None,
             "merged_by_owner": None, "analysis_of": None, "analysis": None, "analysis_failed_of": None,
@@ -1742,6 +1751,7 @@ class TicketFlow:
                 and parsed_pr_body != str(facts.get("published_pr_body") or "")
                 and _int(facts.get("pr_body_only_edits")) < PR_BODY_ONLY_MAX_EDITS
             ):
+                self._fact(ticket, writer_runs=runs)  # PR-body-only refresh does not consume a code-change writer run
                 return self._refresh_pr_body_only(ticket, cfg, facts, parsed_pr_body)
             if facts.get("head"):
                 disputes = diagnosis.writer_disputes(result.final_text) if ended else []
@@ -1799,6 +1809,7 @@ class TicketFlow:
                 assumed.append(shown)
         body_updates: dict[str, object] = {
             "pr_body_only_edits": 0,
+            **({"writer_runs": runs, "base_redo": False} if facts.get("base_redo") else {}),
             "pr_body_refreshed_at": None,
             "pr_body_refreshed_head": None,
         }
@@ -2904,6 +2915,8 @@ class TicketFlow:
         old_base, old_head = str(facts["base"]), str(facts["head"])
         new_base = mirror.fetch(self.forge, cfg.repo, cfg.base_branch)
         if new_base == old_base:  # no ``why``: a catch-up whose base went back meanwhile, nothing to ask
+            if why and "is expected" in why.lower() and _int(facts.get("merge_suite_heals")) < 1:
+                return self._refresh_merge_suite(ticket, cfg, mirror, old_base, old_head, facts, running)
             return self._wait_human(ticket, why) if why else Step.AGAIN
         syncs = _int(facts.get("base_syncs"))
         if syncs >= MAX_BASE_SYNCS and not keep_findings:
@@ -2948,6 +2961,47 @@ class TicketFlow:
                           base_syncs=syncs, writer_failures=_int(facts.get("writer_failures")),
                           writer_verify_refusals=_int(facts.get("writer_verify_refusals")))  # fmt: skip
         return self._adopt(ticket, update, f"{cfg.base_branch} moved: change merged into it ({mode} review)", running)
+
+
+    def _refresh_merge_suite(
+        self,
+        ticket: str,
+        cfg: RepoConfig,
+        mirror: Mirror,
+        base: str,
+        old_head: str,
+        facts: Mapping[str, object],
+        running: bool,
+    ) -> Step:
+        """GitHub occasionally refuses a merge with 405 'Required status check ... is expected' when a commit
+        has two competing check suites (e.g. a cancelled push suite and a green pull_request suite). Re-commit
+        the identical tree once with a distinct commit message to trigger a single clean check suite and carry
+        all existing reviews."""
+        number = int(str(facts["issue"]))
+        try:
+            candidate = self.executors(cfg.repo).accept_patch(
+                ticket,
+                base,
+                mirror.patch_between(base, mirror.tree_of(old_head)),
+                f"autopilot: change for issue {number}\n\nRefs #{number}\n\n[refresh-checks]",
+                allow_protected=True,
+            )
+        except PatchRejected as rejected:
+            return self._wait_human(ticket, f"could not refresh check suite commit: {rejected}")
+        head = candidate.head_sha
+        before = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(base, mirror.tree_of(old_head))}
+        after = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(base, mirror.tree_of(head))}
+        self._carry_rules_signature(ticket, cfg, mirror, (base, old_head), (base, head), before, after)
+        self._carry_reviews(ticket, old_head, head)
+        update: dict[str, object] = {
+            "head": head,
+            "base": base,
+            "feedback": [],
+            "hints": [],
+            "merge_suite_heals": _int(facts.get("merge_suite_heals")) + 1,
+            "sync": {"head": head, "from": old_head, "mode": "carry", "touched": []},
+        }
+        return self._adopt(ticket, update, "refreshing PR commit for clean GitHub check suite (405 is expected)", running)
 
     def _adopt(self, ticket: str, update: dict[str, object], reason: str, running: bool) -> Step:
         """Record ``update`` and send the ticket on: in its own work the loop goes on, from ``settle`` it goes back to
@@ -4261,6 +4315,24 @@ def _own_note(body: str) -> bool:
 def _claimed_why(claim: Claim) -> str:
     return (f"host {claim.host} claims this ticket too (since {claim.claimed_at}); this host stopped working it so "
             "that two hosts never write for one ticket. Resume it here only if the other host no longer works it")
+
+
+
+_SCOPE_CONVENTIONAL = re.compile(r"^[a-z]+\(([a-z0-9._/-]{2,40})\):", re.IGNORECASE)
+_SCOPE_PATH = re.compile(r"\b((?:apps|packages)/[a-z0-9._-]+(?:/[a-z0-9._-]+)?|features/[a-z0-9._-]+)\b", re.IGNORECASE)
+
+
+def _scope_tokens(title: str, body: str) -> frozenset[str]:
+    """Deterministic module/directory scope tokens for an issue, used to serialize overlapping work on one repo
+    while allowing distinct modules (e.g. frontend vs backend) to run in full parallel."""
+    tokens: set[str] = set()
+    m = _SCOPE_CONVENTIONAL.match(title.strip())
+    if m:
+        tokens.add("scope:" + m.group(1).lower())
+    sample = f"{title}\n{body[:2000]}"
+    for hit in _SCOPE_PATH.findall(sample):
+        tokens.add("path:" + hit.lower().rstrip("/"))
+    return frozenset(tokens)
 
 
 def _kind(issue: Issue) -> str:

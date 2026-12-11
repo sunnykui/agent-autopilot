@@ -1,0 +1,27 @@
+from __future__ import annotations
+
+import unittest
+
+from autopilot.gate.flow import MAX_BASE_SYNCS, _scope_tokens
+
+
+class ScopeTokensTest(unittest.TestCase):
+    def test_extracts_conventional_scope_and_paths(self) -> None:
+        a = _scope_tokens("refactor(knowledge-client): 拆分 features/mindpop/components/Sheets.tsx", "")
+        b = _scope_tokens("fix(knowledge-client): 修复 features/mindpop 无障碍", "")
+        c = _scope_tokens("fix(knowledge-backend): 公开搜索接口限流", "涉及 apps/knowledge/backend/src/gameplay")
+        self.assertTrue(a & b)
+        self.assertFalse(a & c)
+        self.assertIn("scope:knowledge-client", a)
+        self.assertIn("path:features/mindpop", a)
+        self.assertIn("path:apps/knowledge/backend", c)
+
+    def test_empty_scope_never_blocks(self) -> None:
+        self.assertEqual(_scope_tokens("Fix typo", "general doc fix"), frozenset())
+
+    def test_max_base_syncs_bumped(self) -> None:
+        self.assertGreaterEqual(MAX_BASE_SYNCS, 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
