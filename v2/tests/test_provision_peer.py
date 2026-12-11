@@ -37,6 +37,8 @@ class PeerWorkerTest(unittest.TestCase):
             cfg = gate.flow.repos["example/app"]
             self.assertTrue(cfg.handoff and cfg.decide_ambiguities and cfg.release_outside_repo)
             self.assertFalse(cfg.delivers)
+            self.assertEqual(cfg.prerequisite_patterns[-3:], ("须在", "依赖", "前置"))  # appended to the defaults
+            self.assertIn(r"\bdepends\s+on", cfg.prerequisite_patterns)
             self.assertIsNone(gate.acceptance)  # the first host accepts
             self.assertIsNone(gate.routines)
 
