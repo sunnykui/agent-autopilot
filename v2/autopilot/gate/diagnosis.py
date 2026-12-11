@@ -68,14 +68,19 @@ _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
         r"temporary failure in name resolution|name or service not known|could not resolve host|getaddrinfo|"
         r"\bECONN(?:RESET|REFUSED|ABORTED)\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bEAI_AGAIN\b|connection (?:reset|refused|"
         r"timed out|aborted)|network is unreachable|no route to host|tls handshake timeout|"
-        r"\b50[234]\W{1,3}(?:bad gateway|service unavailable|gateway time-?out)|socket hang up|read timed out", re.I)),
+        r"\b50[234]\W{1,3}(?:bad gateway|service unavailable|gateway time-?out)|socket hang up|read timed out|"
+        # A stream cut mid-answer (meme-sticker#1960: codex over HTTP/2): the next run gets a fresh connection.
+        r"\bh2 protocol error|error reading a body from connection|\bbroken ?pipe\b|\bEPIPE\b|"
+        r"stream (?:closed|disconnected|reset)\b|connection closed before message completed|"
+        r"unexpected eof while reading", re.I)),
     (FailureClass.ROOM, re.compile(
         r"room command failed|sandbox|bwrap|bubblewrap|landlock|cannot (?:create|enter) (?:the )?(?:room|namespace)|"
         r"unshare: |namespace|failed to (?:start|create) (?:the )?(?:room|container)|"
         r"no (?:work|execution|review) room|room (?:did not|could not|is gone)|\bcgroup\b", re.I)),
     (FailureClass.TOOL_CRASH, re.compile(
         r"segmentation fault|core dumped|\bSIGSEGV\b|\bSIGKILL\b|killed by signal|out of memory|\bOOM\b|"
-        r"cannot allocate memory|\bpanic: runtime error|bus error|illegal instruction", re.I)),
+        r"cannot allocate memory|\bpanic: runtime error|bus error|illegal instruction|"
+        r"exec runtime was replaced", re.I)),  # codex restarted its tool runtime under the run (meme-sticker#1846)
 )
 
 _DISPUTE = re.compile(r"^DISPUTE:[ \t]*(\S.*)$")

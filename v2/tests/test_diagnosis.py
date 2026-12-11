@@ -47,6 +47,21 @@ class ClassifyTest(unittest.TestCase):
         self.assertTrue(FailureClass.NETWORK.environment)
         self.assertFalse(FailureClass.UNKNOWN.environment)
 
+    def test_a_dropped_connection_or_a_replaced_runtime_is_the_environments(self) -> None:
+        # meme-sticker#1960 / #1846 (2026-12-10): codex died on a dropped stream or a restarted exec runtime and the
+        # ticket went to the owner as the writer's failure.
+        cases = {
+            "ERROR codex_api: stream error: h2 protocol error: error reading a body from connection": FailureClass.NETWORK,
+            "Error: Io(Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" })": FailureClass.NETWORK,
+            "error=stream closed because of a broken pipe": FailureClass.NETWORK,
+            "stream disconnected before completion: error sending request": FailureClass.NETWORK,
+            "ERROR codex_core::tools::router: error=The exec runtime was replaced. Stored values and running cells "
+            "were lost.": FailureClass.TOOL_CRASH,
+        }
+        for text, kind in cases.items():
+            with self.subTest(text):
+                self.assertIs(classify(text), kind)
+
     def test_only_the_end_counts_and_a_bare_number_is_no_status(self) -> None:
         long_log = "\n".join(["could not resolve host (an old line)"] + [f"step {n} ok" for n in range(30)])
         self.assertIs(classify(long_log), FailureClass.UNKNOWN)  # an early mention is not the failure
@@ -222,6 +237,29 @@ class EnvironmentWaitTest(Harness):
         self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
         self.assertIn("network", self.reason())
         self.assertIn(self.facts().get("writer_failures"), (0, None))
+
+    def test_a_writer_cut_off_by_a_dropped_stream_is_waited_for_and_never_charged(self) -> None:
+        # meme-sticker#1960: codex ended "crashed" with these last lines and the ticket went to the owner.
+        self.writer_fails(
+            "2026-12-11T09:01:02Z ERROR codex_api::endpoint: h2 protocol error: error reading a body from connection\n"
+            "2026-12-11T09:01:02Z WARN codex_exec: stream closed because of a broken pipe (BrokenPipe)\n"
+            "2026-12-11T09:01:03Z ERROR codex_core::tools::router: error=The exec runtime was replaced. Stored "
+            "values and running cells were lost. You may continue with a fresh exec call."
+        )
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.assertEqual(len(self.writer.started), 1)  # no blind second try: a growing wait instead
+        self.assertIn(self.facts().get("writer_failures"), (0, None))
+        self.assertIn(self.facts().get("writer_runs"), (0, None))  # the run was handed back
+
+    def test_a_claude_five_hour_limit_is_a_quota_wait_not_the_owners(self) -> None:
+        # meme-sticker#1868-#1871 (2026-12-10 06:11): this text, as claude -p reports it, went to the owner.
+        self.writer_fails("You've hit your 5-hour limit \u00b7 resets 10:10am (America/Los_Angeles)")
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.assertIn("out of quota", self.reason())
 
     def test_an_unknown_failure_is_tried_once_more_then_the_owner_hears_the_end_of_it(self) -> None:
         self.writer_fails("boom: an odd thing nobody has seen")
