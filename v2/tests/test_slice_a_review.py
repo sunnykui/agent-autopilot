@@ -244,5 +244,32 @@ class SchedulerOrderTest(unittest.TestCase):
         self.assertLess(loop.index("gate.acceptance.fix_waiting()"), loop.index("gate.flow.run_once()"))
 
 
+class PromptDiffTest(unittest.TestCase):
+    def test_oversized_single_file_is_omitted_while_source_files_stay_in_full(self) -> None:
+        from autopilot.gate import review
+
+        small = "diff --git a/src/a.ts b/src/a.ts\n+export const x = 1;\n"
+        huge = (
+            "diff --git a/openapi/economy.json b/openapi/economy.json\n-"
+            + ("a" * 350_000)
+            + "\n+"
+            + ("b" * 350_000)
+            + "\n"
+        )
+        other = "diff --git a/src/b.ts b/src/b.ts\n+export const y = 2;\n"
+        shown = review._prompt_diff(small + huge + other, max_chars=500_000)
+        self.assertLessEqual(len(shown), 500_000)
+        self.assertIn("export const x = 1;", shown)
+        self.assertIn("export const y = 2;", shown)
+        self.assertIn("diff --git a/openapi/economy.json b/openapi/economy.json", shown)
+        self.assertIn("omitted from prompt", shown)
+
+    def test_small_diff_passes_through_unchanged(self) -> None:
+        from autopilot.gate import review
+
+        small = "diff --git a/src/a.ts b/src/a.ts\n+export const x = 1;\n"
+        self.assertEqual(review._prompt_diff(small, max_chars=500_000), small)
+
+
 if __name__ == "__main__":
     unittest.main()

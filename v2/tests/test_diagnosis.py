@@ -75,6 +75,18 @@ class ClassifyTest(unittest.TestCase):
                 self.assertIs(classify(text), FailureClass.UNKNOWN)
         self.assertIs(classify("stream disconnected before completion: error sending request"), FailureClass.NETWORK)
 
+    def test_an_oversized_input_with_codex_sandbox_banner_is_not_a_room_error(self) -> None:
+        # 2026-12-11 (meme-sticker#1960): codex prints "outside the sandbox" right above input_too_large;
+        # waiting 9h as a transient room fault never shrinks the prompt.
+        text = (
+            "crashed: warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow "
+            "project configuration and MCP servers for this and future chats in the project, including MCP commands "
+            "outside the sandbox.\n"
+            'Error: turn/start: turn/start failed: Input exceeds the maximum length of 1048576 characters. '
+            '(code -32602), data: {"input_error_code":"input_too_large","max_chars":1048576,"actual_chars":1285601}'
+        )
+        self.assertIs(classify(text), FailureClass.UNKNOWN)
+
     def test_only_the_end_counts_and_a_bare_number_is_no_status(self) -> None:
         long_log = "\n".join(["could not resolve host (an old line)"] + [f"step {n} ok" for n in range(30)])
         self.assertIs(classify(long_log), FailureClass.UNKNOWN)  # an early mention is not the failure

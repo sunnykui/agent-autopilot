@@ -117,7 +117,10 @@ def tail_lines(text: str, limit: int = 6) -> list[str]:
 # A request the model refuses for what it is (too long, malformed): it fails the same way every time, even when the
 # CLI words it as a cut stream ("stream disconnected before completion: ... exceeds the context window").
 _REFUSED_REQUEST = re.compile(
-    r"context.?window|context.?length|maximum context|exceeds|invalid_request|too long|too many tokens", re.I)
+    r"context.?window|context.?length|maximum context|exceeds|invalid_request|input_too_large|"
+    r"too long|too many tokens",
+    re.I,
+)
 
 
 # The model an agent is configured with cannot be used: withdrawn, renamed, or not open to this account. Not the
@@ -152,8 +155,8 @@ def classify(text: str) -> FailureClass:
     tail = "\n".join(tail_lines(text))
     for kind, pattern in _RULES:
         if pattern.search(tail):
-            if kind is FailureClass.NETWORK and _REFUSED_REQUEST.search(tail):
-                continue  # not the network's trouble: the same request fails again (the next rules still apply)
+            if kind in (FailureClass.NETWORK, FailureClass.ROOM) and _REFUSED_REQUEST.search(tail):
+                continue  # not a transient network/room fault: the same request fails again
             return kind
     return FailureClass.UNKNOWN
 

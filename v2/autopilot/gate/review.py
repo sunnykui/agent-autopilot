@@ -627,6 +627,34 @@ the change still does what the ticket asks on the new base; what was reviewed be
 """
 
 
+PROMPT_DIFF_CHARS = 500_000  # keeps reviewer/triage/adjudicate stdin well under CLI limits (codex 1 MiB)
+PROMPT_FILE_DIFF_CHARS = 120_000  # oversized single-file hunks (generated snapshots, lockfiles) are read in workspace
+
+
+def _prompt_diff(diff: str, max_chars: int = PROMPT_DIFF_CHARS) -> str:
+    """Keep the inline diff small enough for every model CLI's stdin limit while preserving all normal source files."""
+    if len(diff) <= max_chars:
+        return diff
+    sections = re.split(r"(?m)(?=^diff --git )", diff)
+    out: list[str] = []
+    for sec in sections:
+        if not sec:
+            continue
+        if sec.startswith("diff --git ") and len(sec) > PROMPT_FILE_DIFF_CHARS:
+            header = sec.splitlines()[0]
+            out.append(
+                f"{header}\n"
+                f"(diff omitted from prompt: {len(sec)} chars; inspect this file directly in the workspace)\n"
+            )
+        else:
+            out.append(sec)
+    combined = "".join(out)
+    if len(combined) <= max_chars:
+        return combined
+    note = "\n(remaining diff omitted from prompt for size; inspect the staged repository in the workspace)\n"
+    return combined[: max(0, max_chars - len(note))] + note
+
+
 @dataclass
 class Reviewer:
     mirror: Mirror
@@ -676,7 +704,9 @@ class Reviewer:
                 since_text, since_delta = "", None
         later = since_delta is not None
         only = rework_only and later and bool(since_text)
-        shown = since_text if only else self.mirror.diff(*(delta or (base, head)), max_bytes=self.max_diff_bytes)
+        shown = _prompt_diff(
+            since_text if only else self.mirror.diff(*(delta or (base, head)), max_bytes=self.max_diff_bytes)
+        )
         prompt = (INCREMENTAL_NOTE if delta else REWORK_NOTE.format(since=since[:12], head=head[:12]) if only else "")
         if fix_forward is not None:
             prompt = fix_forward.note() + prompt
@@ -812,7 +842,7 @@ class Reviewer:
         object to. Not a review round and no evidence of a review; its cost is recorded as stage ``adjudicate``.
         An answer that cannot be read, or a run that does not end well, leaves every finding upheld (``ran``
         tells whether the adjudicator answered at all)."""
-        diff = self.mirror.diff(base, head, max_bytes=self.max_diff_bytes)
+        diff = _prompt_diff(self.mirror.diff(base, head, max_bytes=self.max_diff_bytes))
         listing = "\n".join(f"F{n}: {text}" for n, text in enumerate(findings, 1))
         said = "\n".join(f"- {d}" for d in disputes)
         prompt = ADJUDICATION.format(
@@ -856,7 +886,7 @@ class Reviewer:
         the findings) is masked and fenced as data. Not a review round and no evidence of a review; its cost is
         recorded as stage ``triage``. ``None``: no usable answer (out of quota, a run that did not end well, or an
         answer that does not follow the schema)."""
-        diff = self.mirror.diff(base, head, max_bytes=self.max_diff_bytes)
+        diff = _prompt_diff(self.mirror.diff(base, head, max_bytes=self.max_diff_bytes))
         shown_analysis = redact(analysis) or "(no analysis was made before work)"
         shown_earlier = redact("\n".join(earlier)) or "(none)"
         listing = redact("\n".join(f"F{n}: {text}" for n, text in enumerate(findings, 1)))
