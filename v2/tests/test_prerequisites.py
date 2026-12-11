@@ -32,6 +32,22 @@ class PrerequisitesTest(unittest.TestCase):
         self.assertEqual(prerequisites("须在 #5 合并后开工", PREREQUISITE_PATTERNS, own=1), [])  # not configured
 
 
+class PrerequisiteWordsTest(unittest.TestCase):
+    """Review of 4803d12: Chinese without spaces, and phrases that say the opposite."""
+
+    zh = (*PREREQUISITE_PATTERNS, "须在", "依赖")
+
+    def test_chinese_without_spaces_names_the_prerequisite(self) -> None:
+        self.assertEqual(prerequisites("须在#1975合并并上线后开工", self.zh, own=1), [1975])
+        self.assertEqual(prerequisites("依赖#12、#13完成", self.zh, own=1), [12, 13])
+
+    def test_a_negated_or_reversed_phrase_names_none(self) -> None:
+        self.assertEqual(prerequisites("现在不再依赖 #12 了", self.zh, own=1), [])
+        self.assertEqual(prerequisites("This no longer depends on #12.", self.zh, own=1), [])
+        self.assertEqual(prerequisites("须在 #1975 之前合并", self.zh, own=1), [])
+        self.assertEqual(prerequisites("须在#1975以前上线", self.zh, own=1), [])
+
+
 class PrerequisiteFlowTest(unittest.TestCase):
     def setUp(self) -> None:
         self.h = test_flow.FlowTest("test_issue_to_merge")
@@ -95,6 +111,7 @@ class PrerequisiteFlowTest(unittest.TestCase):
         self.prerequisite(5, "closed")
         self.now[0] += 3600
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+
 
 
 if __name__ == "__main__":

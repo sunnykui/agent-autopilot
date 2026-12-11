@@ -109,8 +109,12 @@ PYTHON_TESTS = "Python unittest, a file named test_*.py"
 # repository's "owner/name#N" never does.
 PREREQUISITE_RECHECK_SECONDS = 300  # how often a prerequisite's issue is read again while a ticket waits for it
 _PREREQUISITE_LIST = re.compile(
-    r"[ \t]*[:：]?[ \t]*(#\d+(?:[ \t]*(?:,|，|、|/|&|\band\b|和|及|与)?[ \t]*#\d+)*)(?![\w/])"
+    r"[ \t]*[:：]?[ \t]*(#\d+(?:[ \t]*(?:,|，|、|/|&|\band\b|和|及|与)?[ \t]*#\d+)*)(?![A-Za-z0-9_/])"
 )
+# Words that turn a lead-in around: "不再依赖 #N", "no longer depends on #N" (before it), "须在 #N 之前" (after
+# the list).
+_PREREQUISITE_NEGATED = re.compile(r"(?:不再|不|无需|无须|不用|不必|\bno\s+longer|\bnot|\bnever)[ \t]*$", re.I)
+_PREREQUISITE_BEFORE = re.compile(r"[ \t]*(?:之前|以前)")
 REOPEN_GRACE_SECONDS = 600  # a finished ticket's issue counts as reopened only this long after the gate's last move
 MAX_FAULT_RETRIES = 2  # automatic retries of a ticket paused by a gate fault, each after a new gate version
 HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
@@ -4489,8 +4493,10 @@ def prerequisites(text: str, patterns: Sequence[str], *, own: int = 0) -> list[i
     for pattern in patterns:
         for lead in re.finditer(pattern, text, re.IGNORECASE | re.MULTILINE):
             listed = _PREREQUISITE_LIST.match(text, lead.end())
-            if listed is None:
+            if listed is None or _PREREQUISITE_NEGATED.search(text, max(0, lead.start() - 12), lead.start()):
                 continue
+            if _PREREQUISITE_BEFORE.match(text, listed.end()):
+                continue  # "须在 #N 之前": this ticket comes first
             for number in re.finditer(r"#(\d+)", listed.group(1)):
                 n = int(number.group(1))
                 if n != own and n not in found:
