@@ -26,7 +26,7 @@ class PrerequisitesTest(unittest.TestCase):
         self.assertEqual(prerequisites(both, PREREQUISITE_PATTERNS, own=1), [5, 6, 7])
         self.assertEqual(prerequisites("After #9 is merged, change the copy.", PREREQUISITE_PATTERNS, own=1), [9])
         self.assertEqual(prerequisites("须在 #1975 合并并上线后开工；依赖 #12、#13", zh, own=1), [1975, 12, 13])
-        self.assertEqual(prerequisites("Depends on other/repo#5", PREREQUISITE_PATTERNS, own=1), [])  # another repo
+        self.assertEqual(prerequisites("Depends on example/other#5", PREREQUISITE_PATTERNS, own=1), [])  # another repo
         self.assertEqual(prerequisites("Depends on #1", PREREQUISITE_PATTERNS, own=1), [])  # itself
         self.assertEqual(prerequisites("This broke after the deploy (#40).", PREREQUISITE_PATTERNS, own=1), [])
         self.assertEqual(prerequisites("须在 #5 合并后开工", PREREQUISITE_PATTERNS, own=1), [])  # not configured
