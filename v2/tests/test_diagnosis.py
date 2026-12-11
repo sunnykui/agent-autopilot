@@ -376,8 +376,12 @@ class ModelUnavailableFlowTest(Harness):
         flow = self.flow()
         flow.run_once()
         self.assertTrue(flow._benched(self.writer.name, "work"))
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
         self.writer.config = "gpt-6.3"  # the operator changed its model in the agents file and restarted
+        del self.writer.run
         self.assertFalse(flow._benched(self.writer.name, "work"))
+        # Parked tickets wake right away instead of sleeping out the 24h bench.
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
 
     def test_the_owner_hears_again_for_another_model_but_once_across_roles(self) -> None:
         flow = self.flow()
@@ -386,9 +390,31 @@ class ModelUnavailableFlowTest(Harness):
         self.assertEqual(len([n for n in self.h.notifier.sent if "gpt-6.2-sol" in n.body]), 1)
         flow._bench_model(TICKET, "codex", "analysis", self.WORDS.replace("gpt-6.2-sol", "gpt-6.3"))
         self.assertEqual(len([n for n in self.h.notifier.sent if "gpt-6.3" in n.body]), 1)
+        # Even when the error omits the model name ("?"), a new config notifies again while roles still dedupe.
+        self.writer.config = "cfg-1"
+        flow._bench_model(TICKET, self.writer.name, "work", "Error: unsupported model")
+        flow._bench_model(TICKET, self.writer.name, "review", "Error: unsupported model")
+        self.assertEqual(len([n for n in self.h.notifier.sent if "unsupported model" in n.body]), 1)
+        self.writer.config = "cfg-2"
+        flow._bench_model(TICKET, self.writer.name, "work", "Error: unsupported model")
+        self.assertEqual(len([n for n in self.h.notifier.sent if "unsupported model" in n.body]), 2)
 
     def test_an_analyst_that_finished_and_quoted_such_a_line_is_not_benched(self) -> None:
         flow, analyst = self.h.analysed(["I looked at it.\nThe log says: model 'gpt-6.2-sol' is not supported"])
+        flow.run_once()
+        self.assertFalse(flow._benched("analyst", "analysis"))
+        self.assertEqual([n for n in self.h.notifier.sent if "cannot be used" in n.title], [])
+
+    def test_an_analyst_quota_crash_that_also_names_the_model_is_not_benched(self) -> None:
+        class QuotaCrashAnalyst(test_flow.ScriptedReviewer):
+            def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+                return AgentResult(
+                    EndReason.CRASHED, Usage(known=False), "",
+                    "usage limit reached: the model 'gpt-6.2-sol' is not supported on this plan",
+                )
+
+        flow, _ = self.h.analysed(["unused"])
+        flow.analysts = [QuotaCrashAnalyst("analyst-family", [], name="analyst")]
         flow.run_once()
         self.assertFalse(flow._benched("analyst", "analysis"))
         self.assertEqual([n for n in self.h.notifier.sent if "cannot be used" in n.title], [])

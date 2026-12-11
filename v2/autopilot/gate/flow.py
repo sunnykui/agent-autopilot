@@ -723,13 +723,23 @@ class TicketFlow:
         for ticket in self.ledger.tickets(State.WAITING_RESOURCE):
             current = self.ledger.ticket(ticket)
             wake: str = current.wake or ""
-            if wake.startswith("at:") and float(wake[3:]) <= now and current.resume_to is not None:
+            due = wake.startswith("at:") and float(wake[3:]) <= now
+            reason = "wait over"
+            if not due:
+                wb = self.ledger.facts(ticket).get("wait_bench_configs")
+                if isinstance(wb, dict) and any(
+                    self._agent_config(name) != cfg for name, cfg in wb.items() if isinstance(name, str)
+                ):
+                    due, reason = True, "agent configuration changed"
+            if due and current.resume_to is not None:
                 if current.resume_to in (State.CLAIMED, State.RUNNING) and self._held(ticket):
                     continue  # still held: it would only take a slot to give it back
                 try:
-                    self.ledger.move_ticket(ticket, current.resume_to, reason="wait over", slot_limit=self.limits.slots)
+                    self.ledger.move_ticket(ticket, current.resume_to, reason=reason, slot_limit=self.limits.slots)
                 except SlotsFull:
                     continue  # this one waits for a slot; others may wake into states that take none
+                if self.ledger.facts(ticket).get("wait_bench_configs"):
+                    self._fact(ticket, wait_bench_configs=None)
 
     def intake(self, cfg: RepoConfig) -> str | None:
         """Claim the oldest eligible issue, if a slot and the per-repository allowance are free (no model call)."""
@@ -1633,6 +1643,8 @@ class TicketFlow:
                     failed[who] = note  # a fault of the model counts over the environment's
         for name, note in failed.items():
             ended = note.startswith(f"{EndReason.COMPLETED.value}:")  # a finished answer may quote anything
+            if not ended and quota.is_quota_text(note):
+                continue  # quota hit reported as a crash: neither a model fault nor a withdrawn model
             if not ended and diagnosis.model_unavailable(note) is not None:
                 self._bench_model(ticket, name, BENCH_ANALYSIS, note)
             else:
@@ -1988,7 +2000,7 @@ class TicketFlow:
         if parsed_pr_body:
             body_updates["pr_body"] = parsed_pr_body
         self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, writer_verify_refusals=0,
-                   ci_base_waits=0, **({} if waiting_handover else {"handover_wait_since": None}),
+                   ci_base_waits=0, **({} if salvage and waiting_handover else {"handover_wait_since": None}),
                    writer_said=None, adjudication=None, **_env_reset(), assumptions=assumed[-6:],
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}), **body_updates)  # fmt: skip
@@ -2442,6 +2454,8 @@ class TicketFlow:
 
     def _publish(self, ticket: str, cfg: RepoConfig, candidate: Candidate, required: int, writer_family: str) -> Step:
         facts = self.ledger.facts(ticket)
+        if facts.get("handover_wait_since") is not None:
+            self._fact(ticket, handover_wait_since=None)
         number = int(str(facts["issue"]))
         title = _one_line(str(facts.get("title", "")))
         if closing_keyword(title):
@@ -3843,14 +3857,17 @@ class TicketFlow:
 
     # -- agents that keep failing ------------------------------------------------
 
-    def _agent_config(self, name: str) -> str:
-        """Current configuration digest of agent ``name`` (empty when not configured here)."""
-        pool: tuple[AgentAdapter, ...] = (
+    def _all_agents(self) -> tuple[AgentAdapter, ...]:
+        """Every agent configured on this host across all roles."""
+        return (
             self.writer, *self.backup_writers, *self.review_agents, *self.analysts, *self.analyst_routers,
             *(a for group in self.analyst_tiers.values() for a in group), *self.triagers,
             *((self.retro_agent,) if self.retro_agent is not None else ()),
         )
-        for agent in pool:
+
+    def _agent_config(self, name: str) -> str:
+        """Current configuration digest of agent ``name`` (empty when not configured here)."""
+        for agent in self._all_agents():
             if agent.name == name:
                 return agent.capabilities().config
         return ""
@@ -3904,6 +3921,7 @@ class TicketFlow:
         once for ``BENCH_SECONDS``, for every ticket on this host, and the owner is told once per agent and model
         (the fix is in the agents file, not in any ticket). Returns when the bench ends."""
         model = diagnosis.model_unavailable(said) or "?"
+        cfg = self._agent_config(name)
         now, key = self.clock(), f"{BENCH_KEY}:{role}:{name}"
         with locks.held(self.ledger.lock_path(BENCH_KEY)):
             until = self._benched(name, role)
@@ -3911,14 +3929,14 @@ class TicketFlow:
                 return until
             until = now + BENCH_SECONDS
             self.ledger.record_all([
-                (EventKind.FACT, key, {"faults": [], "until": until, "model": model,
-                                       "config": self._agent_config(name)}),
+                (EventKind.FACT, key, {"faults": [], "until": until, "model": model, "config": cfg}),
                 (EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "agent_benched", "agent": name,
                                                    "role": role, "until": until, "faults": 0,
                                                    "note": redact(f"model {model} cannot be used: {said}")[:300]}),
             ])  # fmt: skip
+        dedupe = f"model-unavailable:{name}:{model}:{cfg}" if cfg else f"model-unavailable:{name}:{model}"
         self.notifier.notify(Notice(
-            f"model-unavailable:{name}:{model}", f"agent {name}: model {model} cannot be used",
+            dedupe, f"agent {name}: model {model} cannot be used",
             f"Agent {name} cannot use its model {model}: {_one_line(redact(said))[:300]}. It is benched in the {role} "
             f"role until {_when(until)} and the other agents take its work. Change its model in the agents file "
             f"(agents.toml) and restart the gate to use it again.", urgent=True))  # fmt: skip
@@ -4068,6 +4086,9 @@ class TicketFlow:
 
     def _wait_resource(self, ticket: str, why: str, *, seconds: int | None = None) -> Step:
         wake = f"at:{self.clock() + (seconds or self.limits.resource_wait_seconds):.0f}"
+        benched = {a.name: a.capabilities().config for a in self._all_agents() if self._benched(a.name)}
+        if benched or self.ledger.facts(ticket).get("wait_bench_configs"):
+            self._fact(ticket, wait_bench_configs=benched or None)
         self.ledger.move_ticket(ticket, State.WAITING_RESOURCE, reason=why, wake=wake)
         return Step.WAITING
 
