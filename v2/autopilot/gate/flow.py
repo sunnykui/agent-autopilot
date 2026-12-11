@@ -27,7 +27,8 @@ from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, protected_named,
 from autopilot.gate.analysis import STAGE as ANALYSIS_STAGE
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
 from autopilot.gate.broker import Broker, MergeHeld, NotMergeable, OutcomeUnknown, Refused, ReviewPolicy, branch_of
-from autopilot.gate.claims import CLAIMED, MERGED, Claim, ClaimBook
+from autopilot.gate.claims import ACTIVE, CLAIMED, MERGED, Claim, ClaimBook
+from autopilot.gate.claims import WAITING as WAITING_PHASE
 from autopilot.gate.executor import (
     APPROVAL,
     BUILT_IN_PROTECTED,
@@ -785,9 +786,10 @@ class TicketFlow:
         return None
 
     def _peer_scopes(self, cfg: RepoConfig, issues: Sequence[Issue]) -> set[str]:
-        """The scopes of the tickets another host works (its live claims), so overlapping work is serialised over
-        both hosts. A claim holds only the issue number: its title and body come from this pass's listing of the
-        owner's issues (no extra read); a claimed issue missing from the listing adds nothing."""
+        """The scopes of the tickets another host works (its live claims that are not waiting), so overlapping work
+        is serialised over both hosts the way this host counts its own (claimed, running, published, enqueued).
+        A claim holds only the issue number: its title and body come from this pass's listing of the owner's issues
+        (no extra read); a claimed issue missing from the listing adds nothing."""
         if self.claims is None:
             return set()
         try:
@@ -795,7 +797,8 @@ class TicketFlow:
         except (ForgeTemporaryError, ForgeRejected):
             return set()  # not readable this pass: each claim is still refused one by one in _claim_remote
         book = self.claims
-        theirs = {n for n, c in found.items() if c.state == CLAIMED and not book.mine(c) and book.fresh(c)}
+        theirs = {n for n, c in found.items()
+                  if c.state == CLAIMED and c.active and not book.mine(c) and book.fresh(c)}  # fmt: skip
         scopes: set[str] = set()
         for issue in issues:
             if issue.number in theirs:
@@ -1012,10 +1015,12 @@ class TicketFlow:
             return
         if cfg.handoff and state in _FINISH_WALK:
             return  # being handed off (_hand_off)
+        # Waiting or out of budget here holds no scope on the other host (as here: intake counts only active work).
+        phase = WAITING_PHASE if state in WAITING or state is State.EXHAUSTED else ACTIVE
         if claim is None:
-            book.take(cfg.repo, number)  # worked here from before claims, or the claim was lost: claimed now
+            book.take(cfg.repo, number, phase=phase)  # worked here from before claims, or the claim was lost
         elif book.mine(claim) and claim.state == CLAIMED:
-            book.beat(claim)
+            book.beat(claim, phase)
         elif claim.state == MERGED and accepts and adopted:
             if state not in _FINISH_WALK:  # its acceptance failed and it is fixed here: this host works it now
                 book.take(cfg.repo, number, expected=claim)

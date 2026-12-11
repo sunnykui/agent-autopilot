@@ -478,3 +478,28 @@ class PeerScopeTest(TwoHosts):
         claim = self.claim(3)
         assert claim is not None  # another scope goes on in parallel
         self.assertEqual(claim.host, "vps2")
+
+
+    def test_a_claim_of_the_other_host_that_waits_holds_no_scope(self) -> None:
+        # Review of 06842b1: vps1 renews the claim of a ticket waiting for the owner; its scope blocked vps2 for good.
+        self.flow1.limits = dataclasses.replace(self.flow1.limits, slots=1)
+        self.flow1.run_once()  # vps1 has #1 (knowledge-client), published: active
+        self.one.ledger.move_ticket(TICKET, State.WAITING_HUMAN, reason="the owner decides", wake="owner:x")
+        self.flow1.repos = {REPO: dataclasses.replace(self.flow1.repos[REPO], paused="takes nothing new")}
+        self.flow1.run_once()  # its claim now says it waits (at once, not at the next heartbeat)
+        claim = self.claim(1)
+        assert claim is not None
+        self.assertEqual(claim.phase, "waiting")
+        self.flow2.run_once()
+        mine = self.claim(2)
+        assert mine is not None  # the same scope, but vps1 is not working on it now
+        self.assertEqual(mine.host, "vps2")
+
+    def test_an_old_claim_without_a_phase_still_counts_as_active(self) -> None:
+        old = Claim("vps1", REPO, 1, CLAIMED, int(self.two.now[0]), int(self.two.now[0]))
+        text = json.loads(old.text())
+        text.pop("phase", None)
+        self.forge.claims[(REPO, 1)] = ClaimRef("0" * 40, json.dumps(text))
+        self.assertEqual(decode(REPO, 1, self.forge.claims[(REPO, 1)]).phase, "")
+        self.flow2.run_once()
+        self.assertIsNone(self.claim(2))  # as before: an unknown phase holds the scope

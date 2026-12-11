@@ -27,6 +27,9 @@ from autopilot.kernel.interfaces import ClaimRef, Forge, ForgeRejected
 LEASE_SECONDS = 7200  # a claim without a heartbeat for this long may be taken over
 HEARTBEAT_SECONDS = 1200  # how often a host renews the claims of the tickets it works
 CLAIMED, MERGED = "claimed", "merged"
+# What the claiming host is doing with a claimed ticket: working it, or waiting (for the owner or a resource) or out of
+# budget. "" in a claim written before hosts said so: read as active.
+ACTIVE, WAITING = "active", "waiting"
 HOST_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 SKEW_SECONDS = 600  # a heartbeat further in the future than this is no heartbeat (a broken clock, or a forged ref)
 UNKNOWN = "?"  # the host of a claim that cannot be read
@@ -44,11 +47,18 @@ class Claim:
     pull: int | None = None
     merge_sha: str = ""
     oid: str = ""  # the ref's commit as read ("" for one not written yet)
+    phase: str = ""  # ACTIVE | WAITING | "" (unknown: an older host wrote it)
+
+    @property
+    def active(self) -> bool:
+        """The claiming host works the ticket now (an unknown phase counts as working, as before phases)."""
+        return self.phase != WAITING
 
     def text(self) -> str:
         return json.dumps({"v": 1, "host": self.host, "repo": self.repo, "issue": self.issue, "state": self.state,
                            "claimed_at": self.claimed_at, "heartbeat_at": self.heartbeat_at, "pull": self.pull,
-                           "merge_sha": self.merge_sha}, sort_keys=True, separators=(",", ":"))  # fmt: skip
+                           "merge_sha": self.merge_sha, **({"phase": self.phase} if self.phase else {})},
+                          sort_keys=True, separators=(",", ":"))  # fmt: skip
 
 
 def decode(repo: str, issue: int, ref: ClaimRef) -> Claim:
@@ -64,7 +74,8 @@ def decode(repo: str, issue: int, ref: ClaimRef) -> Claim:
         assert isinstance(host, str) and HOST_ID.match(host)
         return Claim(host, repo, issue, str(raw["state"]), stamps[0], stamps[1],
                      pull if type(pull) is int and 0 < pull < _STAMP else None,
-                     str(raw.get("merge_sha") or "")[:64], ref.oid)  # fmt: skip
+                     str(raw.get("merge_sha") or "")[:64], ref.oid,
+                     str(raw["phase"]) if raw.get("phase") in (ACTIVE, WAITING) else "")  # fmt: skip
     except (ValueError, KeyError, TypeError, AssertionError, IndexError, OverflowError):
         return Claim(UNKNOWN, repo, issue, CLAIMED, 0, 0, oid=ref.oid)
 
@@ -119,16 +130,18 @@ class ClaimBook:
         self.of(claim.repo)[claim.issue] = written
         return written
 
-    def take(self, repo: str, issue: int, *, expected: Claim | None = None) -> Claim | None:
+    def take(self, repo: str, issue: int, *, expected: Claim | None = None, phase: str = ACTIVE) -> Claim | None:
         now = int(self.clock())
-        return self.put(Claim(self.host, repo, issue, CLAIMED, now, now), expected=expected)
+        return self.put(Claim(self.host, repo, issue, CLAIMED, now, now, phase=phase), expected=expected)
 
-    def beat(self, claim: Claim) -> Claim | None:
-        """Renew this host's claim when its heartbeat is due; the claim as it stands after."""
+    def beat(self, claim: Claim, phase: str = "") -> Claim | None:
+        """Renew this host's claim when its heartbeat is due, or at once when its ``phase`` changed; the claim as
+        it stands after."""
         now = int(self.clock())
-        if now - claim.heartbeat_at < HEARTBEAT_SECONDS:
+        phase = phase or claim.phase
+        if now - claim.heartbeat_at < HEARTBEAT_SECONDS and phase == claim.phase:
             return claim
-        return self.put(replace(claim, heartbeat_at=now), expected=claim)
+        return self.put(replace(claim, heartbeat_at=now, phase=phase), expected=claim)
 
     def hand_off(self, claim: Claim | None, repo: str, issue: int, pull: int | None, merge_sha: str) -> Claim | None:
         now = int(self.clock())
