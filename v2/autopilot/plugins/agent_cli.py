@@ -25,6 +25,7 @@ The spec is host configuration (it is executed), never repository policy.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -213,8 +214,10 @@ class CliAgent:
         return self.spec.name
 
     def capabilities(self) -> AgentCapabilities:
+        commands = json.dumps([self.spec.write, self.spec.read_only])
         return AgentCapabilities(
-            family=self.spec.family, reports_usage=bool(self.spec.usage), read_only_mode=bool(self.spec.read_only)
+            family=self.spec.family, reports_usage=bool(self.spec.usage), read_only_mode=bool(self.spec.read_only),
+            config=hashlib.sha256(commands.encode()).hexdigest()[:16],
         )
 
     def login_need(self, budget: Budget) -> tuple[str, int] | None:

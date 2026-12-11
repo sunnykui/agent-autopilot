@@ -125,6 +125,9 @@ class AgentCapabilities:
     can_resume: bool = False
     reports_usage: bool = False
     read_only_mode: bool = False
+    # How the agent is configured (its commands, so its model), as a short digest: a bench for a model that cannot
+    # be used ends when the operator changes it.
+    config: str = ""
 
 
 @runtime_checkable

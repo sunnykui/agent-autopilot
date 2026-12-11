@@ -109,6 +109,8 @@ class ModelUnavailableTest(unittest.TestCase):
             '404 {"error":{"type":"not_found_error","message":"model: claude-x-9"}} model_not_found': "claude-x-9",
             "Error: The model `o9-mini` does not exist or you do not have access to it.": "o9-mini",
             "You do not have access to model \"gemini-9-pro\"": "gemini-9-pro",
+            "Error: the model 'gpt-4.9' has been deprecated": "gpt-4.9",
+            "The model `claude-3-opus` has been removed": "claude-3-opus",
         }
         for text, model in cases.items():
             with self.subTest(text):
@@ -118,7 +120,10 @@ class ModelUnavailableTest(unittest.TestCase):
         for text in ("usage limit reached", "Error: not logged in", "connection reset by peer",
                      "AssertionError: 3 != 4", "the data model was not updated", "",
                      # a warning a run that completes also prints (CI: deepseek-v4.1-flash), never a withdrawn model
-                     "Model metadata for `deepseek-v4.1-flash` not found. Defaulting to fallback"):  # fmt: skip
+                     "Model metadata for `deepseek-v4.1-flash` not found. Defaulting to fallback",
+                     # passing states: the model comes back by itself, nothing to change in the configuration
+                     "The model 'gpt-6.2-sol' is not available right now, try again later",
+                     "Error: model gpt-6.2-sol is unknown to this region for now"):  # fmt: skip
             with self.subTest(text):
                 self.assertIsNone(diagnosis.model_unavailable(text))
         # Not the environment's to wait out either: it is a configuration that fails the same way every time.
@@ -358,6 +363,35 @@ class ModelUnavailableFlowTest(Harness):
         self.assertFalse(flow._benched(self.writer.name, "work"))
         self.assertEqual([n for n in self.h.notifier.sent if "cannot be used" in n.title], [])
         self.assertIn("network", self.reason())  # the real failure: a network wait
+
+    def test_a_quota_end_that_also_names_the_model_is_a_quota_wait(self) -> None:
+        self.writer_fails("usage limit reached: the model 'gpt-6.2-sol' is not supported on this plan until the reset")
+        flow = self.flow()
+        flow.run_once()
+        self.assertFalse(flow._benched(self.writer.name, "work"))
+        self.assertIn("out of quota", self.reason())
+
+    def test_a_bench_ends_when_the_agents_configuration_changes(self) -> None:
+        self.writer_fails(self.WORDS)
+        flow = self.flow()
+        flow.run_once()
+        self.assertTrue(flow._benched(self.writer.name, "work"))
+        self.writer.config = "gpt-6.3"  # the operator changed its model in the agents file and restarted
+        self.assertFalse(flow._benched(self.writer.name, "work"))
+
+    def test_the_owner_hears_again_for_another_model_but_once_across_roles(self) -> None:
+        flow = self.flow()
+        flow._bench_model(TICKET, "codex", "work", self.WORDS)
+        flow._bench_model(TICKET, "codex", "review", self.WORDS)
+        self.assertEqual(len([n for n in self.h.notifier.sent if "gpt-6.2-sol" in n.body]), 1)
+        flow._bench_model(TICKET, "codex", "analysis", self.WORDS.replace("gpt-6.2-sol", "gpt-6.3"))
+        self.assertEqual(len([n for n in self.h.notifier.sent if "gpt-6.3" in n.body]), 1)
+
+    def test_an_analyst_that_finished_and_quoted_such_a_line_is_not_benched(self) -> None:
+        flow, analyst = self.h.analysed(["I looked at it.\nThe log says: model 'gpt-6.2-sol' is not supported"])
+        flow.run_once()
+        self.assertFalse(flow._benched("analyst", "analysis"))
+        self.assertEqual([n for n in self.h.notifier.sent if "cannot be used" in n.title], [])
 
     def test_with_no_other_writer_it_waits_and_spends_no_run(self) -> None:
         self.writer_fails(self.WORDS)

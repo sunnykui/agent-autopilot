@@ -123,11 +123,11 @@ _REFUSED_REQUEST = re.compile(
 # The model an agent is configured with cannot be used: withdrawn, renamed, or not open to this account. Not the
 # environment's (it fails the same way every time) and not the work's: the agent's configuration (2026-12-11: the
 # codex family went down at once when gpt-6.2-sol was withdrawn for ChatGPT accounts). "Model metadata for X not
-# found" is no such line: codex warns so and then completes the run with fallback metadata.
+# found" is no such line: codex warns so and then completes the run with fallback metadata. Only words that say it is
+# for good: "not available" or "unknown ... for now" pass by themselves.
 _MODEL_UNAVAILABLE = re.compile(
-    r"\bmodel\b[^\n]{0,80}?(?:is not supported|not supported|is not available|does not exist|is unknown)"
-    r"|\b(?:no|not have|lacks?) access to (?:the )?model\b|\bmodel_not_found\b"
-    r"|\b(?:unknown|unsupported|invalid) model\b",
+    r"\bmodel\b[^\n]{0,80}?(?:\bnot supported|\bdoes not exist|\bhas been (?:deprecated|removed|retired))"
+    r"|\b(?:no|not have|lacks?) access to (?:the )?model\b|\bmodel_not_found\b|\bunsupported model\b",
     re.I,
 )
 _QUOTED = re.compile(r"['`\"]([^'`\"\s]{1,80})['`\"]")

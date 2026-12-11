@@ -59,9 +59,10 @@ class FakeAgent:
     detail: str = ""
     end_reason: EndReason = EndReason.COMPLETED
     started: list[TaskPackage] = field(default_factory=list)
+    config: str = ""
 
     def capabilities(self) -> AgentCapabilities:
-        return AgentCapabilities(family=self.family, reports_usage=True, read_only_mode=True)
+        return AgentCapabilities(family=self.family, reports_usage=True, read_only_mode=True, config=self.config)
 
     def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
         self.started.append(task)

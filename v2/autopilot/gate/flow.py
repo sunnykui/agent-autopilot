@@ -1632,7 +1632,8 @@ class TicketFlow:
                 if who not in failed or diagnosis.classify(failed[who]).environment:
                     failed[who] = note  # a fault of the model counts over the environment's
         for name, note in failed.items():
-            if diagnosis.model_unavailable(note) is not None:
+            ended = note.startswith(f"{EndReason.COMPLETED.value}:")  # a finished answer may quote anything
+            if not ended and diagnosis.model_unavailable(note) is not None:
                 self._bench_model(ticket, name, BENCH_ANALYSIS, note)
             else:
                 self._agent_fault(ticket, name, BENCH_ANALYSIS, note)
@@ -1783,6 +1784,11 @@ class TicketFlow:
         lead = preferred if isinstance(preferred, str) and preferred else reset if isinstance(reset, str) else ""
         if lead:
             writers.sort(key=lambda w: w.capabilities().family != lead)
+        raw_since = facts.get("handover_wait_since")
+        handover_since: float | None = (
+            float(raw_since) if not isinstance(raw_since, bool) and isinstance(raw_since, (int, float)) else None
+        )
+        waiting_handover = False
         for writer in writers:
             family = writer.capabilities().family
             benched = self._benched(writer.name, BENCH_WORK)
@@ -1795,9 +1801,14 @@ class TicketFlow:
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(known)}"
                 back.append(known)
                 continue
-            if (back and min(back) - self.clock() <= HANDOVER_WAIT_MAX
-                    and self._leaves_no_reviewer(contributors, family)):  # fmt: skip
-                continue  # waits for the writer before it (``back``): the head stays reviewable by another family
+            if back and self._leaves_no_reviewer(contributors, family):
+                since = self.clock() if handover_since is None else handover_since
+                if min(back) - since <= HANDOVER_WAIT_MAX:
+                    waiting_handover = True
+                    if handover_since is None:
+                        handover_since = since
+                        self._fact(ticket, handover_wait_since=since)
+                    continue  # waits for the writer before it (``back``): the head stays reviewable by another family
             try:  # a login that is out turns the room away anyway: find out before anything is staged
                 precheck_login(self.rooms, Role.WORK, writer, Budget(self._lim(cfg).work_timeout))
             except LoginUnavailable as error:
@@ -1852,14 +1863,6 @@ class TicketFlow:
                 missing.append((writer.name, f"{writer.name}: not_logged_in"))
                 continue
             self._login_ok(ticket, writer.name)
-            if result.end_reason is not EndReason.COMPLETED and diagnosis.model_unavailable(result.detail) is not None:
-                # Its configured model cannot be used: the agent's configuration, not the work's nor the writer's
-                # failure. Benched in this role; the next writer goes on in the same pass (a run nobody could make is
-                # handed back below).
-                until = self._bench_model(ticket, writer.name, BENCH_WORK, result.detail)
-                out_of_quota = out_of_quota or f"{writer.name}: its model cannot be used, benched until {_when(until)}"
-                back.append(until)
-                continue
             if quota.hit(result):
                 until = self._quota_out(family, quota.words(result))
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(until)}"
@@ -1867,6 +1870,15 @@ class TicketFlow:
                 if patch.strip() and not looks_secret(patch):  # never handed to another model: not even a refusal
                     seed, partial, partial_writer = patch, patch, writer  # the next writer goes on from these edits
                     contributors.add(family)
+                continue
+            if (result.end_reason is not EndReason.COMPLETED
+                    and diagnosis.model_unavailable(result.detail) is not None):  # fmt: skip
+                # Its configured model cannot be used: the agent's configuration, not the work's nor the writer's
+                # failure. Benched in this role; the next writer goes on in the same pass (a run nobody could make is
+                # handed back below).
+                until = self._bench_model(ticket, writer.name, BENCH_WORK, result.detail)
+                out_of_quota = out_of_quota or f"{writer.name}: its model cannot be used, benched until {_when(until)}"
+                back.append(until)
                 continue
             break
         else:
@@ -1976,7 +1988,7 @@ class TicketFlow:
         if parsed_pr_body:
             body_updates["pr_body"] = parsed_pr_body
         self._fact(ticket, head=candidate.head_sha, feedback=[], hints=[], writer_failures=0, writer_verify_refusals=0,
-                   ci_base_waits=0,
+                   ci_base_waits=0, **({} if waiting_handover else {"handover_wait_since": None}),
                    writer_said=None, adjudication=None, **_env_reset(), assumptions=assumed[-6:],
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}), **body_updates)  # fmt: skip
@@ -3831,11 +3843,27 @@ class TicketFlow:
 
     # -- agents that keep failing ------------------------------------------------
 
+    def _agent_config(self, name: str) -> str:
+        """Current configuration digest of agent ``name`` (empty when not configured here)."""
+        pool: tuple[AgentAdapter, ...] = (
+            self.writer, *self.backup_writers, *self.review_agents, *self.analysts, *self.analyst_routers,
+            *(a for group in self.analyst_tiers.values() for a in group), *self.triagers,
+            *((self.retro_agent,) if self.retro_agent is not None else ()),
+        )
+        for agent in pool:
+            if agent.name == name:
+                return agent.capabilities().config
+        return ""
+
     def _benched(self, name: str, role: str = "") -> float:
         """When agent ``name``'s bench in ``role`` (any role when "") ends, or 0 when it is not benched."""
         out = 0.0
         for one in (role,) if role else (BENCH_REVIEW, BENCH_ANALYSIS, BENCH_WORK):
-            until = self.ledger.facts(f"{BENCH_KEY}:{one}:{name}").get("until")
+            fact = self.ledger.facts(f"{BENCH_KEY}:{one}:{name}")
+            until = fact.get("until")
+            cfg = fact.get("config")
+            if isinstance(cfg, str) and cfg != self._agent_config(name):
+                continue  # its configuration changed since the model bench (operator fixed agents.toml and restarted)
             if not isinstance(until, bool) and isinstance(until, (int, float)) and until > self.clock():
                 out = max(out, float(until))
         return out
@@ -3864,7 +3892,7 @@ class TicketFlow:
                 return 0.0
             until = now + BENCH_SECONDS
             self.ledger.record_all([
-                (EventKind.FACT, key, {"faults": [], "until": until}),
+                (EventKind.FACT, key, {"faults": [], "until": until, "config": None}),
                 (EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "agent_benched", "agent": name,
                                                    "role": role, "until": until, "faults": len(faults),
                                                    "note": redact(why)[:300]}),
@@ -3883,7 +3911,8 @@ class TicketFlow:
                 return until
             until = now + BENCH_SECONDS
             self.ledger.record_all([
-                (EventKind.FACT, key, {"faults": [], "until": until, "model": model}),
+                (EventKind.FACT, key, {"faults": [], "until": until, "model": model,
+                                       "config": self._agent_config(name)}),
                 (EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "agent_benched", "agent": name,
                                                    "role": role, "until": until, "faults": 0,
                                                    "note": redact(f"model {model} cannot be used: {said}")[:300]}),

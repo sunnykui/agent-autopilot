@@ -348,6 +348,26 @@ class SyncTest(unittest.TestCase):
         self.assertIsNot(h.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
         self.assertEqual([n for n in h.notifier.sent if "waiting_human" in n.dedupe_key], [])
 
+    def test_a_hand_over_waits_for_the_first_writer_at_most_six_hours_in_all(self) -> None:
+        # Review of the hand-over wait: a first writer that keeps running out of quota with no reset time named would
+        # keep the ticket waiting for ever, a fixed wait at a time; the wait is counted per ticket and ends.
+        h = self.h
+        backup = FakeAgent(name="backup", family="backup-family", script=FIX_ADD)
+        h.writer = TimedOutWriter(family="writer-family",
+                                  script="grep -q '# started' calc.py || echo '# started' >> calc.py",
+                                  early=10_000, reason=EndReason.QUOTA)  # fmt: skip
+        h.writer.detail = "usage limit reached"
+        flow = h.flow()
+        flow.backup_writers = [backup]
+        flow.review_agents = [ScriptedReviewer("backup-family", [PASS], name="other"),
+                              ScriptedReviewer("writer-family", [PASS], name="fresh")]  # fmt: skip
+        start = h.now[0]
+        while not backup.started and h.now[0] - start < 12 * 3600:
+            flow.run_once()
+            h.now[0] += 1800
+        self.assertEqual(len(backup.started), 1)
+        self.assertGreaterEqual(h.now[0] - start, 6 * 3600)
+
     def test_a_hand_over_with_an_independent_reviewer_left_goes_on_at_once(self) -> None:
         h = self.h
         backup = FakeAgent(name="backup", family="backup-family", script=FIX_ADD)
