@@ -213,6 +213,19 @@ class BotReviewAndTemplateFlowTest(unittest.TestCase):
         self.t.forge.blocking_reviews.pop((REPO, 1, head), None)
         self.assertEqual(flow.run_once(), [(TICKET, Step.MERGED)])
 
+    def test_a_bot_commented_review_when_checks_pass_does_not_rework(self) -> None:
+        # 2026-12-11: an informational COMMENTED review from github-actions[bot] (e.g. "AI Review skipped via
+        # iamconfident") when all required checks passed and no CHANGES_REQUESTED is active must not trigger rework.
+        self.t.writer.script = FIX
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+        self.t.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.t.forge.reviews[(REPO, 1)] = [
+            ReviewNote("review:99", "github-actions[bot]", "AI Review skipped via iamconfident.", head, "")
+        ]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.MERGED)])
+
     def test_no_tests_repo_omits_add_test_instruction(self) -> None:
         self.t.writer.script = FIX
         self.t.checker = TestChecker(

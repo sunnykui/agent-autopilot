@@ -2663,7 +2663,7 @@ class TicketFlow:
         if refreshed_at and self.clock() - refreshed_at < PR_BODY_SETTLE_SECONDS:
             return Step.PENDING  # give the code host time to start workflows triggered by the PR body edit
         if state in (State.PUBLISHED, State.ENQUEUED):  # an enqueued ticket may wait for a brake: people may speak
-            step = self._people_asked(ticket, cfg, number, head, allow_bots=checks is not CheckState.PENDING)
+            step = self._people_asked(ticket, cfg, number, head, allow_bots=checks is CheckState.FAILED)
             if step is not None:
                 return step
         if checks is CheckState.PENDING:
@@ -2705,6 +2705,9 @@ class TicketFlow:
             except (ForgeTemporaryError, ForgeRejected):
                 return Step.PENDING
             if blocking:
+                step = self._people_asked(ticket, cfg, number, head, allow_bots=True)
+                if step is not None:
+                    return step
                 seen_notes = set(_texts(self.ledger.facts(ticket).get("pr_notes_seen")))
                 unseen = [n for n in blocking if n.key not in seen_notes]
                 if unseen:
