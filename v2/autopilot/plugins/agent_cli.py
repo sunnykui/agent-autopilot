@@ -258,11 +258,15 @@ class CliAgent:
         own = f"{_tail(outcome.stderr)}\n{reported}"
         if not events:
             own += f"\n{_tail(outcome.stdout)}"  # no event stream: stdout is the CLI's plain text
+        # So does a denial rule: a command the model ran prints its output into the event stream (a killed tsc,
+        # a source file, a git status), and words like "permission denied" or "approval" there are the work's own
+        # failure for the writer to handle, not a tool the CLI refused (meme-sticker#1861, 2026-12-10).
         for rule in spec.errors:
-            if rule.pattern.search(own if rule.reason is EndReason.QUOTA else said):
+            words = own if rule.reason in (EndReason.QUOTA, EndReason.TOOL_DENIED) else said
+            if rule.pattern.search(words):
                 if rule.reason in (EndReason.QUOTA, EndReason.TOOL_DENIED):
                     # The CLI's own words: they say when the quota is back, or which tool was denied.
-                    detail = (own if rule.reason is EndReason.QUOTA else said).strip()[-_TAIL:]
+                    detail = words.strip()[-_TAIL:]
                 return AgentResult(rule.reason, usage, final_text, detail or rule.pattern.pattern)
         # A CLI that reports its failure in its result and prints nothing on stderr (claude -p: is_error with
         # "You've hit your Fable limit · resets 11am", app #307 2026-12-09) gave "exit 1" alone: no reason for the

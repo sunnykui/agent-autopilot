@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tempfile
@@ -206,6 +207,47 @@ class SpecTest(unittest.TestCase):
             result = CliAgent(spec).run(room, TaskPackage("t1", "review", read_only=True), Budget(20))
         self.assertIs(result.end_reason, EndReason.TOOL_DENIED)
         self.assertIn("auto-denied", result.detail)
+
+    def _example_run(self, name: str, script: str) -> AgentResult:
+        with EXAMPLE.open("rb") as handle:
+            raw = tomllib.load(handle)["agents"][name]
+        spec = spec_from_mapping(name, {**raw, "write": ["fakecli"], "read_only": ["fakecli"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = Path(tmp) / "fakecli"
+            cli.write_text(script)
+            cli.chmod(0o755)
+            old = os.environ["PATH"]
+            os.environ["PATH"] = f"{tmp}:{old}"
+            self.addCleanup(os.environ.__setitem__, "PATH", old)
+            rooms = LocalIsolation(logins={raw["login"]: (f".{raw['login']}/auth.json", b"{}")})
+            room = rooms.open(Role.WORK)
+            self.addCleanup(room.close)
+            (room.home / "repo").mkdir()
+            return CliAgent(spec).run(room, TaskPackage("t1", "work"), Budget(20))
+
+    def test_words_a_command_printed_are_no_denied_tool(self) -> None:
+        # meme-sticker#1861 / #1846 / #1868 (2026-12-10): codex's event stream carried a killed tsc (exit 143), a
+        # source file or a git status; the denial rule read that stream and the writer went to the owner with
+        # "writer ended with tool_denied: <the command's output>". Only the CLI's own words say a tool was denied.
+        item = {"type": "item.completed", "item": {"id": "item_67", "type": "command_execution",
+                "command": "pnpm typecheck", "status": "failed", "exit_code": 143,
+                "aggregated_output": "$ tsc\n// a merge requires approval; permission was denied\n"}}
+        script = ("#!/bin/sh\n"
+                  f"printf '%s\\n' '{json.dumps(item)}'\n"
+                  "echo 'ERROR codex_exec: turn interrupted' >&2\nexit 1\n")  # fmt: skip
+        result = self._example_run("codex", script)
+        self.assertIs(result.end_reason, EndReason.CRASHED)
+        self.assertNotIn("aggregated_output", result.detail)
+        self.assertIn("turn interrupted", result.detail)
+        result = self._example_run("claude", "#!/bin/sh\n" + "printf '%s\\n' '" + json.dumps(
+            {"type": "result", "is_error": False, "result": "done; the old code said permission denied"}
+        ) + "'\necho 'Error: socket hang up' >&2\nexit 1\n")
+        self.assertIs(result.end_reason, EndReason.CRASHED)
+
+    def test_a_denial_the_cli_itself_reports_is_still_a_denied_tool(self) -> None:
+        result = self._example_run("codex", "#!/bin/sh\necho 'Error: command rejected by the sandbox' >&2\nexit 1\n")
+        self.assertIs(result.end_reason, EndReason.TOOL_DENIED)
+        self.assertIn("rejected by the sandbox", result.detail)
 
     def test_bad_specs_are_refused(self) -> None:
         for change in (
