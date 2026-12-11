@@ -28,6 +28,8 @@ agents = "/etc/autopilot/agents.toml"
 [repos."example/app".options]
 "intake.assignee" = "owner"
 "intake.hold_labels" = ["needs-decision"]
+"intake.prerequisites" = true   # "Depends on #N" / "Blocked by #N" / "After #N": not claimed until #N is closed
+"intake.prerequisite_patterns_extra" = ["须在", "依赖", "前置"]   # the repository's own words for the same
 "repo.max_published_open" = 6   # counted over both hosts: the other host's live claims count here too
 
 [repos."example/app".acceptance]

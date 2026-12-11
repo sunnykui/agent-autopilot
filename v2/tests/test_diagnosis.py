@@ -51,7 +51,7 @@ class ClassifyTest(unittest.TestCase):
         # meme-sticker#1960 / #1846 (2026-12-10): codex died on a dropped stream or a restarted exec runtime and the
         # ticket went to the owner as the writer's failure.
         cases = {
-            "ERROR codex_api: stream error: h2 protocol error: error reading a body from connection": FailureClass.NETWORK,
+            "ERROR codex_api: h2 protocol error: error reading a body from connection": FailureClass.NETWORK,
             "Error: Io(Os { code: 32, kind: BrokenPipe, message: \"Broken pipe\" })": FailureClass.NETWORK,
             "error=stream closed because of a broken pipe": FailureClass.NETWORK,
             "stream disconnected before completion: error sending request": FailureClass.NETWORK,

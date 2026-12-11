@@ -103,6 +103,13 @@ from autopilot.kernel.states import TERMINAL, WAITING, State, TransitionError
 
 CHECKS = "checks"
 PYTHON_TESTS = "Python unittest, a file named test_*.py"
+# A ticket's prerequisites (option intake.prerequisite_patterns, default options.PREREQUISITE_PATTERNS): each
+# pattern is a lead-in that "#N" (or "#N, #M and #K") follows directly. Only a bare "#N" counts, so another
+# repository's "owner/name#N" never does.
+PREREQUISITE_RECHECK_SECONDS = 300  # how often a prerequisite's issue is read again while a ticket waits for it
+_PREREQUISITE_LIST = re.compile(
+    r"[ \t]*[:：]?[ \t]*(#\d+(?:[ \t]*(?:,|，|、|/|&|\band\b|和|及|与)?[ \t]*#\d+)*)(?![\w/])"
+)
 REOPEN_GRACE_SECONDS = 600  # a finished ticket's issue counts as reopened only this long after the gate's last move
 MAX_FAULT_RETRIES = 2  # automatic retries of a ticket paused by a gate fault, each after a new gate version
 HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
@@ -361,6 +368,9 @@ class RepoConfig:
     handoff: bool = False  # another host accepts its merged tickets ([repos."x".acceptance] handoff = true)
     decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
     release_outside_repo: bool = False  # option autonomy.release_outside_repo
+    # options intake.prerequisites (+ _patterns, _patterns_extra): the phrases that name a ticket's prerequisites;
+    # empty, no ticket ever waits for one
+    prerequisite_patterns: tuple[str, ...] = ()
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -458,6 +468,9 @@ class TicketFlow:
     # repo -> [first failure at, failed passes, told (0 or 1)]
     _trouble: dict[str, list[float]] = field(default_factory=dict, init=False, repr=False)
     _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
+    # (repo, prerequisite) -> (open, when read); (repo, issue) -> the open prerequisites last told in the log
+    _prerequisites: dict[tuple[str, int], tuple[bool, float]] = field(default_factory=dict, init=False, repr=False)
+    _prerequisites_told: dict[tuple[str, int], tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
     # (base, head) -> the dependency-file signals of that change
     _chain: dict[tuple[str, str], list[str]] = field(default_factory=dict, init=False, repr=False)
 
@@ -748,6 +761,8 @@ class TicketFlow:
             if known is not None and known is not State.ELIGIBLE and not reopening:
                 self._refresh_text(ticket, issue)
                 continue  # already being handled (or finished, and its issue not reopened)
+            if self._waits_for_prerequisites(cfg, issue.number, issue.title, issue.body):
+                continue  # not claimed until its prerequisites are closed: no slot, no claim, no analysis
             if active_scopes and (_scope_tokens(issue.title, issue.body) & active_scopes):
                 continue  # serialize issues touching the same module/directory to prevent merge-conflict cascades
             if self.claims is not None and not self._claim_remote(cfg, issue.number):
@@ -767,6 +782,49 @@ class TicketFlow:
                 return None
             return ticket
         return None
+
+    def _open_prerequisites(self, cfg: RepoConfig, number: int, title: str, body: str) -> list[int]:
+        """The prerequisites the ticket names (``prerequisites``) whose issues are still open. Each is read at most
+        every ``PREREQUISITE_RECHECK_SECONDS``; one that cannot be read counts as open (not knowing is no reason to
+        start), one that does not exist as closed."""
+        waiting: list[int] = []
+        for wanted in prerequisites(f"{title}\n{body}", cfg.prerequisite_patterns, own=number):
+            key = (cfg.repo, wanted)
+            known = self._prerequisites.get(key)
+            if known is None or self.clock() - known[1] >= PREREQUISITE_RECHECK_SECONDS:
+                try:
+                    view = self.forge.issue_view(cfg.repo, wanted)
+                    known = (view is not None and view.state == "open", self.clock())
+                except (ForgeTemporaryError, ForgeRejected):
+                    known = (True, self.clock())
+                self._prerequisites[key] = known
+            if known[0]:
+                waiting.append(wanted)
+        return waiting
+
+    def _waits_for_prerequisites(self, cfg: RepoConfig, number: int, title: str, body: str) -> bool:
+        """At intake: the issue names a prerequisite that is still open. Told in the log once per change."""
+        if not cfg.prerequisite_patterns:
+            return False
+        waiting = tuple(self._open_prerequisites(cfg, number, title, body))
+        if waiting and self._prerequisites_told.get((cfg.repo, number)) != waiting:
+            self.ledger.record(EventKind.GATE_DECISION, f"{cfg.repo}#{number}", {
+                "gate": "intake", "decision": "waits_for_prerequisites", "prerequisites": list(waiting)})
+        self._prerequisites_told[(cfg.repo, number)] = waiting
+        return bool(waiting)
+
+    def _prerequisite_wait(self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object]) -> Step | None:
+        """A ticket claimed before it named an open prerequisite (or before the option was on) waits for it before
+        analysis, with a wake time, never for the owner. Work that already began goes on as it began."""
+        if not cfg.prerequisite_patterns or facts.get("head"):
+            return None
+        waiting = self._open_prerequisites(cfg, _int(facts.get("issue")), str(facts.get("title", "")),
+                                           str(facts.get("body", "")))  # fmt: skip
+        if not waiting:
+            return None
+        names = ", ".join(f"#{n}" for n in waiting)
+        return self._wait_resource(ticket, f"waiting for prerequisite {names} to be closed",
+                                   seconds=PREREQUISITE_RECHECK_SECONDS)  # fmt: skip
 
     def _unclaim_remote(self, cfg: RepoConfig, number: int) -> None:
         if self.claims is None:
@@ -1116,7 +1174,10 @@ class TicketFlow:
             self._fact(ticket, base=base)
         # A candidate already tested, reviewed and signed only has to be pushed: that opens no room, so neither a
         # loaded host nor an install's drain holds it back (app #304, 2026-12-08).
-        step = (None if self._no_room_left(ticket, cfg) else self._host_busy(ticket)) or self._analyse(ticket, cfg)
+        step = (
+            self._prerequisite_wait(ticket, cfg, facts)
+            or (None if self._no_room_left(ticket, cfg) else self._host_busy(ticket)) or self._analyse(ticket, cfg)
+        )  # fmt: skip
         if step is not None:
             return step
         while True:
@@ -4395,6 +4456,22 @@ def _claimed_why(claim: Claim) -> str:
 
 _SCOPE_CONVENTIONAL = re.compile(r"^[a-z]+\(([a-z0-9._/-]{2,40})\):", re.IGNORECASE)
 _SCOPE_PATH = re.compile(r"\b((?:apps|packages)/[a-z0-9._-]+(?:/[a-z0-9._-]+)?|features/[a-z0-9._-]+)\b", re.IGNORECASE)
+
+
+def prerequisites(text: str, patterns: Sequence[str], *, own: int = 0) -> list[int]:
+    """The issue numbers ``text`` names as prerequisites: each "#N" that directly follows a match of one of
+    ``patterns`` (case ignored, ``^`` at any line start), in the order written, without ``own``."""
+    found: dict[int, int] = {}
+    for pattern in patterns:
+        for lead in re.finditer(pattern, text, re.IGNORECASE | re.MULTILINE):
+            listed = _PREREQUISITE_LIST.match(text, lead.end())
+            if listed is None:
+                continue
+            for number in re.finditer(r"#(\d+)", listed.group(1)):
+                n = int(number.group(1))
+                if n != own and n not in found:
+                    found[n] = listed.start(1) + number.start()
+    return sorted(found, key=found.__getitem__)
 
 
 def _scope_tokens(title: str, body: str) -> frozenset[str]:

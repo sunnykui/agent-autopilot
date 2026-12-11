@@ -39,6 +39,7 @@ import contextlib
 import hashlib
 import importlib
 import json
+import re
 import shutil
 import time
 import tomllib
@@ -251,6 +252,11 @@ def build(path: Path) -> Gate:
             protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
             high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
             hold_labels=_strings(values["intake.hold_labels"]),
+            prerequisite_patterns=(
+                _strings(values["intake.prerequisite_patterns"])
+                + _strings(values["intake.prerequisite_patterns_extra"])
+                if values["intake.prerequisites"] else ()
+            ),
             read_hosts=_strings(values["intake.read_hosts"]),
             read_repos=_strings(values["intake.read_repos"]),
             test_hint=_test_hint(*tests.get(name, (True, ()))),
@@ -272,6 +278,11 @@ def build(path: Path) -> Gate:
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
+        for pattern in repos[name].prerequisite_patterns:
+            try:
+                re.compile(pattern)
+            except re.error as error:
+                raise ConfigError(f"repos.{name}: intake.prerequisite_patterns: {pattern!r}: {error}") from error
         for host in repos[name].read_hosts:
             if not valid_pattern(host):
                 raise ConfigError(f"repos.{name}: intake.read_hosts: {host!r} is not a host name (or *.name)")

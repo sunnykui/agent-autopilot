@@ -21,6 +21,9 @@ HIGH_RISK_DIRS = ("auth", "authn", "authz", "oauth", "login", "session", "sessio
                   "credits", "credit", "wallet", "pricing", "stripe", "subscriptions", "admin-access", "rbac",
                   "throttle", "guards", "cors", "consent", "privacy", "gdpr", "pii")
 
+# The phrases a ticket names its prerequisites with, by default (option intake.prerequisite_patterns).
+PREREQUISITE_PATTERNS = (r"\bdepends\s+on", r"\bblocked\s+by", r"^[\s*>-]*after")
+
 BUILTIN = Schema(
     (
         # -- intake -----------------------------------------------------------
@@ -45,6 +48,34 @@ BUILTIN = Schema(
             (),
             "More labels that hold a ticket like autopilot-hold (nothing is claimed, written, pushed or merged"
             " for it while one is on its issue), counted only when someone with write access added it.",
+            stricter=Stricter.SUPERSET,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "intake.prerequisites",
+            Kind.BOOL,
+            False,
+            "A ticket whose text names an open issue of the same repository as its prerequisite (the phrases of"
+            " intake.prerequisite_patterns and intake.prerequisite_patterns_extra followed by #N) is not claimed until"
+            " that issue is closed; one claimed already waits for it before analysis. Both go on by themselves.",
+            stricter=Stricter.TRUE,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "intake.prerequisite_patterns",
+            Kind.STR_LIST,
+            PREREQUISITE_PATTERNS,
+            "Regular expressions (case ignored, ^ at a line start) that a ticket names a prerequisite with: \"#N\""
+            " (or \"#N, #M\") right after a match is one. The default reads Depends on #N, Blocked by #N and a line"
+            " that starts with After #N.",
+            stricter=Stricter.SUPERSET,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "intake.prerequisite_patterns_extra",
+            Kind.STR_LIST,
+            (),
+            "More such expressions, added to intake.prerequisite_patterns (for example a repository's own language).",
             stricter=Stricter.SUPERSET,
             settable_in=ANY_LAYER,
         ),
