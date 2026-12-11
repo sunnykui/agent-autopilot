@@ -114,11 +114,19 @@ def tail_lines(text: str, limit: int = 6) -> list[str]:
     return picked[::-1]
 
 
+# A request the model refuses for what it is (too long, malformed): it fails the same way every time, even when the
+# CLI words it as a cut stream ("stream disconnected before completion: ... exceeds the context window").
+_REFUSED_REQUEST = re.compile(
+    r"context.?window|context.?length|maximum context|exceeds|invalid_request|too long|too many tokens", re.I)
+
+
 def classify(text: str) -> FailureClass:
     """The class of a failure from the end of its text (no model, no network)."""
     tail = "\n".join(tail_lines(text))
     for kind, pattern in _RULES:
         if pattern.search(tail):
+            if kind is FailureClass.NETWORK and _REFUSED_REQUEST.search(tail):
+                continue  # not the network's trouble: the same request fails again (the next rules still apply)
             return kind
     return FailureClass.UNKNOWN
 

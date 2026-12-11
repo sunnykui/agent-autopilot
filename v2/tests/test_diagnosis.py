@@ -62,6 +62,18 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(text):
                 self.assertIs(classify(text), kind)
 
+    def test_a_stream_cut_by_a_request_the_model_refuses_is_not_waited_for(self) -> None:
+        # Review of 23b4bd0: codex says "stream disconnected" also for a request that can never succeed; waiting
+        # for it would idle about nine hours before the owner hears.
+        for text in (
+            "stream disconnected before completion: Your input exceeds the context window of this model",
+            "stream disconnected before completion: invalid_request_error: prompt is too long",
+            "stream closed: maximum context length is 400000 tokens",
+        ):
+            with self.subTest(text):
+                self.assertIs(classify(text), FailureClass.UNKNOWN)
+        self.assertIs(classify("stream disconnected before completion: error sending request"), FailureClass.NETWORK)
+
     def test_only_the_end_counts_and_a_bare_number_is_no_status(self) -> None:
         long_log = "\n".join(["could not resolve host (an old line)"] + [f"step {n} ok" for n in range(30)])
         self.assertIs(classify(long_log), FailureClass.UNKNOWN)  # an early mention is not the failure
