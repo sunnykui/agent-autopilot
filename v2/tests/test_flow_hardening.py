@@ -53,5 +53,37 @@ class VerifyOnlyProjectTest(unittest.TestCase):
         self.assertNotIn("jest", note)
         self.assertNotIn("vitest", note)
 
+
+    def test_work_deps_stages_monorepo_node_modules_and_excludes_all(self) -> None:
+        import json, os, subprocess, sys, tempfile
+        from pathlib import Path
+        from autopilot.gate import jsprojects
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            (repo / ".git" / "info").mkdir(parents=True)
+            (repo / "package.json").write_text("{}")
+            (repo / "apps" / "api").mkdir(parents=True)
+            cache = base / "cache"
+            (cache / "node_modules" / ".pnpm" / "pkg").mkdir(parents=True)
+            (cache / "node_modules" / ".pnpm" / "pkg" / "index.js").write_text("ok")
+            (cache / "apps" / "api" / "node_modules").mkdir(parents=True)
+            os.symlink("../../../node_modules/.pnpm/pkg", cache / "apps" / "api" / "node_modules" / "pkg")
+            (cache / ".gate-deps-manifest.json").write_text(
+                json.dumps(["node_modules", "apps/api/node_modules"])
+            )
+            spec = [{"dir": ".", "cache": str(cache)}]
+            done = subprocess.run(
+                [sys.executable, "-I", "-c", jsprojects.WORK_DEPS, str(repo), json.dumps(spec)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(done.stdout.strip(), "ready .")
+            self.assertTrue((repo / "node_modules" / ".pnpm" / "pkg" / "index.js").is_file())
+            self.assertEqual((repo / "apps" / "api" / "node_modules" / "pkg" / "index.js").read_text(), "ok")
+            excl = (repo / ".git" / "info" / "exclude").read_text().splitlines()
+            self.assertIn("/node_modules/", excl)
+            self.assertIn("/apps/api/node_modules/", excl)
+
 if __name__ == "__main__":
     unittest.main()

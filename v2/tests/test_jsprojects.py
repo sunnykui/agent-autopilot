@@ -6,6 +6,8 @@ The project's "tool" is a small Python stand-in that writes the report jest and 
 
 from __future__ import annotations
 
+import json
+
 import subprocess
 import tempfile
 import unittest
@@ -480,18 +482,23 @@ class DeclaredProjectTest(unittest.TestCase):
         # side comes from the results of the first (the same base, the same test files).
         self.assertEqual(log.read_text().splitlines(), ["install"] * 4)
 
-    def test_a_workspace_with_more_than_one_node_modules_is_not_cached(self) -> None:
+    def test_a_workspace_with_more_than_one_node_modules_is_cached(self) -> None:
         cache = self.work.parent / "cache"
         cache.mkdir()
         rooms = KeepingIsolation(cache)
-        install = ("mkdir -p node_modules packages/a/node_modules",)
+        install = ("mkdir -p node_modules packages/a/node_modules && touch packages/a/node_modules/marker",)
         rules = TestRules(timeout_seconds=60, python=False, deps_cache=str(cache),
                           projects=(project(install=install, cache_inputs=("package.json",)),))  # fmt: skip
         self.checker = TestChecker(self.mirror, self.ledger, rooms, rules)
         verdict, why, _ = self.check({"web/calc.js": "export const add = (a, b) => a + b\n",
                                       "web/add.test.js": "check adds calc.js a + b\n"})  # fmt: skip
         self.assertIs(verdict, Verdict.PASS, why)
-        self.assertEqual(rooms.kept, [])
+        self.assertEqual(len(rooms.kept), 1)
+        kept_dir = cache / rooms.kept[0]
+        self.assertTrue((kept_dir / "node_modules").is_dir())
+        self.assertTrue((kept_dir / "packages/a/node_modules/marker").is_file())
+        self.assertEqual(json.loads((kept_dir / ".gate-deps-manifest.json").read_text()),
+                         ["node_modules", "packages/a/node_modules"])
 
     def test_the_cache_key_follows_the_inputs_only(self) -> None:
         cached = project(cache_inputs=("package.json", "patches/*"))

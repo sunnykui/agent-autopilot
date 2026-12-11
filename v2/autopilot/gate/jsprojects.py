@@ -200,27 +200,57 @@ def prepare_spec(projects: Sequence[TestProject], keys: Mapping[str, str], node_
 # over the base, after the base's own run) reuses it. The marker is outside the repository, where no staged
 # file can put one. A project with a cache tree copies that instead; if the copy fails, it installs.
 INSTALL = r"""
-import hashlib, os, shutil, subprocess
+import hashlib, json, os, shutil, subprocess
+def cached_node_modules(cache_dir):
+    if not cache_dir:
+        return []
+    manifest = os.path.join(cache_dir, ".gate-deps-manifest.json")
+    if os.path.isfile(manifest):
+        try:
+            with open(manifest, encoding="utf-8") as handle:
+                entries = json.load(handle)
+            if isinstance(entries, list) and entries and all(
+                isinstance(e, str) and not os.path.isabs(e) and ".." not in e.split("/")
+                and (e == "node_modules" or e.endswith("/node_modules"))
+                for e in entries
+            ):
+                return entries
+        except Exception:
+            return []
+        return []
+    return ["node_modules"] if os.path.isdir(os.path.join(cache_dir, "node_modules")) else []
 def install(project, where, env, run):
     marker = os.path.join(os.environ["HOME"],
                           ".gate-installed-" + hashlib.sha256(project["dir"].encode()).hexdigest()[:16])
     if os.path.exists(marker):
         return None
-    target = os.path.join(where, "node_modules")
-    cached = os.path.join(project.get("cache") or "/nonexistent", "node_modules")
-    def clear():
+    cache_dir = project.get("cache") or ""
+    rels = cached_node_modules(cache_dir)
+    def clear(paths):
         # The cache is read-only; a copy of it, too, until made writable: writable first, then removed.
-        if os.path.lexists(target):
-            run(["chmod", "-R", "u+w", target], where, env)
-            shutil.rmtree(target, ignore_errors=True)
-    if project.get("cache") and os.path.isdir(cached):
-        clear()
-        done = run(["cp", "-R", "--preserve=mode,timestamps,links", cached, target], where, env)
-        # Tools write into node_modules (.vite, .cache): the room's copy is its own and writable.
-        if done.returncode == 0 and run(["chmod", "-R", "u+w", target], where, env).returncode == 0:
+        for p in paths:
+            if os.path.lexists(p):
+                run(["chmod", "-R", "u+w", p], where, env)
+                shutil.rmtree(p, ignore_errors=True)
+    if rels:
+        copied = []
+        ok = True
+        for rel in rels:
+            src = os.path.join(cache_dir, rel)
+            dst = os.path.join(where, rel)
+            if not os.path.isdir(src) or not os.path.isdir(os.path.dirname(dst)):
+                continue
+            clear([dst])
+            done = run(["cp", "-R", "--preserve=mode,timestamps,links", src, dst], where, env)
+            copied.append(dst)
+            # Tools write into node_modules (.vite, .cache): the room's copy is its own and writable.
+            if done.returncode != 0 or run(["chmod", "-R", "u+w", dst], where, env).returncode != 0:
+                ok = False
+                break
+        if ok and copied:
             open(marker, "w").close()
             return None
-        clear()
+        clear(copied)
     for command in project["install"]:
         done = run(["sh", "-c", command], where, env)
         if done.returncode != 0:
@@ -339,7 +369,7 @@ sys.exit(code)
 
 # Install only, for the dependency cache: argv = repo dir, JSON prepare_spec. Prints one line per project kept.
 PREPARE = INSTALL + r"""
-import json, sys
+import sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
 def run(argv, cwd, env):
     return subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -352,19 +382,30 @@ for project in projects:
     if project["path"]:
         env["PATH"] = project["path"] + os.pathsep + env.get("PATH", "")
     failed = install(project, where, env, run)
-    target = os.path.join(where, "node_modules")
-    # Only one node_modules is kept: a workspace that installs more (packages/*/node_modules) is not cached.
-    nested = [top for top, dirs, _ in os.walk(where) if top != where and "node_modules" in dirs
-              and not (top + "/").startswith(target + "/")]
-    if not failed and not os.path.isdir(target):
+    found = []
+    if not failed:
+        for top, dirs, _ in os.walk(where):
+            if "node_modules" in dirs:
+                rel = os.path.relpath(os.path.join(top, "node_modules"), where).replace(os.sep, "/")
+                found.append(rel)
+                dirs.remove("node_modules")
+            dirs[:] = [d for d in dirs if d != ".git"]
+        found.sort()
+    if not failed and not found:
         failed = "no node_modules after the install"
-    elif not failed and nested:
-        failed = f"more than one node_modules (a workspace): {nested[0]}"
     if not failed:
         keep = os.path.join(os.environ["HOME"], ".gate-deps", project["keep"])
-        os.makedirs(keep)
-        if run(["cp", "-R", "--preserve=mode,timestamps,links", target, keep], where, env).returncode != 0:
-            failed = "could not copy node_modules for the cache"
+        os.makedirs(keep, exist_ok=True)
+        for rel in found:
+            src = os.path.join(where, rel)
+            dst = os.path.join(keep, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if run(["cp", "-R", "--preserve=mode,timestamps,links", src, dst], where, env).returncode != 0:
+                failed = f"could not copy {rel} for the cache"
+                break
+        if not failed:
+            with open(os.path.join(keep, ".gate-deps-manifest.json"), "w", encoding="utf-8") as handle:
+                json.dump(found, handle)
     print(f"failed {failed[-300:]}" if failed else f"kept {project['keep']}", flush=True)
 """
 
@@ -377,27 +418,59 @@ WORK_DEPS = r"""
 import json, os, shutil, subprocess, sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
 exclude = os.path.join(root, ".git", "info", "exclude")
+def cached_node_modules(cache_dir):
+    manifest = os.path.join(cache_dir, ".gate-deps-manifest.json")
+    if os.path.isfile(manifest):
+        try:
+            with open(manifest, encoding="utf-8") as handle:
+                entries = json.load(handle)
+            if isinstance(entries, list) and entries and all(
+                isinstance(e, str) and not os.path.isabs(e) and ".." not in e.split("/")
+                and (e == "node_modules" or e.endswith("/node_modules"))
+                for e in entries
+            ):
+                return entries
+        except Exception:
+            return []
+        return []
+    return ["node_modules"] if os.path.isdir(os.path.join(cache_dir, "node_modules")) else []
 for project in projects:
     where = os.path.join(root, project["dir"])
-    cached = os.path.join(project["cache"], "node_modules")
-    target = os.path.join(where, "node_modules")
-    if not os.path.isfile(os.path.join(where, "package.json")) or not os.path.isdir(cached):
+    if not os.path.isfile(os.path.join(where, "package.json")):
         continue
-    if os.path.lexists(target):
+    rels = [
+        rel for rel in cached_node_modules(project["cache"])
+        if os.path.isdir(os.path.join(project["cache"], rel))
+        and os.path.isdir(os.path.dirname(os.path.join(where, rel)))
+    ]
+    if not rels:
+        continue
+    if any(os.path.lexists(os.path.join(where, rel)) for rel in rels):
         continue  # the repository has one of its own: never overwritten
     # Excluded before anything is copied: a copy cut short (a time-out) must not reach the patch either.
     os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    prefix = project["dir"].strip("/") + "/" if project["dir"] != "." else ""
     with open(exclude, "a", encoding="utf-8") as handle:
-        handle.write("/" + (project["dir"].strip("/") + "/" if project["dir"] != "." else "") + "node_modules/\n")
-    done = subprocess.run(["cp", "-R", "--preserve=mode,timestamps,links", cached, target],
-                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if done.returncode == 0:
-        done = subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if done.returncode != 0:
-        subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL)
-        shutil.rmtree(target, ignore_errors=True)
+        for rel in rels:
+            handle.write("/" + prefix + rel + "/\n")
+    copied, ok = [], True
+    for rel in rels:
+        cached = os.path.join(project["cache"], rel)
+        target = os.path.join(where, rel)
+        done = subprocess.run(["cp", "-R", "--preserve=mode,timestamps,links", cached, target],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        copied.append(target)
+        if done.returncode == 0:
+            done = subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if done.returncode != 0:
+            ok = False
+            break
+    if not ok:
+        for target in copied:
+            subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+            shutil.rmtree(target, ignore_errors=True)
         continue
     print("ready " + project["dir"], flush=True)
 """
