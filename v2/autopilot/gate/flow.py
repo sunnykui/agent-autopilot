@@ -132,6 +132,10 @@ MAX_BASE_SYNCS = 5
 # writer) this many times, each for ``Limits.base_red_wait_seconds``, and then goes to the owner.
 MAX_BASE_RED_WAITS = 3
 SEED_MAX_BYTES = 100_000  # the largest unfinished edit kept as the starting point of the next writer run
+# A backup writer whose edits would leave no configured review family that wrote none of the head is not handed the
+# work while the writer before it is back within this time: the run would end with the owner asked to configure
+# more reviewers (meme-sticker#1849/#1870/#1871, 2026-12-10); a short wait keeps the review independent.
+HANDOVER_WAIT_MAX = 6 * 3600
 # The writer room's exit gate (a project's verify command run in the writer's room) sends a patch back while the
 # candidate has had fewer refusals of it in a row (``writer_verify_refusals``, not the writer's failures) than this;
 # from then on the patch goes on to the test runs, which decide.
@@ -1783,6 +1787,9 @@ class TicketFlow:
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(known)}"
                 back.append(known)
                 continue
+            if (back and min(back) - self.clock() <= HANDOVER_WAIT_MAX
+                    and self._leaves_no_reviewer(contributors, family)):  # fmt: skip
+                continue  # waits for the writer before it (``back``): the head stays reviewable by another family
             try:  # a login that is out turns the room away anyway: find out before anything is staged
                 precheck_login(self.rooms, Role.WORK, writer, Budget(self._lim(cfg).work_timeout))
             except LoginUnavailable as error:
@@ -3778,6 +3785,12 @@ class TicketFlow:
             used.add(stand_in.capabilities().family)
             picked.append(stand_in)
         return picked
+
+    def _leaves_no_reviewer(self, contributors: set[str], family: str) -> bool:
+        """Whether ``family`` writing on top of ``contributors`` takes away the last configured review family that
+        wrote none of the head (none left already: nothing is lost)."""
+        left = {a.capabilities().family for a in self.review_agents} - contributors
+        return bool(left) and not left - {family}
 
     # -- quota --------------------------------------------------------------
 

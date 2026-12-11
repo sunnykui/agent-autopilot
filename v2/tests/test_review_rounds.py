@@ -579,6 +579,56 @@ class QuotaTest(Rounds):
         self.assertEqual(len(self.t.writer.started), rooms_before)
 
 
+class FamilyShortTest(Rounds):
+    """Too few review families passed: the owner only when the configuration can never give enough; a family that
+    is only out of quota or benched for now is waited for (meme-sticker#1849/#1870/#1871, 2026-12-10)."""
+
+    START = QuotaTest.START
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now[0] = self.START
+
+    def test_a_family_back_from_quota_during_a_stand_in_review_is_asked_in_the_same_pass(self) -> None:
+        # The independent family is out, so a fresh writer-family session stands in (allow_same_family_on_quota);
+        # the family's quota ends while that review runs. The fallback no longer holds: the independent family is
+        # asked before the review is judged, never the owner told to configure more reviewers.
+        independent = ScriptedReviewer("other-family", [PASS], name="independent")
+        late = self.now
+
+        class Slow(ScriptedReviewer):
+            def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+                late[0] += 900  # a long review: the independent family's reset passes meanwhile
+                return super().run(sandbox, task, budget)
+
+        fresh = Slow("writer-family", [PASS], name="fresh")
+        flow = self.t.flow(allow_same_family_on_quota=True)
+        flow.review_agents = [independent, fresh]
+        self.ledger.record(EventKind.FACT, "quota:other-family", {"quota": self.START + 600})
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual((len(fresh.seen), len(independent.seen)), (1, 1))
+        self.assertEqual(self.t.notifier.sent, [])
+
+    def test_a_benched_independent_family_is_waited_for_until_its_bench_ends(self) -> None:
+        independent = ScriptedReviewer("other-family", [PASS], name="independent")
+        flow = self.t.flow()
+        flow.review_agents = [independent]
+        self.ledger.record(EventKind.FACT, "bench:review:independent", {"until": self.START + 7200})
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.assertEqual(self.ledger.ticket(TICKET).wake, f"at:{self.START + 7200:.0f}")
+        self.assertEqual(independent.seen, [])
+
+    def test_only_families_that_all_wrote_the_head_is_the_owners_to_configure(self) -> None:
+        fresh = ScriptedReviewer("writer-family", [PASS], name="fresh")
+        flow = self.t.flow()
+        flow.review_agents = [fresh]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertIn("configure more reviewers", str(
+            self.ledger.events(kind=EventKind.TICKET, ticket_id=TICKET)[-1].payload["reason"]))
+
+
 class DeniedToolTest(Rounds):
     def test_a_reviewer_whose_tool_was_denied_is_a_fault_that_names_the_denial_not_a_login(self) -> None:
         # v1: an agy turn that tried a file outside the bundle was reported as a broken login for a week.

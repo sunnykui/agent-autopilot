@@ -11,7 +11,7 @@ from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeAgent
 from tests import test_flow
-from tests.test_flow import CALC, REPO, git
+from tests.test_flow import CALC, PASS, REPO, ScriptedReviewer, git
 
 # Two functions far enough apart that two tickets changing one each merge without a conflict.
 TWO_FUNCTIONS = CALC + "\n" * 8 + "def mul(a, b):\n    return a + b\n"
@@ -328,6 +328,38 @@ class SyncTest(unittest.TestCase):
         self.assertIsNotNone(patch.get("head"))
         mirror_text = h.mirror.diff(str(patch["base"]), str(patch["head"]), max_bytes=100_000)
         self.assertIn("# started", mirror_text)  # the backup went on from the first writer's edits
+
+    def test_a_hand_over_that_would_leave_no_independent_reviewer_waits_for_the_first_writer(self) -> None:
+        # meme-sticker#1849/#1870/#1871 (2026-12-10): claude ran out of quota, codex went on from its edits, both
+        # families had written the head and the two reviewer families left none independent: "needs 1 review
+        # families, one not the writer's; passed: openai: configure more reviewers", hours after the reset.
+        h = self.h
+        backup = FakeAgent(name="backup", family="backup-family", script=FIX_ADD)
+        h.writer = TimedOutWriter(family="writer-family", script="echo '# started' >> calc.py", early=1,
+                                  reason=EndReason.QUOTA, later_script=FIX_ADD)  # fmt: skip
+        h.writer.detail = "usage limit reached, try again in 2h"
+        flow = h.flow()
+        flow.backup_writers = [backup]
+        flow.review_agents = [ScriptedReviewer("backup-family", [PASS], name="other"),
+                              ScriptedReviewer("writer-family", [PASS], name="fresh")]  # fmt: skip
+        flow.run_once()
+        self.assertEqual(backup.started, [])  # its edits would leave no family to review the head independently
+        self.assertNotIn("backup-family", str(h.ledger.facts("o/r#1").get("writer_families")))
+        self.assertIsNot(h.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertEqual([n for n in h.notifier.sent if "waiting_human" in n.dedupe_key], [])
+
+    def test_a_hand_over_with_an_independent_reviewer_left_goes_on_at_once(self) -> None:
+        h = self.h
+        backup = FakeAgent(name="backup", family="backup-family", script=FIX_ADD)
+        h.writer = TimedOutWriter(family="writer-family", script="true", early=1, reason=EndReason.QUOTA)
+        h.writer.detail = "usage limit reached, try again in 2h"
+        flow = h.flow()
+        flow.backup_writers = [backup]
+        flow.review_agents = [ScriptedReviewer("backup-family", [PASS], name="other"),
+                              ScriptedReviewer("writer-family", [PASS], name="fresh")]  # fmt: skip
+        flow.run_once()
+        self.assertEqual(len(backup.started), 1)  # the first writer wrote nothing of it: the head stays reviewable
+        self.assertEqual(h.ledger.facts("o/r#1").get("writer_families"), ["backup-family"])
 
     # -- remote CI ------------------------------------------------------------
 
