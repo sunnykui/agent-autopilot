@@ -80,6 +80,15 @@ BUILTIN = Schema(
             settable_in=ANY_LAYER,
         ),
         Option(
+            "intake.prerequisite_notify_after",
+            Kind.INT,
+            86400,
+            "Seconds a ticket may wait for its prerequisites (intake.prerequisites) before the owner hears of it, once"
+            " per set of prerequisites; tickets that name each other are told at once. The wait goes on either way.",
+            minimum=0,
+            maximum=30 * 86400,
+        ),
+        Option(
             "intake.read_hosts",
             Kind.STR_LIST,
             (),

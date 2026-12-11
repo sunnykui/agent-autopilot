@@ -257,6 +257,7 @@ def build(path: Path) -> Gate:
                 + _strings(values["intake.prerequisite_patterns_extra"])
                 if values["intake.prerequisites"] else ()
             ),
+            prerequisite_notify_after=number(values, "intake.prerequisite_notify_after"),
             read_hosts=_strings(values["intake.read_hosts"]),
             read_repos=_strings(values["intake.read_repos"]),
             test_hint=_test_hint(*tests.get(name, (True, ()))),

@@ -58,11 +58,12 @@ class PrerequisiteFlowTest(unittest.TestCase):
         self.now = self.h.now
         self.forge.open_issues[REPO] = []
 
-    def flow(self, *, on: bool = True, extra: tuple[str, ...] = ()) -> TicketFlow:
+    def flow(self, *, on: bool = True, extra: tuple[str, ...] = (), notify_after: int = 86400) -> TicketFlow:
         flow = self.h.flow()
         cast("dict[str, RepoConfig]", flow.repos)[REPO] = dataclasses.replace(
             RepoConfig(REPO, assignee="me"),
             prerequisite_patterns=(*PREREQUISITE_PATTERNS, *extra) if on else (),
+            prerequisite_notify_after=notify_after,
         )
         return flow
 
@@ -112,6 +113,48 @@ class PrerequisiteFlowTest(unittest.TestCase):
         self.now[0] += 3600
         self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
 
+
+    def notices(self) -> list[str]:
+        return [n.title for n in self.h.notifier.sent if "prerequisite" in n.title]
+
+    def test_a_long_wait_for_a_prerequisite_is_told_to_the_owner_once(self) -> None:
+        self.h.issue(1, "add() subtracts", "Depends on #5")
+        self.prerequisite(5, "open")
+        flow = self.flow(notify_after=3600)
+        flow.run_once()
+        self.assertEqual(self.notices(), [])  # not yet
+        for _ in range(3):
+            self.now[0] += 2400
+            flow.run_once()
+        self.assertEqual(len(self.notices()), 1)  # once, however long it goes on
+        self.assertIn(self.state(), (None, State.ELIGIBLE))  # still not claimed: the wait itself is unchanged
+        rebuilt = self.flow(notify_after=3600)  # a restarted gate reads the log, not its memory
+        self.now[0] += 2400
+        rebuilt.run_once()
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_claimed_ticket_that_waits_long_is_told_too(self) -> None:
+        self.h.issue(1, "add() subtracts", "Blocked by #5")
+        self.prerequisite(5, "open")
+        flow = self.flow(on=False, notify_after=3600)
+        flow.intake(flow.repos[REPO])
+        repos = cast("dict[str, RepoConfig]", flow.repos)
+        repos[REPO] = dataclasses.replace(repos[REPO], prerequisite_patterns=PREREQUISITE_PATTERNS)
+        for _ in range(4):
+            flow.run_once()
+            self.now[0] += 1200
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIs(self.state(), State.WAITING_RESOURCE)
+
+    def test_two_tickets_that_wait_for_each_other_are_told_at_once(self) -> None:
+        self.h.issue(1, "add() subtracts", "Depends on #2")
+        self.forge.threads[(REPO, 2)] = IssueView(2, "the other", "Depends on #1", "open")
+        flow = self.flow()
+        flow.run_once()
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn("each other", self.h.notifier.sent[-1].body)
+        flow.run_once()
+        self.assertEqual(len(self.notices()), 1)
 
 
 if __name__ == "__main__":

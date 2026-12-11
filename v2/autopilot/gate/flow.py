@@ -376,6 +376,7 @@ class RepoConfig:
     # options intake.prerequisites (+ _patterns, _patterns_extra): the phrases that name a ticket's prerequisites;
     # empty, no ticket ever waits for one
     prerequisite_patterns: tuple[str, ...] = ()
+    prerequisite_notify_after: int = 86400  # option intake.prerequisite_notify_after: the owner hears of a long wait
 
     def holds(self) -> tuple[str, ...]:
         """Every label that holds a ticket of this repository."""
@@ -473,9 +474,12 @@ class TicketFlow:
     # repo -> [first failure at, failed passes, told (0 or 1)]
     _trouble: dict[str, list[float]] = field(default_factory=dict, init=False, repr=False)
     _holds: dict[tuple[str, int], bool] = field(default_factory=dict, repr=False)
-    # (repo, prerequisite) -> (open, when read); (repo, issue) -> the open prerequisites last told in the log
-    _prerequisites: dict[tuple[str, int], tuple[bool, float]] = field(default_factory=dict, init=False, repr=False)
-    _prerequisites_told: dict[tuple[str, int], tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
+    # (repo, prerequisite) -> (open, when read, its title and body); (repo, issue) -> (the set waited for, since,
+    # owner told)
+    _prerequisites: dict[tuple[str, int], tuple[bool, float, str]] = field(default_factory=dict, init=False,
+                                                                           repr=False)  # fmt: skip
+    _prerequisites_told: dict[tuple[str, int], tuple[tuple[int, ...], float, bool]] = field(
+        default_factory=dict, init=False, repr=False)
     # (base, head) -> the dependency-file signals of that change
     _chain: dict[tuple[str, str], list[str]] = field(default_factory=dict, init=False, repr=False)
 
@@ -820,24 +824,61 @@ class TicketFlow:
             if known is None or self.clock() - known[1] >= PREREQUISITE_RECHECK_SECONDS:
                 try:
                     view = self.forge.issue_view(cfg.repo, wanted)
-                    known = (view is not None and view.state == "open", self.clock())
+                    known = (view is not None and view.state == "open", self.clock(),
+                             f"{view.title}\n{view.body}" if view is not None else "")  # fmt: skip
                 except (ForgeTemporaryError, ForgeRejected):
-                    known = (True, self.clock())
+                    known = (True, self.clock(), known[2] if known is not None else "")
                 self._prerequisites[key] = known
             if known[0]:
                 waiting.append(wanted)
+        self._prerequisite_news(cfg, number, tuple(waiting))
         return waiting
 
+    def _prerequisite_news(self, cfg: RepoConfig, number: int, waiting: tuple[int, ...]) -> None:
+        """The log and the owner hear of a wait for prerequisites: the log once per set waited for, the owner once
+        per set when the wait has lasted ``prerequisite_notify_after`` seconds, or at once when a prerequisite
+        names this ticket as its own (each waits for the other: nothing would ever start). Told from the log, so a
+        restarted gate neither tells again nor starts the clock over. Nothing about the wait itself changes."""
+        if not waiting:
+            self._prerequisites_told.pop((cfg.repo, number), None)
+            return
+        ticket = f"{cfg.repo}#{number}"
+        told = self._prerequisites_told.get((cfg.repo, number))
+        if told is None or told[0] != waiting:
+            same = list(waiting)
+            events = [e for e in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket)
+                      if e.payload.get("prerequisites") == same]  # fmt: skip
+            began = [e.ts for e in events if e.payload.get("decision") == "waits_for_prerequisites"]
+            if not began:
+                self.ledger.record(EventKind.GATE_DECISION, ticket, {
+                    "gate": "intake", "decision": "waits_for_prerequisites", "prerequisites": same})
+            told = (waiting, min(began) if began else self.clock(),
+                    any(e.payload.get("decision") == "prerequisite_notice" for e in events))
+            self._prerequisites_told[(cfg.repo, number)] = told
+        if told[2]:
+            return
+        each_other = [n for n in waiting
+                      if number in prerequisites(self._prerequisites.get((cfg.repo, n), (True, 0.0, ""))[2],
+                                                 cfg.prerequisite_patterns, own=n)]  # fmt: skip
+        hours = (self.clock() - told[1]) / 3600
+        if not each_other and hours * 3600 < cfg.prerequisite_notify_after:
+            return
+        names = ", ".join(f"#{n}" for n in waiting)
+        text = (f"{names} and this ticket name each other as prerequisites ({', '.join(f'#{n}' for n in each_other)}):"
+                " neither will ever start. Remove one of the two lines, or close one of the issues."
+                if each_other else
+                f"has waited {hours:.0f} h for prerequisite {names} to be closed and keeps waiting. If it no longer"
+                " depends on it, edit the line out of the issue; it starts by itself once the prerequisite closes.")
+        self.notifier.notify(Notice(f"{ticket}:prerequisites:{names}", f"{ticket}: waits for prerequisite {names}",
+                                    text, False))  # fmt: skip
+        self.ledger.record(EventKind.GATE_DECISION, ticket, {
+            "gate": "intake", "decision": "prerequisite_notice", "prerequisites": list(waiting),
+            "each_other": each_other})
+        self._prerequisites_told[(cfg.repo, number)] = (waiting, told[1], True)
+
     def _waits_for_prerequisites(self, cfg: RepoConfig, number: int, title: str, body: str) -> bool:
-        """At intake: the issue names a prerequisite that is still open. Told in the log once per change."""
-        if not cfg.prerequisite_patterns:
-            return False
-        waiting = tuple(self._open_prerequisites(cfg, number, title, body))
-        if waiting and self._prerequisites_told.get((cfg.repo, number)) != waiting:
-            self.ledger.record(EventKind.GATE_DECISION, f"{cfg.repo}#{number}", {
-                "gate": "intake", "decision": "waits_for_prerequisites", "prerequisites": list(waiting)})
-        self._prerequisites_told[(cfg.repo, number)] = waiting
-        return bool(waiting)
+        """At intake: the issue names a prerequisite that is still open."""
+        return bool(cfg.prerequisite_patterns) and bool(self._open_prerequisites(cfg, number, title, body))
 
     def _prerequisite_wait(self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object]) -> Step | None:
         """A ticket claimed before it named an open prerequisite (or before the option was on) waits for it before
