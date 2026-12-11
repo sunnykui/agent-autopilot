@@ -746,6 +746,7 @@ class TicketFlow:
                 continue
             af = self.ledger.facts(active_tid)
             active_scopes.update(_scope_tokens(str(af.get("title", "")), str(af.get("body", ""))))
+        active_scopes.update(self._peer_scopes(cfg, issues))
         for issue in issues:
             if cfg.require_label and cfg.require_label not in issue.labels:
                 continue
@@ -782,6 +783,24 @@ class TicketFlow:
                 return None
             return ticket
         return None
+
+    def _peer_scopes(self, cfg: RepoConfig, issues: Sequence[Issue]) -> set[str]:
+        """The scopes of the tickets another host works (its live claims), so overlapping work is serialised over
+        both hosts. A claim holds only the issue number: its title and body come from this pass's listing of the
+        owner's issues (no extra read); a claimed issue missing from the listing adds nothing."""
+        if self.claims is None:
+            return set()
+        try:
+            found = self.claims.of(cfg.repo)
+        except (ForgeTemporaryError, ForgeRejected):
+            return set()  # not readable this pass: each claim is still refused one by one in _claim_remote
+        book = self.claims
+        theirs = {n for n, c in found.items() if c.state == CLAIMED and not book.mine(c) and book.fresh(c)}
+        scopes: set[str] = set()
+        for issue in issues:
+            if issue.number in theirs:
+                scopes.update(_scope_tokens(issue.title, issue.body))
+        return scopes
 
     def _open_prerequisites(self, cfg: RepoConfig, number: int, title: str, body: str) -> list[int]:
         """The prerequisites the ticket names (``prerequisites``) whose issues are still open. Each is read at most

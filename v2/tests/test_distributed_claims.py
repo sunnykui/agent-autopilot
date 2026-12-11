@@ -457,3 +457,24 @@ class ReviewFixesTest(TwoHosts):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PeerScopeTest(TwoHosts):
+    """2026-12-11: intake serialised issues touching one module only against this host's own tickets; the other
+    host's claim on the same module ran in parallel and the two pull requests conflicted."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.forge.open_issues[REPO] = []
+        self.one.issue(1, "fix(knowledge-client): Sheet title is cut")
+        self.one.issue(2, "fix(knowledge-client): Sheet loses focus")
+        self.one.issue(3, "fix(knowledge-backend): search rate limit")
+
+    def test_the_other_hosts_claim_on_the_same_scope_is_waited_for(self) -> None:
+        self.flow1.limits = dataclasses.replace(self.flow1.limits, slots=1)
+        self.assertEqual(self.flow1.run_once(), [(TICKET, Step.PUBLISHED)])  # vps1 has #1 (knowledge-client)
+        self.flow2.run_once()
+        self.assertIsNone(self.claim(2))  # same scope as vps1's #1: not claimed while vps1 works it
+        claim = self.claim(3)
+        assert claim is not None  # another scope goes on in parallel
+        self.assertEqual(claim.host, "vps2")
