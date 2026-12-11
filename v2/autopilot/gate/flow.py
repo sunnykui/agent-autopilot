@@ -483,10 +483,16 @@ class TicketFlow:
                 done.append((ticket, self._owned(ticket, self._carry_on)))
             elif self._fault_fixed(ticket):
                 done.append((ticket, self._owned(ticket, self._retry_fault)))
-            elif self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge"):
+            elif (self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge")
+                  or (self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket))):
+                # A waiting ticket whose issue is gone (closed or taken from the owner) but whose pull request
+                # the owner merged is followed to ``MERGED``: ``_let_go`` never releases it (the change is on main).
                 done.append((ticket, self._owned(ticket, self._owner_merged)))
             elif self._edited_since_block(ticket):
                 done.append((ticket, self._owned(ticket, self._wake_edited)))
+        for ticket in self.ledger.tickets(State.WAITING_RESOURCE, State.EXHAUSTED):  # the same, for the other stops
+            if not self._held(ticket) and self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket):
+                done.append((ticket, self._owned(ticket, self._owner_merged)))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
                 done.append((ticket, self._owned(ticket, self.settle)))
@@ -2805,14 +2811,20 @@ class TicketFlow:
             return Step.IDLE
         if pull.base_branch and pull.base_branch != cfg.base_branch:
             return Step.IDLE  # merged somewhere else: not a delivery of this ticket (the owner sees it waiting)
-        current = self.ledger.ticket(ticket)
-        if current.resume_to is State.PUBLISHED:
-            self.ledger.move_ticket(ticket, State.PUBLISHED, reason="merged by the owner", by_owner=True)
-            self.ledger.move_ticket(ticket, State.ENQUEUED, reason="merged by the owner", by_owner=True)
-        elif current.resume_to is State.ENQUEUED:
-            self.ledger.move_ticket(ticket, State.ENQUEUED, reason="merged by the owner", by_owner=True)
-        else:
+        position = self.ledger.ticket(ticket).position
+        if position is State.EXHAUSTED:
+            position = State.RUNNING  # the owner's merge restores it: out of exhausted only by the owner, to work
+        if position not in _OWNER_MERGE_WALK:
             return Step.IDLE
+        walk = _OWNER_MERGE_WALK[_OWNER_MERGE_WALK.index(position):]
+        if self.ledger.ticket(ticket).state is position:
+            walk = walk[1:]  # being worked (not waiting): it stands at that step already
+        try:  # waiting at work passes through running, which holds a slot for that moment
+            for target in walk:
+                self.ledger.move_ticket(ticket, target, reason="merged by the owner", by_owner=True,
+                                        slot_limit=self.limits.slots)  # fmt: skip
+        except SlotsFull:
+            return Step.IDLE  # a later pass goes on from where this one stopped
         self._fact(ticket, merge_sha=pull.merge_sha, merged_by_owner=True)
         self.ledger.move_ticket(ticket, State.MERGED, reason=f"#{pull.number} merged by the owner", by_owner=True)
         return Step.MERGED
@@ -4003,6 +4015,11 @@ class TicketFlow:
         if why and self._on_main(ticket):  # an earlier change of it failed live and is on the base branch
             return self._wait_human(ticket, f"{why}, but an earlier change of it is already on {cfg.base_branch} and "
                                             "failed acceptance: it is not let go; you decide what happens to it")
+        if why and self._merge_may_have_landed(ticket):  # the owner merged it by hand: followed, never let go
+            if self._owner_merged(ticket) is Step.MERGED:
+                return Step.MERGED
+            return self._wait_human(ticket, f"{why}, but its pull request may be merged already: it is followed to "
+                                            "the merge, not let go")  # fmt: skip
         if why:
             return self._release(ticket, why)
         number = _int(self.ledger.facts(ticket).get("issue"))
@@ -4300,6 +4317,9 @@ def owner_side_note(files: Sequence[str]) -> str:
 
 
 _FINISH_WALK = (State.MERGED, State.DEPLOYED, State.VERIFIED, State.CLOSED)  # the state machine's way to the end
+# The way to ``MERGED`` for a ticket the owner merged by hand, from where it waited (the state machine has no
+# shortcut, so the walk names every step; ``MERGED`` itself is moved to by the caller with the merge recorded).
+_OWNER_MERGE_WALK = (State.RUNNING, State.PUBLISHED, State.ENQUEUED)
 _PROOF_FIRST = ("fix", "feature", "refactor")  # when labels disagree, the kind that demands proof wins
 
 

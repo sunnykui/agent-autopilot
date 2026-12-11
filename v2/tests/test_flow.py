@@ -207,6 +207,89 @@ class FlowTest(unittest.TestCase):
         self.ledger.record(EventKind.FACT, "o/r#1", {"pull": "", "owner_merge": ["merge.by_owner"]})
         self.assertIs(flow._owner_merged("o/r#1"), Step.IDLE)
 
+    # 2026-12-10 (meme-sticker #1862, #1868-#1870): the owner merged the pull request of a ticket that waited for
+    # another reason and closed the issue; ``_let_go`` rightly never releases it (the change is on main) and
+    # ``_owner_merged`` only looked at migration tickets waiting at published, so it waited forever.
+    def owner_wait_at(self, *, at_work: bool) -> tuple[TicketFlow, int]:
+        flow = self.flow()
+        flow.run_once()
+        number = int(str(self.ledger.facts("o/r#1")["pull"]))
+        if at_work:  # the review asked for a protected file in a later round: the wait is taken at work
+            self.ledger.move_ticket("o/r#1", State.RUNNING, reason="rework", slot_limit=1)
+        flow._wait_human("o/r#1", "the reviewers ask for a change the writer may not make")
+        return flow, number
+
+    def owner_merges_pull(self, number: int) -> None:
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = PullRequest(
+            number, pull.head_branch, pull.head_sha, True, pull.base_branch, "owner-sha"
+        )
+
+    def test_a_ticket_waiting_at_work_whose_pull_the_owner_merged_and_issue_closed_is_finished(self) -> None:
+        flow, number = self.owner_wait_at(at_work=True)
+        self.assertIs(self.ledger.ticket("o/r#1").resume_to, State.RUNNING)
+        self.owner_merges_pull(number)
+        self.forge.closed_issues.add((REPO, 1))
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.CLOSED)
+        self.assertEqual(self.ledger.facts("o/r#1")["merge_sha"], "owner-sha")
+
+    def test_a_ticket_waiting_at_published_is_finished_the_same_way(self) -> None:
+        flow, number = self.owner_wait_at(at_work=False)
+        self.owner_merges_pull(number)
+        self.forge.closed_issues.add((REPO, 1))
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.CLOSED)
+
+    def test_an_exhausted_ticket_whose_pull_the_owner_merged_and_issue_closed_is_finished(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        number = int(str(self.ledger.facts("o/r#1")["pull"]))
+        self.ledger.move_ticket("o/r#1", State.EXHAUSTED, reason="rounds used up")
+        self.owner_merges_pull(number)
+        self.forge.closed_issues.add((REPO, 1))
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.CLOSED)
+
+    def test_a_ticket_waiting_for_a_resource_whose_pull_the_owner_merged_and_issue_closed_is_finished(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        number = int(str(self.ledger.facts("o/r#1")["pull"]))
+        self.ledger.move_ticket("o/r#1", State.WAITING_RESOURCE, reason="quota", wake="at:999999999999")
+        self.owner_merges_pull(number)
+        self.forge.closed_issues.add((REPO, 1))
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.CLOSED)
+
+    def test_a_ticket_back_at_work_whose_pull_the_owner_merged_and_issue_closed_is_merged_not_let_go(self) -> None:
+        # Review 2026-12-10: a wait that ends (a resource wait due, a fault fixed) puts it back to work first, and
+        # ``_halt`` let it go as if nothing of it were on main.
+        flow, number = self.owner_wait_at(at_work=True)
+        self.owner_merges_pull(number)
+        self.forge.closed_issues.add((REPO, 1))
+        self.ledger.move_ticket("o/r#1", State.RUNNING, reason="wait over", slot_limit=1)
+        self.assertIs(flow._halt("o/r#1", flow.repos[REPO]), Step.MERGED)
+        self.assertEqual(self.ledger.facts("o/r#1")["merge_sha"], "owner-sha")
+
+    def test_an_open_issue_keeps_the_wait_even_when_the_pull_is_merged(self) -> None:
+        # Only a gone issue says the owner is done with it; otherwise the owner still decides (no extra reads).
+        flow, number = self.owner_wait_at(at_work=True)
+        self.owner_merges_pull(number)
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+
+    def test_a_closed_issue_whose_pull_was_not_merged_is_let_go(self) -> None:
+        flow, _ = self.owner_wait_at(at_work=True)
+        self.forge.closed_issues.add((REPO, 1))
+        flow.run_once()
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.RELEASED)
+
+    def test_a_ticket_without_a_pull_request_is_not_read_for_one(self) -> None:
+        flow = self.flow()
+        self.ledger.create_ticket("o/r#1", REPO)
+        self.ledger.record(EventKind.FACT, "o/r#1", {"issue": 1})
+        self.assertIs(flow._owner_merged("o/r#1"), Step.IDLE)
+
     def test_review_defects_go_back_to_the_writer_then_pass(self) -> None:
         self.review_agent.answers = [FAIL, PASS]
         self.writer.script = FIX + " && echo '# tidy' >> calc.py"
