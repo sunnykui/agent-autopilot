@@ -644,6 +644,21 @@ class GitHubForge:
             return CheckState.PENDING if held else CheckState.FAILED
         return CheckState.PENDING if "pending" in states else CheckState.PASSED
 
+    def unstarted_pr_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[str]:
+        repo = _repo(repo)
+        if not _SHA.match(sha):
+            raise ValueError("bad commit id")
+        asked = self._required_checks(repo, base_branch) & {c for c in self.pr_only_checks.get(repo, ()) if c}
+        if not asked or self.check_state(repo, sha, base_branch, settle=False) not in (
+            CheckState.PASSED, CheckState.NONE_REQUIRED
+        ):
+            return ()  # nothing PR-only is required, or the rest is not green (yet): nothing to ask for
+        reported = {str(run.get("name", "")) for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs",
+                                                                          "check_runs")}
+        reported |= {str(s.get("context", "")) for s in self._get_pages(f"/repos/{repo}/commits/{sha}/status",
+                                                                         "statuses")}
+        return tuple(sorted(asked - reported))
+
     def _held(self, latest: Iterable[Mapping[str, object]], failed_at: Sequence[object]) -> bool:
         """Whether the required failures of a commit are not judged yet: some check run of the commit, required
         or not, still runs (a later round of the same workflow may be under way, and its run of the failed name

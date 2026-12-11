@@ -409,6 +409,16 @@ BUILTIN = Schema(
             stricter=Stricter.SUBSET,
         ),
         Option(
+            "checks.trigger_comments",
+            Kind.STR_LIST,
+            (),
+            "Comments the gate posts on its pull request, once per head, when a check of checks.pr_only has not"
+            " started there and every other required check passed: for a repository whose PR-only check runs only"
+            " when asked in a comment (e.g. \"/review\"). The gate's tag follows on later lines, so a command must"
+            " be read from the first line. Empty: nothing is posted. Only the host file sets it: what the gate"
+            " writes, and any budget the triggered check spends, is the owner's call.",
+        ),
+        Option(
             "doctor.gate_merges",
             Kind.BOOL,
             True,

@@ -557,6 +557,11 @@ class Forge(Protocol):
         ``settle=False``: any failed required check is a failure at once (the base branch's own head)."""
         ...
 
+    def unstarted_pr_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[str]:
+        """The required PR-only checks (option checks.pr_only) nothing reported for commit ``sha`` yet, named only
+        once every other required check passed there; empty otherwise."""
+        ...
+
     def failed_checks(self, repo: str, sha: str, base_branch: str) -> Sequence[FailedCheck]:
         """The required checks of ``base_branch`` that failed for commit ``sha``, each with the end of its log
         where the host has one. Empty when none failed or nothing can be told."""

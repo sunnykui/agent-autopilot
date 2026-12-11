@@ -804,5 +804,28 @@ class TicketContextReadsTest(GitHubTest):
         # On the base branch (settle=False), PR-only ai-review failure from pull_request_target is ignored.
         self.assertIs(forge.check_state("o/r", SHA, "main", settle=False), CheckState.PASSED)
 
+    def test_unstarted_pr_only_checks_are_named_once_every_other_required_check_passed(self) -> None:
+        base = "/repos/o/r"
+        runs: list[dict[str, object]] = [{"name": "typecheck", "status": "in_progress", "id": 1}]
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"): Response(
+                200, {"contexts": ["typecheck", "ai-review"]}, {}
+            ),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": runs}, {}),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": []}, {}),
+        }
+        forge = self.forge(routes)[0]
+        self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # no PR-only checks declared
+        forge.pr_only_checks = {"o/r": ("ai-review",)}
+        self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # typecheck still runs
+        runs[0] = {"name": "typecheck", "status": "completed", "conclusion": "success", "id": 1}
+        self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ("ai-review",))
+        runs.append({"name": "ai-review", "status": "in_progress", "id": 2})
+        self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # started: nothing to ask
+        runs[0] = {"name": "typecheck", "status": "completed", "conclusion": "failure", "id": 1}
+        runs.pop()
+        self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # red: no budget spent
+
+
 if __name__ == "__main__":
     unittest.main()

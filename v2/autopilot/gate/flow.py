@@ -356,6 +356,7 @@ class RepoConfig:
     snapshot_bytes: int = 200_000_000  # the largest snapshot handed to any room (option snapshot.max_bytes)
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
     owner_comments: bool = False  # option notify.issue_comments: a ticket waiting for the owner says so on its issue
+    trigger_comments: tuple[str, ...] = ()  # option checks.trigger_comments: asks for PR-only checks nothing started
     e2e_rules: e2e.E2eConfig = field(default_factory=lambda: e2e.E2eConfig())  # end-to-end specs for browser cases
     handoff: bool = False  # another host accepts its merged tickets ([repos."x".acceptance] handoff = true)
     decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
@@ -2494,6 +2495,8 @@ class TicketFlow:
                 if moved:
                     return self._sync_base(ticket, cfg, running=False,
                                            why=f"pull request #{number} has a merge conflict")  # fmt: skip
+            if cfg.trigger_comments:
+                self._trigger_checks(ticket, cfg, number, head)
             self._ci_pending(ticket, head)
             return Step.PENDING
         if checks is CheckState.NONE_REQUIRED:
@@ -2865,6 +2868,32 @@ class TicketFlow:
         return Step.REWORK
 
     # -- keeping up with the base, a red base, remote CI (SPEC §5.1, §5.4) ---------------------------------
+
+    def _trigger_checks(self, ticket: str, cfg: RepoConfig, number: int, head: str) -> None:
+        """Option checks.trigger_comments: once every other required check of ``head`` passed and a PR-only one
+        never started (it runs only when asked in a comment), post the configured comments through the broker,
+        once per head. Each carries a tag naming the head, so a comment sent but not recorded is never sent twice;
+        one the code host refuses is reported once and the ticket keeps waiting as before."""
+        if self.ledger.facts(ticket).get("checks_triggered") == head:
+            return
+        generation = self.ledger.generation()
+        try:
+            waiting = self.forge.unstarted_pr_checks(cfg.repo, head, cfg.base_branch)
+            if not waiting:
+                return
+            posted = self.forge.comments(cfg.repo, number)
+            for index, text in enumerate(cfg.trigger_comments):
+                tag = f"<!-- ap-trigger:{index}:{head} -->"
+                if not any(tag in body for body in posted):
+                    self.broker.comment(cfg.repo, number, f"{text}\n\n{tag}", ticket_id=ticket, generation=generation)
+        except (ForgeTemporaryError, OutcomeUnknown, LedgerError):
+            return  # again on a later pass; the tags keep a sent comment from being sent twice
+        except (Refused, ForgeRejected) as error:
+            self._notify(ticket, f"checks not triggered {head[:12]}", (
+                f"{', '.join(waiting)} did not start on {head[:12]} and asking for it on pull request #{number}"
+                f" was refused: {str(error)[:200]}. Start it by hand; the ticket keeps waiting for it"
+            ), urgent=False)  # fmt: skip
+        self._fact(ticket, checks_triggered=head)
 
     def _ci_pending(self, ticket: str, head: str) -> None:
         """Remote checks that stay pending: the owner hears once after ``ci_pending_notice_seconds``; the ticket

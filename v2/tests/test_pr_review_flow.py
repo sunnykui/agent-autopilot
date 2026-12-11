@@ -8,15 +8,18 @@ from pathlib import Path
 
 from autopilot.gate.analysis import parse_tier
 from autopilot.gate.doctor import Doctor, RepoSpec
-from autopilot.gate.flow import Step, parse_pr_body
+from autopilot.gate.flow import Step, TicketFlow, parse_pr_body
 from autopilot.gate.testcheck import TestChecker, TestRules
 from autopilot.kernel.interfaces import BranchProtection, CheckState, ReviewNote
+from autopilot.kernel.config import ConfigError, Layer, LayerInput
 from autopilot.kernel.ledger import EventKind, Ledger
+from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.states import State
 from autopilot.plugins.fakes import FakeNotifier
 from autopilot.plugins.forge_github import GitHubForge, Response
 
 from tests import test_flow
+from tests.test_owner_comments import FlowFixture
 
 FIX = test_flow.FIX
 REPO = test_flow.REPO
@@ -78,6 +81,56 @@ class RequiredChecksTest(unittest.TestCase):
         self.assertIn("## 改了什么", parsed)
         self.assertNotIn("Fixes #42", parsed)
         self.assertIn("Refs #42", parsed)
+
+
+class TriggerChecksTest(FlowFixture):
+    """checks.trigger_comments: a PR-only required check nothing started (meme-sticker's ai-review runs on a
+    comment) is asked for once per head, through the broker, after every other required check passed."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.writer.script = FIX
+
+    def published(self, **config: object) -> tuple[TicketFlow, str]:
+        flow = self.flow(**config)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        return flow, str(self.ledger.facts(TICKET)["head"])
+
+    def pr_notes(self) -> list[str]:
+        return list(self.forge.notes.get((REPO, 1), []))
+
+    def test_the_comment_is_posted_once_per_head_when_only_pr_only_checks_never_started(self) -> None:
+        flow, head = self.published(trigger_comments=("/review",))
+        self.forge.unstarted[(REPO, head)] = ("ai-review",)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        notes = self.pr_notes()
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0].splitlines()[0], "/review")  # the workflow reads the first line only
+        self.assertIn(head, notes[0])
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(len(self.pr_notes()), 1)  # never twice for one head
+
+    def test_a_crash_after_sending_does_not_send_again(self) -> None:
+        flow, head = self.published(trigger_comments=("/review",))
+        self.forge.unstarted[(REPO, head)] = ("ai-review",)
+        flow.run_once()
+        self.ledger.record(EventKind.FACT, TICKET, {"checks_triggered": None})  # as if never recorded
+        flow.run_once()
+        self.assertEqual(len(self.pr_notes()), 1)  # the tag on the posted comment says it was sent
+
+    def test_nothing_is_posted_while_other_checks_run_or_without_the_option(self) -> None:
+        flow, head = self.published(trigger_comments=("/review",))
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(self.pr_notes(), [])  # typecheck still running: nothing to ask for yet
+        self.forge.unstarted[(REPO, head)] = ("ai-review",)
+        self.flow().run_once()  # the same published ticket, followed by a flow without the option
+        self.assertEqual(self.pr_notes(), [])
+
+    def test_the_option_is_off_by_default_and_only_the_host_sets_it(self) -> None:
+        got = BUILTIN.resolve([LayerInput(Layer.HOST, "t", {})]).values
+        self.assertEqual(got["checks.trigger_comments"], ())
+        with self.assertRaises(ConfigError):
+            BUILTIN.resolve([LayerInput(Layer.REPO, "policy", {"checks.trigger_comments": ["iamconfident"]})])
 
 
 class BotReviewAndTemplateFlowTest(unittest.TestCase):
