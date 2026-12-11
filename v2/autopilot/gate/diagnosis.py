@@ -120,6 +120,33 @@ _REFUSED_REQUEST = re.compile(
     r"context.?window|context.?length|maximum context|exceeds|invalid_request|too long|too many tokens", re.I)
 
 
+# The model an agent is configured with cannot be used: withdrawn, renamed, or not open to this account. Not the
+# environment's (it fails the same way every time) and not the work's: the agent's configuration (2026-12-11: the
+# codex family went down at once when gpt-6.2-sol was withdrawn for ChatGPT accounts). "Model metadata for X not
+# found" is no such line: codex warns so and then completes the run with fallback metadata.
+_MODEL_UNAVAILABLE = re.compile(
+    r"\bmodel\b[^\n]{0,80}?(?:is not supported|not supported|is not available|does not exist|is unknown)"
+    r"|\b(?:no|not have|lacks?) access to (?:the )?model\b|\bmodel_not_found\b"
+    r"|\b(?:unknown|unsupported|invalid) model\b",
+    re.I,
+)
+_QUOTED = re.compile(r"['`\"]([^'`\"\s]{1,80})['`\"]")
+_MODEL_WORD = re.compile(r"\bmodel\b\W{1,3}([\w.:/-]*\d[\w.:/-]*)", re.I)
+
+
+def model_unavailable(text: str) -> str | None:
+    """The model a CLI says it cannot use (``""`` when it names none), or ``None`` for any other failure. Read from
+    the end of the text only, like ``classify``."""
+    for line in reversed(tail_lines(text)):
+        if _MODEL_UNAVAILABLE.search(line):
+            # A quoted name with a digit in it (model names carry versions; JSON keys do not), else the word after
+            # "model".
+            quoted = [m.group(1) for m in _QUOTED.finditer(line) if any(c.isdigit() for c in m.group(1))]
+            named = _MODEL_WORD.search(line)
+            return quoted[0] if quoted else named.group(1) if named else ""
+    return None
+
+
 def classify(text: str) -> FailureClass:
     """The class of a failure from the end of its text (no model, no network)."""
     tail = "\n".join(tail_lines(text))

@@ -230,7 +230,7 @@ OPEN_FINDINGS_NOTE = (
 QUOTA_KEY = "quota"  # the ledger key (with the family) of the time a model family's quota is back: shared by tickets
 # The ledger key (with the role and the agent's name) of an agent's faults in a row and the time its bench ends: shared
 # by tickets like QUOTA_KEY. Roles: who reviews, who analyses before work.
-BENCH_KEY, BENCH_REVIEW, BENCH_ANALYSIS = "bench", "review", "analysis"
+BENCH_KEY, BENCH_REVIEW, BENCH_ANALYSIS, BENCH_WORK = "bench", "review", "analysis", "work"
 BENCH_SECONDS = 24 * 3600  # how long a bench lasts, and the window its faults in a row must fall in
 MAX_RETRO_TRIES = 3
 KIND_LABELS: Mapping[str, str] = {
@@ -1632,7 +1632,10 @@ class TicketFlow:
                 if who not in failed or diagnosis.classify(failed[who]).environment:
                     failed[who] = note  # a fault of the model counts over the environment's
         for name, note in failed.items():
-            self._agent_fault(ticket, name, BENCH_ANALYSIS, note)
+            if diagnosis.model_unavailable(note) is not None:
+                self._bench_model(ticket, name, BENCH_ANALYSIS, note)
+            else:
+                self._agent_fault(ticket, name, BENCH_ANALYSIS, note)
         if answered and ran:
             self._agent_ok(ran, BENCH_ANALYSIS)
 
@@ -1782,6 +1785,11 @@ class TicketFlow:
             writers.sort(key=lambda w: w.capabilities().family != lead)
         for writer in writers:
             family = writer.capabilities().family
+            benched = self._benched(writer.name, BENCH_WORK)
+            if benched:  # its model cannot be used (``_bench_model``): no room for it until its bench ends
+                out_of_quota = out_of_quota or f"{writer.name}: benched until {_when(benched)}"
+                back.append(benched)
+                continue
             known = self._quota_back(family)
             if known:  # another ticket found it out of quota: no room, no run, until its reset
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(known)}"
@@ -1844,6 +1852,14 @@ class TicketFlow:
                 missing.append((writer.name, f"{writer.name}: not_logged_in"))
                 continue
             self._login_ok(ticket, writer.name)
+            if result.end_reason is not EndReason.COMPLETED and diagnosis.model_unavailable(result.detail) is not None:
+                # Its configured model cannot be used: the agent's configuration, not the work's nor the writer's
+                # failure. Benched in this role; the next writer goes on in the same pass (a run nobody could make is
+                # handed back below).
+                until = self._bench_model(ticket, writer.name, BENCH_WORK, result.detail)
+                out_of_quota = out_of_quota or f"{writer.name}: its model cannot be used, benched until {_when(until)}"
+                back.append(until)
+                continue
             if quota.hit(result):
                 until = self._quota_out(family, quota.words(result))
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(until)}"
@@ -2131,7 +2147,11 @@ class TicketFlow:
                                              adjudicator=judge, **files)  # fmt: skip
                 incremental = incremental or delta is not None
                 benched, first = 0.0, ""
-                if result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
+                gone = diagnosis.model_unavailable(result.note) is not None
+                if result.outcome is ReviewOutcome.REVIEWER_FAULT and gone:
+                    # Its configured model cannot be used: benched at once, never retried (it fails the same way).
+                    benched = self._bench_model(ticket, agent.name, BENCH_REVIEW, result.note)
+                elif result.outcome is ReviewOutcome.REVIEWER_FAULT:  # retried once; never counts as a round
                     first = result.note
                     benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, first)
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT and not benched:
@@ -3814,7 +3834,7 @@ class TicketFlow:
     def _benched(self, name: str, role: str = "") -> float:
         """When agent ``name``'s bench in ``role`` (any role when "") ends, or 0 when it is not benched."""
         out = 0.0
-        for one in (role,) if role else (BENCH_REVIEW, BENCH_ANALYSIS):
+        for one in (role,) if role else (BENCH_REVIEW, BENCH_ANALYSIS, BENCH_WORK):
             until = self.ledger.facts(f"{BENCH_KEY}:{one}:{name}").get("until")
             if not isinstance(until, bool) and isinstance(until, (int, float)) and until > self.clock():
                 out = max(out, float(until))
@@ -3849,6 +3869,30 @@ class TicketFlow:
                                                    "role": role, "until": until, "faults": len(faults),
                                                    "note": redact(why)[:300]}),
             ])  # fmt: skip
+        return until
+
+    def _bench_model(self, ticket: str, name: str, role: str, said: str) -> float:
+        """Agent ``name``'s configured model cannot be used (``diagnosis.model_unavailable``): benched in ``role`` at
+        once for ``BENCH_SECONDS``, for every ticket on this host, and the owner is told once per agent and model
+        (the fix is in the agents file, not in any ticket). Returns when the bench ends."""
+        model = diagnosis.model_unavailable(said) or "?"
+        now, key = self.clock(), f"{BENCH_KEY}:{role}:{name}"
+        with locks.held(self.ledger.lock_path(BENCH_KEY)):
+            until = self._benched(name, role)
+            if until:
+                return until
+            until = now + BENCH_SECONDS
+            self.ledger.record_all([
+                (EventKind.FACT, key, {"faults": [], "until": until, "model": model}),
+                (EventKind.GATE_DECISION, ticket, {"gate": "flow", "decision": "agent_benched", "agent": name,
+                                                   "role": role, "until": until, "faults": 0,
+                                                   "note": redact(f"model {model} cannot be used: {said}")[:300]}),
+            ])  # fmt: skip
+        self.notifier.notify(Notice(
+            f"model-unavailable:{name}:{model}", f"agent {name}: model {model} cannot be used",
+            f"Agent {name} cannot use its model {model}: {_one_line(redact(said))[:300]}. It is benched in the {role} "
+            f"role until {_when(until)} and the other agents take its work. Change its model in the agents file "
+            f"(agents.toml) and restart the gate to use it again.", urgent=True))  # fmt: skip
         return until
 
     def _agent_ok(self, name: str, role: str) -> None:

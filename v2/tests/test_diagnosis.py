@@ -21,7 +21,7 @@ from autopilot.kernel.interfaces import (
 )
 from autopilot.kernel.ledger import EventKind
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeForge
+from autopilot.plugins.fakes import FakeAgent, FakeForge
 from tests import test_flow
 
 TICKET = "o/r#1"
@@ -99,6 +99,30 @@ class ClassifyTest(unittest.TestCase):
 
     def test_the_waits_grow_and_then_stay_at_the_last(self) -> None:
         self.assertEqual([wait_seconds(n) for n in range(7)], [300, 600, 1200, 2400, 3600, 3600, 3600])
+
+
+class ModelUnavailableTest(unittest.TestCase):
+    def test_a_model_the_cli_cannot_use_is_named(self) -> None:
+        # 2026-12-11: the codex family went down at once when gpt-6.2-sol was withdrawn for ChatGPT accounts.
+        cases = {
+            "ERROR: The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.": "gpt-6.2-sol",
+            '404 {"error":{"type":"not_found_error","message":"model: claude-x-9"}} model_not_found': "claude-x-9",
+            "Error: The model `o9-mini` does not exist or you do not have access to it.": "o9-mini",
+            "You do not have access to model \"gemini-9-pro\"": "gemini-9-pro",
+        }
+        for text, model in cases.items():
+            with self.subTest(text):
+                self.assertEqual(diagnosis.model_unavailable(text), model)
+
+    def test_other_failures_are_not_a_model_problem(self) -> None:
+        for text in ("usage limit reached", "Error: not logged in", "connection reset by peer",
+                     "AssertionError: 3 != 4", "the data model was not updated", "",
+                     # a warning a run that completes also prints (CI: deepseek-v4.1-flash), never a withdrawn model
+                     "Model metadata for `deepseek-v4.1-flash` not found. Defaulting to fallback"):  # fmt: skip
+            with self.subTest(text):
+                self.assertIsNone(diagnosis.model_unavailable(text))
+        # Not the environment's to wait out either: it is a configuration that fails the same way every time.
+        self.assertIs(classify("ERROR: The 'gpt-6.2-sol' model is not supported"), FailureClass.UNKNOWN)
 
 
 class WriterSignalTest(unittest.TestCase):
@@ -300,6 +324,63 @@ class EnvironmentWaitTest(Harness):
         self.assertEqual(len(self.writer.started), 2)  # as before: one retry
         self.assertIn("boom: an odd thing", self.reason())
         self.assertEqual(self.facts()["writer_failures"], 2)
+
+
+class ModelUnavailableFlowTest(Harness):
+    WORDS = "ERROR: The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."
+
+    def test_a_writer_whose_model_is_gone_is_benched_and_the_next_writer_goes_on(self) -> None:
+        self.writer_fails(self.WORDS)
+        backup = FakeAgent(name="backup", family="backup-family", script=test_flow.FIX)
+        flow = self.flow()
+        flow.backup_writers = [backup]
+        flow.run_once()
+        self.assertEqual(len(self.writer.started), 1)
+        self.assertEqual(len(backup.started), 1)  # the ticket goes on with the next writer in the same pass
+        self.assertIsNot(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertIn(self.facts().get("writer_failures"), (0, None))
+        told = [n for n in self.h.notifier.sent if "gpt-6.2-sol" in n.body]
+        self.assertEqual(len(told), 1)
+        self.assertIn(self.writer.name, told[0].body)
+        self.assertIn("agents.toml", told[0].body)
+        self.assertGreater(flow._benched(self.writer.name, "work"), self.h.now[0])
+        # Another ticket does not try it again, and the owner is not told twice.
+        self.h.issue(2, "second")
+        flow.run_once()
+        self.assertEqual(len(self.writer.started), 1)
+        self.assertEqual(len([n for n in self.h.notifier.sent if "gpt-6.2-sol" in n.body]), 1)
+
+    def test_a_metadata_warning_before_another_failure_benches_nobody(self) -> None:
+        self.writer_fails("warning: Model metadata for `gpt-6.2-sol` not found. Defaulting to fallback metadata\n"
+                          "Error: connection reset by peer")  # fmt: skip
+        flow = self.flow()
+        flow.run_once()
+        self.assertFalse(flow._benched(self.writer.name, "work"))
+        self.assertEqual([n for n in self.h.notifier.sent if "cannot be used" in n.title], [])
+        self.assertIn("network", self.reason())  # the real failure: a network wait
+
+    def test_with_no_other_writer_it_waits_and_spends_no_run(self) -> None:
+        self.writer_fails(self.WORDS)
+        flow = self.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
+        self.assertIn(self.facts().get("writer_runs"), (0, None))
+        self.assertIn(self.facts().get("writer_failures"), (0, None))
+
+    def test_a_reviewer_whose_model_is_gone_is_benched_and_another_reviews(self) -> None:
+        class Gone(test_flow.ScriptedReviewer):
+            def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+                self.seen.append(task)
+                return AgentResult(EndReason.CRASHED, Usage(known=False), "", ModelUnavailableFlowTest.WORDS)
+
+        gone = Gone("other-family", [test_flow.PASS], name="codex")
+        spare = test_flow.ScriptedReviewer("spare-family", [test_flow.PASS], name="spare")
+        flow = self.flow()
+        flow.review_agents = [gone, spare]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(gone.seen), 1)  # no retry: it fails the same way every time
+        self.assertGreater(flow._benched("codex", "review"), self.h.now[0])
+        self.assertEqual(len([n for n in self.h.notifier.sent if "gpt-6.2-sol" in n.body]), 1)
 
 
 class WriterSignalFlowTest(Harness):
