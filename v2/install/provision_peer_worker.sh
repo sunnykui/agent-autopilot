@@ -74,6 +74,9 @@ for cli in claude codex; do
     echo "$cli: $("$BIN/$cli" --version 2>/dev/null | head -n 1)"
 done
 
+step "keep the rooms' model CLIs current (hourly)"
+"$here/model_clis.sh" install-timer "$user"
+
 step "launcher"
 EXEC_LANES=$lanes "$here/launcher.sh" install "$PREFIX" "$BASE" "$BIN"
 
