@@ -568,6 +568,12 @@ def _doctor(
     named.add(str(team.get("writer", "")))
     specs = [cli.spec_from_mapping(n, agents_raw[n]) for n in sorted(named) if n in agents_raw]
     seeds = Path(str(settings["seeds_dir"])) if "seeds_dir" in settings else None
+    default_cli_versions = Path("/opt/ap2/cli-versions.json")
+    cli_versions = (
+        Path(str(settings["cli_versions"]))
+        if "cli_versions" in settings
+        else (default_cli_versions if default_cli_versions.exists() else None)
+    )
 
     def login_problem(login: str) -> str:
         assert seeds is not None
@@ -638,7 +644,8 @@ def _doctor(
         logins=_by_login(specs) if seeds is not None else {},
         which=shutil.which, login_problem=login_problem, login_expires=login_expires,
         login_renews=login_renews,
-        token_file=Path(str(token)) if token else None, paths=keep, deps_cache=deps_cache, mounts=read_mounts,
+        token_file=Path(str(token)) if token else None, paths=keep, deps_cache=deps_cache,
+        cli_versions=cli_versions, mounts=read_mounts,
         protection=getattr(forge, "branch_protection", None),
         environment_protected=getattr(forge, "environment_protected", None),
         workflows=workflows, clock=_now,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -453,6 +454,33 @@ class HostChecks(unittest.TestCase):
             table.write_text("22 1 0:20 / /dev/shm rw,nosuid - tmpfs tmpfs rw\n30 1 8:1 / / rw - ext4 /dev/sda1 rw\n")
             self.assertEqual(read_mounts(table), [("/dev/shm", "tmpfs"), ("/", "ext4")])
             self.assertEqual(read_mounts(Path(tmp) / "none"), [])
+
+    def test_room_cli_versions_matching_drifted_and_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            status = Path(tmp) / "cli-versions.json"
+            now = 1_700_000_000.0
+            status.write_text(json.dumps({
+                "checked_at": int(now - 120),
+                "user": "ubuntu",
+                "clis": {
+                    "claude": {"user": "2.1.101", "rooms": "2.1.101"},
+                    "codex": {"user": "0.177.3", "rooms": "0.174.0"},
+                    "agy": {"user": "1.5.29", "rooms": "1.5.29"},
+                    "unused": {"user": "none", "rooms": "none"},
+                },
+            }), encoding="utf-8")
+            doctor = self.doctor(cli_versions=status, clock=lambda: now)
+            lines = self.text(doctor)
+            self.assertIn("PASS  room CLI 'claude' matches host user version (2.1.101)", lines)
+            self.assertIn("PASS  room CLI 'agy' matches host user version (1.5.29)", lines)
+            self.assertIn("WARN  room CLI 'codex' matches host user version (rooms=0.174.0, user=0.177.3)", lines)
+            self.assertNotIn("unused", lines)
+            # Stale sync (> 1h) warns loudly
+            stale_doctor = self.doctor(cli_versions=status, clock=lambda: now + 7200)
+            self.assertIn("WARN  room CLI version sync ran recently", self.text(stale_doctor))
+            # Corrupt/unreadable file warns cleanly without crashing
+            status.write_text("{not-json", encoding="utf-8")
+            self.assertIn("WARN  room CLI versions file", self.text(doctor))
 
 
 class Cli(unittest.TestCase):

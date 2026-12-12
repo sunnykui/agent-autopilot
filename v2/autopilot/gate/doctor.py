@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import json
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -29,6 +30,7 @@ KEY = "doctor"
 HOST = f"{KEY}:host"  # the host's own findings (a repository's are under doctor:<owner/name>)
 LOGIN_WARN_DAYS = 14  # a login that runs out sooner than this is in the daily report
 MAX_HOST_PROBLEMS = 20
+CLI_SYNC_MAX_AGE = 3600  # room CLI version sync timer runs every 5 min; stale after 1 hour
 REFRESH_SECONDS = 24 * 3600
 UNCHECKED_PASSES = 3  # passes without a verdict before the owner is told
 WORKFLOWS = ".github/workflows"
@@ -282,6 +284,7 @@ class Doctor:
     paths: Mapping[str, Path] = field(default_factory=dict)  # what the gate keeps where: label -> folder or file
     # where the gate looks for the launcher's dependency cache (None: no project keeps one)
     deps_cache: Path | None = None
+    cli_versions: Path | None = None  # JSON written by install/model_clis.sh refresh
     mounts: Callable[[], list[tuple[str, str]]] = read_mounts
     # -- code host side (None: the code host cannot say) --------------------------------
     protection: Callable[[str, str], BranchProtection] | None = None
@@ -319,6 +322,51 @@ class Doctor:
                                    "use a folder whose path has no component starting with '.'"))
             else:
                 out.append(Finding(True, f"{where[0]} is on disk, in a visible folder"))
+        if self.cli_versions is not None:
+            out += self._cli_versions()
+        return out
+
+    def _cli_versions(self) -> list[Finding]:
+        assert self.cli_versions is not None
+        fix_refresh = "run: sudo /usr/local/libexec/autopilot-refresh-clis refresh"
+        try:
+            data = json.loads(self.cli_versions.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return [Finding(False, f"room CLI versions file ({self.cli_versions}) is readable", fix_refresh)]
+        if not isinstance(data, dict) or not isinstance(data.get("clis"), dict):
+            return [Finding(False, f"room CLI versions file ({self.cli_versions}) is valid", fix_refresh)]
+        out: list[Finding] = []
+        checked_at = data.get("checked_at")
+        if isinstance(checked_at, (int, float)):
+            age = self.clock() - float(checked_at)
+            if age > CLI_SYNC_MAX_AGE:
+                mins = int(age // 60)
+                out.append(Finding(
+                    False,
+                    f"room CLI version sync ran recently (last checked {mins}m ago)",
+                    "check: systemctl status autopilot-refresh-clis.timer autopilot-refresh-clis.service",
+                ))
+        for cli, entry in sorted(data["clis"].items()):
+            if not isinstance(entry, dict):
+                continue
+            user_ver = str(entry.get("user") or "").strip()
+            room_ver = str(entry.get("rooms") or "").strip()
+            if not user_ver or user_ver == "none":
+                continue
+            if user_ver == "error":
+                out.append(Finding(
+                    False,
+                    f"room CLI {cli!r} version could be read from host user",
+                    f"check the host user's {cli} binary; then {fix_refresh}",
+                ))
+            elif user_ver != room_ver:
+                out.append(Finding(
+                    False,
+                    f"room CLI {cli!r} matches host user version (rooms={room_ver or 'none'}, user={user_ver})",
+                    fix_refresh,
+                ))
+            else:
+                out.append(Finding(True, f"room CLI {cli!r} matches host user version ({room_ver})"))
         return out
 
     def _token(self) -> Finding:
