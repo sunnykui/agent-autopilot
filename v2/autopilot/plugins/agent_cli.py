@@ -275,6 +275,10 @@ class CliAgent:
         # "You've hit your Fable limit · resets 11am", app #307 2026-12-09) gave "exit 1" alone: no reason for the
         # owner, and the built-in quota words (``quota.hit``) never saw what it said. Its own words are the reason.
         detail = detail.strip() or own.strip()[-_TAIL:]
+        # The CLI's own reported failure (``turn.failed``) leads: stderr is often only a start-up warning that
+        # would otherwise hide the real cause (meme-sticker#2060, 2026-12-12).
+        if isinstance(failure, str) and failure.strip() and failure.strip() not in detail:
+            detail = f"{failure.strip()[:600]}\n{detail}"[:_TAIL * 2]
         return AgentResult(EndReason.CRASHED, usage, final_text, detail or f"exit {outcome.exit_code}")
 
     def _usage(self, events: Sequence[object]) -> Usage:
