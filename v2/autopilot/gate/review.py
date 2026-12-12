@@ -770,11 +770,12 @@ class Reviewer:
             categories=" | ".join(f'"{c}"' for c in CATEGORIES),
             questions=questions(checklist),
         )
-        try:
-            if self.mirror.file_blob(head, ".github/ai-review.md"):
-                prompt += RUBRICS_NOTE
-        except (GitError, OSError):
-            pass
+        if not only and delta is None:
+            try:
+                if self.mirror.file_blob(head, ".github/ai-review.md"):
+                    prompt += RUBRICS_NOTE
+            except (GitError, OSError):
+                pass
         precheck_login(self.rooms, Role.REVIEW, agent, Budget(self.timeout_seconds))  # before anything is staged
         room = self.rooms.open(Role.REVIEW)
         try:
@@ -818,7 +819,7 @@ class Reviewer:
             findings, lowered = limit_to_delta(findings, since_delta, previous, keep, late=late,
                                                raised=raised)  # fmt: skip
         adjudicated: dict[str, object] = {}
-        if adjudicator is not None and late and only and since_delta is not None:
+        if adjudicator is not None and only and since_delta is not None:
             keep = frozenset(asked[key] for key, a in answers.items() if a["problem"])
             picked = new_outside_round(findings, since_delta, (*previous, *raised), keep)
             if picked:

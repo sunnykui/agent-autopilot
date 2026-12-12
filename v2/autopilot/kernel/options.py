@@ -255,6 +255,14 @@ BUILTIN = Schema(
             maximum=10000.0,
         ),
         Option(
+            "review.parallel",
+            Kind.BOOL,
+            False,
+            "Host-only: run required independent reviewer families concurrently in parallel review rooms and"
+            " consolidate their blocking findings into a single writer rework pass.",
+            stricter=Stricter.FALSE,
+        ),
+        Option(
             "review.allow_same_family_on_quota",
             Kind.BOOL,
             False,

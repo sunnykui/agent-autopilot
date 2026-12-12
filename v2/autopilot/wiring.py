@@ -227,6 +227,7 @@ def build(path: Path) -> Gate:
             max_published_open=number(values, "repo.max_published_open"),
             review_families=number(values, "review.families"),
             review_families_high_risk=number(values, "review.families_high_risk"),
+            review_parallel=bool(host["review.parallel"]),
             allow_same_family_on_quota=bool(host["review.allow_same_family_on_quota"]),
             max_rounds=number(values, "review.max_rounds"),
             max_writer_runs=number(values, "work.max_writer_runs"),

@@ -17,11 +17,13 @@ import contextlib
 import enum
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .states import TERMINAL, State, TicketState, TransitionError, initial, occupies_slot, transition
 
@@ -152,8 +154,46 @@ _OPEN_INTENT = (IntentStatus.PREPARED.value, IntentStatus.SENDING.value, IntentS
 _UNRESOLVED_INTENT = (*_OPEN_INTENT, IntentStatus.NEEDS_HUMAN.value)
 
 
+@dataclass(frozen=True)
+class _Rows:
+    _rows: list[Any]
+    lastrowid: int | None
+    rowcount: int
+
+    def fetchall(self) -> list[Any]:
+        return self._rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class _LockedConn:
+    """Serializes in-process thread access to one ``sqlite3.Connection`` under a shared ``RLock``."""
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock) -> None:
+        self._conn = conn
+        self._lock = lock
+
+    @property
+    def in_transaction(self) -> bool:
+        return self._conn.in_transaction
+
+    def execute(self, sql: str, parameters: Sequence[Any] = ()) -> _Rows:
+        with self._lock:
+            cur = self._conn.execute(sql, parameters)
+            return _Rows(cur.fetchall(), cur.lastrowid, cur.rowcount)
+
+    def executescript(self, sql_script: str) -> None:
+        with self._lock:
+            self._conn.executescript(sql_script)
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+
 class Ledger:
-    """Single-writer ledger backed by one SQLite file."""
+    """Single-writer ledger backed by one SQLite file (thread-safe across in-process workers)."""
 
     def __init__(
         self,
@@ -166,9 +206,11 @@ class Ledger:
         self._clock = clock
         self._new_id = new_id
         self._readonly = False
-        # Several processes share the file (the scheduler and its ticket workers): wait for a busy
-        # database instead of failing at once.
-        self._db = sqlite3.connect(str(path), isolation_level=None, timeout=60)
+        self._lock = threading.RLock()
+        # Several processes (and parallel review threads) share the file: wait for a busy database instead of
+        # failing at once, and serialize in-process thread access under ``self._lock``.
+        raw_conn = sqlite3.connect(str(path), isolation_level=None, timeout=60, check_same_thread=False)
+        self._db = _LockedConn(raw_conn, self._lock)
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.execute("PRAGMA journal_mode = WAL")
         self._db.execute("PRAGMA synchronous = FULL")
@@ -184,8 +226,11 @@ class Ledger:
             raise LedgerError(f"no ledger at {found}")
         self = cls.__new__(cls)
         self.path, self._clock, self._readonly = found, clock, True
+        self._lock = threading.RLock()
         self._new_id = lambda: uuid.uuid4().hex
-        self._db = sqlite3.connect(f"{found.resolve().as_uri()}?mode=ro", uri=True, isolation_level=None, timeout=60)
+        uri = f"{found.resolve().as_uri()}?mode=ro"
+        raw_conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=60, check_same_thread=False)
+        self._db = _LockedConn(raw_conn, self._lock)
         self._db.execute("PRAGMA query_only = ON")
         return self
 
@@ -202,14 +247,15 @@ class Ledger:
     def _tx(self) -> Iterator[None]:
         if self._readonly:
             raise LedgerError("the ledger was opened read-only")
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-            self._db.execute("COMMIT")
-        except BaseException:
-            if self._db.in_transaction:
-                self._db.execute("ROLLBACK")
-            raise
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
 
     def _append(self, kind: EventKind, ticket_id: str | None, payload: Payload, attempt_id: str | None = None) -> int:
         cur = self._db.execute(

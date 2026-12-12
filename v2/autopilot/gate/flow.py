@@ -17,6 +17,7 @@ import hashlib
 import math
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -425,6 +426,7 @@ class Limits:
     max_published_open: int = 3
     review_families: int = 1
     review_families_high_risk: int = 2
+    review_parallel: bool = False
     allow_same_family_on_quota: bool = False
     max_rounds: int = 6
     max_writer_runs: int = 10
@@ -2140,6 +2142,11 @@ class TicketFlow:
         late = len(earlier_rounds) + 1 >= LATE_ROUND and not (
             self._high_risk(paths, cfg, risks) or self._acceptance_assets(facts, cfg, paths))
         raised = tuple(p for r in earlier_rounds for p in r.findings)
+        if self._lim(cfg).review_parallel and required >= 2:
+            return self._review_parallel(
+                ticket, cfg, facts, base, head, required, family, paths, asked, risks, everyone,
+                earlier_rounds, late, raised,
+            )
         for agent in self._agents_to_ask(ticket, cfg, head, required, family, asked, findings):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
                 continue
@@ -2168,8 +2175,10 @@ class TicketFlow:
             # A rework round of a family that reviewed this ticket's earlier head on the same base looks at what
             # the writer changed since, plus the open findings; the whole change is shown again otherwise.
             rework = not delta and self._rework_only(ticket, since, agent.capabilities().family, base)
-            # A late rework round's new high finding about code the round did not change is judged before it blocks.
-            judge = self._late_adjudicator(facts, agent) if late and rework else None
+            # A late rework round's new high finding about code the round did not change is judged before it blocks
+            # (from round 3 on high-risk tickets as well, so untouched code cannot stall convergence indefinitely).
+            rework_round = len(earlier_rounds) + 1
+            judge = self._late_adjudicator(facts, agent) if (late or rework_round >= 3) and rework else None
             try:
                 try:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
@@ -2263,13 +2272,228 @@ class TicketFlow:
         why = f"needs {required} review families, one not the writer's; passed: {got}"
         return self._wait_human(ticket, why + ": configure more reviewers")
 
+    def _review_parallel(
+        self,
+        ticket: str,
+        cfg: RepoConfig,
+        facts: Mapping[str, object],
+        base: str,
+        head: str,
+        required: int,
+        family: str,
+        paths: Sequence[str],
+        asked: Sequence[checklist.Entry],
+        risks: Sequence[str],
+        everyone: Sequence[Prior],
+        earlier_rounds: Sequence[Any],
+        late: bool,
+        raised: tuple[Prior, ...],
+    ) -> Step | None:
+        """Run required independent reviewer families concurrently in isolated review rooms and consolidate defects."""
+        findings: list[str] = []
+        blocked: list[Finding] = []
+        flagged: set[str] = set()
+        out_until: list[float] = []
+        incremental = False
+        rework_round = len(earlier_rounds) + 1
+        seen: set[str] = set()
+
+        title, raw_body = str(facts.get("title", "")), str(facts.get("body", ""))
+        analysis = self._analysis(facts)
+        if analysis is not None:
+            raw_body = f"{raw_body}\n\n{analysis.for_review()}"
+        if e2e.needs_spec(analysis, cfg.e2e_rules, unanalysed=self._unanalysed(facts)):
+            raw_body = f"{raw_body}\n{e2e.reviewer_text()}"
+        talk = self._context_text(facts)
+        if talk:
+            raw_body = f"{raw_body}\n\n{talk}"
+        if risks:
+            raw_body = f"{raw_body}\n\n{supplychain.for_review(risks)}"
+        files = {**self._files_arg(ticket, facts), **self._fix_forward_arg(facts, cfg, paths)}
+
+        while not findings:
+            batch = [a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked) if a.name not in seen]
+            if not batch:
+                break
+            specs: list[
+                tuple[AgentAdapter, tuple[str, str] | None, Sequence[Prior], str, bool, AgentAdapter | None]
+            ] = []
+            for agent in batch:
+                seen.add(agent.name)
+                afam = agent.capabilities().family
+                if self._reviewed(ticket, head, afam, asked):
+                    continue
+                known = self._quota_back(afam) or self._benched(agent.name, BENCH_REVIEW)
+                if known:
+                    out_until.append(known)
+                    continue
+                since, previous = self._earlier_round(ticket, head, afam)
+                delta = self._sync_delta(ticket, head, afam)
+                rework = not delta and self._rework_only(ticket, since, afam, base)
+                judge = self._late_adjudicator(facts, agent) if (late or rework_round >= 3) and rework else None
+                specs.append((agent, delta, previous, since, rework, judge))
+            if not specs:
+                continue
+
+            def run_one(
+                item: tuple[AgentAdapter, tuple[str, str] | None, Sequence[Prior], str, bool, AgentAdapter | None],
+            ) -> tuple[tuple[str, str] | None, Any]:
+                ag, dlt, prev, snc, rwk, jdg = item
+                rev = self.reviewers(cfg.repo)
+                try:
+                    try:
+                        res = rev.review(
+                            ag, ticket, base, head, title, raw_body, asked, delta=dlt,
+                            previous=() if dlt else prev, since="" if dlt else snc,
+                            rework_only=rwk, late=late, raised=raised, adjudicator=jdg, **files,
+                        )
+                        return dlt, res
+                    except TooLarge:
+                        res = rev.review(
+                            ag, ticket, base, head, title, raw_body, asked,
+                            previous=prev, since=snc, rework_only=rwk, late=late, raised=raised,
+                            adjudicator=jdg, **files,
+                        )
+                        return None, res
+                except (LoginUnavailable, SandboxBusy, IsolationError) as run_err:
+                    return dlt, run_err
+
+            if len(specs) == 1:
+                raw_results = [run_one(specs[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+                    raw_results = list(pool.map(run_one, specs))
+
+            any_defects = any(
+                not isinstance(ro, Exception)
+                and ro.outcome is ReviewOutcome.DEFECTS
+                and any(f.severity != "low" for f in ro.findings)
+                for _, ro in raw_results
+            )
+            deferred_exc: tuple[AgentAdapter, Exception] | None = None
+            deferred_fault: tuple[AgentAdapter, str] | None = None
+
+            for (agent, _orig_delta, prev, snc, rwk, jdg), (used_delta, outcome) in zip(
+                specs, raw_results, strict=True
+            ):
+                if isinstance(outcome, Exception):
+                    if not any_defects and deferred_exc is None:
+                        deferred_exc = (agent, outcome)
+                    continue
+                result = outcome
+                incremental = incremental or used_delta is not None
+                benched, first = 0.0, ""
+                gone = diagnosis.model_unavailable(result.note) is not None
+                if result.outcome is ReviewOutcome.REVIEWER_FAULT and gone:
+                    benched = self._bench_model(ticket, agent.name, BENCH_REVIEW, result.note)
+                elif result.outcome is ReviewOutcome.REVIEWER_FAULT:
+                    first = result.note
+                    benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, first)
+                if (
+                    result.outcome is ReviewOutcome.REVIEWER_FAULT
+                    and not benched
+                    and not any_defects
+                    and deferred_exc is None
+                    and deferred_fault is None
+                ):
+                    try:
+                        result = self.reviewers(cfg.repo).review(
+                            agent, ticket, base, head, title, raw_body, asked, delta=used_delta,
+                            previous=() if used_delta else prev, since="" if used_delta else snc,
+                            rework_only=rwk, late=late, raised=raised, adjudicator=jdg, **files,
+                        )
+                        if result.outcome is ReviewOutcome.REVIEWER_FAULT and diagnosis.classify(first).environment:
+                            benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
+                    except (LoginUnavailable, SandboxBusy, IsolationError) as err:
+                        deferred_exc = (agent, err)
+                        continue
+                if result.outcome is ReviewOutcome.REVIEWER_FAULT and benched:
+                    out_until.append(benched)
+                    continue
+                if result.outcome is ReviewOutcome.REVIEWER_FAULT:
+                    if not any_defects and deferred_fault is None:
+                        deferred_fault = (agent, result.note)
+                    continue
+                self._login_ok(ticket, agent.name)
+                if result.outcome is not ReviewOutcome.OUT_OF_QUOTA:
+                    self._agent_ok(agent.name, BENCH_REVIEW)
+                if result.outcome is ReviewOutcome.OUT_OF_QUOTA:
+                    out_until.append(self._quota_out(agent.capabilities().family, result.note))
+                    continue
+                if result.outcome is ReviewOutcome.DEFECTS:
+                    mine = [f for f in result.findings if f.severity != "low"]
+                    findings += [f"[{f.severity}] {f.path}: {f.message}" for f in mine]
+                    blocked += mine
+                    flagged |= {locate(f.path)[0] for f in mine}
+
+            if blocked and all(writer_cannot_fix(f, cfg.protected, paths) for f in blocked):
+                return self._wait_unfixable(ticket, cfg, blocked, paths)
+            if findings:
+                break
+            if deferred_exc is not None:
+                ag, saved_exc = deferred_exc
+                if isinstance(saved_exc, LoginUnavailable):
+                    return self._wait_login(ticket, ag.name, f"reviewer {ag.name}: {saved_exc}")
+                if isinstance(saved_exc, SandboxBusy):
+                    return self._wait_resource(ticket, f"reviewer {ag.name}: {saved_exc}", seconds=ROOM_WAIT)
+                return self._reviewer_fault(ticket, f"reviewer {ag.name}: room failed: {saved_exc}")
+            if deferred_fault is not None:
+                ag, note = deferred_fault
+                return self._reviewer_fault(ticket, f"reviewer {ag.name} keeps failing: {note}")
+
+        if findings:
+            after = "" if incremental else self._blocked_after_triage_reset(ticket, facts, head)
+            if after:
+                return self._wait_human(ticket, after)
+            reset = None if incremental else self._family_reset(ticket, facts, findings)
+            if reset is not None:
+                return reset
+            stuck = "" if incremental else self._stuck(ticket)
+            if stuck:
+                return self._triage_stuck(ticket, cfg, base, head, paths, stuck)
+            note = REVIEW_NOTE
+            theirs = sorted({locate(f.path)[0] for f in blocked if writer_cannot_fix(f, cfg.protected, paths)})
+            again = sorted((flagged & {locate(p.finding.path)[0] for p in everyone}) - {""})
+            if again:
+                note += (
+                    f" SAME FILE AGAIN: {', '.join(again[:5])} was flagged again after your last fix there. "
+                    "Patching case by case is not converging: restate the invariant this code must hold, fix every "
+                    "instance of that class of defect (not only the lines named), and rebuild that part around one "
+                    "mechanism that enforces it."
+                )
+            self._fact(ticket, feedback=[note, *([owner_side_note(theirs)] if theirs else [])], hints=findings[:40])
+            return Step.AGAIN
+        passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
+        wrote_all = self._wrote_all(facts)
+        allow_sf = self._allow_same_family(cfg, facts, head, family, wrote_all)
+        policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), wrote_all, allow_same_family=allow_sf)
+        if policy.satisfied_by(passed):
+            if allow_sf and not (passed - {family} - wrote_all):
+                self._fact(ticket, review_quota_fallback_head=head)
+            return None
+        if out_until:
+            return self._wait_resource(
+                ticket,
+                "a reviewer is out of quota or benched until " + _when(min(out_until)),
+                seconds=self._seconds_until(min(out_until)),
+            )
+        got = ", ".join(sorted(passed)) or "none"
+        why = f"needs {required} review families, one not the writer's; passed: {got}"
+        return self._wait_human(ticket, why + ": configure more reviewers")
+
     def _late_adjudicator(self, facts: Mapping[str, object], reviewer: AgentAdapter) -> AgentAdapter | None:
         """Who judges a late rework round's new high findings about code the round did not change
-        (``Reviewer.review``'s ``adjudicator``): a review agent of a family that wrote none of the head and is not out
-        of quota, one other than the reviewer's when there is one, else a fresh run of the reviewer's own family (as
-        ``_adjudicate`` allows). ``None``: nobody can, and such a finding stays high, as the reviewer said."""
+        (``Reviewer.review``'s ``adjudicator``): a triager or review agent of a family that wrote none of the head and
+        is not out of quota, one other than the reviewer's when there is one, else a fresh run of the reviewer's own
+        family (as ``_adjudicate`` allows). ``None``: nobody can, and such a finding stays high."""
         wrote = self._wrote_all(facts)
-        free = [a for a in self.review_agents
+        seen_names: set[str] = set()
+        pool: list[AgentAdapter] = []
+        for cand in (*self.triagers, *self.review_agents):
+            if cand.name not in seen_names:
+                seen_names.add(cand.name)
+                pool.append(cand)
+        free = [a for a in pool
                 if a.capabilities().family not in wrote and not self._quota_back(a.capabilities().family)
                 and not self._benched(a.name, BENCH_REVIEW)]  # fmt: skip
         other = [a for a in free if a.capabilities().family != reviewer.capabilities().family]
