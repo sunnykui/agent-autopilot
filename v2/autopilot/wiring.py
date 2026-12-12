@@ -267,6 +267,8 @@ def build(path: Path) -> Gate:
             trigger_comments=_strings(values["checks.trigger_comments"]),
             decide_ambiguities=bool(values["autonomy.decide_ambiguities"]),
             release_outside_repo=bool(values["autonomy.release_outside_repo"]),
+            auto_apply_checklist=bool(values["retro.auto_apply_checklist"]),
+            writer_lessons=number(values, "retro.writer_lessons"),
             limits=limits_of(values),
             limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
             paused=paused,

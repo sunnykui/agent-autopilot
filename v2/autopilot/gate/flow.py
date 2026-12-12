@@ -46,6 +46,7 @@ from autopilot.gate.retro import (
     GIVEN,
     RETRO,
     blocking_findings,
+    failed_ci_and_gate_checks,
     failed_test_checks,
     learn,
     lesson_id,
@@ -184,7 +185,7 @@ PR_NOTES_BACKLOG = 200  # how many comments that did not fit in a batch are kept
 OUTSIDE_REPOSITORY = "not in this repository:"  # a blocked analysis that found the cause elsewhere (investigate.py)
 WRITER_FAMILY_RESET = "writer_family_reset"  # gate decision: another family rewrites from the base
 ROOM_WAIT = 30  # a local room that is busy (SandboxBusy) frees in seconds: look again soon (2026-12-08: was 300)
-WRITER_LESSONS = 3  # earlier lessons handed to a writer per round
+WRITER_LESSONS = 3  # default earlier lessons handed to a writer per round (option retro.writer_lessons)
 STUCK_ROUNDS = 3  # review rounds in a row that block on the same file and category: the rework does not converge
 # A review that does not converge is triaged once (per ticket, and again after each owner resume or fix-forward) by an
 # independent architect before the owner is asked (``_triage_stuck``); ``stuck_triage_done`` is that bound.
@@ -265,6 +266,10 @@ Rules:
 - Change CI configuration, .autopilot/, agent instruction files, install-time scripts, credentials or
   anything else that decides how the work is checked only when the ticket asks for exactly that change;
   such a change waits for the owner's approval.
+- Before your final reply, run an adversarial self-check on your working tree diff: remove any stray or
+  out-of-scope edits, verify cross-file/contract sync (such as regenerated schemas/OpenAPI/SDKs) and every
+  applicable lesson in the reference material, and if a pull request template has governance/guard provenance
+  sections, fill them accurately whenever a governance doc or skill/rubric file is touched.
 - Do not commit, push or open pull requests; just leave your edits in the working tree.
 - When done, reply with a two-line summary of what you changed.
 - If the ticket cannot be done without a decision only the owner can make (a product choice the ticket and its
@@ -377,6 +382,8 @@ class RepoConfig:
     handoff: bool = False  # another host accepts its merged tickets ([repos."x".acceptance] handoff = true)
     decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
     release_outside_repo: bool = False  # option autonomy.release_outside_repo
+    auto_apply_checklist: bool = False  # option retro.auto_apply_checklist
+    writer_lessons: int = WRITER_LESSONS  # option retro.writer_lessons
     # options intake.prerequisites (+ _patterns, _patterns_extra): the phrases that name a ticket's prerequisites;
     # empty, no ticket ever waits for one
     prerequisite_patterns: tuple[str, ...] = ()
@@ -647,12 +654,19 @@ class TicketFlow:
                     # What the reviewers and the test check found, so a lesson can name a real mechanism.
                     learn(figures, self.retro_agent, self.rooms, self.ledger, seconds=self.retro_seconds,
                           findings=blocking_findings(self.ledger, ticket),
-                          test_failures=failed_test_checks(self.ledger, ticket))  # fmt: skip
+                          test_failures=failed_test_checks(self.ledger, ticket),
+                          ci_failures=failed_ci_and_gate_checks(self.ledger, ticket))  # fmt: skip
                     for entry in checklist.propose(self.ledger, repo, lessons_in(self.ledger, repo)):
                         self._notify(ticket, f"checklist {entry.id}", (
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
                             f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
                         ), urgent=False, report_only=True)  # fmt: skip
+                if cfg is not None and cfg.auto_apply_checklist:
+                    ready_batch = checklist.batch(self.ledger, repo)
+                    if ready_batch:
+                        sig = checklist.subject(ready_batch)
+                        note = checklist.apply_batch(self.ledger, repo, sig, f"auto:{repo}:{sig}")
+                        self._notify(ticket, f"checklist auto {sig[:12]}", note, urgent=False, report_only=True)
             except LoginUnavailable as error:  # the login, not the retrospective: never counted as a try
                 self._fact(ticket, retro_login_wait=self.clock() + LOGIN_WAIT_SECONDS,
                            retro_error=f"{type(error).__name__}: {error}"[:300])  # fmt: skip
@@ -1678,7 +1692,7 @@ class TicketFlow:
             )
         # At most WRITER_LESSONS, and only about where this round works (or whole-repository advice learned from two
         # tickets): the newest three alone were often about elsewhere, read instead of the ticket (2026-12-09).
-        chosen = lessons_for_writer(self.ledger, cfg.repo, self._writer_scope(facts, mirror, cfg), WRITER_LESSONS,
+        chosen = lessons_for_writer(self.ledger, cfg.repo, self._writer_scope(facts, mirror, cfg), cfg.writer_lessons,
                                     self.clock())  # fmt: skip
         learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in chosen]
         if learned:
@@ -2692,8 +2706,9 @@ class TicketFlow:
                 # It waited for the base to recover, and the base has moved: the change is brought up to it first
                 # (its own checks then run again) before the writer is blamed.
                 return self._sync_base(ticket, cfg, running=False, why="")
-            self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL)
-            return self._rework(ticket, *self._ci_feedback(ticket, cfg, head))
+            ci_fb, ci_hints, ci_reasons = self._ci_feedback_with_reasons(ticket, cfg, head)
+            self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL, detail={"reasons": ci_reasons})
+            return self._rework(ticket, ci_fb, ci_hints)
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
         if hasattr(self.forge, "changes_requested"):
             try:
@@ -2909,7 +2924,7 @@ class TicketFlow:
 
     def _has_tests(self, cfg: RepoConfig) -> bool:
         rules = self.checkers(cfg.repo).rules
-        return bool(rules.required or rules.python or rules.projects)
+        return bool(rules.required or rules.python or any(p.tool != "none" for p in rules.projects))
 
     def _has_repo_rubrics(self, mirror: Mirror, commit: str) -> bool:
         try:
@@ -3362,7 +3377,13 @@ class TicketFlow:
         return earlier, mirror.overlay(earlier, head, touched)
 
     def _ci_feedback(self, ticket: str, cfg: RepoConfig, head: str) -> tuple[list[str], list[str]]:
-        """What the writer is told when the required CI checks fail: which, and the end of their logs."""
+        fb, hints, _ = self._ci_feedback_with_reasons(ticket, cfg, head)
+        return fb, hints
+
+    def _ci_feedback_with_reasons(
+        self, ticket: str, cfg: RepoConfig, head: str
+    ) -> tuple[list[str], list[str], list[str]]:
+        """What the writer is told when the required CI checks fail, plus one-line summaries for the retrospective."""
         try:
             failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
         except (ForgeTemporaryError, ForgeRejected):
@@ -3372,12 +3393,26 @@ class TicketFlow:
             text += f" ({', '.join(f.name for f in failed)}); the end of each failing log is in the reference material"
         # A log can hold a credential the code host did not mask (a token made during the run): it is masked before
         # it is cut, and it reaches neither the writer nor the facts as it came.
-        hints = [
-            f'The CI check "{f.name}" failed. The end of its log:\n{redact(f.log_tail)[-3000:]}' if f.log_tail
-            else f'The CI check "{f.name}" failed; the code host gave no log.'
-            for f in failed
-        ]  # fmt: skip
-        return [f"{text}. Make them pass."], [*hints, *self._open_findings(ticket, head)]
+        hints = []
+        reasons = []
+        for f in failed:
+            masked = redact(f.log_tail) if f.log_tail else ""
+            hints.append(
+                f'The CI check "{f.name}" failed. The end of its log:\n{masked[-3000:]}'
+                if masked
+                else f'The CI check "{f.name}" failed; the code host gave no log.'
+            )
+            if masked:
+                err_lines = [
+                    ln.strip()
+                    for ln in masked.splitlines()
+                    if any(k in ln for k in ("##[error]", "Error:", "ERROR", "FAIL", "failed"))
+                ] or [ln.strip() for ln in masked.splitlines() if ln.strip()]
+                excerpt = " | ".join(err_lines[-3:])[:240]
+                reasons.append(f"{f.name}: {excerpt}")
+            else:
+                reasons.append(f"{f.name}: failed")
+        return [f"{text}. Make them pass."], [*hints, *self._open_findings(ticket, head)], reasons[:6]
 
     def _verify_feedback(self, ticket: str, head: str) -> tuple[list[str], list[str]]:
         """What the writer is told when the application's main flow fails: the end of its output (in the ledger)."""

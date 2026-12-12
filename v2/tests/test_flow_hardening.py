@@ -120,5 +120,57 @@ class VerifyOnlyProjectTest(unittest.TestCase):
         self.assertIn("src/b.ts (+500/-0)", capped)
         self.assertIn("diff truncated", capped)
 
+    def test_verify_only_repo_runs_condition4_verify_without_telling_writer_to_add_tests(self) -> None:
+        import subprocess, tempfile
+        from pathlib import Path
+        from autopilot.gate import jsprojects
+        from autopilot.gate.mirror import Mirror
+        from autopilot.gate.testcheck import TestChecker, TestRules
+        from autopilot.kernel.ledger import Ledger, Verdict
+        from autopilot.plugins.isolation_local import LocalIsolation
+
+        def git(cwd: Path, *args: str) -> str:
+            return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            remote.mkdir()
+            git(remote, "init", "-q")
+            (remote / "a.ts").write_text("export const x = 1;\n")
+            (remote / "package.json").write_text("{}\n")
+            git(remote, "add", "-A")
+            git(remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+            base = git(remote, "rev-parse", "HEAD")
+
+            (remote / "a.ts").write_text("export const x = 2;\n")
+            git(remote, "add", "-A")
+            git(remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "cand")
+            head = git(remote, "rev-parse", "HEAD")
+
+            subprocess.run(["git", "clone", "-q", "--bare", str(remote), str(root / "mirror.git")], check=True)
+            mirror = Mirror(root / "mirror.git")
+            ledger = Ledger(root / "l.db")
+            self.addCleanup(ledger.close)
+            ledger.create_ticket("o/r#1", "o/r")
+            ledger.create_ticket("o/r#2", "o/r")
+
+            rules_ok = TestRules(
+                python=False,
+                required=False,
+                projects=jsprojects.parse({"python": False, "projects": [{"dir": ".", "tool": "none", "verify": "test -f a.ts"}]}, "t")[1],
+            )
+            checker_ok = TestChecker(mirror, ledger, LocalIsolation(root / "rooms1"), rules=rules_ok)
+            self.assertEqual(checker_ok.run_record("o/r#1", base, head), Verdict.PASS)
+
+            rules_fail = TestRules(
+                python=False,
+                required=False,
+                projects=jsprojects.parse({"python": False, "projects": [{"dir": ".", "tool": "none", "verify": "grep -q 'x = 1' a.ts"}]}, "t")[1],
+            )
+            checker_fail = TestChecker(mirror, ledger, LocalIsolation(root / "rooms2"), rules=rules_fail)
+            verdict, inherited = checker_fail.run_record_judged("o/r#2", base, head)
+            self.assertEqual((verdict, inherited), (Verdict.FAIL, False))
+
 if __name__ == "__main__":
     unittest.main()

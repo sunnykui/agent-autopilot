@@ -785,15 +785,16 @@ class TestChecker:
             declared = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root,
                                               self._cached(self.mirror.tree_of(head)))
         inherited = False
-        if script is None and (not self.rules.required or (self.rules.projects and not declared)):
-            # Either the host opted out of local verify (tests.required = false; CI decides), or it declared
-            # projects and the change touches no project with a verify command (CI is still required).
+        if script is None and (not declared if self.rules.projects else not self.rules.required):
+            # Either no projects were declared and the host opted out of local verify (tests.required = false; CI
+            # decides), or projects were declared and the change touches none with a verify command. When a touched
+            # project explicitly declares a verify command, run it even if tests.required is false.
             verdict = Verdict.PASS
             detail: dict[str, object] = {
                 "reason": (
-                    "tests.required is false; remote CI checks decide"
-                    if not self.rules.required
-                    else "no declared project with a verify command is touched"
+                    "no declared project with a verify command is touched"
+                    if self.rules.projects
+                    else "tests.required is false; remote CI checks decide"
                 )
             }
         elif script is None and not declared:

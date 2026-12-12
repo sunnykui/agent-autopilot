@@ -559,5 +559,23 @@ BUILTIN = Schema(
             maximum=0.25,
             stricter=Stricter.LOWER,
         ),
+        Option(
+            "retro.writer_lessons",
+            Kind.INT,
+            3,
+            "Maximum earlier repository lessons handed to a writer round.",
+            minimum=1,
+            maximum=12,
+            stricter=Stricter.LOWER,
+            tunable=True,
+        ),
+        Option(
+            "retro.auto_apply_checklist",
+            Kind.BOOL,
+            False,
+            "Host-only: automatically apply proven checklist promotions (static gate-authored questions, zero model"
+            " text) and retirements when statistical thresholds are met.",
+            stricter=Stricter.FALSE,
+        ),
     )
 )

@@ -168,5 +168,54 @@ class StoredPlatitudesTest(unittest.TestCase):
             self.assertEqual(process_platitude(text), "", text)
 
 
+
+class SelfEvolutionEnhancementsTest(unittest.TestCase):
+    def test_scope_of_ignores_auxiliary_docs_when_code_paths_exist(self) -> None:
+        self.assertEqual(
+            scope_of(["apps/knowledge/client/src/MembershipSheet.tsx", "dashboard/skills/creator-api/SKILL.md"]),
+            "apps/knowledge/client/src",
+        )
+        self.assertEqual(
+            scope_of(["docs/architecture/a.md", "docs/backend/b.md"]),
+            "docs",
+        )
+
+    def test_failed_ci_and_gate_checks_extracts_ci_verify_and_patch_gate_reasons(self) -> None:
+        from autopilot.gate.retro import failed_ci_and_gate_checks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "l.db")
+            self.addCleanup(ledger.close)
+            t = "o/r#42"
+            ledger.create_ticket(t, "o/r")
+            ledger.record_evidence(t, "checks", "a" * 40, Verdict.FAIL, detail={"reasons": ["checks: guard provenance missing"]})
+            ledger.record_evidence(t, "run_record", "b" * 40, Verdict.FAIL, detail={"output_tail": "tsc error TS2322\nexit 2"})
+            ledger.record_evidence(t, "run_record", "c" * 40, Verdict.FAIL, detail={"output_tail": "base red", "inherited": True})
+            ledger.record_evidence(t, "patch_gate", "d" * 40, Verdict.FAIL, detail={"reason": "protected path"})
+            got = failed_ci_and_gate_checks(ledger, t)
+            self.assertEqual(got, [
+                "checks: guard provenance missing",
+                "local verify: tsc error TS2322 | exit 2",
+                "patch gate: protected path",
+            ])
+
+    def test_lessons_for_writer_prevents_single_ticket_monopolizing_general_slots(self) -> None:
+        import time
+        from autopilot.gate.retro import LESSON, lessons_for_writer
+        from autopilot.kernel.ledger import EventKind
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "l.db")
+            self.addCleanup(ledger.close)
+            for src, txt in [
+                ("o/r#1", "rule from ticket one"),
+                ("o/r#2", "first from ticket two"),
+                ("o/r#2", "second from ticket two"),
+                ("o/r#2", "third from ticket two"),
+            ]:
+                ledger.record(EventKind.FACT, None, {LESSON: {"repo": "o/r", "category": "correctness", "scope": "", "text": txt, "source": src}})
+            picked = lessons_for_writer(ledger, "o/r", ["api/x.ts"], limit=5, now=time.time() + 10)
+            self.assertEqual([p.text for p in picked], ["third from ticket two", "rule from ticket one"])
+
 if __name__ == "__main__":
     unittest.main()
