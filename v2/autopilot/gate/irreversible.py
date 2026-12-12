@@ -68,6 +68,41 @@ def scanned(path: str) -> bool:
     return bool(_SOURCE.search(path)) and not _DOCS_OR_TESTS.search(path)
 
 
+_MIGRATION_JS = re.compile(r"(^|/)migrations?/[^/]+\.(ts|tsx|js|jsx|mjs|cjs)$", re.I)
+_DOWN_METHOD_START = re.compile(
+    r"^\s*(?:(?:public|private|protected)\s+)?(?:export\s+)?(?:async\s+)?(?:function\s+)?down\s*\([^)]*\)(?:\s*:\s*[^{]+)?\s*\{"
+)
+_ROLLBACK_SAFE_LABELS = frozenset({"DROP TABLE/DATABASE/SCHEMA", "DROP COLUMN"})
+
+
+def _strip_migration_down(lines: Sequence[str]) -> list[str]:
+    """Return added lines outside a JS/TS migration's ``down()`` rollback method.
+
+    Forward-only additive migrations (``CREATE TABLE`` / ``ADD COLUMN`` in ``up()``) conventionally
+    include ``DROP TABLE`` / ``DROP COLUMN`` in ``down()``. Only balanced ``down(...) { ... }``
+    blocks are stripped; anything in ``up()`` or outside a balanced ``down()`` is kept verbatim.
+    """
+    kept: list[str] = []
+    in_down = False
+    depth = 0
+    for line in lines:
+        if not in_down and _DOWN_METHOD_START.match(line):
+            in_down = True
+            depth = line.count("{") - line.count("}")
+            if depth <= 0:
+                in_down = False
+                depth = 0
+            continue
+        if in_down:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0:
+                in_down = False
+                depth = 0
+            continue
+        kept.append(line)
+    return kept
+
+
 def scan(added: Mapping[str, Sequence[str]]) -> list[str]:
     """``path: what`` for every kind of irreversible line in each scanned file (at most 20)."""
     found: list[str] = []
@@ -76,8 +111,12 @@ def scan(added: Mapping[str, Sequence[str]]) -> list[str]:
             continue
         # Also the added lines read as one text: a command or statement wrapped over several lines.
         joined = " ".join(line.rstrip("\\").strip() for line in lines)
+        forward_lines = _strip_migration_down(lines) if _MIGRATION_JS.search(path) else lines
+        forward_joined = " ".join(line.rstrip("\\").strip() for line in forward_lines) if forward_lines is not lines else joined
         for label, pattern in PATTERNS:
-            hit = any(pattern.search(line) for line in lines) or pattern.search(joined)
+            target_lines = forward_lines if label in _ROLLBACK_SAFE_LABELS else lines
+            target_joined = forward_joined if label in _ROLLBACK_SAFE_LABELS else joined
+            hit = any(pattern.search(line) for line in target_lines) or pattern.search(target_joined)
             if hit and f"{path}: {label}" not in found:
                 found.append(f"{path}: {label}")
     return found[:20]

@@ -818,6 +818,30 @@ class GitHubForge:
     def update_pull_request(self, repo: str, number: int, body: str) -> None:
         self._write("PATCH", f"/repos/{_repo(repo)}/pulls/{int(number)}", {"body": body})
 
+    def rerun_failed_checks(self, repo: str, sha: str) -> int:
+        """Re-run failed GitHub Actions workflow runs for ``sha`` (e.g. after updating a PR body,
+        which does not automatically re-trigger ``pull_request`` workflows). Best-effort per run."""
+        slug = _repo(repo)
+        data = self._get(f"/repos/{slug}/actions/runs?head_sha={_quote(sha)}&per_page=30")
+        runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        if not isinstance(runs, list):
+            return 0
+        reran = 0
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            if run.get("status") != "completed" or run.get("conclusion") != "failure":
+                continue
+            run_id = run.get("id")
+            if not isinstance(run_id, int):
+                continue
+            try:
+                self._write("POST", f"/repos/{slug}/actions/runs/{run_id}/rerun-failed-jobs", {})
+                reran += 1
+            except (ForgeRejected, ForgeTemporaryError):
+                continue
+        return reran
+
     def comment(self, repo: str, number: int, body: str) -> None:
         self._write("POST", f"/repos/{_repo(repo)}/issues/{int(number)}/comments", {"body": body})
 

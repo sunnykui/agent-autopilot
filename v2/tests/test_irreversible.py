@@ -86,5 +86,39 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(len(irreversible.scan(many)), 20)
 
 
+    def test_migration_down_rollback_drop_is_ignored_while_up_drop_still_blocks(self) -> None:
+        additive = [
+            'import { MigrationInterface, QueryRunner } from "typeorm";',
+            'export class AddCol123 implements MigrationInterface {',
+            '  public async up(queryRunner: QueryRunner): Promise<void> {',
+            '    await queryRunner.query(`ALTER TABLE "user_cards" ADD "archived_at" bigint`);',
+            '  }',
+            '  public async down(queryRunner: QueryRunner): Promise<void> {',
+            '    await queryRunner.query(`ALTER TABLE "user_cards" DROP COLUMN "archived_at"`);',
+            '    await queryRunner.query(`DROP TABLE "user_membership_events"`);',
+            '  }',
+            '}',
+        ]
+        self.assertEqual(self.hits("apps/api/src/migrations/123-AddCol.ts", *additive), [])
+        destructive_up = [
+            'export class DropOld123 implements MigrationInterface {',
+            '  public async up(queryRunner: QueryRunner): Promise<void> {',
+            '    await queryRunner.query(`DROP TABLE "legacy_rounds"`);',
+            '  }',
+            '  public async down(queryRunner: QueryRunner): Promise<void> {',
+            '  }',
+            '}',
+        ]
+        self.assertEqual(
+            self.hits("apps/api/src/migrations/123-DropOld.ts", *destructive_up),
+            ["apps/api/src/migrations/123-DropOld.ts: DROP TABLE/DATABASE/SCHEMA"],
+        )
+        # Non-migration file with down() containing DROP TABLE is still flagged
+        self.assertEqual(
+            self.hits("apps/api/src/service.ts", *additive),
+            ["apps/api/src/service.ts: DROP TABLE/DATABASE/SCHEMA", "apps/api/src/service.ts: DROP COLUMN"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

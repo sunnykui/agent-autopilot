@@ -827,5 +827,32 @@ class TicketContextReadsTest(GitHubTest):
         self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # red: no budget spent
 
 
+    def test_rerun_failed_checks_reruns_only_completed_failures(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_get(path: str) -> object:
+            calls.append(("GET", path))
+            return {
+                "workflow_runs": [
+                    {"id": 101, "status": "completed", "conclusion": "failure"},
+                    {"id": 102, "status": "completed", "conclusion": "success"},
+                    {"id": 103, "status": "in_progress", "conclusion": None},
+                ]
+            }
+
+        def fake_write(method: str, path: str, body: object) -> object:
+            calls.append((method, path))
+            return {}
+
+        forge = GitHubForge("t", Path("/tmp"))
+        forge._get = fake_get  # type: ignore[method-assign]
+        forge._write = fake_write  # type: ignore[method-assign]
+        self.assertEqual(forge.rerun_failed_checks("o/r", "abc123"), 1)
+        self.assertEqual(calls, [
+            ("GET", "/repos/o/r/actions/runs?head_sha=abc123&per_page=30"),
+            ("POST", "/repos/o/r/actions/runs/101/rerun-failed-jobs"),
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()

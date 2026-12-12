@@ -2994,6 +2994,12 @@ class TicketFlow:
             return self._wait_resource(ticket, f"the code host did not answer: {error}"[:300])
         except (Refused, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not update pull request body: {error}")
+        rerun = getattr(self.forge, "rerun_failed_checks", None)
+        if callable(rerun):
+            try:
+                rerun(cfg.repo, head)
+            except (ForgeTemporaryError, ForgeRejected):
+                pass  # best-effort: PR body is already updated; a later poll still sees the checks
         self._fact(
             ticket,
             pr_body=pr_body,
