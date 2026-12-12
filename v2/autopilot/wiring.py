@@ -233,6 +233,7 @@ def build(path: Path) -> Gate:
             max_writer_runs=number(values, "work.max_writer_runs"),
             max_resumes=number(host, "work.max_resumes"),
             rounds_on_resume=number(values, "review.rounds_on_resume"),
+            max_base_syncs=number(values, "review.max_refreshes"),
             work_timeout=number(values, "work.timeout_seconds"),
             ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
             base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
