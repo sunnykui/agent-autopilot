@@ -188,9 +188,15 @@ class SelfEvolutionEnhancementsTest(unittest.TestCase):
             self.addCleanup(ledger.close)
             t = "o/r#42"
             ledger.create_ticket(t, "o/r")
-            ledger.record_evidence(t, "checks", "a" * 40, Verdict.FAIL, detail={"reasons": ["checks: guard provenance missing"]})
-            ledger.record_evidence(t, "run_record", "b" * 40, Verdict.FAIL, detail={"output_tail": "tsc error TS2322\nexit 2"})
-            ledger.record_evidence(t, "run_record", "c" * 40, Verdict.FAIL, detail={"output_tail": "base red", "inherited": True})
+            ledger.record_evidence(
+                t, "checks", "a" * 40, Verdict.FAIL, detail={"reasons": ["checks: guard provenance missing"]}
+            )
+            ledger.record_evidence(
+                t, "run_record", "b" * 40, Verdict.FAIL, detail={"output_tail": "tsc error TS2322\nexit 2"}
+            )
+            ledger.record_evidence(
+                t, "run_record", "c" * 40, Verdict.FAIL, detail={"output_tail": "base red", "inherited": True}
+            )
             ledger.record_evidence(t, "patch_gate", "d" * 40, Verdict.FAIL, detail={"reason": "protected path"})
             got = failed_ci_and_gate_checks(ledger, t)
             self.assertEqual(got, [
@@ -201,6 +207,7 @@ class SelfEvolutionEnhancementsTest(unittest.TestCase):
 
     def test_lessons_for_writer_prevents_single_ticket_monopolizing_general_slots(self) -> None:
         import time
+
         from autopilot.gate.retro import LESSON, lessons_for_writer
         from autopilot.kernel.ledger import EventKind
 
@@ -213,7 +220,8 @@ class SelfEvolutionEnhancementsTest(unittest.TestCase):
                 ("o/r#2", "second from ticket two"),
                 ("o/r#2", "third from ticket two"),
             ]:
-                ledger.record(EventKind.FACT, None, {LESSON: {"repo": "o/r", "category": "correctness", "scope": "", "text": txt, "source": src}})
+                item = {"repo": "o/r", "category": "correctness", "scope": "", "text": txt, "source": src}
+                ledger.record(EventKind.FACT, None, {LESSON: item})
             picked = lessons_for_writer(ledger, "o/r", ["api/x.ts"], limit=5, now=time.time() + 10)
             self.assertEqual([p.text for p in picked], ["third from ticket two", "rule from ticket one"])
 

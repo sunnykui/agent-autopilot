@@ -18,8 +18,12 @@ class ScopeTokensTest(unittest.TestCase):
 
     def test_issues_naming_different_files_of_one_module_do_not_block_each_other(self) -> None:
         css = "apps/knowledge/client/src/features/gameplay/styles/"
-        a = _scope_tokens("refactor(knowledge-client): [1/6] 迁移 skins-and-sheets.css", f"范围: {css}skins-and-sheets.css")
-        b = _scope_tokens("refactor(knowledge-client): [2/6] 迁移 feedback-and-dock.css", f"范围: {css}feedback-and-dock.css")
+        a = _scope_tokens(
+            "refactor(knowledge-client): [1/6] 迁移 skins-and-sheets.css", f"范围: {css}skins-and-sheets.css"
+        )
+        b = _scope_tokens(
+            "refactor(knowledge-client): [2/6] 迁移 feedback-and-dock.css", f"范围: {css}feedback-and-dock.css"
+        )
         c = _scope_tokens("refactor(knowledge-client): 重做 skins-and-sheets 的弹层", f"改 {css}skins-and-sheets.css")
         d = _scope_tokens("refactor(knowledge-client): 整体调整客户端", "不点名具体文件")
         self.assertFalse(_scopes_conflict(a, [b]))
@@ -72,8 +76,13 @@ class VerifyOnlyProjectTest(unittest.TestCase):
 
 
     def test_work_deps_stages_monorepo_node_modules_and_excludes_all(self) -> None:
-        import json, os, subprocess, sys, tempfile
+        import json
+        import os
+        import subprocess
+        import sys
+        import tempfile
         from pathlib import Path
+
         from autopilot.gate import jsprojects
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -121,8 +130,10 @@ class VerifyOnlyProjectTest(unittest.TestCase):
         self.assertIn("diff truncated", capped)
 
     def test_verify_only_repo_runs_condition4_verify_without_telling_writer_to_add_tests(self) -> None:
-        import subprocess, tempfile
+        import subprocess
+        import tempfile
         from pathlib import Path
+
         from autopilot.gate import jsprojects
         from autopilot.gate.mirror import Mirror
         from autopilot.gate.testcheck import TestChecker, TestRules
@@ -158,17 +169,22 @@ class VerifyOnlyProjectTest(unittest.TestCase):
             rules_ok = TestRules(
                 python=False,
                 required=False,
-                projects=jsprojects.parse({"python": False, "projects": [{"dir": ".", "tool": "none", "verify": "test -f a.ts"}]}, "t")[1],
+                projects=jsprojects.parse(
+                    {"python": False, "projects": [{"dir": ".", "tool": "none", "verify": "test -f a.ts"}]}, "t"
+                )[1],
             )
-            checker_ok = TestChecker(mirror, ledger, LocalIsolation(root / "rooms1"), rules=rules_ok)
+            checker_ok = TestChecker(mirror, ledger, LocalIsolation(), rules=rules_ok)
             self.assertEqual(checker_ok.run_record("o/r#1", base, head), Verdict.PASS)
 
             rules_fail = TestRules(
                 python=False,
                 required=False,
-                projects=jsprojects.parse({"python": False, "projects": [{"dir": ".", "tool": "none", "verify": "grep -q 'x = 1' a.ts"}]}, "t")[1],
+                projects=jsprojects.parse(
+                    {"python": False, "projects": [{"dir": ".", "tool": "none", "verify": "grep -q 'x = 1' a.ts"}]},
+                    "t",
+                )[1],
             )
-            checker_fail = TestChecker(mirror, ledger, LocalIsolation(root / "rooms2"), rules=rules_fail)
+            checker_fail = TestChecker(mirror, ledger, LocalIsolation(), rules=rules_fail)
             verdict, inherited = checker_fail.run_record_judged("o/r#2", base, head)
             self.assertEqual((verdict, inherited), (Verdict.FAIL, False))
 

@@ -502,7 +502,8 @@ def writer_note(ready: Sequence[Mapping[str, Any]]) -> str:
         checks = [f"`cd {p['dir']} && {path}{p['verify']}`"] if p["verify"] else []
         if p["tool"] != "none":
             related = "vitest related --run FILES" if p["tool"] == "vitest" else "jest --findRelatedTests FILES"
-            checks.append(f"the unit tests related to your files (`cd {p['dir']} && {path}node_modules/.bin/{related}`)")
+            cmd = f"cd {p['dir']} && {path}node_modules/.bin/{related}"
+            checks.append(f"the unit tests related to your files (`{cmd}`)")
         lines.append(f"- {p['dir']}: " + "; ".join(checks))
     return (
         "\n\nThis room has the dependencies installed (copied from the base branch, no network needed) for:\n"

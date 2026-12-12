@@ -95,6 +95,7 @@ def parser() -> argparse.ArgumentParser:
     listed.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     give = approve.add_parser("give", help="hand back a request signed on your own device (signature on stdin)")
     give.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    give.add_argument("--automated", action="store_true", help="mark as submitted by an automated proxy")
     give.add_argument("id", help="the request id printed by approve ask")
     asking = approve.add_parser("ask", help="print the text to sign for one approval")
     asking.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
@@ -414,7 +415,7 @@ def _approve(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 0
-        print(give(gate, args.id, sys.stdin.buffer.read()))
+        print(give(gate, args.id, sys.stdin.buffer.read(), automated=bool(getattr(args, "automated", False))))
         return 0
     except (ApprovalError, KeyError) as error:
         print(f"not approved: {error}", file=sys.stderr)

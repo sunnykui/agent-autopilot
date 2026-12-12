@@ -338,7 +338,8 @@ class LoginNeedTest(unittest.TestCase):
 
 
     def test_room_cli_binary_upgrade_updates_capabilities_config_digest(self) -> None:
-        import os, tempfile
+        import os
+        import tempfile
         from pathlib import Path
         from unittest import mock
 

@@ -191,13 +191,21 @@ class Approvals:
             raise ApprovalError("the signature does not match this request and the owner's key")
         return request
 
-    def spend(self, request: Request) -> None:
-        """Use the approval up (once, whatever runs at the same time); recorded as the owner's action."""
-        payload = {"action": "approval", "approval": asdict(request)}
+    def spend(self, request: Request, *, automated: bool = False) -> None:
+        """Use the approval up (once, whatever runs at the same time); ``automated`` marks proxy/script approvals."""
+        payload: dict[str, object] = {"action": "approval", "approval": asdict(request)}
+        if automated:
+            payload["automated"] = True
         ticket = request.ticket if request.ticket != "-" else None
         if not self.ledger.spend_once(_KEY + request.id, ticket, payload):
             raise ApprovalError(f"approval {request.id} was used already")
-        self.ledger.record(EventKind.FACT, _KEY + request.id, {"used": self.clock()})
+        used: dict[str, object] = {"used": self.clock()}
+        if automated:
+            used["automated"] = True
+        self.ledger.record(EventKind.FACT, _KEY + request.id, used)
+
+    def is_automated(self, request_id: str) -> bool:
+        return bool(self.ledger.facts(_KEY + request_id).get("automated"))
 
     def unapplied(self) -> list[Request]:
         """Approvals the owner gave (used up) whose effect is not recorded as done yet, oldest first."""

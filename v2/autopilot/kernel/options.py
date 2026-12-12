@@ -227,6 +227,25 @@ BUILTIN = Schema(
             maximum=20,
         ),
         Option(
+            "work.max_writer_runs",
+            Kind.INT,
+            10,
+            "Writer runs per initial allowance before the ticket pauses as exhausted.",
+            minimum=1,
+            maximum=30,
+            stricter=Stricter.LOWER,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
+            "work.max_resumes",
+            Kind.INT,
+            0,
+            "Host-only: maximum plain unedited resumes allowed on an exhausted ticket before requiring an issue"
+            " edit/comment or --fresh (0: unlimited).",
+            minimum=0,
+            maximum=20,
+        ),
+        Option(
             "work.ticket_cost_stop_usd",
             Kind.FLOAT,
             0.0,

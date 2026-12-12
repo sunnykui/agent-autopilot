@@ -112,7 +112,9 @@ def scan(added: Mapping[str, Sequence[str]]) -> list[str]:
         # Also the added lines read as one text: a command or statement wrapped over several lines.
         joined = " ".join(line.rstrip("\\").strip() for line in lines)
         forward_lines = _strip_migration_down(lines) if _MIGRATION_JS.search(path) else lines
-        forward_joined = " ".join(line.rstrip("\\").strip() for line in forward_lines) if forward_lines is not lines else joined
+        forward_joined = (
+            " ".join(line.rstrip("\\").strip() for line in forward_lines) if forward_lines is not lines else joined
+        )
         for label, pattern in PATTERNS:
             target_lines = forward_lines if label in _ROLLBACK_SAFE_LABELS else lines
             target_joined = forward_joined if label in _ROLLBACK_SAFE_LABELS else joined

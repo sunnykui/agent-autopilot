@@ -7,7 +7,6 @@ The project's "tool" is a small Python stand-in that writes the report jest and 
 from __future__ import annotations
 
 import json
-
 import subprocess
 import tempfile
 import unittest

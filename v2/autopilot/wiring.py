@@ -229,6 +229,8 @@ def build(path: Path) -> Gate:
             review_families_high_risk=number(values, "review.families_high_risk"),
             allow_same_family_on_quota=bool(host["review.allow_same_family_on_quota"]),
             max_rounds=number(values, "review.max_rounds"),
+            max_writer_runs=number(values, "work.max_writer_runs"),
+            max_resumes=number(host, "work.max_resumes"),
             rounds_on_resume=number(values, "review.rounds_on_resume"),
             work_timeout=number(values, "work.timeout_seconds"),
             ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),

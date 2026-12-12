@@ -663,6 +663,9 @@ class Reports:
             lines.append(f"从 Issue 到线上验收通过：中位 {_age(statistics.median(durations))}，"
                          f"P90 {_age(_p90(durations))}")  # fmt: skip
         lines.append(f"你的操作：{actions} 次（目标：每周不超过 2 次）")
+        auto_actions = self._automated_actions(now - WEEK)
+        if auto_actions:
+            lines.append(f"自动化代签：{auto_actions} 次（不计入人工打扰）")
         asks = self._owner_asks(now - WEEK)
         if asks:
             parts = "、".join(f"{ASK_NAMES[name]} {asks[name]}" for name in ASK_CAUSES if asks.get(name))
@@ -794,16 +797,23 @@ class Reports:
         return out
 
     def _owner_actions(self, start: float) -> int:
-        """Signed approvals, plus pull requests the owner merged by hand (SPEC §2)."""
+        """Signed human approvals, plus pull requests the owner merged by hand (SPEC §2)."""
         approvals = sum(
             1 for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)
-            if e.ts >= start and e.payload.get("action") == "approval"
+            if e.ts >= start and e.payload.get("action") == "approval" and not e.payload.get("automated")
         )  # fmt: skip
         merged_by_hand = sum(
             1 for e in self.ledger.events(kind=EventKind.TICKET)
             if e.ts >= start and e.payload.get("to") == "merged" and e.payload.get("by_owner")
         )  # fmt: skip
         return approvals + merged_by_hand
+
+    def _automated_actions(self, start: float) -> int:
+        """Signed approvals marked as submitted by an automated proxy rather than the owner directly."""
+        return sum(
+            1 for e in self.ledger.events(kind=EventKind.HUMAN_ACTION)
+            if e.ts >= start and e.payload.get("action") == "approval" and bool(e.payload.get("automated"))
+        )  # fmt: skip
 
     def _last_seq(self) -> int:
         events = self.ledger.events()

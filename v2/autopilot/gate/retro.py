@@ -60,6 +60,7 @@ class Numbers:
     tokens: int
     paths: tuple[str, ...] = field(default=())
     unpriced_calls: int = 0  # model calls whose cost the CLI did not report: ``cost_usd`` is then a lower bound
+    automated_actions: int = 0  # signed proxy/automated approvals, counted apart from ``owner_actions``
 
     @property
     def needed_rework(self) -> bool:
@@ -73,7 +74,25 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
     rework: Counter[str] = Counter()
     categories: Counter[str] = Counter()
     heads: set[object] = set()
-    writer_runs = owner_actions = tokens = unpriced = 0
+    writer_runs = owner_actions = automated_actions = tokens = unpriced = 0
+    auto_approvals: set[str] = set()
+    for e in events:
+        ap = e.payload.get("approval")
+        if (
+            e.kind is EventKind.HUMAN_ACTION
+            and e.payload.get("action") == "approval"
+            and e.payload.get("automated")
+            and isinstance(ap, dict)
+            and ap.get("id")
+        ):
+            auto_approvals.add(str(ap["id"]))
+    auto_resume_seqs = {
+        e.seq - 1
+        for e in events
+        if e.kind is EventKind.HUMAN_ACTION
+        and e.payload.get("action") == "resume"
+        and (e.payload.get("automated") or str(e.payload.get("approval", "")) in auto_approvals)
+    }
     cost = 0.0
     outcome, repo = "open", ""
     waiting_since: float | None = None
@@ -93,7 +112,7 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
                 published_at = event.ts
             if target in ("merged", "exhausted", "released", "closed"):
                 outcome = target
-            if payload.get("by_owner"):
+            if payload.get("by_owner") and event.seq not in auto_resume_seqs:
                 owner_actions += 1
         elif event.kind is EventKind.COST:
             stage = str(payload.get("stage", ""))
@@ -106,7 +125,13 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
         elif event.kind is EventKind.EVIDENCE:
             _evidence(event, previous, published_at, seconds, rework, categories, heads)
         elif event.kind is EventKind.HUMAN_ACTION:
-            owner_actions += 1
+            is_auto = bool(payload.get("automated")) or (
+                payload.get("action") == "resume" and str(payload.get("approval", "")) in auto_approvals
+            )
+            if is_auto:
+                automated_actions += 1
+            else:
+                owner_actions += 1
         previous = event.ts
     total = (events[-1].ts - events[0].ts) if events else 0.0
     return Numbers(
@@ -115,7 +140,7 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
         review_rounds=len(heads), rework=dict(sorted(rework.items())),
         defect_categories=dict(sorted(categories.items())),
         owner_actions=owner_actions, cost_usd=round(cost, 4), tokens=tokens, paths=tuple(paths),
-        unpriced_calls=unpriced,
+        unpriced_calls=unpriced, automated_actions=automated_actions,
     )  # fmt: skip
 
 
@@ -198,8 +223,9 @@ def failed_ci_and_gate_checks(ledger: Ledger, ticket: str) -> list[str]:
             continue
         kind = payload.get("kind")
         items: list[object] = []
-        if kind == "checks" and isinstance(payload.get("reasons"), list):
-            items = list(payload["reasons"])
+        raw_reasons = payload.get("reasons")
+        if kind == "checks" and isinstance(raw_reasons, list):
+            items = list(raw_reasons)
         elif kind == "run_record" and not payload.get("inherited"):
             tail = str(payload.get("output_tail") or "").strip()
             if tail:

@@ -428,6 +428,7 @@ class Limits:
     allow_same_family_on_quota: bool = False
     max_rounds: int = 6
     max_writer_runs: int = 10
+    max_resumes: int = 0
     rounds_on_resume: int = 3
     work_timeout: int = 3600
     resource_wait_seconds: int = 1800
@@ -960,7 +961,8 @@ class TicketFlow:
             "reopens": reopens, "head": "", "base": "", "pull": "", "merge_sha": "", "feedback": [], "hints": [],
             "writer_failures": 0, "writer_verify_refusals": 0, "writer_families": [], "writer_runs": 0,
             "reviewer_faults": 0, "base_syncs": 0,
-            "base_red_waits": 0, "ci_base_waits": 0, "merge_suite_heals": 0, "base_redo": False, "fix_forwards": 0, "fix_forward_wait": "",
+            "base_red_waits": 0, "ci_base_waits": 0, "merge_suite_heals": 0,
+            "base_redo": False, "fix_forwards": 0, "fix_forward_wait": "",
             "acceptance_failures": 0, "seed_patch": None, "seed_start": None, "seed_families": None,
             "verify_specs": [], "migration": None, "owner_merge": None, "needs_approval": None, "ci_pending": None,
             "merged_by_owner": None, "analysis_of": None, "analysis": None, "analysis_failed_of": None,
@@ -3011,10 +3013,8 @@ class TicketFlow:
             return self._wait_human(ticket, f"could not update pull request body: {error}")
         rerun = getattr(self.forge, "rerun_failed_checks", None)
         if callable(rerun):
-            try:
+            with contextlib.suppress(ForgeTemporaryError, ForgeRejected):
                 rerun(cfg.repo, head)
-            except (ForgeTemporaryError, ForgeRejected):
-                pass  # best-effort: PR body is already updated; a later poll still sees the checks
         self._fact(
             ticket,
             pr_body=pr_body,
@@ -3271,7 +3271,8 @@ class TicketFlow:
             "merge_suite_heals": _int(facts.get("merge_suite_heals")) + 1,
             "sync": {"head": head, "from": old_head, "mode": "carry", "touched": []},
         }
-        return self._adopt(ticket, update, "refreshing PR commit for clean GitHub check suite (405 is expected)", running)
+        why = "refreshing PR commit for clean GitHub check suite (405 is expected)"
+        return self._adopt(ticket, update, why, running)
 
     def _adopt(self, ticket: str, update: dict[str, object], reason: str, running: bool) -> Step:
         """Record ``update`` and send the ticket on: in its own work the loop goes on, from ``settle`` it goes back to
@@ -4140,7 +4141,7 @@ class TicketFlow:
         paused = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[-1].seq  # this pause, not a later one
         return f"{current.state.value}:{self.ledger.facts(ticket).get('head') or '-'}:{paused}"
 
-    def resume(self, ticket: str, *, fresh: bool = False, approval: str = "") -> State:
+    def resume(self, ticket: str, *, fresh: bool = False, approval: str = "", automated: bool = False) -> State:
         """The owner sends a paused ticket back to work (SPEC §5 rule 11: every pause has a way back).
 
         A ticket waiting for the owner goes back to where it waited, one that used up its budget goes back to
@@ -4159,8 +4160,23 @@ class TicketFlow:
         assert target is not None
         if fresh and target is not State.RUNNING:
             raise ResumeError(f"{ticket} waits at {target.value}; only work in progress can start again")
+        before_facts = self.ledger.facts(ticket)
+        before_key = self._key(before_facts)
         self._reread(ticket)  # the owner often edits the ticket (its acceptance criteria) before resuming it
-        resumes = _int(self.ledger.facts(ticket).get("owner_resumes")) + 1
+        after_facts = self.ledger.facts(ticket)
+        edited = self._key(after_facts) != before_key
+        resumes = _int(after_facts.get("owner_resumes")) + 1
+        if (
+            self.limits.max_resumes > 0
+            and current.state is State.EXHAUSTED
+            and not fresh
+            and not edited
+            and resumes > self.limits.max_resumes
+        ):
+            raise ResumeError(
+                f"{ticket} was already resumed {resumes - 1} time(s) after exhausting its budget without any issue"
+                " edit; edit or comment on the issue to narrow scope, or resume with --fresh"
+            )
         reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "writer_verify_refusals": 0,
                                     "reviewer_faults": 0, "stuck_triage_done": None, "stuck_triage": None,
                                     "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
@@ -4177,9 +4193,12 @@ class TicketFlow:
                          deferred_followups=[])  # fmt: skip
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
         # and a crash never leaves the ticket moved with the candidate the owner asked to drop.
+        human_event: dict[str, object] = {"action": "resume", "fresh": fresh, "approval": approval}
+        if automated:
+            human_event["automated"] = True
         self.ledger.move_ticket(
             ticket, target, reason="owner resumed", by_owner=True, slot_limit=self.limits.slots,
-            along=[(EventKind.HUMAN_ACTION, {"action": "resume", "fresh": fresh, "approval": approval}),
+            along=[(EventKind.HUMAN_ACTION, human_event),
                    (EventKind.FACT, reset)],
         )  # fmt: skip
         return target

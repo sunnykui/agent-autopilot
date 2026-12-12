@@ -547,7 +547,7 @@ class QuotaTest(Rounds):
         self.ledger.create_ticket(TICKET, REPO)
         flow._quota_back = lambda family: 1e12 if family == "independent-family" else 0.0  # type: ignore[method-assign]
         flow._wrote_all = lambda facts: frozenset({"head-writer-family", "co-writer-family"})  # type: ignore[method-assign]
-        picked = flow._with_stand_ins(TICKET, "h" * 40, 1, "head-writer-family", ())
+        picked = flow._with_stand_ins(TICKET, flow.repos[REPO], "h" * 40, 1, "head-writer-family", ())
         self.assertEqual([a.capabilities().family for a in picked], ["independent-family"])  # waits for its reset
 
     def test_a_crash_that_says_quota_is_quota(self) -> None:

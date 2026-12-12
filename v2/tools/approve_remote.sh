@@ -70,4 +70,6 @@ if [[ ! "$answer" =~ ^[yY]$ ]]; then
     exit 1
 fi
 ssh-keygen -q -Y sign -f "$key" -n autopilot-approval < "$work/request" > "$work/request.sig"
-gate approve give --config "$config" "$id" < "$work/request.sig"
+give_args=(--config "$config")
+[[ "${AP_AUTOMATED:-}" == 1 ]] && give_args+=(--automated)
+gate approve give "${give_args[@]}" "$id" < "$work/request.sig"

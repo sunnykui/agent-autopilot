@@ -317,6 +317,7 @@ class Analyst:
                 continue
             room = self.rooms.open(Role.REVIEW)
             try:
+                room.run(["mkdir", "-p", "repo"], timeout_seconds=30)  # agents start in repo/; nothing is staged
                 result = agent.run(room, TaskPackage(ticket, prompt, hints=hints, read_only=True), budget)
             finally:
                 room.close()

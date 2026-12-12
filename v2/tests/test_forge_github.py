@@ -844,9 +844,9 @@ class TicketContextReadsTest(GitHubTest):
             calls.append((method, path))
             return {}
 
-        forge = GitHubForge("t", Path("/tmp"))
+        forge = GitHubForge(self.token, lambda repo: self.root / "mirror.git")
         forge._get = fake_get  # type: ignore[method-assign]
-        forge._write = fake_write  # type: ignore[method-assign]
+        forge._write = fake_write  # type: ignore[method-assign,assignment]
         self.assertEqual(forge.rerun_failed_checks("o/r", "abc123"), 1)
         self.assertEqual(calls, [
             ("GET", "/repos/o/r/actions/runs?head_sha=abc123&per_page=30"),

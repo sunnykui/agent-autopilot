@@ -271,11 +271,11 @@ class StandInTest(Harness):
         mine = ScriptedReviewer("writer-family", [PASS], name="fresh-session")
         flow.review_agents = [out, spare, mine]
         flow._quota_out("fam-out", "Usage limit reached")
-        picked = flow._with_stand_ins(TICKET, "h", 2, "writer-family", [])
+        picked = flow._with_stand_ins(TICKET, flow.repos[REPO], "h", 2, "writer-family", [])
         self.assertEqual(sorted(a.capabilities().family for a in picked), ["fam-spare", "writer-family"])
         # Not when it would leave no family other than the writer's (the review would never be independent).
         flow.review_agents = [out, mine]
-        picked = flow._with_stand_ins(TICKET, "h", 1, "writer-family", [])
+        picked = flow._with_stand_ins(TICKET, flow.repos[REPO], "h", 1, "writer-family", [])
         self.assertEqual([a.capabilities().family for a in picked], ["fam-out"])
 
 

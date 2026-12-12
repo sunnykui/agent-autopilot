@@ -77,13 +77,13 @@ def ask(gate: Any, args: argparse.Namespace) -> Request:
     return approvals.ask(UNCONVERGED, what, args.repo, args.target, f"{reason} {subject}", what=text)
 
 
-def give(gate: Any, request_id: str, signature: bytes) -> str:
+def give(gate: Any, request_id: str, signature: bytes, *, automated: bool = False) -> str:
     """Check the signature and that what it approves still holds, then use the approval up."""
     approvals: Approvals = gate.approvals
     request = approvals.check(request_id, signature)
     if _current(gate, request) != request.subject:
         raise ApprovalError("what this approves has moved on since it was asked for; ask again")
-    approvals.spend(request)
+    approvals.spend(request, automated=automated)
     what = request.ticket if request.ticket != "-" else request.target
     return f"approved ({request.action} {what}); the next pass applies it"
 
@@ -159,7 +159,12 @@ def _apply(gate: Any, request: Request) -> str:
             return f"approved: {request.ticket} went back to work"
         if gate.flow.resume_subject(request.ticket) != request.subject:
             raise ApprovalError(f"{request.ticket} has moved on since the approval was asked for")
-        target = gate.flow.resume(request.ticket, fresh=request.action == "resume-fresh", approval=request.id)
+        target = gate.flow.resume(
+            request.ticket,
+            fresh=request.action == "resume-fresh",
+            approval=request.id,
+            automated=gate.approvals.is_automated(request.id),
+        )
         return f"approved: {request.ticket} goes back to {target.value}"
     if request.action == "checklist":
         try:

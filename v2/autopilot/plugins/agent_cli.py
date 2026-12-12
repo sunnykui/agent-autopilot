@@ -26,13 +26,13 @@ The spec is host configuration (it is executed), never repository policy.
 from __future__ import annotations
 
 import hashlib
-import os
-from pathlib import Path
 import json
 import math
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from autopilot.kernel.interfaces import (
     AgentCapabilities,
@@ -326,10 +326,13 @@ class CliAgent:
         """Tokens times the configured list prices (per million). An unpriced cache kind costs as input."""
         price = self.spec.price
         read, write = count("cache_read"), count("cache_write")
-        fresh = count("input") - (read if self.spec.input_includes_cache else 0)
+        inp, out = count("input"), count("output")
+        if inp == 0 and out == 0 and read == 0 and write == 0 and count("total") > 0:
+            return round(count("total") * price["input"] / 1_000_000, 6)
+        fresh = inp - (read if self.spec.input_includes_cache else 0)
         per = (
             max(0, fresh) * price["input"]
-            + count("output") * price["output"]
+            + out * price["output"]
             + read * price.get("cache_read", price["input"])
             + write * price.get("cache_write", price["input"])
         )

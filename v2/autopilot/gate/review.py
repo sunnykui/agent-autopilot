@@ -782,7 +782,9 @@ class Reviewer:
             stage_ticket_files(room, files or {})  # the ticket's images, next to the repository
             result = agent.run(
                 room,
-                TaskPackage(ticket_id, prompt, hints=(f"The ticket as filed:\n{_fit_issue_hint(issue_text)}",), read_only=True),
+                TaskPackage(
+                    ticket_id, prompt, hints=(f"The ticket as filed:\n{_fit_issue_hint(issue_text)}",), read_only=True
+                ),
                 Budget(self.timeout_seconds),
             )
         finally:
@@ -897,7 +899,8 @@ class Reviewer:
         said = "\n".join(f"- {d}" for d in disputes)
         diff_prompt = _fit_diff_for_prompt(diff, PROMPT_DIFF_MAX_CHARS)
         prompt = ADJUDICATION.format(
-            title=title.replace("\n", " ")[:300], base=base[:12], head=head[:12], diff=diff_prompt, fence=fence_for(diff_prompt),
+            title=title.replace("\n", " ")[:300], base=base[:12], head=head[:12],
+            diff=diff_prompt, fence=fence_for(diff_prompt),
             findings=listing, disputes=said,
         )  # fmt: skip
         room = self.rooms.open(Role.REVIEW)
@@ -906,7 +909,9 @@ class Reviewer:
             stage_ticket_files(room, files or {})
             result = agent.run(
                 room,
-                TaskPackage(ticket_id, prompt, hints=(f"The ticket as filed:\n{_fit_issue_hint(issue_text)}",), read_only=True),
+                TaskPackage(
+                    ticket_id, prompt, hints=(f"The ticket as filed:\n{_fit_issue_hint(issue_text)}",), read_only=True
+                ),
                 Budget(self.timeout_seconds),
             )
         finally:
