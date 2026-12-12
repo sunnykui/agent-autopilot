@@ -123,7 +123,7 @@ class StagingTest(unittest.TestCase):
         self.assertFalse(rooms.FILES_DIR.startswith(rooms.REPO_DIR + "/"))
 
     def test_a_seed_is_applied_in_the_room_and_comes_back_through_the_patch_gate(self) -> None:
-        text = (self.gate / "flow.py").read_text(encoding="utf-8")
+        text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(self.gate.glob("flow*.py")))
         self.assertEqual(text.count("apply_seed"), 2)  # the import and the one use, in the writer step
         # the room's result is collected as a patch and goes to accept_patch, which marks protected paths for approval
         self.assertIn("collect_patch(room, baseline)", text)

@@ -80,7 +80,7 @@ HIGH_RISK_PATHS = (
 
 # Keeping up with the base (SPEC §5.1): the gate merges the moved base into a ticket's change itself, at most this
 # many times per ticket (an owner's resume allows as many again); after that the owner is asked.
-MAX_BASE_SYNCS = 3
+MAX_BASE_SYNCS = 5
 # A check that fails on the base branch as well is the base's fault: the ticket waits (not sent back to the
 # writer) this many times, each for ``Limits.base_red_wait_seconds``, and then goes to the owner.
 MAX_BASE_RED_WAITS = 3
@@ -383,7 +383,7 @@ class Limits:
     max_writer_runs: int = 10
     max_resumes: int = 0
     rounds_on_resume: int = 3
-    max_base_syncs: int = MAX_BASE_SYNCS
+    max_base_syncs: int = 3
     work_timeout: int = 3600
     resource_wait_seconds: int = 1800
     ci_pending_notice_seconds: int = 7200  # remote checks pending this long: the owner hears once (no state change)

@@ -40,7 +40,7 @@ replace() {  # replace SRC DEST: copy beside DEST, then rename over it
 write_status() {  # write atomic JSON status readable by ap2-gate (doctor)
     local tmp
     tmp="$(dirname "$STATUS_FILE")/.$(basename "$STATUS_FILE").new.$$"
-    python3 - "$tmp" "$STATUS_FILE" "$user" "$BIN" "$@" <<'EOF'
+    python3 - "$tmp" "$STATUS_FILE" "$user" "$BIN" "$@" <<'PY'
 import json, os, sys, time
 tmp, dest, user, bindir = sys.argv[1:5]
 clis = {}
@@ -58,7 +58,7 @@ with open(tmp, "w", encoding="utf-8") as fh:
     fh.write("\n")
 os.chmod(tmp, 0o644)
 os.replace(tmp, dest)
-EOF
+PY
 }
 
 refresh() {

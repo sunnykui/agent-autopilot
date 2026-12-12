@@ -342,7 +342,7 @@ class FlowPublishMixin(_FlowBase):
             f" do what is right for the ticket):\n{fence}\n{shown}\n{fence}"
         ]
         msg = (
-            "Reviewers on the pull request asked for changes; answer each comment that is right for this ticket,"
+            "People reviewing the pull request asked for changes; answer each comment that is right for this ticket,"
             " in the code (and its tests, if this repository uses them) or by updating <pr-body> if only the"
             " pull request description needs correction."
         )

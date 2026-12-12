@@ -219,8 +219,8 @@ class CallPathsTest(unittest.TestCase):
             self.assertTrue(any(isinstance(n, ast.Name) and n.id == "redact" for n in ast.walk(body)), function)
 
     def test_the_owner_comment_text_is_masked_in_the_flow_too(self) -> None:
-        tree = ast.parse((PACKAGE / "gate/flow.py").read_text(encoding="utf-8"))
-        self.assertTrue(mentions(tree, "TicketFlow", "_send_comment", "redact"))
+        tree = ast.parse((PACKAGE / "gate/flow_claims.py").read_text(encoding="utf-8"))
+        self.assertTrue(mentions(tree, "FlowClaimsMixin", "_send_comment", "redact"))
 
 
 class WiringTest(unittest.TestCase):
