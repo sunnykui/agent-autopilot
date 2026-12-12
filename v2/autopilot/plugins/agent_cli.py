@@ -26,6 +26,8 @@ The spec is host configuration (it is executed), never repository policy.
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 import json
 import math
 import re
@@ -214,7 +216,19 @@ class CliAgent:
         return self.spec.name
 
     def capabilities(self) -> AgentCapabilities:
-        commands = json.dumps([self.spec.write, self.spec.read_only])
+        bin_dir = Path(os.environ.get("AP2_BIN", "/opt/ap2/bin"))
+        prog = self.spec.write[0] if self.spec.write else ""
+        stamps: list[tuple[str, int, int]] = []
+        if prog and "/" not in prog:
+            candidates = [bin_dir / prog, *((bin_dir / "agy",) if prog == "ap2-agy" else ())]
+            for cand in candidates:
+                try:
+                    st = cand.stat()
+                    stamps.append((cand.name, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+        payload = [self.spec.write, self.spec.read_only, *([stamps] if stamps else [])]
+        commands = json.dumps(payload)
         return AgentCapabilities(
             family=self.spec.family, reports_usage=bool(self.spec.usage), read_only_mode=bool(self.spec.read_only),
             config=hashlib.sha256(commands.encode()).hexdigest()[:16],

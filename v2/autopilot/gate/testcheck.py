@@ -497,6 +497,8 @@ class TestChecker:
         (what ``writer_verify`` may check)."""
         if not self.rules.projects or not self.rules.deps_cache:
             return ""
+        with contextlib.suppress(SandboxBusy, IsolationError):
+            self._warm(tree, scope or [p.dir for p in self.rules.projects])
         wanted = jsprojects.writer_spec(self.rules.projects, self.rules.node_root, self._cached(tree), scope)
         if not wanted:
             return ""
@@ -782,6 +784,8 @@ class TestChecker:
         paths: list[str] = []
         if script is None and self.rules.projects:
             paths = self._unit_paths([c.path for c in self.mirror.changes(base, self.mirror.tree_of(head))])
+            with contextlib.suppress(SandboxBusy, IsolationError):
+                self._warm(self.mirror.tree_of(base), paths)
             declared = jsprojects.verify_spec(self.rules.projects, paths, self.rules.node_root,
                                               self._cached(self.mirror.tree_of(head)))
         inherited = False

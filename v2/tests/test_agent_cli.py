@@ -337,5 +337,20 @@ class LoginNeedTest(unittest.TestCase):
         self.assertIsNone(CliAgent(spec_from_mapping("fake", {**SPEC, "login": ""})).login_need(Budget(5)))
 
 
+    def test_room_cli_binary_upgrade_updates_capabilities_config_digest(self) -> None:
+        import os, tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        cli = CliAgent(spec_from_mapping("codex", {**SPEC, "write": ["codex", "exec"]}))
+        with tempfile.TemporaryDirectory() as tmp:
+            b = Path(tmp) / "codex"
+            b.write_bytes(b"v0.174.0")
+            with mock.patch.dict(os.environ, {"AP2_BIN": tmp}):
+                cfg1 = cli.capabilities().config
+                b.write_bytes(b"v0.177.3-longer")
+                cfg2 = cli.capabilities().config
+        self.assertNotEqual(cfg1, cfg2)
+
 if __name__ == "__main__":
     unittest.main()
