@@ -762,14 +762,14 @@ class TicketFlow:
             self._intake_failed(cfg, error)
             return None
         self._intake_worked(cfg)
-        active_scopes: set[str] = set()
+        active_scopes: list[frozenset[str]] = []
         repo_prefix = f"{cfg.repo}#"
         for active_tid in self.ledger.tickets(State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED):
             if not active_tid.startswith(repo_prefix):
                 continue
             af = self.ledger.facts(active_tid)
-            active_scopes.update(_scope_tokens(str(af.get("title", "")), str(af.get("body", ""))))
-        active_scopes.update(self._peer_scopes(cfg, issues))
+            active_scopes.append(_scope_tokens(str(af.get("title", "")), str(af.get("body", ""))))
+        active_scopes.extend(self._peer_scopes(cfg, issues))
         for issue in issues:
             if cfg.require_label and cfg.require_label not in issue.labels:
                 continue
@@ -787,7 +787,7 @@ class TicketFlow:
                 continue  # already being handled (or finished, and its issue not reopened)
             if self._waits_for_prerequisites(cfg, issue.number, issue.title, issue.body):
                 continue  # not claimed until its prerequisites are closed: no slot, no claim, no analysis
-            if active_scopes and (_scope_tokens(issue.title, issue.body) & active_scopes):
+            if active_scopes and _scopes_conflict(_scope_tokens(issue.title, issue.body), active_scopes):
                 continue  # serialize issues touching the same module/directory to prevent merge-conflict cascades
             if self.claims is not None and not self._claim_remote(cfg, issue.number):
                 continue  # another host works it (or the claims cannot be read this pass)
@@ -807,25 +807,21 @@ class TicketFlow:
             return ticket
         return None
 
-    def _peer_scopes(self, cfg: RepoConfig, issues: Sequence[Issue]) -> set[str]:
+    def _peer_scopes(self, cfg: RepoConfig, issues: Sequence[Issue]) -> list[frozenset[str]]:
         """The scopes of the tickets another host works (its live claims that are not waiting), so overlapping work
         is serialised over both hosts the way this host counts its own (claimed, running, published, enqueued).
         A claim holds only the issue number: its title and body come from this pass's listing of the owner's issues
         (no extra read); a claimed issue missing from the listing adds nothing."""
         if self.claims is None:
-            return set()
+            return []
         try:
             found = self.claims.of(cfg.repo)
         except (ForgeTemporaryError, ForgeRejected):
-            return set()  # not readable this pass: each claim is still refused one by one in _claim_remote
+            return []  # not readable this pass: each claim is still refused one by one in _claim_remote
         book = self.claims
         theirs = {n for n, c in found.items()
                   if c.state == CLAIMED and c.active and not book.mine(c) and book.fresh(c)}  # fmt: skip
-        scopes: set[str] = set()
-        for issue in issues:
-            if issue.number in theirs:
-                scopes.update(_scope_tokens(issue.title, issue.body))
-        return scopes
+        return [_scope_tokens(issue.title, issue.body) for issue in issues if issue.number in theirs]
 
     def _open_prerequisites(self, cfg: RepoConfig, number: int, title: str, body: str) -> list[int]:
         """The prerequisites the ticket names (``prerequisites``) whose issues are still open. Each is read at most
@@ -4655,9 +4651,15 @@ def prerequisites(text: str, patterns: Sequence[str], *, own: int = 0) -> list[i
     return sorted(found, key=found.__getitem__)
 
 
+_SCOPE_FILE = re.compile(r"(?<![\w./:-])((?:[\w-]+/)+[\w.-]+\.[a-z0-9]{1,6})(?![\w/-])", re.IGNORECASE)
+MAX_SCOPE_FILES = 8  # more named files than this: the issue is broad, so only its coarse scope counts
+
+
 def _scope_tokens(title: str, body: str) -> frozenset[str]:
     """Deterministic module/directory scope tokens for an issue, used to serialize overlapping work on one repo
-    while allowing distinct modules (e.g. frontend vs backend) to run in full parallel."""
+    while allowing distinct modules (e.g. frontend vs backend) to run in full parallel. Files the issue names
+    explicitly (``file:`` tokens, at most ``MAX_SCOPE_FILES``) let two issues that each name different files of
+    the same module run side by side (see ``_scopes_conflict``)."""
     tokens: set[str] = set()
     m = _SCOPE_CONVENTIONAL.match(title.strip())
     if m:
@@ -4665,7 +4667,25 @@ def _scope_tokens(title: str, body: str) -> frozenset[str]:
     sample = f"{title}\n{body[:2000]}"
     for hit in _SCOPE_PATH.findall(sample):
         tokens.add("path:" + hit.lower().rstrip("/"))
+    files = {hit.lower() for hit in _SCOPE_FILE.findall(sample)}
+    if tokens and 0 < len(files) <= MAX_SCOPE_FILES:
+        tokens.update("file:" + f for f in files)
     return frozenset(tokens)
+
+
+def _scopes_conflict(new: frozenset[str], active: Sequence[frozenset[str]]) -> bool:
+    """Whether ``new`` overlaps the scope of any active ticket. Two issues that both name explicit files conflict
+    only when they share a file; otherwise (one names none) the coarse module/directory tokens decide."""
+    new_files = {t for t in new if t.startswith("file:")}
+    for other in active:
+        other_files = {t for t in other if t.startswith("file:")}
+        if new_files and other_files:
+            if new_files & other_files:
+                return True
+            continue
+        if new & other:
+            return True
+    return False
 
 
 def _kind(issue: Issue) -> str:

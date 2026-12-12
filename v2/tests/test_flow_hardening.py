@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import unittest
 
-from autopilot.gate.flow import MAX_BASE_SYNCS, _scope_tokens
+from autopilot.gate.flow import MAX_BASE_SYNCS, _scope_tokens, _scopes_conflict
 
 
 class ScopeTokensTest(unittest.TestCase):
@@ -15,6 +15,23 @@ class ScopeTokensTest(unittest.TestCase):
         self.assertIn("scope:knowledge-client", a)
         self.assertIn("path:features/mindpop", a)
         self.assertIn("path:apps/knowledge/backend", c)
+
+    def test_issues_naming_different_files_of_one_module_do_not_block_each_other(self) -> None:
+        css = "apps/knowledge/client/src/features/gameplay/styles/"
+        a = _scope_tokens("refactor(knowledge-client): [1/6] 迁移 skins-and-sheets.css", f"范围: {css}skins-and-sheets.css")
+        b = _scope_tokens("refactor(knowledge-client): [2/6] 迁移 feedback-and-dock.css", f"范围: {css}feedback-and-dock.css")
+        c = _scope_tokens("refactor(knowledge-client): 重做 skins-and-sheets 的弹层", f"改 {css}skins-and-sheets.css")
+        d = _scope_tokens("refactor(knowledge-client): 整体调整客户端", "不点名具体文件")
+        self.assertFalse(_scopes_conflict(a, [b]))
+        self.assertTrue(_scopes_conflict(a, [c]))
+        self.assertTrue(_scopes_conflict(a, [d]))  # one names no file: the coarse scope decides
+        self.assertTrue(_scopes_conflict(d, [a]))
+        self.assertFalse(_scopes_conflict(a, []))
+
+    def test_too_many_named_files_means_a_broad_issue(self) -> None:
+        body = " ".join(f"apps/knowledge/client/src/f{i}.ts" for i in range(12))
+        tokens = _scope_tokens("refactor(knowledge-client): 大改", body)
+        self.assertFalse(any(t.startswith("file:") for t in tokens))
 
     def test_empty_scope_never_blocks(self) -> None:
         self.assertEqual(_scope_tokens("Fix typo", "general doc fix"), frozenset())
