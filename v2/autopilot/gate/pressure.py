@@ -19,6 +19,7 @@ SAMPLE_SECONDS = 1.0  # between the two reads of /proc/stat when there is no ear
 FRESH_SECONDS = 600.0  # an earlier read older than this is not a sample of "now"
 DRAIN_FILE = "installing"  # in the gate's state directory, next to the ledger; written by install/app.sh
 DRAIN_SECONDS = 2 * 3600.0  # an install waits at most this long for the rooms (install/app.sh IDLE_WAIT)
+DRAIN_REASON = "a new version of the gate is being installed"
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,7 @@ class HostPressure:
             age = self.wall() - self.drain.stat().st_mtime
         except OSError:
             return ""
-        return "a new version of the gate is being installed" if age < DRAIN_SECONDS else ""
+        return DRAIN_REASON if age < DRAIN_SECONDS else ""
 
     def light(self) -> str:
         return self.draining() or self._disk()

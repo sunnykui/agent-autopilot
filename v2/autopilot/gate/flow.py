@@ -42,6 +42,7 @@ from autopilot.gate.executor import (
 )
 from autopilot.gate.mirror import Change, GitError, Mirror, TooLarge
 from autopilot.gate.pagefetch import PageFetcher
+from autopilot.gate.pressure import DRAIN_REASON
 from autopilot.gate.references import TicketContext, collect, load_images
 from autopilot.gate.retro import (
     GIVEN,
@@ -533,9 +534,17 @@ class TicketFlow:
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
                 done.append((ticket, self._owned(ticket, self.settle)))
+        drain_now = self._draining_why()
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING):
             if self._held(ticket):  # a ticket held in work gives its slot back (a held host would starve otherwise)
                 done.append((ticket, self._owned(ticket, self._park_held)))
+            elif (
+                drain_now
+                and self.workers is not None
+                and not locks.is_held(ticket_lock(self.ledger, ticket))
+                and not self._ready_without_room(ticket)
+            ):
+                done.append((ticket, self._owned(ticket, lambda t: self._park_drain(t, drain_now))))
             else:
                 done.append((ticket, self._begin(ticket)))
         self._finish_merged()
@@ -737,13 +746,21 @@ class TicketFlow:
 
     def _wake_due(self) -> None:
         now = self.clock()
+        draining = bool(self._draining_why())
         for ticket in self.ledger.tickets(State.WAITING_RESOURCE):
             current = self.ledger.ticket(ticket)
+            facts = self.ledger.facts(ticket)
+            wait_drain = bool(facts.get("wait_drain"))
+            needs_room = current.resume_to in (State.CLAIMED, State.RUNNING) and not self._ready_without_room(ticket)
+            if draining and needs_room:
+                continue  # install still draining: stay parked without 30s RUNNING <-> WAITING_RESOURCE churn
             wake: str = current.wake or ""
             due = wake.startswith("at:") and float(wake[3:]) <= now
             reason = "wait over"
+            if not draining and wait_drain:
+                due, reason = True, "install finished"
             if not due:
-                wb = self.ledger.facts(ticket).get("wait_bench_configs")
+                wb = facts.get("wait_bench_configs")
                 if isinstance(wb, dict) and any(
                     self._agent_config(name) != cfg for name, cfg in wb.items() if isinstance(name, str)
                 ):
@@ -755,12 +772,25 @@ class TicketFlow:
                     self.ledger.move_ticket(ticket, current.resume_to, reason=reason, slot_limit=self.limits.slots)
                 except SlotsFull:
                     continue  # this one waits for a slot; others may wake into states that take none
-                if self.ledger.facts(ticket).get("wait_bench_configs"):
-                    self._fact(ticket, wait_bench_configs=None)
+                clears: dict[str, object] = {}
+                if facts.get("wait_bench_configs"):
+                    clears["wait_bench_configs"] = None
+                if wait_drain:
+                    clears["wait_drain"] = None
+                if clears:
+                    self._fact(ticket, **clears)
 
     def intake(self, cfg: RepoConfig) -> str | None:
         """Claim the oldest eligible issue, if a slot and the per-repository allowance are free (no model call)."""
         if self.ledger.slots_in_use() >= min(self.limits.slots, self.ledger.slot_cap()):
+            self._refresh_running(cfg)
+            return None
+        # During an install drain, take nothing new once a peer shares the queue or a ticket is already drain-parked,
+        # so the install swap window is never raced by a newly claimed ticket.
+        if self._draining_why() and (
+            self.claims is not None
+            or any(self.ledger.facts(t).get("wait_drain") for t in self.ledger.tickets(State.WAITING_RESOURCE))
+        ):
             self._refresh_running(cfg)
             return None
         # Two hosts share the work (claims): one that already has work and is loaded or being updated takes nothing
@@ -1397,11 +1427,37 @@ class TicketFlow:
         )
         return policy.satisfied_by(checklist.families_passed(self.ledger, ticket, head, set(asked)))
 
+    def _draining_why(self) -> str:
+        why = self._pressure_why(heavy=False)
+        return why if why == DRAIN_REASON else ""
+
+    def _ready_without_room(self, ticket: str) -> bool:
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        if cfg is None:
+            return False
+        try:
+            return self._no_room_left(ticket, cfg)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _park_drain(self, ticket: str, why: str) -> Step:
+        if self.ledger.ticket(ticket).state not in (State.CLAIMED, State.RUNNING):
+            return Step.IDLE
+        return self._try_wait(ticket, lambda: self._wait_drain(ticket, why))
+
+    def _wait_drain(self, ticket: str, why: str) -> Step:
+        self._fact(ticket, wait_drain=True)
+        return self._wait_resource(ticket, why, seconds=self.pressure_wait_seconds)
+
     def _host_busy(self, ticket: str, heavy: bool = False) -> Step | None:
         """A room is not started on a host that is short of disk or being updated, and a writer not on one that
         is overloaded: the ticket waits a short while like for any resource."""
         why = self._pressure_why(heavy)
-        return self._wait_resource(ticket, why, seconds=self.pressure_wait_seconds) if why else None
+        if not why:
+            return None
+        if why == DRAIN_REASON:
+            return self._wait_drain(ticket, why)
+        return self._wait_resource(ticket, why, seconds=self.pressure_wait_seconds)
 
     def _analyse(self, ticket: str, cfg: RepoConfig) -> Step | None:
         """Analysis before work, once per text of the ticket (an edited issue is analysed again). A blocked

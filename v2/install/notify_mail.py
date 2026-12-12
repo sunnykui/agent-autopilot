@@ -299,8 +299,58 @@ def deadman(cfg, sender, state, now):
     return False
 
 
-def run(cfg, sender=send, clock=time.time):
-    """One pass: mail what is new, then the dead-man check. Returns how many notices could not be sent (0 or 1)."""
+def systemctl_status(unit):
+    """Return ``(active_state, result, exit_status)`` for ``unit``, or ``("", "", "")`` when unavailable."""
+    try:
+        done = subprocess.run(
+            ["/usr/bin/systemctl", "show", "-p", "LoadState,ActiveState,Result,ExecMainStatus", "--value", unit],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ("", "", "")
+    parts = [line.strip() for line in done.stdout.splitlines()]
+    if done.returncode != 0 or len(parts) < 4 or parts[0] != "loaded":
+        return ("", "", "")
+    return (parts[1], parts[2], parts[3])
+
+
+def service_alert(cfg, sender, state, unit, status_fn=systemctl_status):
+    """Send one immediate urgent mail when ``unit`` enters systemd ``failed`` state; reset once ``active`` again."""
+    if not unit:
+        return False
+    active, result, code = status_fn(unit)
+    if active == "active":
+        if state.pop("service_failed_alerted", None) is not None:
+            save_state(cfg["state"], state)
+        return False
+    if active != "failed":
+        return False
+    episode = f"{unit}:{result}:{code}"
+    if state.get("service_failed_alerted") == episode:
+        return False
+    host = cfg.get("host") or socket.gethostname()[:40]
+    title = f"主机 {host}：{unit} 服务已停止 (failed)"
+    body = (
+        f"{title}（result={result or 'unknown'}, exit={code or '?'}）。\n"
+        f"请在这台主机上查看：systemctl status {unit}；journalctl -u {unit} -n 50。\n"
+        "服务恢复 active 前同一故障只提醒一次。"
+    )
+    entry = {"key": f"service_failed:{episode}", "title": title, "body": body, "urgent": True}
+    try:
+        ok = sender(cfg["argv"], cfg["run_as"], entry)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        ok = False
+    if not ok:
+        print(f"not sent yet: {label(entry)} (service failed)", file=sys.stderr)
+        return True
+    print(f"sent: {label(entry)} (service failed)")
+    state["service_failed_alerted"] = episode
+    save_state(cfg["state"], state)
+    return False
+
+
+def run(cfg, sender=send, clock=time.time, unit="", status_fn=systemctl_status):
+    """One pass: mail what is new, check service health, then the dead-man check."""
     now = clock()
     state = load_state(cfg["state"], os.stat(cfg["log"]).st_size)
     if "daily_seen" not in state and "deadman_sent" not in state:  # first run, or a state from before the check
@@ -310,7 +360,9 @@ def run(cfg, sender=send, clock=time.time):
     state["daily_seen"] = max(daily_days(lines) | {str(state.get("daily_seen") or "")})
     first_today(lines, state, now)
     failed = mail_new(cfg, sender, state, lines)
-    return 1 if deadman(cfg, sender, state, now) else failed
+    svc_failed = service_alert(cfg, sender, state, unit or str(cfg.get("watch_unit") or ""), status_fn)
+    dm_failed = deadman(cfg, sender, state, now)
+    return 1 if (svc_failed or dm_failed) else failed
 
 
 def mail_new(cfg, sender, state, lines):
@@ -343,7 +395,14 @@ def mail_new(cfg, sender, state, lines):
     return 0
 
 
-def main():
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    unit = ""
+    if len(args) == 2 and args[0] == "--check-unit" and args[1]:
+        unit = args[1]
+    elif args:
+        print("usage: autopilot-notify-mail [--check-unit UNIT]", file=sys.stderr)
+        return 2
     if os.geteuid() != 0:
         print("must run as root", file=sys.stderr)
         return 2
@@ -369,7 +428,7 @@ def main():
     if isinstance(hour, bool) or not isinstance(hour, int) or not 0 <= hour <= 23:
         print("config: deadman_hour, when given, is a whole hour 0-23", file=sys.stderr)
         return 2
-    return run(cfg)
+    return run(cfg, unit=unit)
 
 
 if __name__ == "__main__":

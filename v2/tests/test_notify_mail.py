@@ -303,3 +303,22 @@ class DeadManTest(unittest.TestCase):
         self.now[0] = self.at(2026, 12, 9, 15, 0)
         self.go()
         self.assertEqual(self.sent, [])
+
+    def test_service_failed_sends_one_immediate_alert_and_resets_after_recovery(self) -> None:
+        status = [("failed", "start-limit-hit", "1")]
+        self.assertEqual(
+            mail.run(self.cfg, self.sender, unit="autopilot-gate.service", status_fn=lambda _u: status[0]),
+            0,
+        )
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("autopilot-gate.service 服务已停止 (failed)", self.sent[0]["title"])
+        # Next minute while still failed in same episode: not spammed again!
+        mail.run(self.cfg, self.sender, unit="autopilot-gate.service", status_fn=lambda _u: status[0])
+        self.assertEqual(len(self.sent), 1)
+        # Service recovers -> clears episode; a later failure alerts again!
+        status[0] = ("active", "success", "0")
+        mail.run(self.cfg, self.sender, unit="autopilot-gate.service", status_fn=lambda _u: status[0])
+        status[0] = ("failed", "exit-code", "75")
+        mail.run(self.cfg, self.sender, unit="autopilot-gate.service", status_fn=lambda _u: status[0])
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("exit=75", self.sent[1]["body"])

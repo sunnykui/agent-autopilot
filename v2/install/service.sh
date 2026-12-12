@@ -60,6 +60,7 @@ sys.exit(main(sys.argv[2:]))' "$app" config check --host "$config" >/dev/null
 Description=autopilot v2 gate: the scheduler
 After=network-online.target
 Wants=network-online.target
+OnFailure=autopilot-notify-mail.service
 StartLimitIntervalSec=600
 StartLimitBurst=5
 

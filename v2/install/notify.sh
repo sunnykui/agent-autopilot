@@ -35,7 +35,7 @@ Description=Mail the owner the autopilot gate's notices
 
 [Service]
 Type=oneshot
-ExecStart=$MAILER
+ExecStart=$MAILER --check-unit autopilot-gate.service
 EOF
     cat >"/etc/systemd/system/$UNIT.timer" <<EOF
 [Unit]

@@ -50,3 +50,29 @@ class HostPressureFlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
         self.assertEqual(self.writer.started, [])
         self.assertEqual(self.review_agent.seen, [])
+
+    def test_drain_does_not_bounce_waiting_tickets_and_wakes_immediately_when_install_ends(self) -> None:
+        from autopilot.gate.pressure import DRAIN_REASON
+        from autopilot.kernel.ledger import EventKind
+
+        flow = self.flow()
+        draining = [True]
+        flow.light_pressure = lambda: DRAIN_REASON if draining[0] else ""
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(self.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+
+        # Advance past pressure_wait_seconds twice while still draining: ZERO RUNNING <-> WAITING_RESOURCE bounces!
+        self.h.now[0] += flow.pressure_wait_seconds + 10
+        self.assertEqual(flow.run_once(), [])
+        self.h.now[0] += flow.pressure_wait_seconds + 10
+        self.assertEqual(flow.run_once(), [])
+        waits = [
+            e for e in self.ledger.events(kind=EventKind.TICKET, ticket_id="o/r#1")
+            if e.payload.get("to") == "waiting_resource"
+        ]
+        self.assertEqual(len(waits), 1)
+
+        # Clear drain WITHOUT advancing clock further: wakes immediately on the very first pass ("install finished")!
+        draining[0] = False
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        self.assertIsNone(self.ledger.facts("o/r#1").get("wait_drain"))
