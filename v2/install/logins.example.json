@@ -96,7 +96,7 @@
           "/opt/ap2/bin/agy",
           "usage"
         ],
-        "below_seconds": 60
+        "below_seconds": 1800
       }
     }
   }

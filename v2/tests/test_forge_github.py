@@ -827,6 +827,44 @@ class TicketContextReadsTest(GitHubTest):
         self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # red: no budget spent
 
 
+    def test_failed_checks_surfaces_failing_sibling_subjob_from_same_workflow_run(self) -> None:
+        base = "/repos/o/r"
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"):
+                Response(200, {"contexts": ["typecheck"]}, {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                {"id": 21, "name": "typecheck", "status": "completed", "conclusion": "failure",
+                 "details_url": "https://github.com/o/r/actions/runs/777/job/21"},
+                {"id": 22, "name": "checks", "status": "completed", "conclusion": "failure",
+                 "details_url": "https://github.com/o/r/actions/runs/777/job/22"},
+                {"id": 23, "name": "build", "status": "completed", "conclusion": "cancelled",
+                 "details_url": "https://github.com/o/r/actions/runs/777/job/23"},
+                {"id": 24, "name": "unrelated-wf", "status": "completed", "conclusion": "failure",
+                 "details_url": "https://github.com/o/r/actions/runs/888/job/24"},
+            ]}, {}),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": []}, {}),
+            ("GET", f"{base}/actions/jobs/21/logs"):
+                Response(302, None, {"Location": "https://logs.example.invalid/21"}),
+            ("GET", f"{base}/actions/jobs/22/logs"):
+                Response(302, None, {"Location": "https://logs.example.invalid/22"}),
+        }  # fmt: skip
+        forge, _ = self.forge(routes)
+
+        def raw(url: str, headers: Mapping[str, str], limit: int) -> tuple[int, Mapping[str, str], bytes]:
+            del headers, limit
+            if url.endswith("/21"):
+                return 200, {}, b"##[error]Process completed with exit code 1.\n"
+            if url.endswith("/22"):
+                return 200, {}, b"Guard provenance check failed: missing rationale in PR body\n"
+            raise AssertionError(url)
+
+        forge.raw = raw
+        found = forge.failed_checks("o/r", SHA, "main")
+        self.assertEqual([f.name for f in found], ["typecheck"])
+        self.assertIn("[checks]\nGuard provenance check failed: missing rationale in PR body", found[0].log_tail)
+        self.assertIn("Process completed with exit code 1.", found[0].log_tail)
+        self.assertLessEqual(len(found[0].log_tail), 6000)
+
     def test_rerun_failed_checks_reruns_only_completed_failures(self) -> None:
         calls: list[tuple[str, str]] = []
 

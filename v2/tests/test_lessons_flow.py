@@ -53,6 +53,7 @@ class ReviewerFaultTest(FlowCase):
         self.assertEqual(len(h.review_agent.seen), 2)  # asked, then once more, never a third time in the pass
         self.assertIs(h.ledger.ticket(TICKET).state, State.WAITING_RESOURCE)
         self.assertEqual(h.ledger.facts(TICKET).get("reviewer_faults"), 1)
+        self.assertEqual(h.ledger.ticket(TICKET).wake, f"at:{int(h.now[0]) + 60}")
         for _ in range(MAX_REVIEWER_FAULTS - 1):
             h.now[0] += 10**6
             flow.run_once()

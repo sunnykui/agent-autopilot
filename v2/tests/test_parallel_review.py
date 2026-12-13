@@ -124,6 +124,19 @@ class ParallelBlindReviewTest(_rr.Rounds):
         self.assertIn(RUBRICS_NOTE.strip(), self.t.review_agent.seen[0].instructions)
         self.assertNotIn(RUBRICS_NOTE.strip(), self.t.review_agent.seen[1].instructions)
 
+    def test_rubrics_directory_alone_triggers_rubrics_note(self) -> None:
+        rubric = self.t.origin / ".github" / "review-rubrics" / "scope.md"
+        rubric.parent.mkdir(parents=True, exist_ok=True)
+        rubric.write_text("# Scope rubric\n", encoding="utf-8")
+        _tf.git(self.t.origin, "add", ".github/review-rubrics/scope.md")
+        _tf.git(self.t.origin, "commit", "-qm", "add review-rubrics dir")
+        self.t.review_agent.answers = [_tf.PASS]
+        self.writer_scripts(_tf.FIX)
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(_rr.TICKET, Step.PUBLISHED)])
+        self.assertIn(".github/review-rubrics/", self.t.writer.started[0].instructions)
+        self.assertIn(RUBRICS_NOTE.strip(), self.t.review_agent.seen[0].instructions)
+
     def test_high_risk_round_three_adjudicates_new_outside_high_finding_via_triager(self) -> None:
         outside = _rr.verdict("high", "test_calc.py:50", "new complaint on untouched file", "correctness")
         withdrawn = "F1: WITHDRAWN - untouched line outside the ticket scope"

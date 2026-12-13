@@ -218,10 +218,12 @@ Rules:
 - Change CI configuration, .autopilot/, agent instruction files, install-time scripts, credentials or
   anything else that decides how the work is checked only when the ticket asks for exactly that change;
   such a change waits for the owner's approval.
-- Before your final reply, run an adversarial self-check on your working tree diff: remove any stray or
-  out-of-scope edits, verify cross-file/contract sync (such as regenerated schemas/OpenAPI/SDKs) and every
-  applicable lesson in the reference material, and if a pull request template has governance/guard provenance
-  sections, fill them accurately whenever a governance doc or skill/rubric file is touched.
+- Git tag `autopilot-base` in your working directory holds the unmodified base tree: before your final reply,
+  run an adversarial self-check with `git diff autopilot-base` to inspect your complete cumulative diff, use
+  `git checkout autopilot-base -- <path>` to restore any unintentionally touched file or deleted comment
+  byte-for-byte (never reconstruct base text from memory), verify cross-file/contract sync (such as regenerated
+  schemas/OpenAPI/SDKs) and every applicable lesson in the reference material, and if a pull request template
+  has governance/guard provenance sections, fill them accurately whenever a governance doc or rubric file is touched.
 - Do not commit, push or open pull requests; just leave your edits in the working tree.
 - When done, reply with a two-line summary of what you changed.
 - If the ticket cannot be done without a decision only the owner can make (a product choice the ticket and its
@@ -1036,6 +1038,8 @@ def prerequisites(text: str, patterns: Sequence[str], *, own: int = 0) -> list[i
 
 
 _SCOPE_FILE = re.compile(r"(?<![\w./:-])((?:[\w-]+/)+[\w.-]+\.[a-z0-9]{1,6})(?![\w/-])", re.IGNORECASE)
+_SCOPE_I18N = re.compile(r"(?:\bi18n\b|\blocales?/|\btranslations?\b|多语言|国际化)", re.IGNORECASE)
+_SCOPE_OPENAPI = re.compile(r"(?:\bopenapi\b|\bswagger\.json\b)", re.IGNORECASE)
 MAX_SCOPE_FILES = 8  # more named files than this: the issue is broad, so only its coarse scope counts
 
 
@@ -1043,7 +1047,8 @@ def _scope_tokens(title: str, body: str) -> frozenset[str]:
     """Deterministic module/directory scope tokens for an issue, used to serialize overlapping work on one repo
     while allowing distinct modules (e.g. frontend vs backend) to run in full parallel. Files the issue names
     explicitly (``file:`` tokens, at most ``MAX_SCOPE_FILES``) let two issues that each name different files of
-    the same module run side by side (see ``_scopes_conflict``)."""
+    the same module run side by side, unless both also touch a shared cross-cutting catalog (``hotspot:i18n`` or
+    ``hotspot:openapi``) within that module (see ``_scopes_conflict``)."""
     tokens: set[str] = set()
     m = _SCOPE_CONVENTIONAL.match(title.strip())
     if m:
@@ -1051,23 +1056,34 @@ def _scope_tokens(title: str, body: str) -> frozenset[str]:
     sample = f"{title}\n{body[:2000]}"
     for hit in _SCOPE_PATH.findall(sample):
         tokens.add("path:" + hit.lower().rstrip("/"))
-    files = {hit.lower() for hit in _SCOPE_FILE.findall(sample)}
-    if tokens and 0 < len(files) <= MAX_SCOPE_FILES:
-        tokens.update("file:" + f for f in files)
+    if tokens:
+        if 0 < len(files := {hit.lower() for hit in _SCOPE_FILE.findall(sample)}) <= MAX_SCOPE_FILES:
+            tokens.update("file:" + f for f in files)
+        if _SCOPE_I18N.search(sample):
+            tokens.add("hotspot:i18n")
+        if _SCOPE_OPENAPI.search(sample):
+            tokens.add("hotspot:openapi")
     return frozenset(tokens)
 
 
 def _scopes_conflict(new: frozenset[str], active: Sequence[frozenset[str]]) -> bool:
     """Whether ``new`` overlaps the scope of any active ticket. Two issues that both name explicit files conflict
-    only when they share a file; otherwise (one names none) the coarse module/directory tokens decide."""
+    when they share a file OR share a cross-cutting hotspot (e.g. locale JSON or OpenAPI catalog) within the same
+    coarse module/directory scope; otherwise (one names no files) the coarse module/directory tokens decide."""
     new_files = {t for t in new if t.startswith("file:")}
+    new_hotspots = {t for t in new if t.startswith("hotspot:")}
+    new_coarse = new - new_files - new_hotspots
     for other in active:
         other_files = {t for t in other if t.startswith("file:")}
+        other_hotspots = {t for t in other if t.startswith("hotspot:")}
+        other_coarse = other - other_files - other_hotspots
+        if (new_coarse & other_coarse) and (new_hotspots & other_hotspots):
+            return True
         if new_files and other_files:
             if new_files & other_files:
                 return True
             continue
-        if new & other:
+        if new_coarse & other_coarse:
             return True
     return False
 

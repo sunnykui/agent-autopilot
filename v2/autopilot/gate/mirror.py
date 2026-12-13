@@ -176,6 +176,14 @@ class Mirror:
         mode, kind, blob = found.split(b"\t", 1)[0].decode().split(" ")
         return blob if kind == "blob" and mode in (REGULAR, EXECUTABLE) else None
 
+    def has_tree(self, treeish: str, path: str) -> bool:
+        """Whether ``path`` is a directory (tree) in ``treeish``."""
+        found = self._git("ls-tree", "-z", "-d", "--full-tree", treeish, "--", path).split(b"\0")[0]
+        if not found:
+            return False
+        _mode, kind, _oid = found.split(b"\t", 1)[0].decode().split(" ")
+        return kind == "tree"
+
     def overlay(self, base: str, source: str, paths: Sequence[str]) -> str:
         """The tree of ``base`` with ``paths`` taken from ``source`` (added, replaced or removed)."""
         with tempfile.TemporaryDirectory(prefix="index.", dir=self.git_dir) as scratch:

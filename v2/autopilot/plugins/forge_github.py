@@ -747,12 +747,17 @@ class GitHubForge:
             raise ValueError("bad commit id")
         required = self._required_checks(repo, base_branch)
         failed: dict[str, tuple[Mapping[str, object], object]] = {}  # name -> the failed run, and when it failed
+        sibling_failures: dict[str, list[Mapping[str, object]]] = {}
         latest = _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"))
         for run in latest:
             name = str(run.get("name", ""))
             done = run.get("status") == "completed" and run.get("conclusion") not in ("success", "neutral")
             if name in required and done:
                 failed[name] = (run, run.get("completed_at"))
+            elif name and name not in required and done and run.get("conclusion") not in ("skipped", "cancelled"):
+                group = _run_group(run)
+                if group:
+                    sibling_failures.setdefault(group, []).append(run)
         said: dict[str, str] = {}
         for status in self._get_pages(f"/repos/{repo}/commits/{sha}/status", "statuses"):
             name = str(status.get("context", ""))
@@ -767,7 +772,27 @@ class GitHubForge:
                 out.append(FailedCheck(name, said[name][-_LOG_TAIL:]))
             else:
                 job = failed[name][0]
-                out.append(FailedCheck(name, self._job_log(repo, job.get("id")) or _run_output(job)))
+                own_log = self._job_log(repo, job.get("id")) or _run_output(job)
+                siblings = sorted(
+                    sibling_failures.get(_run_group(job), ()), key=lambda r: str(r.get("name", ""))
+                )[:2]
+                sib_parts = [
+                    (str(s.get("name", "")), slog)
+                    for s in siblings
+                    if (slog := (self._job_log(repo, s.get("id")) or _run_output(s)))
+                ]
+                if sib_parts:
+                    own_keep = min(len(own_log), _LOG_TAIL // 2)
+                    sib_budget = max(0, _LOG_TAIL - own_keep - (2 if own_log else 0))
+                    per_sib = max(200, sib_budget // len(sib_parts))
+                    sib_text = "\n\n".join(
+                        f"[{sname}]\n{slog[-max(1, per_sib - len(sname) - 4):]}" for sname, slog in sib_parts
+                    )[:sib_budget]
+                    own_tail = own_log[-own_keep:]
+                    combined = f"{sib_text}\n\n{own_tail}" if (sib_text and own_tail) else (sib_text or own_tail)
+                    out.append(FailedCheck(name, combined[-_LOG_TAIL:]))
+                else:
+                    out.append(FailedCheck(name, own_log))
         return tuple(out)
 
     def _job_log(self, repo: str, job: object) -> str:
@@ -1049,6 +1074,25 @@ def _rate_limited(reply: Response) -> bool:
     remaining = {k.lower(): v for k, v in reply.headers.items()}.get("x-ratelimit-remaining")
     message = reply.body.get("message", "") if isinstance(reply.body, dict) else ""
     return remaining == "0" or "rate limit" in str(message).lower()
+
+
+_WORKFLOW_RUN_URL = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+
+
+def _run_group(run: Mapping[str, object]) -> str:
+    """Identifier shared by sibling check runs of the same workflow run or check suite, or empty."""
+    for key in ("details_url", "html_url"):
+        url = run.get(key)
+        if isinstance(url, str):
+            found = _WORKFLOW_RUN_URL.search(url)
+            if found:
+                return f"run:{found.group(1)}"
+    suite = run.get("check_suite")
+    if isinstance(suite, Mapping):
+        sid = suite.get("id")
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            return f"suite:{sid}"
+    return ""
 
 
 def _run_output(run: Mapping[str, object]) -> str:

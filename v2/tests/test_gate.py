@@ -709,6 +709,33 @@ class FlowTest(GateCase):
         with self.assertRaises(IsolationError):
             collect_patch(work, baseline)
 
+    def test_stage_workspace_base_patch_keeps_autopilot_base_for_diff_and_restore(self) -> None:
+        rooms = LocalIsolation()
+        r1_room = rooms.open(Role.WORK)
+        self.addCleanup(r1_room.close)
+        r1_base = stage_workspace(r1_room, self.mirror.snapshot(self.base, max_bytes=10**6))
+        r1_edit = 'cd repo && echo "print(11)" > app.py && echo "extra = 1" > helper.py'
+        self.assertEqual(r1_room.run(["sh", "-c", r1_edit], timeout_seconds=30).exit_code, 0)
+        r1_cand = self.executor.accept_patch("t1", self.base, collect_patch(r1_room, r1_base), "round 1")
+
+        r2_room = rooms.open(Role.WORK)
+        self.addCleanup(r2_room.close)
+        prior_patch = self.mirror.patch_between(
+            self.mirror.tree_of(self.base), self.mirror.tree_of(r1_cand.head_sha)
+        )
+        r2_base = stage_workspace(
+            r2_room, self.mirror.snapshot(self.base, max_bytes=10**6), base_patch=prior_patch
+        )
+        cum_diff = r2_room.run(["sh", "-c", "cd repo && git diff autopilot-base"], timeout_seconds=30).stdout.decode()
+        self.assertIn("+print(11)", cum_diff)
+        self.assertIn("+extra = 1", cum_diff)
+        # Restore accidentally edited app.py byte-for-byte from autopilot-base while keeping helper.py updated.
+        revert = "cd repo && git checkout autopilot-base -- app.py && echo 'extra = 2' > helper.py"
+        self.assertEqual(r2_room.run(["sh", "-c", revert], timeout_seconds=30).exit_code, 0)
+        r2_cand = self.executor.accept_patch("t1", r1_cand.head_sha, collect_patch(r2_room, r2_base), "round 2")
+        changes = {c.path: c.status for c in self.mirror.changes(self.base, self.mirror.tree_of(r2_cand.head_sha))}
+        self.assertEqual(changes, {"helper.py": "A"})
+
     def test_exec_room_is_exclusive(self) -> None:
         rooms = LocalIsolation()
         first = rooms.open(Role.EXEC)

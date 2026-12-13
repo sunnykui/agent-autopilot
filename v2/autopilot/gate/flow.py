@@ -179,6 +179,7 @@ from autopilot.kernel.interfaces import (
     LoginUnavailable,
     Notice,
     Role,
+    Sandbox,
     SandboxBusy,
     TaskPackage,
     cost_fields,
@@ -1224,14 +1225,20 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             instructions += (
                 "\nThis repository defines .github/pull_request_template.md (included in the reference material)."
                 " In your final reply, include the completed template inside <pr-body>...</pr-body> tags describing"
-                f" your COMPLETE cumulative diff against base `{real_base}` (NOT just the latest rework round)."
-                " Keep every required heading and Q1-Q5 item if present, replace every placeholder, NEVER cite"
-                f" ephemeral local sandbox commit SHAs (use `{real_base}` or omit raw commit hashes), and ensure"
-                f" every claim in <pr-body> matches the final diff against `{real_base}`."
+                f" your COMPLETE cumulative diff (`git diff autopilot-base`) against base `{real_base}` (NOT just the"
+                " latest rework round). Keep every required heading and Q1-Q5 item if present, replace every"
+                f" placeholder, NEVER cite ephemeral local sandbox commit SHAs (use `{real_base}` or omit raw commit"
+                f" hashes), and ensure every claim in <pr-body> matches `git diff autopilot-base`."
             )
+            if feedback:
+                instructions += (
+                    " Because this is a rework round, re-verify every claim in <pr-body> against"
+                    " `git diff autopilot-base` and update any approach-change / repeated-patch rationale or"
+                    " guard-provenance fields so the pull request body never contradicts the final code."
+                )
             tpl_fence = fence_for(pr_template)
             hints = (*hints, f"Repository pull request template:\n{tpl_fence}\n{pr_template}\n{tpl_fence}")
-            prev_body = str(facts.get("published_pr_body") or "")
+            prev_body = str(facts.get("pr_body") or facts.get("published_pr_body") or "")
             if prev_body:
                 prev_fence = fence_for(prev_body)
                 hints = (
@@ -1338,7 +1345,9 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                     raise  # not a known kind of trouble: a gate fault, as before
                 return self._retry_or_human(ticket, facts, f"work room failed: {error}", runs=runs)
             try:
-                baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(start), max_bytes=cfg.snapshot_bytes))
+                baseline = self._stage_work_room(
+                    room, mirror, str(facts.get("base") or start), start, cfg.snapshot_bytes
+                )
                 stage_ticket_files(room, self._images(ticket, facts))  # next to the repository, never in a patch
                 if seed and not apply_seed(room, seed):
                     seed = b""  # does not apply here: this run starts from the plain snapshot
@@ -1498,6 +1507,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             **({"writer_runs": runs, "base_redo": False} if facts.get("base_redo") else {}),
             "pr_body_refreshed_at": None,
             "pr_body_refreshed_head": None,
+            "pr_notes_pending": None,
         }
         if parsed_pr_body:
             body_updates["pr_body"] = parsed_pr_body
@@ -1507,6 +1517,26 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                    head_writer_family=family, seed_patch=None, seed_start=None, seed_families=None,
                    writer_families=sorted({*contributors, family}), **body_updates)  # fmt: skip
         return None
+
+    def _stage_work_room(
+        self, room: Sandbox, mirror: Mirror, base_sha: str, start: str, max_bytes: int
+    ) -> str:
+        """Stage ``start`` in ``room`` while tagging the unmodified ``base_sha`` tree as ``autopilot-base`` when
+        ``start`` moved past ``base_sha`` on a rework round."""
+        start_tree = mirror.tree_of(start)
+        if base_sha and base_sha != start:
+            try:
+                base_tree = mirror.tree_of(base_sha)
+                if base_tree != start_tree:
+                    base_snap = mirror.snapshot(base_tree, max_bytes=max_bytes)
+                    prior_patch = mirror.patch_between(base_tree, start_tree)
+                    try:
+                        return stage_workspace(room, base_snap, base_patch=prior_patch)
+                    except IsolationError:
+                        room.run(["rm", "-rf", "repo"], timeout_seconds=60)
+            except GitError:
+                pass
+        return stage_workspace(room, mirror.snapshot(start_tree, max_bytes=max_bytes))
 
     def _refused_in_room(
         self, ticket: str, facts: Mapping[str, object], start: str, patch: bytes, made_by: set[str], why: str
@@ -1841,8 +1871,10 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         return len(heads)
 
     def _reviewer_fault(self, ticket: str, why: str) -> Step:
-        """A reviewer that cannot give a verdict: wait and try later, but not forever. The environment's trouble
-        (a room that fails, the network) is waited out on its own budget instead of counting as a fault."""
+        """A reviewer that cannot give a verdict: wait with graduated backoff (60s, 120s, ... capped at
+        ``resource_wait_seconds``) and try later, instead of sleeping 30 minutes on the first transient glitch.
+        The environment's trouble (a room that fails, the network) is waited out on its own budget instead of
+        counting as a fault."""
         kind = diagnosis.classify(why)
         if kind.environment:
             return self._wait_environment(ticket, kind, why)
@@ -1850,7 +1882,8 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         self._fact(ticket, reviewer_faults=faults)
         if faults >= MAX_REVIEWER_FAULTS:
             return self._wait_human(ticket, why[:300])
-        return self._wait_resource(ticket, why[:300])
+        wait = min(self.limits.resource_wait_seconds, 60 * (2 ** (faults - 1)))
+        return self._wait_resource(ticket, why[:300], seconds=wait)
 
     def _retry_or_human(
         self, ticket: str, facts: Mapping[str, object], why: str, *, runs: int | None = None, detail: str = ""
@@ -1961,20 +1994,33 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                 f"{ticket} was already resumed {resumes - 1} time(s) after exhausting its budget without any issue"
                 " edit; edit or comment on the issue to narrow scope, or resume with --fresh"
             )
+        pend = after_facts.get("pr_notes_pending")
+        pending_notes = (
+            not fresh
+            and isinstance(pend, Mapping)
+            and bool(after_facts.get("head"))
+            and str(pend.get("head") or "") == str(after_facts.get("head") or "")
+        )
+        keep_pr_feedback = pending_notes and not edited and bool(_texts(after_facts.get("feedback")))
         reset: dict[str, object] = {"owner_resumes": resumes, "writer_failures": 0, "writer_verify_refusals": 0,
                                     "reviewer_faults": 0, "stuck_triage_done": None, "stuck_triage": None,
-                                    "feedback": [], "hints": [], "base_syncs": 0, "base_red_waits": 0,
+                                    **({} if keep_pr_feedback else {"feedback": [], "hints": []}),
+                                    "base_syncs": 0, "base_red_waits": 0,
                                     "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
                                     # a fresh cost allowance of the same size (``_cost_stop``), with the resume
                                     "cost_allowance_base": round(self._ticket_cost(ticket), 4),
                                     **_env_reset()}  # fmt: skip
+        if pending_notes and not keep_pr_feedback and isinstance(pend, Mapping):
+            drop = set(_texts(pend.get("keys")))
+            reset["pr_notes_seen"] = [k for k in _texts(after_facts.get("pr_notes_seen")) if k not in drop]
+            reset["pr_notes_pending"] = None
         if fresh:
             # A new candidate from the base: nobody wrote it yet (2026-12-09: the old writers stayed and a host with
             # two families had no independent reviewer left).
             reset.update(head="", base="", seed_patch=None, seed_start=None, seed_families=None,
                          protected_warned=None, family_reset_done=None, preferred_writer_family=None,
                          writer_families=[], head_writer_family=None, assumptions=[],
-                         deferred_followups=[])  # fmt: skip
+                         deferred_followups=[], pr_notes_pending=None)  # fmt: skip
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
         # and a crash never leaves the ticket moved with the candidate the owner asked to drop.
         human_event: dict[str, object] = {"action": "resume", "fresh": fresh, "approval": approval}

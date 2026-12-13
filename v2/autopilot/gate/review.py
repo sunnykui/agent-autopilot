@@ -772,7 +772,9 @@ class Reviewer:
         )
         if not only and delta is None:
             try:
-                if self.mirror.file_blob(head, ".github/ai-review.md"):
+                if self.mirror.file_blob(head, ".github/ai-review.md") or self.mirror.has_tree(
+                    head, ".github/review-rubrics"
+                ):
                     prompt += RUBRICS_NOTE
             except (GitError, OSError):
                 pass

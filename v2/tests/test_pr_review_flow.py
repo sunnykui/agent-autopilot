@@ -11,7 +11,16 @@ from autopilot.gate.doctor import Doctor, RepoSpec
 from autopilot.gate.flow import Step, TicketFlow, parse_pr_body
 from autopilot.gate.testcheck import TestChecker, TestRules
 from autopilot.kernel.config import ConfigError, Layer, LayerInput
-from autopilot.kernel.interfaces import BranchProtection, CheckState, ForgeRejected, ReviewNote
+from autopilot.kernel.interfaces import (
+    AgentResult,
+    BranchProtection,
+    Budget,
+    CheckState,
+    ForgeRejected,
+    ReviewNote,
+    Sandbox,
+    TaskPackage,
+)
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.states import State
@@ -241,6 +250,55 @@ class BotReviewAndTemplateFlowTest(unittest.TestCase):
         instructions = self.t.writer.started[0].instructions
         self.assertNotIn("add or extend a test", instructions)
         self.assertIn("do not add test files", instructions)
+
+    def test_exhausted_on_pr_review_notes_preserves_rework_across_resume(self) -> None:
+        self.t.writer.script = FIX
+        flow = self.t.flow(max_writer_runs=1)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+        self.t.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.t.forge.reviews[(REPO, 1)] = [
+            ReviewNote("review:77", "alice", "Please add an edge-case guard.", head)
+        ]
+        # Rework from PR review notes transitions to RUNNING, then immediately exhausts max_writer_runs=1.
+        self.assertEqual(flow.run_once(), [(TICKET, Step.REWORK), (TICKET, Step.EXHAUSTED)])
+        self.assertIs(self.t.ledger.ticket(TICKET).state, State.EXHAUSTED)
+
+        # Resuming must NOT clear the unaddressed PR-note feedback and bounce back to PUBLISHED ignoring review:77.
+        self.t.writer.script = "echo '# addressed note' >> calc.py"
+        flow.resume(TICKET, approval="signed-resume")
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.writer.started), 2)
+        self.assertIn("Please add an edge-case guard.", "\n".join(self.t.writer.started[1].hints))
+        self.assertNotEqual(self.t.head_of(TICKET), head)
+
+    def test_pre_publish_rework_round_receives_draft_pr_body(self) -> None:
+        self._add_pr_template()
+        self.t.writer.script = FIX
+        self.t.writer.final_text = (
+            "Round 1.\n<pr-body>\n## 改了什么\nRefs #1\n## Quality pass\n- Q1: round-one-draft\n</pr-body>"
+        )
+        self.t.review_agent.answers = [test_flow.FAIL, test_flow.PASS]
+        flow = self.t.flow()
+
+        orig_run = self.t.writer.run
+        calls = [0]
+
+        def run_two(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            calls[0] += 1
+            if calls[0] == 2:
+                self.t.writer.script = "echo '# r2' >> calc.py"
+                self.t.writer.final_text = (
+                    "Round 2.\n<pr-body>\n## 改了什么\nRefs #1\n## Quality pass\n- Q1: round-two-final\n</pr-body>"
+                )
+            return orig_run(sandbox, task, budget)
+
+        self.t.writer.run = run_two  # type: ignore[method-assign]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        self.assertEqual(len(self.t.writer.started), 2)
+        self.assertIn("round-one-draft", "\n".join(self.t.writer.started[1].hints))
+        self.assertIn("git diff autopilot-base", self.t.writer.started[1].instructions)
+        self.assertIn("round-two-final", self.t.forge.bodies[(REPO, 1)])
 
     def test_parse_tier_extracts_valid_complexity(self) -> None:
         self.assertEqual(parse_tier('{"tier": "simple", "why": "copy fix"}'), "simple")

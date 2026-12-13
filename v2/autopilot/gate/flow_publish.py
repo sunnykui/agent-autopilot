@@ -354,6 +354,10 @@ class FlowPublishMixin(_FlowBase):
                 ticket,
                 pr_notes_seen=keep_seen,
                 pr_notes_backlog=backlog or [],
+                pr_notes_pending={
+                    "head": str(self.ledger.facts(ticket).get("head") or ""),
+                    "keys": [n.key for n in current],
+                },
                 resolve_threads=human_threads,
             )
         return step
@@ -364,7 +368,9 @@ class FlowPublishMixin(_FlowBase):
 
     def _has_repo_rubrics(self, mirror: Mirror, commit: str) -> bool:
         try:
-            return bool(mirror.file_blob(commit, ".github/ai-review.md"))
+            return bool(
+                mirror.file_blob(commit, ".github/ai-review.md") or mirror.has_tree(commit, ".github/review-rubrics")
+            )
         except (GitError, OSError):
             return False
 
@@ -405,7 +411,7 @@ class FlowPublishMixin(_FlowBase):
             # The head is not the one on the pull request (the round brought the change up to a moved base, with
             # no agent, before the writer only rewrote the body): it is judged and pushed like any candidate, the
             # new body with it (``_push_and_open``). Only a pushed head is ever called published.
-            self._fact(ticket, pr_body=pr_body, feedback=[], hints=[])
+            self._fact(ticket, pr_body=pr_body, pr_notes_pending=None, feedback=[], hints=[])
             return Step.AGAIN
         base = str(facts.get("base") or "")
         required = _int(facts.get("review_families")) or 1
@@ -456,6 +462,7 @@ class FlowPublishMixin(_FlowBase):
             pr_body_only_edits=_int(facts.get("pr_body_only_edits")) + 1,
             pr_body_refreshed_at=self.clock(),
             pr_body_refreshed_head=head,
+            pr_notes_pending=None,
             feedback=[],
             hints=[],
         )

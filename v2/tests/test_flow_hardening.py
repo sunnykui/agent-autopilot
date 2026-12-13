@@ -40,6 +40,36 @@ class ScopeTokensTest(unittest.TestCase):
     def test_empty_scope_never_blocks(self) -> None:
         self.assertEqual(_scope_tokens("Fix typo", "general doc fix"), frozenset())
 
+    def test_shared_i18n_and_openapi_hotspots_serialize_within_same_module_only(self) -> None:
+        ui_a = _scope_tokens(
+            "feat(web-client): 新增充值弹窗多语言文案",
+            "修改 apps/web/src/features/billing/TopupModal.tsx 与 locales/zh-CN.json",
+        )
+        ui_b = _scope_tokens(
+            "fix(web-client): 修正个人页 i18n 翻译缺失",
+            "修改 apps/web/src/features/profile/ProfileCard.tsx",
+        )
+        ui_plain = _scope_tokens(
+            "fix(web-client): 修正按钮间距",
+            "修改 apps/web/src/features/header/NavButton.tsx",
+        )
+        api_i18n = _scope_tokens(
+            "feat(api-server): 错误码国际化映射",
+            "修改 apps/api/src/errors/i18n_codes.py",
+        )
+        self.assertIn("hotspot:i18n", ui_a)
+        self.assertIn("hotspot:i18n", ui_b)
+        self.assertTrue(_scopes_conflict(ui_a, [ui_b]))  # different .tsx files, shared locale hotspot in web-client
+        self.assertFalse(_scopes_conflict(ui_a, [ui_plain]))  # plain UI file without i18n runs in parallel
+        self.assertFalse(_scopes_conflict(ui_a, [api_i18n]))  # different module runs in parallel
+
+    def test_logins_example_proactively_renews_agy_before_writer_expiry_window(self) -> None:
+        import json
+        from pathlib import Path
+
+        cfg = json.loads((Path(__file__).resolve().parent.parent / "install" / "logins.example.json").read_text())
+        self.assertGreaterEqual(int(cfg["logins"]["agy"]["renew"]["below_seconds"]), 1800)
+
     def test_max_base_syncs_bumped(self) -> None:
         self.assertGreaterEqual(MAX_BASE_SYNCS, 5)
 

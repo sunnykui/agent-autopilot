@@ -18,7 +18,9 @@ A login kept in the owner's keyring instead of a file names ``"keyring": {"user"
 {...}}`` in place of ``source``: the one entry with those attributes is read as that user, nothing else
 in the keyring. ``"renew": {"argv": [...], "below_seconds": N}`` runs the program's own command as the
 owner when the access token has less than N seconds left (the owner's login renews itself the way it
-does when the owner uses it), then reads the login again.
+does when the owner uses it), then reads the login again. Set ``below_seconds`` above the largest
+room ``min_valid_seconds`` (1200s for writers) plus the sync timer interval (300s) — e.g. 1800 — so
+short-lived OAuth tokens renew proactively without ever falling into a room's expiry refusal window.
 
 ``"long_token": {"path": "/home/OWNER/.config/ap2/claude-token", "valid_days": 330, "into":
 "claudeAiOauth", "scopes": ["user:inference"]}`` hands out a long-lived token the owner made once

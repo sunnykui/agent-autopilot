@@ -32,6 +32,12 @@ _UNPACK = f"mkdir {REPO_DIR} && tar -x -C {REPO_DIR} --no-same-owner -f -"
 _BASELINE = (
     f"cd {REPO_DIR} && git init -q && git add -A -f"
     " && git -c user.name=base -c user.email=base@invalid commit -q --allow-empty -m base"
+    " && git tag -f autopilot-base"
+    " && git rev-parse HEAD"
+)
+_APPLY_BASE_PATCH = (
+    f"cd {REPO_DIR} && git apply --index --whitespace=nowarn --binary -"
+    " && git -c user.name=base -c user.email=base@invalid commit -q --allow-empty -m start"
     " && git rev-parse HEAD"
 )
 # Everything the writer changed, including new and deleted files, as one binary-safe patch.
@@ -108,13 +114,17 @@ def stage_ticket_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
                  f' && {{ [ ! -d {ignore} ] || echo "/{FILES_DIR}/" >> {ignore}/exclude; }}', stdin=data.getvalue())
 
 
-def stage_workspace(sandbox: Sandbox, snapshot: bytes) -> str:
-    """Unpack a snapshot, commit it as the baseline and return the baseline's id.
+def stage_workspace(sandbox: Sandbox, snapshot: bytes, *, base_patch: bytes = b"") -> str:
+    """Unpack a snapshot, commit and tag it ``autopilot-base``, optionally apply ``base_patch`` on top as the
+    rework round's starting commit, and return the starting commit's id.
 
-    The caller keeps the id and passes it to ``collect_patch``.
+    The caller keeps the id and passes it to ``collect_patch``, while the writer inside the room can always
+    compare against or restore files from ``autopilot-base``.
     """
     _sh(sandbox, _UNPACK, stdin=snapshot)
     baseline = _sh(sandbox, _BASELINE).decode("ascii", "replace").strip()
+    if base_patch:
+        baseline = _sh(sandbox, _APPLY_BASE_PATCH, stdin=base_patch).decode("ascii", "replace").strip()
     if not _COMMIT_ID.match(baseline):
         raise IsolationError("the room did not report a baseline commit")
     return baseline
