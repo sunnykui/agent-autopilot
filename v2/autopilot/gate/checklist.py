@@ -266,9 +266,18 @@ def observe(
     ``features``: the lines the change added and took out; an entry with a line pattern cannot be judged without
     them and records nothing.
     """
-    reviews = [r for r in _reviews(ledger, ticket) if r.get("head_sha") == head]
-    if not paths or not reviews:
+    head_reviews = [r for r in _reviews(ledger, ticket) if r.get("head_sha") == head]
+    if not paths or not head_reviews:
         return
+    latest_by_fam: dict[str, Mapping[str, object]] = {}
+    unfamilied: list[Mapping[str, object]] = []
+    for rev in head_reviews:
+        fam = rev.get("family")
+        if isinstance(fam, str) and fam:
+            latest_by_fam[fam] = rev
+        else:
+            unfamilied.append(rev)
+    reviews = [*latest_by_fam.values(), *unfamilied]
     findings = [f for review in reviews for f in _findings(review)]
     for entry in entries(ledger, repo):
         if entry.status == RETIRED or ticket in entry.sources or (entry.pattern and features is None):
@@ -368,6 +377,18 @@ def families_passed(ledger: Ledger, ticket: str, head: str, asked: Collection[st
         family
         for family, payload in latest.items()
         if payload.get("verdict") == Verdict.PASS.value and set(asked) <= set(_answers(payload))
+    )
+
+
+def families_failed(ledger: Ledger, ticket: str, head: str) -> frozenset[str]:
+    """Families whose latest review of ``head`` is still ``FAIL`` (not superseded by a newer pass or adjudication)."""
+    latest: dict[str, Mapping[str, object]] = {}
+    for event in ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+        payload, family = event.payload, event.payload.get("family")
+        if payload.get("kind") == "review" and payload.get("head_sha") == head and isinstance(family, str):
+            latest[family] = payload
+    return frozenset(
+        family for family, payload in latest.items() if payload.get("verdict") == Verdict.FAIL.value
     )
 
 

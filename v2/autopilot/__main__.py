@@ -521,7 +521,8 @@ def _work_ticket(config: Path, ticket: str, code_version: str = "") -> int:
     signal.signal(signal.SIGTERM, stopping)  # the gate is stopping: hand back what this run counted
     gate = build(config)
     gate.flow.code_version = code_version
-    print(f"{ticket} {gate.flow.work_owned(ticket, gate.refresh).value}", flush=True)
+    only_repo = gate.ledger.ticket_repo(ticket)
+    print(f"{ticket} {gate.flow.work_owned(ticket, lambda: gate.refresh(only_repo)).value}", flush=True)
     return 0
 
 

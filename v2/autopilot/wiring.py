@@ -130,7 +130,7 @@ class Gate:
     flow: TicketFlow
     ledger: Ledger
     rooms: IsolationBackend
-    refresh: Callable[[], None] = lambda: None  # re-read what may change between passes (repository policies)
+    refresh: Callable[..., None] = lambda: None  # re-read what may change between passes (repository policies)
     reviewers: tuple[AgentAdapter, ...] = ()  # the configured reviewers, for the review exam
     delivery: Delivery | None = None  # repositories with a [repos."x".delivery] table
     approvals: Approvals | None = None  # the owner's signed approvals (SPEC §3)
@@ -444,6 +444,11 @@ def build(path: Path) -> Gate:
     if hasattr(forge, "pr_only_checks"):
         forge.pr_only_checks = pr_only_checks
     runs_here = {name: spec for name, spec in accept_raw.items() if not spec.handoff}  # the rest: another host's
+    both_close = sorted(set(runs_here) & set(delivery_raw))
+    if both_close:
+        raise ConfigError(
+            f"{', '.join(both_close)}: cannot configure both [delivery] and local [acceptance] on the same repository"
+        )
     brake = Brake(
         ledger,
         rules=lambda repo: _brake_rules(per_repo[repo]),
@@ -462,12 +467,13 @@ def build(path: Path) -> Gate:
     broker.merge_stop = merge_stop  # read again right before each merge is sent
     flow.merge_hold = lambda repo: delivery_hold(repo) or merge_stop(repo)
 
-    def refresh() -> None:
+    def refresh(only: str = "") -> None:
         """Read each repository's policy from the tip of its base branch (SPEC §4.3): tightening applies at
         once, loosening waits for the owner's confirmed copy, an unconfirmed policy pauses intake, and a
         policy that cannot be read holds the repository (nothing moves) until it can. One repository's
-        trouble never stops the others."""
-        for name in base_layers:
+        trouble never stops the others. ``only``: refresh just one ticket worker's repository."""
+        targets = [only] if only and only in base_layers else list(base_layers)
+        for name in targets:
             try:
                 refresh_one(name)
             except Exception as error:  # noqa: BLE001 - hold this repository, carry on with the rest
@@ -773,7 +779,7 @@ def _delivery_config(
         raise ConfigError(f"{where}: unknown keys {sorted(set(spec) - known)}")
     builder = _plugin(spec, "builder", mirrors=lambda name: mirror(name).git_dir)
     driver = _plugin(spec, "driver")
-    targets = []
+    targets: list[Target] = []
     for item in spec.get("targets", []):
         if not isinstance(item, dict) or item.get("kind") not in ("dev", "prod"):
             raise ConfigError(f"{where}.targets: each needs a name, kind = dev|prod and url")
@@ -787,6 +793,8 @@ def _delivery_config(
             version_header=str(item.get("version_header", "")),
             timeout_seconds=int(item.get("timeout_seconds", 300)),
         )
+        if any(t.name == env.name for t in targets):
+            raise ConfigError(f"{where}.targets: duplicate target name {env.name!r}")
         targets.append(Target(env.name, env, converge_seconds=int(item.get("converge_seconds", 300))))
     if not targets or targets[0].environment.kind != "dev":
         raise ConfigError(f"{where}.targets: the first target must be a dev environment")

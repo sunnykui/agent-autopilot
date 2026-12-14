@@ -205,6 +205,7 @@ class Ledger:
         self.path = Path(path)
         self._clock = clock
         self._new_id = new_id
+        self._facts_cache: dict[str, tuple[int, dict[str, object]]] = {}
         self._readonly = False
         self._lock = threading.RLock()
         # Several processes (and parallel review threads) share the file: wait for a busy database instead of
@@ -343,10 +344,21 @@ class Ledger:
 
     def facts(self, ticket_id: str) -> dict[str, object]:
         """Everything recorded with ``record(EventKind.FACT, ...)`` for the ticket, later values winning."""
-        merged: dict[str, object] = {}
-        for event in self.events(kind=EventKind.FACT, ticket_id=ticket_id):
-            merged.update(event.payload)
-        return merged
+        with self._lock:
+            cached_seq, base = self._facts_cache.get(ticket_id, (0, {}))
+            rows = self._db.execute(
+                "SELECT seq, payload FROM events WHERE ticket_id = ? AND kind = ? AND seq > ? ORDER BY seq",
+                (ticket_id, EventKind.FACT.value, cached_seq),
+            ).fetchall()
+            if not rows:
+                return dict(base)
+            merged = dict(base)
+            last_seq = cached_seq
+            for seq, raw in rows:
+                merged.update(json.loads(raw))
+                last_seq = int(seq)
+            self._facts_cache[ticket_id] = (last_seq, merged)
+            return dict(merged)
 
     def spent(self, ticket_id: str) -> float:
         """What the ticket's model runs have cost so far (USD): the sum of its cost events, every stage, every life;
@@ -500,6 +512,19 @@ class Ledger:
         """Count the ticket as pushed from the moment a push is decided: if the push fails, its outcome is
         unknown or the process dies, the branch may still be on the remote."""
         self._db.execute("UPDATE tickets SET pushed = 1 WHERE ticket_id = ?", (ticket_id,))
+
+    def unmark_pushed(self, ticket_id: str) -> None:
+        """Release the pushed reservation when a pre-flight check refused the push before any remote write."""
+        with self._tx():
+            self._db.execute("UPDATE tickets SET pushed = 0 WHERE ticket_id = ?", (ticket_id,))
+
+    def bump_wake(self, ticket_id: str, wake: str) -> None:
+        """Extend the wake timer of a ticket still parked in ``WAITING_RESOURCE`` without state-transition churn."""
+        with self._tx():
+            self._db.execute(
+                "UPDATE tickets SET wake = ? WHERE ticket_id = ? AND state = ?",
+                (wake, ticket_id, State.WAITING_RESOURCE.value),
+            )
 
     def was_pushed(self, ticket_id: str) -> bool:
         row = self._db.execute("SELECT pushed FROM tickets WHERE ticket_id = ?", (ticket_id,)).fetchone()
@@ -739,8 +764,14 @@ class Ledger:
 
     def intent_detail(self, op_id: str) -> dict[str, object]:
         """What was recorded when the intent was prepared (needed to reconcile it)."""
-        self.intent(op_id)
-        for event in self.events(kind=EventKind.INTENT):
+        found = self.intent(op_id)
+        candidates = self.events(
+            kind=EventKind.INTENT,
+            ticket_id=found.ticket_id,
+            no_ticket=found.ticket_id is None,
+            contains=f'"{op_id}"',
+        )
+        for event in candidates:
             if event.payload.get("op_id") == op_id and event.payload.get("event") == "prepare":
                 return event.payload
         raise LedgerError(f"intent {op_id} has no prepare event")

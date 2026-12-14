@@ -278,6 +278,7 @@ class Acceptance:
         if not isinstance(failed_raw, dict):
             failed_raw = {}
         failed = {n: str(v) for k, v in failed_raw.items() if (n := _number(k)) is not None}
+        passed -= set(failed)  # contradictory summary (both passed and failed): fail closed, never close the issue
         notes = []
         for issue in issues:
             ticket = waiting.get(issue)

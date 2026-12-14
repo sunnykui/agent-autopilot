@@ -97,6 +97,7 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
     outcome, repo = "open", ""
     waiting_since: float | None = None
     published_at: float | None = None
+    ci_counted_until: float | None = None
     previous = events[0].ts if events else 0.0
     for event in events:
         payload = event.payload
@@ -110,6 +111,7 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
                 waiting_since = None
             if target == "published":
                 published_at = event.ts
+                ci_counted_until = event.ts
             if target in ("merged", "exhausted", "released", "closed"):
                 outcome = target
             if payload.get("by_owner") and event.seq not in auto_resume_seqs:
@@ -123,7 +125,9 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
             unpriced += not isinstance(usd, (int, float))
             tokens += used if isinstance(used, int) else 0
         elif event.kind is EventKind.EVIDENCE:
-            _evidence(event, previous, published_at, seconds, rework, categories, heads)
+            ci_counted_until = _evidence(
+                event, previous, published_at, ci_counted_until, seconds, rework, categories, heads
+            )
         elif event.kind is EventKind.HUMAN_ACTION:
             is_auto = bool(payload.get("automated")) or (
                 payload.get("action") == "resume" and str(payload.get("approval", "")) in auto_approvals
@@ -145,9 +149,9 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
 
 
 def _evidence(
-    event: Event, previous: float, published_at: float | None, seconds: defaultdict[str, float], rework: Counter[str],
-    categories: Counter[str], heads: set[object],
-) -> None:  # fmt: skip
+    event: Event, previous: float, published_at: float | None, ci_counted_until: float | None,
+    seconds: defaultdict[str, float], rework: Counter[str], categories: Counter[str], heads: set[object],
+) -> float | None:  # fmt: skip
     payload = event.payload
     kind, failed = payload.get("kind"), payload.get("verdict") == "fail"
     if kind == "test_validity":
@@ -164,12 +168,16 @@ def _evidence(
                 categories[category if category in CATEGORIES else "other"] += 1
     elif kind == "checks":
         if published_at is not None:
-            seconds["ci"] += event.ts - published_at
+            start_ci = max(published_at, ci_counted_until if ci_counted_until is not None else published_at)
+            if event.ts > start_ci:
+                seconds["ci"] += event.ts - start_ci
+                ci_counted_until = event.ts
         rework["ci"] += failed
     elif kind == "run_record":
         rework["main_flow"] += failed
     elif kind == "patch_gate":
         rework["patch_gate"] += failed
+    return ci_counted_until
 
 
 def _one_line(text: object, limit: int) -> str:
@@ -436,6 +444,20 @@ def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
     return out
 
 
+def _lessons_with_timestamps(ledger: Ledger, repo: str) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for event in ledger.events(kind=EventKind.FACT, contains=f'"{LESSON}"'):
+        raw = event.payload.get(LESSON)
+        if stored_lesson(raw, repo):
+            obs = raw.get("observed_at")
+            ts = float(obs) if not isinstance(obs, bool) and isinstance(obs, (int, float)) else event.ts
+            out.append({
+                **{k: str(raw[k]) for k in ("category", "scope", "text", "source")},
+                "observed_at": round(ts, 3),
+            })
+    return out
+
+
 def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float | None = None) -> list[Lesson]:
     """The newest lessons learned in ``repo``, and only that repository's.
 
@@ -449,7 +471,10 @@ def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float 
     for event in events:
         raw = event.payload.get(LESSON)
         if stored_lesson(raw, repo):
-            latest[(str(raw["category"]), str(raw["scope"]))] = event.ts
+            obs = raw.get("observed_at")
+            ts = float(obs) if not isinstance(obs, bool) and isinstance(obs, (int, float)) else event.ts
+            key = (str(raw["category"]), str(raw["scope"]))
+            latest[key] = max(latest.get(key, 0.0), ts)
     for event in reversed(events):
         raw = event.payload.get(LESSON)
         if stored_lesson(raw, repo):
@@ -484,13 +509,16 @@ def lessons_for_writer(ledger: Ledger, repo: str, paths: Sequence[str], limit: i
     def here(scope: str) -> bool:
         return any(p == scope or p.startswith(scope + "/") for p in paths)
 
+    retired = _ineffective_lessons(ledger, repo)
+    if retired:
+        alive = [item for item in alive if lesson_id(item) not in retired]
     # Prefer deepest matching folder scope first (preserving recency within the same depth), and cap per-source
     # repetition so one noisy ticket never crowds out all other lessons.
+    scoped_candidates = [item for item in alive if item.scope and here(item.scope)]
+    scoped_candidates.sort(key=lambda x: -len(x.scope.split("/")))
     scoped: list[Lesson] = []
     per_scoped_src: Counter[str] = Counter()
-    for item in alive:
-        if not (item.scope and here(item.scope)):
-            continue
+    for item in scoped_candidates:
         if per_scoped_src[item.source] < 2:
             per_scoped_src[item.source] += 1
             scoped.append(item)
@@ -501,6 +529,42 @@ def lessons_for_writer(ledger: Ledger, repo: str, paths: Sequence[str], limit: i
             seen_general_src.add(item.source)
             general.append(item)
     return (scoped + general)[:limit]
+
+
+def _ineffective_lessons(ledger: Ledger, repo: str) -> set[str]:
+    """Closed-loop demotion: a lesson injected into >=4 finished tickets whose own defect category still recurred
+    (or the ticket exhausted) on >=75% of them is retired automatically so bad/noisy advice stops repeating."""
+    cat_by_id: dict[str, str] = {}
+    for item in lessons_for(ledger, repo, limit=10**6):
+        cat_by_id[lesson_id(item)] = item.category
+    if not cat_by_id:
+        return set()
+    given_by_ticket: dict[str, set[str]] = defaultdict(set)
+    for event in ledger.events(kind=EventKind.FACT, contains=f'"{GIVEN}"'):
+        if event.ticket_id and event.ticket_id.startswith(repo + "#"):
+            ids = event.payload.get(GIVEN)
+            if isinstance(ids, list):
+                given_by_ticket[event.ticket_id].update(str(x) for x in ids if isinstance(x, str))
+    if not given_by_ticket:
+        return set()
+    trials: Counter[str] = Counter()
+    misses: Counter[str] = Counter()
+    for event in ledger.events(kind=EventKind.FACT, contains=f'"{RETRO}"'):
+        tid = event.ticket_id
+        raw = event.payload.get(RETRO)
+        if not tid or tid not in given_by_ticket or not isinstance(raw, dict):
+            continue
+        defects = raw.get("defect_categories")
+        defect_map = defects if isinstance(defects, dict) else {}
+        exhausted = raw.get("outcome") == "exhausted"
+        for lid in given_by_ticket[tid]:
+            cat = cat_by_id.get(lid)
+            if not cat:
+                continue
+            trials[lid] += 1
+            if exhausted or int(defect_map.get(cat) or 0) > 0:
+                misses[lid] += 1
+    return {lid for lid, n in trials.items() if n >= 4 and misses[lid] / n >= 0.75}
 
 
 SYNC_SECONDS = 1800  # how often a host exchanges lessons with peer hosts per repository
@@ -584,7 +648,7 @@ class LessonSync:
             existing_ids = {
                 lesson_id(Lesson(x["category"], x["scope"], x["text"], x["source"])) for x in local
             }
-            imported: list[Lesson] = []
+            imported: list[tuple[Lesson, float]] = []
             for peer, ref in sorted(refs.items()):
                 if peer == self.host_id or ref.oid in seen:
                     continue
@@ -602,16 +666,25 @@ class LessonSync:
                     cid = lesson_id(cand)
                     if cid not in existing_ids:
                         existing_ids.add(cid)
-                        imported.append(cand)
+                        obs_raw = raw.get("observed_at") if isinstance(raw, dict) else None
+                        obs = (
+                            min(now, float(obs_raw))
+                            if not isinstance(obs_raw, bool) and isinstance(obs_raw, (int, float)) and obs_raw > 0
+                            else now
+                        )
+                        imported.append((cand, obs))
             if imported:
                 self.ledger.record_all(
-                    [(EventKind.FACT, None, {LESSON: {**asdict(item), "repo": repo}}) for item in imported]
+                    [
+                        (EventKind.FACT, None, {LESSON: {**asdict(item), "repo": repo, "observed_at": round(obs, 3)}})
+                        for item, obs in imported
+                    ]
                 )
                 local = lessons_in(self.ledger, repo)
                 checklist.propose(self.ledger, repo, local)
                 notes.append(f"lessons {repo}: imported {len(imported)} from peer")
             # Export newest sanitized lessons under this host's own ref only when the payload changed.
-            payload_lessons = local[-MAX_SHARED_LESSONS:]
+            payload_lessons = _lessons_with_timestamps(self.ledger, repo)[-MAX_SHARED_LESSONS:]
             mine = refs.get(self.host_id)
             remote_lessons: object = None
             if mine is not None:

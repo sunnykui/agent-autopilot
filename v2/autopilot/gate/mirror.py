@@ -69,6 +69,7 @@ class Identity:
 class Mirror:
     def __init__(self, git_dir: Path) -> None:
         self.git_dir = git_dir
+        self._snap_cache: dict[tuple[str, int], bytes] = {}
 
     @classmethod
     def init(cls, git_dir: Path) -> Mirror:
@@ -370,6 +371,12 @@ class Mirror:
         of the archive is worked out from the listing first; nothing is read
         when it would exceed ``max_bytes``.
         """
+        is_sha = len(commit) >= 40 and all(c in "0123456789abcdef" for c in commit)
+        cache_key = (commit, max_entries) if is_sha else None
+        if cache_key is not None and cache_key in self._snap_cache:
+            cached = self._snap_cache[cache_key]
+            if len(cached) <= max_bytes:
+                return cached
         entries: list[tuple[str, str, str]] = []
         budget = tarfile.RECORDSIZE  # end-of-archive marker and padding to a whole record
         if budget > max_bytes:
@@ -403,4 +410,9 @@ class Mirror:
                     tar.addfile(info, io.BytesIO(data))
         if buffer.tell() > max_bytes:  # the estimate above is meant to be generous; this is the hard stop
             raise TooLarge(f"snapshot is larger than {max_bytes} bytes")
-        return buffer.getvalue()
+        raw = buffer.getvalue()
+        if cache_key is not None and len(raw) <= (64 << 20):
+            if len(self._snap_cache) >= 2:
+                self._snap_cache.pop(next(iter(self._snap_cache)))
+            self._snap_cache[cache_key] = raw
+        return raw

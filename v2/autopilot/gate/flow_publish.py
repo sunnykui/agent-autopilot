@@ -66,17 +66,30 @@ class FlowPublishMixin(_FlowBase):
         number, head = int(str(facts["pull"])), str(facts["head"])
         state = self.ledger.ticket(ticket).state
         merging = [i for i in self.ledger.unresolved_intents() if i.ticket_id == ticket and i.kind == "merge"]
-        if any(i.status is IntentStatus.NEEDS_HUMAN for i in merging):
-            return self._wait_human(ticket, f"the outcome of merging #{number} could not be determined")
-        if merging:
+        needs_human_merge = any(i.status is IntentStatus.NEEDS_HUMAN for i in merging)
+        if [i for i in merging if i.status is not IntentStatus.NEEDS_HUMAN]:
             return Step.PENDING  # reconciliation settles it first
         try:
             pull = self.forge.pull_request(cfg.repo, number)
-            if state is State.ENQUEUED and pull is not None and pull.merged and pull.head_sha == head:
-                # The merge went through but the gate stopped before recording it.
-                self._fact(ticket, merge_sha=pull.merge_sha)
+            if (
+                pull is not None
+                and pull.merged
+                and pull.head_sha == head
+                and (not pull.base_branch or pull.base_branch == cfg.base_branch)
+            ):
+                for intent in merging:
+                    self.ledger.complete_intent(
+                        intent.op_id, {"found_on_remote": True, "merge_sha": pull.merge_sha}
+                    )
+                if state is State.PUBLISHED:
+                    self._fact(ticket, merge_sha=pull.merge_sha, merged_by_owner=True)
+                    self.ledger.move_ticket(ticket, State.ENQUEUED, reason=f"#{number} merged on the code host")
+                else:
+                    self._fact(ticket, merge_sha=pull.merge_sha)
                 self.ledger.move_ticket(ticket, State.MERGED, reason=f"merged #{number} (found on the code host)")
                 return Step.MERGED
+            if needs_human_merge:
+                return self._wait_human(ticket, f"the outcome of merging #{number} could not be determined")
             if pull is not None and pull.closed and not pull.merged:
                 # Someone closed it without merging: say so once; never merge into it or push to it again.
                 return self._wait_human(ticket, f"pull request #{number} was closed without merging")
@@ -97,6 +110,8 @@ class FlowPublishMixin(_FlowBase):
                 return self._wait_human(ticket, f"pull request #{number} changed outside the gate")
             checks = self.forge.check_state(cfg.repo, head, cfg.base_branch)
         except ForgeTemporaryError:
+            if needs_human_merge:
+                return self._wait_human(ticket, f"the outcome of merging #{number} could not be determined")
             return Step.PENDING
         except ForgeRejected as error:
             return self._wait_human(ticket, f"the code host refused a read: {error}")
@@ -329,12 +344,19 @@ class FlowPublishMixin(_FlowBase):
                 unresolved = list(self.forge.unresolved_review_threads(cfg.repo, number))
             except (ForgeTemporaryError, ForgeRejected, OSError):
                 unresolved = []
-        already = "\n".join(shown_lines)
+        already = "\n".join(shown_lines[:MAX_PR_NOTES])
+        shown_thread_ids: list[str] = []
         for th in unresolved:
+            tid = str(th.get("id") or "")
             body = str(th.get("body") or "").strip()[:PR_NOTE_CHARS]
-            if body and body[:120] not in already:
+            if body and body[:120] in already:
+                if tid:
+                    shown_thread_ids.append(tid)
+            elif body and len(shown_lines) < MAX_PR_NOTES:
                 where = f"{th.get('path')}:{th.get('line')}" if th.get("line") else str(th.get("path") or "")
                 shown_lines.append(f"- {th.get('author')}{f' on {where}' if where else ''}: {body}")
+                if tid:
+                    shown_thread_ids.append(tid)
         shown = "\n".join(shown_lines[:MAX_PR_NOTES])
         fence = fence_for(shown)
         hints = [
@@ -349,7 +371,7 @@ class FlowPublishMixin(_FlowBase):
         step = self._rework(ticket, [msg], hints)
         if step is Step.REWORK:  # a rework that could not start (no free slot) leaves them for the next pass
             keep_seen = remembered if remembered is not None else [*seen, *(n.key for n in current)][-PR_NOTES_KEPT:]
-            human_threads = [str(th["id"]) for th in unresolved if th.get("id")]
+            human_threads = shown_thread_ids
             self._fact(
                 ticket,
                 pr_notes_seen=keep_seen,
@@ -438,7 +460,6 @@ class FlowPublishMixin(_FlowBase):
         if deferred:
             summary += f"\n\n{DEFERRED_NOTE}\n" + "\n".join(f"- {line}" for line in deferred)
         summary += "\n\n---\n\n" + pr_body
-        self._resolve_pending_threads(ticket, cfg, facts)
         try:
             self.broker.open_pull_request(
                 cfg.repo, branch, cfg.base_branch, ticket_id=ticket, issue=number,
@@ -451,6 +472,7 @@ class FlowPublishMixin(_FlowBase):
             return self._wait_resource(ticket, f"the code host did not answer: {error}"[:300])
         except (Refused, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not update pull request body: {error}")
+        self._resolve_pending_threads(ticket, cfg, facts)
         rerun = getattr(self.forge, "rerun_failed_checks", None)
         if callable(rerun):
             with contextlib.suppress(ForgeTemporaryError, ForgeRejected):
@@ -504,9 +526,14 @@ class FlowPublishMixin(_FlowBase):
         return cfg is not None and cfg.delivers
 
     def _rework(self, ticket: str, feedback: list[str], hints: Sequence[str] = ()) -> Step:
-        self._fact(ticket, feedback=feedback, hints=list(hints))
         try:
-            self.ledger.move_ticket(ticket, State.RUNNING, reason="rework", slot_limit=self.limits.slots)
+            self.ledger.move_ticket(
+                ticket,
+                State.RUNNING,
+                reason="rework",
+                slot_limit=self.limits.slots,
+                along=[(EventKind.FACT, {"feedback": feedback, "hints": list(hints)})],
+            )
         except SlotsFull:
             return Step.PENDING
         return Step.REWORK

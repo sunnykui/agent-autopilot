@@ -38,10 +38,14 @@ class FlowBenchMixin(_FlowBase):
     def _quota_out(self, family: str, said: str) -> float:
         """Record, for every ticket on this host, that ``family`` is out of quota until the reset time in ``said``
         (the fixed resource wait when it names none); returns when it is back."""
-        now = self.clock()
-        until = max(quota.reset_time(said, now) or now + self.limits.resource_wait_seconds, self._quota_back(family))
-        self.ledger.record(EventKind.FACT, f"{QUOTA_KEY}:{family}", {QUOTA_KEY: until, "said": said[-300:]})
-        return until
+        with locks.held(self.ledger.lock_path(QUOTA_KEY)):
+            now = self.clock()
+            until = max(
+                quota.reset_time(said, now) or now + self.limits.resource_wait_seconds,
+                self._quota_back(family),
+            )
+            self.ledger.record(EventKind.FACT, f"{QUOTA_KEY}:{family}", {QUOTA_KEY: until, "said": said[-300:]})
+            return until
 
     # -- agents that keep failing ------------------------------------------------
 
@@ -91,7 +95,8 @@ class FlowBenchMixin(_FlowBase):
             kept = [f for f in (raw if isinstance(raw, list) else []) if isinstance(f, dict)
                     and not isinstance(at := f.get("at"), bool) and isinstance(at, (int, float))
                     and now - at < BENCH_SECONDS]  # fmt: skip
-            faults = [*kept, {"at": now, "ticket": ticket}][-limit:]
+            window = max(limit, 2)
+            faults = [*kept, {"at": now, "ticket": ticket}][-window:]
             if len(faults) < limit or len({str(f.get("ticket")) for f in faults}) < 2:
                 self.ledger.record(EventKind.FACT, key, {"faults": faults})
                 return 0.0

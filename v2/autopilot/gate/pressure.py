@@ -81,7 +81,12 @@ class HostPressure:
         now = self.clock()
         if self._cached is not None and now - self._cached[0] < self.cache_seconds:
             return self._cached[1]
-        why = "; ".join(r for r in (self._load(), self._steal(), self._disk()) if r)
+        fast = [r for r in (self._load(), self._disk()) if r]
+        if fast:
+            why = "; ".join(fast)
+            self._cached = (self.clock(), why)
+            return why
+        why = self._steal()
         self._cached = (self.clock(), why)
         return why
 
@@ -95,19 +100,54 @@ class HostPressure:
             return f"the host is busy: load {load:.1f} on {cpus} CPUs (limit {self.limits.max_load_per_cpu:g} per CPU)"
         return ""
 
+    def _shared_ticks_path(self) -> Path | None:
+        if self.drain is None or not self.drain.parent.is_dir():
+            return None
+        return self.drain.with_name(".cpu-ticks")
+
+    def _read_shared_ticks(self) -> tuple[float, tuple[int, int]] | None:
+        path = self._shared_ticks_path()
+        if path is None:
+            return None
+        try:
+            parts = path.read_text(encoding="ascii").split()
+            if len(parts) == 3:
+                return float(parts[0]), (int(parts[1]), int(parts[2]))
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def _write_shared_ticks(self, stamp: float, ticks: tuple[int, int]) -> None:
+        path = self._shared_ticks_path()
+        if path is None:
+            return
+        try:
+            tmp = path.with_name(f".cpu-ticks.{os.getpid()}")
+            tmp.write_text(f"{stamp:.3f} {ticks[0]} {ticks[1]}\n", encoding="ascii")
+            tmp.replace(path)
+        except OSError:
+            return
+
     def _steal(self) -> str:
         """Share of CPU time taken by other virtual machines since the last read, or over ~1 s on the first."""
+        now = self.clock()
         before = self._last
-        if before is None or self.clock() - before[0] > FRESH_SECONDS:
-            first = _cpu_ticks(self.stat_path)
-            if first is None:
-                return ""
-            before = (self.clock(), first)
-            self.sleep(SAMPLE_SECONDS)
+        if before is None or now - before[0] > FRESH_SECONDS:
+            shared = self._read_shared_ticks()
+            if shared is not None and 0.05 <= now - shared[0] <= FRESH_SECONDS:
+                before = shared
+            else:
+                first = _cpu_ticks(self.stat_path)
+                if first is None:
+                    return ""
+                before = (now, first)
+                self.sleep(SAMPLE_SECONDS)
         after = _cpu_ticks(self.stat_path)
         if after is None:
             return ""
-        self._last = (self.clock(), after)
+        done_at = self.clock()
+        self._last = (done_at, after)
+        self._write_shared_ticks(done_at, after)
         total = after[0] - before[1][0]
         if total <= 0:
             return ""

@@ -29,6 +29,7 @@ user_cli() {  # the real path of the user's CLI, or nothing
 }
 
 version_of() { timeout 15 "$1" --version 2>/dev/null | head -n 1 || true; }
+user_version_of() { sudo -u "$user" timeout 15 "$1" --version 2>/dev/null | head -n 1 || true; }
 
 replace() {  # replace SRC DEST: copy beside DEST, then rename over it
     local src=$1 dest=$2 tmp
@@ -69,12 +70,12 @@ refresh() {
         real=$(user_cli "$cli") || true
         have=$([[ -x "$BIN/$cli" ]] && version_of "$BIN/$cli" || echo none)
         [[ -n "$have" ]] || have=error
-        if [[ -z "$real" ]]; then
-            echo "$cli: $user has none on PATH, left as it is"
+        if [[ -z "$real" || "$real" == /tmp/* || "$real" == /var/tmp/* ]]; then
+            echo "$cli: $user has none on a trusted PATH, left as it is"
             records+=("$(printf '%s\t%s\t%s' "$cli" "none" "$have")")
             continue
         fi
-        want=$(version_of "$real")
+        want=$(user_version_of "$real")
         if [[ -z "$want" ]]; then
             echo "$cli: could not read version of $real, left as it is"
             records+=("$(printf '%s\t%s\t%s' "$cli" "error" "$have")")

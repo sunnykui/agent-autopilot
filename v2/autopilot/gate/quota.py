@@ -75,7 +75,7 @@ def reset_time(text: str, now: float, *, local: tzinfo | None = None) -> float |
         if found is not None and now < found[1] <= now + MAX_WAIT_SECONDS:
             best = _nearer(best, found, anchor_at)
     for found in (_relative(text, now), _clock(text, now, local)):
-        if found is not None and now < found[1] <= now + MAX_WAIT_SECONDS:
+        if found is not None and now <= found[1] <= now + MAX_WAIT_SECONDS:
             best = _nearer(best, found, anchor_at)
     return best[1] + CUSHION_SECONDS if best is not None else None
 
@@ -164,6 +164,8 @@ def _clock(text: str, now: float, local: tzinfo | None) -> tuple[int, float] | N
         else:
             moment = here.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if moment <= here:
+                if (here - moment).total_seconds() <= 300:
+                    return m.start(), now  # the reset minute just arrived: re-probe after CUSHION_SECONDS, not 24h
                 moment += timedelta(days=1)
         return m.start(), moment.timestamp()
     except (ValueError, OverflowError, OSError):

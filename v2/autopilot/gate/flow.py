@@ -459,6 +459,14 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             if due and current.resume_to is not None:
                 if current.resume_to in (State.CLAIMED, State.RUNNING) and self._held(ticket):
                     continue  # still held: it would only take a slot to give it back
+                if current.resume_to in (State.CLAIMED, State.RUNNING) and not facts.get("head"):
+                    rcfg = self.repos.get(self.ledger.ticket_repo(ticket))
+                    if rcfg is not None and rcfg.prerequisite_patterns and self._open_prerequisites(
+                        rcfg, _int(facts.get("issue")), str(facts.get("title", "")), str(facts.get("body", ""))
+                    ):
+                        # Prerequisite still open: extend wake in place without occupying a slot or spawning a worker.
+                        self.ledger.bump_wake(ticket, f"at:{now + PREREQUISITE_RECHECK_SECONDS:.0f}")
+                        continue
                 try:
                     self.ledger.move_ticket(ticket, current.resume_to, reason=reason, slot_limit=self.limits.slots)
                 except SlotsFull:
@@ -696,6 +704,10 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             "assumptions": [], "published_assumptions": [], "outside_release_of": None, "outside_release_text": None,
             "protected_warned": None, "family_reset_done": None, "preferred_writer_family": None,
             "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
+            "retro": None, "adopted_claim": None, "adopted_from": None,
+            "claimed_elsewhere": None, "notified_foreign_claim": None, "adopted_branch_head": None,
+            "resolve_threads": [], "pr_body": "", "published_pr_body": "", "pr_notes_pending": None,
+            "owner_resumes": 0,
             "cost_allowance_base": round(self._ticket_cost(ticket), 4),  # a new life: the full cost allowance again
         }  # fmt: skip
         self.ledger.reopen_ticket(
@@ -725,6 +737,10 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             return Step.IDLE
         facts = self.ledger.facts(ticket)
         cfg = self.repos[self.ledger.ticket_repo(ticket)]
+        if self._lim(cfg).ticket_cost_stop_usd > 0 and facts.get("cost_allowance_base") is None:
+            # Record the starting allowance before pre-work analysis so analysis spend counts towards the stop.
+            self._fact(ticket, cost_allowance_base=round(self._ticket_cost(ticket), 4))
+            facts = self.ledger.facts(ticket)
         mirror = self.mirrors(cfg.repo)
         if not facts.get("base"):
             try:
@@ -1268,18 +1284,18 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         # Counted before the run (a crash during it still counts); handed back when it never started or the
         # gate was stopped during it (a restart is not the writer's doing).
         runs = _int(facts.get("writer_runs"))
-        self._fact(ticket, writer_runs=runs + 1, **given)
+        self._fact(ticket, writer_runs=runs + 1)
         # The writer, then each backup in turn when its login or quota is out: a missing login is no reason
         # to wait while another family can write (reviews then come from a family other than the one that wrote).
         try:
-            return self._write_with(ticket, cfg, facts, task, mirror, start, runs)
+            return self._write_with(ticket, cfg, facts, task, mirror, start, runs, given=given)
         except Interrupted:  # the gate is restarting: this run was cut short, not the writer's doing
             self._fact(ticket, writer_runs=runs)
             raise
 
     def _write_with(
         self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object], task: TaskPackage, mirror: Mirror,
-        start: str, runs: int,
+        start: str, runs: int, *, given: Mapping[str, object] | None = None,
     ) -> Step | None:  # fmt: skip
         """The rest of :meth:`_write`: the writers in turn, then the candidate."""
         missing: list[tuple[str, str]] = []  # (agent, why) whose login was out
@@ -1337,6 +1353,9 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                 continue
             try:
                 room = self.rooms.open(Role.WORK)
+                if given:
+                    self._fact(ticket, **given)
+                    given = None
             except SandboxBusy:
                 self._fact(ticket, writer_runs=runs)
                 return self._wait_resource(ticket, "no work room free", seconds=ROOM_WAIT)
@@ -1354,7 +1373,8 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                 # The base's cached dependencies, so the writer type-checks and runs related tests itself before it
                 # hands the patch back (2026-12-08: rounds were spent on type errors the writer could not see).
                 staged: list[str] = []
-                ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(start),
+                dep_base = str(facts.get("base") or start)
+                ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(dep_base),
                                                                   self._writer_scope(facts, mirror, cfg),
                                                                   ready=staged)  # fmt: skip
                 run_task = dataclasses.replace(task, instructions=task.instructions + ready) if ready else task
@@ -1665,12 +1685,24 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         )
         # Publications go one at a time, so the repository's allowance of pushed, unfinished tickets holds
         # with several workers too (intake checks it as well, but two claimed tickets may publish at once).
-        with locks.held(self.ledger.lock_path("publish")):
-            others = self.ledger.published_open(cfg.repo) - int(self.ledger.was_pushed(ticket))
+        pub_lock = f"publish-{cfg.repo.replace('/', '__')}"
+        with locks.held(self.ledger.lock_path(pub_lock)):
+            already_pushed = self.ledger.was_pushed(ticket)
+            others = self.ledger.published_open(cfg.repo) - int(already_pushed)
             if others >= self._lim(cfg).max_published_open:
                 return self._wait_resource(ticket, "the repository's allowance of open pull requests is full")
             self.ledger.mark_pushed(ticket)
-            return self._push_and_open(ticket, cfg, candidate, policy, title, number, required, writer_family)
+            step = self._push_and_open(ticket, cfg, candidate, policy, title, number, required, writer_family)
+            if (
+                step is not Step.PUBLISHED
+                and not already_pushed
+                and self.ledger.last_pushed(ticket, f"{cfg.repo}:{branch_of(ticket)}") is None
+                and not any(
+                    i.ticket_id == ticket and i.kind == "push" for i in self.ledger.unresolved_intents()
+                )
+            ):
+                self.ledger.unmark_pushed(ticket)
+            return step
 
     def _push_and_open(
         self, ticket: str, cfg: RepoConfig, candidate: Candidate, policy: ReviewPolicy, title: str, number: int,
@@ -1679,7 +1711,6 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         branch = branch_of(ticket)
         generation = self.ledger.generation()
         earlier = self.ledger.facts(ticket)
-        self._resolve_pending_threads(ticket, cfg, earlier)
         try:
             self.broker.push(cfg.repo, branch, candidate, policy, generation=generation)
             test_line = (
@@ -1731,6 +1762,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             return self._wait_resource(ticket, f"the code host did not answer: {error}"[:300])
         except (Refused, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not publish: {error}")
+        self._resolve_pending_threads(ticket, cfg, earlier)
         # What stays to do after the merge, for the report (the pull request body is not read again once merged):
         # written once per published head, in the same write as the rest of what was published.
         kept = ({} if earlier.get("followups_head") == candidate.head_sha else
@@ -1841,16 +1873,22 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
     def _pick_reviewers(
         self, required: int, writer_family: str, also: frozenset[str] = frozenset()
     ) -> list[AgentAdapter]:
-        """Other families first; a family that wrote part of the head only as a further, fresh session (SPEC §5.1)."""
+        """Other families first; a family that wrote part of the head only as a further, fresh session (SPEC §5.1),
+        deduplicated by family first so multi-agent families never crowd out distinct available families."""
         wrote = {writer_family} | also
         others = [a for a in self.review_agents if a.capabilities().family not in wrote]
         same = [a for a in self.review_agents if a.capabilities().family in wrote]
-        picked, families = [], set()
-        for agent in others:
-            if agent.capabilities().family not in families:
+        picked: list[AgentAdapter] = []
+        families: set[str] = set()
+        extras: list[AgentAdapter] = []
+        for agent in (*others, *same):
+            fam = agent.capabilities().family
+            if fam not in families:
                 picked.append(agent)
-                families.add(agent.capabilities().family)
-        return (picked + same)[:required]
+                families.add(fam)
+            elif agent in same:
+                extras.append(agent)
+        return (picked + extras)[:required]
 
     def _reviewed(self, ticket: str, head: str, family: str, asked: Sequence[checklist.Entry]) -> bool:
         return family in checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
@@ -1983,12 +2021,14 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         after_facts = self.ledger.facts(ticket)
         edited = self._key(after_facts) != before_key
         resumes = _int(after_facts.get("owner_resumes")) + 1
+        repo_cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        max_resumes = self._lim(repo_cfg).max_resumes if repo_cfg is not None else self.limits.max_resumes
         if (
-            self.limits.max_resumes > 0
+            max_resumes > 0
             and current.state is State.EXHAUSTED
             and not fresh
             and not edited
-            and resumes > self.limits.max_resumes
+            and resumes > max_resumes
         ):
             raise ResumeError(
                 f"{ticket} was already resumed {resumes - 1} time(s) after exhausting its budget without any issue"

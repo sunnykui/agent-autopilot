@@ -14,6 +14,7 @@ from autopilot.gate.executor import (
 from autopilot.gate.flow_types import (
     _NOT_DEFERRABLE,
     BENCH_REVIEW,
+    BENCH_WORK,
     DEFERRABLE_CATEGORIES,
     MAX_DEFERRED,
     NO_CHANGE_NOTE,
@@ -198,11 +199,16 @@ class FlowReviewMixin(_FlowBase):
                 )
             self._fact(ticket, feedback=[note, *([owner_side_note(theirs)] if theirs else [])], hints=findings[:40])
             return Step.AGAIN
+        if checklist.families_failed(self.ledger, ticket, head):
+            still_open = self._open_findings(ticket, head)
+            if still_open:
+                self._fact(ticket, feedback=[f"{REVIEW_NOTE} Fix every open blocking finding."], hints=still_open[:40])
+                return Step.AGAIN
         passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
         wrote_all = self._wrote_all(facts)
-        allow_sf = self._allow_same_family(cfg, facts, head, family, wrote_all)
+        allow_sf = required <= 1 and self._allow_same_family(cfg, facts, head, family, wrote_all)
         policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), wrote_all, allow_same_family=allow_sf)
-        if policy.satisfied_by(passed):
+        if policy.satisfied_by(passed) and not checklist.families_failed(self.ledger, ticket, head):
             if allow_sf and not (passed - {family} - wrote_all):
                 self._fact(ticket, review_quota_fallback_head=head)
             return None  # a family out of quota was replaced by one that is not: nothing waits for its reset
@@ -406,11 +412,16 @@ class FlowReviewMixin(_FlowBase):
                 )
             self._fact(ticket, feedback=[note, *([owner_side_note(theirs)] if theirs else [])], hints=findings[:40])
             return Step.AGAIN
+        if checklist.families_failed(self.ledger, ticket, head):
+            still_open = self._open_findings(ticket, head)
+            if still_open:
+                self._fact(ticket, feedback=[f"{REVIEW_NOTE} Fix every open blocking finding."], hints=still_open[:40])
+                return Step.AGAIN
         passed = checklist.families_passed(self.ledger, ticket, head, {e.id for e in asked})
         wrote_all = self._wrote_all(facts)
-        allow_sf = self._allow_same_family(cfg, facts, head, family, wrote_all)
+        allow_sf = required <= 1 and self._allow_same_family(cfg, facts, head, family, wrote_all)
         policy = ReviewPolicy(required, family, frozenset(e.id for e in asked), wrote_all, allow_same_family=allow_sf)
-        if policy.satisfied_by(passed):
+        if policy.satisfied_by(passed) and not checklist.families_failed(self.ledger, ticket, head):
             if allow_sf and not (passed - {family} - wrote_all):
                 self._fact(ticket, review_quota_fallback_head=head)
             return None
@@ -518,16 +529,11 @@ class FlowReviewMixin(_FlowBase):
                     texts, disputes, **self._files_arg(ticket, facts))  # fmt: skip
                 break
             except (LoginUnavailable, SandboxBusy, IsolationError, TooLarge, GitError) as error:
-                # A triager-only agent that is unavailable falls back to the next candidate instead of stalling.
-                if (
-                    isinstance(error, (LoginUnavailable, SandboxBusy))
-                    and agent.name not in review_names
-                    and idx + 1 < len(ordered)
-                ):
+                del review_names
+                if isinstance(error, (LoginUnavailable, SandboxBusy)):
                     self._fact(ticket, adjudicators_failed=sorted(failed))
-                    continue
-                if isinstance(error, SandboxBusy):  # the room, not the family: the same family may try again
-                    self._fact(ticket, adjudicators_failed=sorted(failed))
+                    if idx + 1 < len(ordered):
+                        continue
                 return self._wait_resource(ticket, f"the adjudicator could not run: {type(error).__name__}",
                                            seconds=ROOM_WAIT if isinstance(error, SandboxBusy) else 300)  # fmt: skip
         assert outcome is not None
@@ -535,8 +541,10 @@ class FlowReviewMixin(_FlowBase):
             return self._wait_resource(ticket, "the adjudicator did not answer", seconds=300)
         # Recorded only now that there is an answer: the owner's notice says "upheld" only when it was.
         self._fact(ticket, adjudicated_heads=[*done, head], adjudicators_failed=[])
-        gone = [priors[n - 1] for n in sorted(outcome.withdrawn)]
-        left = [t for n, t in enumerate(texts, 1) if n not in outcome.withdrawn]
+        disputable = _disputed_finding_numbers(priors, disputes)
+        withdrawn_ok = outcome.withdrawn & disputable
+        gone = [priors[n - 1] for n in sorted(withdrawn_ok)]
+        left = [t for n, t in enumerate(texts, 1) if n not in withdrawn_ok]
         verdict = " | ".join(f"F{n} {texts[n - 1][:120]}: {why}" for n, why in sorted(outcome.reasons.items()))
         verdict = (f"{agent.name} ({agent.capabilities().family}) on {len(disputes)} dispute(s): "
                    f"{verdict or 'no readable answer, so every finding stands'}")[:600]  # fmt: skip
@@ -725,9 +733,18 @@ class FlowReviewMixin(_FlowBase):
         if not spots:
             return None
         wrote = self._wrote_all(facts)
-        other = next((w.capabilities().family for w in self.backup_writers
-                      if w.capabilities().family not in wrote and not self._quota_back(w.capabilities().family)),
-                     None)  # fmt: skip
+        reviewer_families = {a.capabilities().family for a in self.review_agents}
+        other = next(
+            (
+                fam
+                for w in self.backup_writers
+                if (fam := w.capabilities().family) not in wrote
+                and not self._quota_back(fam)
+                and not self._benched(w.name, BENCH_WORK)
+                and bool(reviewer_families - {fam})
+            ),
+            None,
+        )
         if other is None:
             return None
         where = ", ".join(sorted(f"{file} ({category})" for file, category in spots))
@@ -1067,3 +1084,34 @@ class FlowReviewMixin(_FlowBase):
         wrote none of the head (none left already: nothing is lost)."""
         left = {a.capabilities().family for a in self.review_agents} - contributors
         return bool(left) and not left - {family}
+
+
+def _disputed_finding_numbers(priors: Sequence[Prior], disputes: Sequence[str]) -> frozenset[int]:
+    """1-based indices in ``priors`` that the writer's ``DISPUTE`` lines actually target and may be withdrawn.
+    Security findings are never auto-withdrawn by an adjudicator."""
+    import posixpath
+    import re
+
+    lower_disputes = [d.lower() for d in disputes]
+    allowed: set[int] = set()
+    for idx, prior in enumerate(priors, 1):
+        if prior.finding.category == "security":
+            continue
+        if len(priors) == 1:
+            allowed.add(idx)
+            continue
+        path = prior.finding.path.lower().strip()
+        base = posixpath.basename(path) if path else ""
+        words = {w for w in re.findall(r"[a-z0-9_]{4,}", prior.finding.message.lower())}
+        tag_re = re.compile(rf"\bf{idx}\b", re.I)
+        for d in lower_disputes:
+            if tag_re.search(d):
+                allowed.add(idx)
+                break
+            if path and (path in d or (len(base) >= 4 and base in d)):
+                allowed.add(idx)
+                break
+            if not path and len(words & set(re.findall(r"[a-z0-9_]{4,}", d))) >= 2:
+                allowed.add(idx)
+                break
+    return frozenset(allowed)

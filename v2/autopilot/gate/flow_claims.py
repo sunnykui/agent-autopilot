@@ -166,14 +166,28 @@ class FlowClaimsMixin(_FlowBase):
     def _claimed_elsewhere(self, ticket: str, claim: Claim, state: State) -> None:
         """Another host holds the claim of a ticket this host works (it took over a claim this host could not renew
         for hours): two hosts must not both write. Work stops here; the owner decides which host goes on."""
-        if self.ledger.facts(ticket).get("claimed_elsewhere") == claim.oid:
-            return  # stopped for this claim once already (and the owner may have resumed it here since)
+        facts = self.ledger.facts(ticket)
+        if facts.get("claimed_elsewhere") == claim.oid:
+            return  # stopped in WAITING_HUMAN for this claim once already (and the owner may have resumed it since)
         why = _claimed_why(claim)
+        if state is State.WAITING_RESOURCE:
+            # Auto-waking resource wait: notify once, but do NOT record claimed_elsewhere yet so _halt() stops it
+            # into WAITING_HUMAN as soon as the resource wait wakes, before any write can happen.
+            if facts.get("notified_foreign_claim") == claim.oid:
+                return
+            self.ledger.record_all([
+                (EventKind.FACT, ticket, {"notified_foreign_claim": claim.oid}),
+                (EventKind.GATE_DECISION, ticket, {
+                    "gate": "claims", "decision": "claimed_elsewhere", "host": claim.host
+                }),
+            ])
+            self._notify(ticket, "claimed elsewhere", why, urgent=True)
+            return
         along: list[tuple[EventKind, Mapping[str, object]]] = [
             (EventKind.FACT, {"claimed_elsewhere": claim.oid}),
             (EventKind.GATE_DECISION, {"gate": "claims", "decision": "claimed_elsewhere", "host": claim.host}),
         ]
-        if state in WAITING or state in _FINISH_WALK:  # nothing is written for it here meanwhile: told, at once
+        if state in WAITING or state in _FINISH_WALK:  # owner-paused or post-merge: told once, never auto-writes
             for kind, payload in along:
                 self.ledger.record(kind, ticket, payload)
             self._notify(ticket, "claimed elsewhere", why, urgent=True)

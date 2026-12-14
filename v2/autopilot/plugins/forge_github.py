@@ -477,9 +477,7 @@ class GitHubForge:
         who = urllib.parse.quote(actor, safe="")
         access = self._get(f"/repos/{repo}/collaborators/{who}/permission")
         if access is None and unknown_is_no:
-            if self.cache_ttl > 0:
-                self._may_write_cache[key] = (now, False)
-            return False
+            return False  # never cache an unknown lookup as False: strict callers (hold labels) must still fail closed
         if not isinstance(access, dict) or not isinstance(access.get("permission"), str):
             raise ForgeTemporaryError(f"cannot tell whether {actor} may write to {repo}")
         ok = access["permission"] in ("admin", "write")
@@ -587,15 +585,25 @@ class GitHubForge:
         return out
 
     def resolve_review_threads(self, repo: str, thread_ids: Sequence[str]) -> None:
-        """Resolve addressed GitHub review threads via GraphQL."""
+        """Resolve addressed GitHub review threads via GraphQL, failing if any thread could not be resolved."""
         _repo(repo)
         mutation = (
             "mutation($threadId: ID!) {"
             " resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }"
         )
+        failed: list[str] = []
         for tid in thread_ids:
-            if tid:
-                self._call("POST", "/graphql", {"query": mutation, "variables": {"threadId": str(tid)}})
+            if not tid:
+                continue
+            reply = self._call("POST", "/graphql", {"query": mutation, "variables": {"threadId": str(tid)}})
+            body = reply.body if isinstance(reply.body, dict) else {}
+            thread = (((body.get("data") or {}).get("resolveReviewThread") or {}).get("thread")) or {}
+            if reply.status >= 400 or body.get("errors") or not (
+                isinstance(thread, dict) and thread.get("isResolved") is True
+            ):
+                failed.append(str(tid))
+        if failed:
+            raise ForgeTemporaryError(f"could not resolve {len(failed)} review thread(s)")
 
     def check_state(self, repo: str, sha: str, base_branch: str, *, settle: bool = True) -> CheckState:
         repo = _repo(repo)

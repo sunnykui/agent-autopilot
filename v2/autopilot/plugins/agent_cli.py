@@ -254,24 +254,27 @@ class CliAgent:
             timeout_seconds=seconds,
             stdin=prompt_of(task).encode(),
         )
-        events = _events(outcome.stdout, spec.output)
+        events, truncated = _parse_events(outcome.stdout, spec.output)
         usage = self._usage(events)
         final = spec.final_text.take(events)
         final_text = final if isinstance(final, str) else ""
         failure = spec.failed.take(events) if spec.failed is not None else None
-        said_failed = spec.failed is not None and failure not in (None, False, "", 0)
-        detail = _tail(outcome.stderr) if outcome.exit_code != 0 or said_failed else ""
+        failure_words = _failure_text(failure)
+        said_failed = spec.failed is not None and failure not in (None, False, "", 0, {}, [])
+        detail = _tail(outcome.stderr) if outcome.exit_code != 0 or said_failed or truncated else ""
         if outcome.timed_out:
             return AgentResult(EndReason.TIMEOUT, usage, final_text, "timed out")
-        if outcome.exit_code == 0 and not said_failed and events:
+        if outcome.exit_code == 0 and not said_failed and events and not truncated:
             return AgentResult(EndReason.COMPLETED, usage, final_text)
-        if outcome.exit_code == 0 and not events:
+        if outcome.exit_code == 0 and truncated:
+            detail = "the CLI printed a truncated JSONL event stream"
+        elif outcome.exit_code == 0 and not events:
             detail = "the CLI printed no machine-readable result"
         # Classified from what the CLI said, in the order the rules are written; otherwise it crashed.
-        said = f"{_tail(outcome.stderr)}\n{final_text}\n{_tail(outcome.stdout)}"
+        said = f"{_tail(outcome.stderr)}\n{failure_words}\n{final_text}\n{_tail(outcome.stdout)}"
         # A quota rule reads the CLI's own words only: its error output, the failure it reported, and (when it
         # reported one) its final text. What a tool printed or the model quoted is in the rest of stdout.
-        reported = failure if isinstance(failure, str) else (final_text if said_failed else "")
+        reported = failure_words or (final_text if said_failed else "")
         own = f"{_tail(outcome.stderr)}\n{reported}"
         if not events:
             own += f"\n{_tail(outcome.stdout)}"  # no event stream: stdout is the CLI's plain text
@@ -291,8 +294,8 @@ class CliAgent:
         detail = detail.strip() or own.strip()[-_TAIL:]
         # The CLI's own reported failure (``turn.failed``) leads: stderr is often only a start-up warning that
         # would otherwise hide the real cause (meme-sticker#2060, 2026-12-12).
-        if isinstance(failure, str) and failure.strip() and failure.strip() not in detail:
-            detail = f"{failure.strip()[:600]}\n{detail}"[:_TAIL * 2]
+        if failure_words.strip() and failure_words.strip() not in detail:
+            detail = f"{failure_words.strip()[:600]}\n{detail}"[:_TAIL * 2]
         return AgentResult(EndReason.CRASHED, usage, final_text, detail or f"exit {outcome.exit_code}")
 
     def _usage(self, events: Sequence[object]) -> Usage:
@@ -339,22 +342,36 @@ class CliAgent:
         return round(per / 1_000_000, 6)
 
 
-def _events(stdout: bytes, kind: str) -> list[object]:
+def _parse_events(stdout: bytes, kind: str) -> tuple[list[object], bool]:
     text = stdout.decode("utf-8", "replace")
     if kind == "json":
         try:
-            return [json.loads(text)]
+            return [json.loads(text)], False
         except json.JSONDecodeError:
-            return []
-    events = []
-    for line in text.splitlines():
-        line = line.strip()
+            return [], False
+    events: list[object] = []
+    non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+    truncated = False
+    for idx, line in enumerate(non_empty):
         if line.startswith("{"):
             try:
                 events.append(json.loads(line))
             except json.JSONDecodeError:
-                continue
-    return events
+                if idx == len(non_empty) - 1:
+                    truncated = True
+    return events, truncated
+
+
+def _events(stdout: bytes, kind: str) -> list[object]:
+    return _parse_events(stdout, kind)[0]
+
+
+def _failure_text(failure: object) -> str:
+    if isinstance(failure, str):
+        return failure
+    if isinstance(failure, (dict, list)) and failure:
+        return json.dumps(failure, ensure_ascii=False)
+    return ""
 
 
 def _at(node: object, path: str) -> object:

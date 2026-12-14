@@ -174,7 +174,7 @@ class WriterLessonsTest(FlowCase):
         with mock.patch.object(type(flow), "_writer_scope", return_value=["web/e2e/a.spec.ts", "calc.py"]):
             flow.run_once()
         # api is not where this round works; "tests" whole-repository advice came from one ticket only.
-        self.assertEqual(self.given(), ["- [tests] web: about web", "- [tests] web/e2e: about e2e",
+        self.assertEqual(self.given(), ["- [tests] web/e2e: about e2e", "- [tests] web: about web",
                                         "- [scope] whole repository: scope two"])  # fmt: skip
         given: list[Any] = [e.payload[GIVEN] for e in h.ledger.events(kind=EventKind.FACT, ticket_id=TICKET)
                             if GIVEN in e.payload]  # fmt: skip

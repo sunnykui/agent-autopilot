@@ -91,9 +91,9 @@ class ReviewPolicy:
 
     def satisfied_by(self, passed: frozenset[str]) -> bool:
         """The one rule for enough reviews: ``required_families`` families passed, one that wrote none of the head
-        (or at least one fresh review when the host explicitly allows same-family fallback on quota exhaustion)."""
+        (or ``required_families`` fresh review(s) when same-family fallback is active for a 1-family ticket)."""
         if self.allow_same_family:
-            return len(passed) >= 1
+            return len(passed) >= self.required_families
         return len(passed) >= self.required_families and bool(passed - {self.writer_family} - self.also_wrote)
 
 
@@ -156,6 +156,9 @@ class Broker:
         evidence = self._ledger.latest_evidence(ticket_id, head_sha)
         if evidence.get((PATCH_GATE, None)) is not Verdict.PASS:
             raise Refused("this commit did not come through the patch gate")
+        failed = checklist.families_failed(self._ledger, ticket_id, head_sha)
+        if failed:
+            raise Refused(f"unresolved blocking review on {head_sha[:12]} from: {', '.join(sorted(failed))}")
         passed = checklist.families_passed(self._ledger, ticket_id, head_sha, policy.questions)
         if not policy.satisfied_by(passed):
             raise Refused(
@@ -213,18 +216,33 @@ class Broker:
         self._require_passed(candidate.ticket_id, candidate.head_sha, (TEST_VALIDITY,))
         # A rule change is not even pushed unapproved: CI on the branch would already run changed workflows.
         self._require_approved(candidate.ticket_id, candidate.head_sha, (RULES,))
+        target = f"{repo}:{branch}"
         current = self._forge.branch_head(repo, branch)
         if current == candidate.head_sha:
             return
+        ours = self._ledger.last_pushed(candidate.ticket_id, target)
+        adopted_head = str(self._ledger.facts(candidate.ticket_id).get("adopted_branch_head") or "")
+        if current is not None and current != adopted_head:
+            if ours is not None and current != ours:
+                raise Refused(
+                    f"branch {branch} moved outside the gate ({current[:12]} != {ours[:12]}); refusing to overwrite"
+                )
+            if ours is None:
+                existing_pr = self._forge.find_pull_request(repo, branch)
+                if existing_pr is not None:
+                    raise Refused(
+                        f"branch {branch} already has open pull request #{existing_pr.number} at {current[:12]}"
+                    )
+        expected = None if current is None else (ours if ours == current else current)
         op_id = self._ledger.prepare_intent(
             "push",
-            f"{repo}:{branch}",
+            target,
             generation=generation,
-            precondition=current or ABSENT,
+            precondition=expected or ABSENT,
             ticket_id=candidate.ticket_id,
             detail={"repo": repo, "branch": branch, "sha": candidate.head_sha},
         )
-        self._send(op_id, lambda: self._forge.push(repo, branch, candidate.head_sha, expected_head=current))
+        self._send(op_id, lambda: self._forge.push(repo, branch, candidate.head_sha, expected_head=expected))
         self._ledger.complete_intent(op_id, {"head": candidate.head_sha})
 
     @_one_writer
@@ -394,14 +412,17 @@ class Broker:
                 self._ledger.fail_intent(intent.op_id, {"reason": "never sent"})
                 settled[intent.op_id] = IntentStatus.FAILED
                 continue
+            found_extra: dict[str, object] = {}
             try:
                 happened = self._happened(intent)
+                if happened:
+                    found_extra = self._found(intent)
             except Exception:  # noqa: BLE001 - one intent that cannot be checked must not block the others
                 happened = None
             if happened is None:
                 settled[intent.op_id] = self._ledger.reconcile_undecided(intent.op_id, max_tries=self._max_tries)
             elif happened:
-                self._ledger.complete_intent(intent.op_id, {"found_on_remote": True, **self._found(intent)})
+                self._ledger.complete_intent(intent.op_id, {"found_on_remote": True, **found_extra})
                 settled[intent.op_id] = IntentStatus.DONE
             elif (self._ledger.seconds_since_send(intent.op_id) or 0.0) < self._settle:
                 settled[intent.op_id] = intent.status
