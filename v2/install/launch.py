@@ -381,6 +381,8 @@ def start_unit(cfg, role, run_id, user, home, timeout, env, argv, stdin=None):
         "-p", f"TasksMax={cfg['max_tasks']}",
         "-p", f"MemoryMax={cfg['max_memory_mb']}M",
         "-p", "MemorySwapMax=0",
+        # A memory-hungry child dies alone (exit 137) instead of stopping the whole agent room.
+        "-p", "OOMPolicy=continue",
         # Below everything else on the host: a heavy test run slows itself, never the gate or the machine.
         "-p", "Nice=10",
         "-p", "CPUWeight=50",
