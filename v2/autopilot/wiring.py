@@ -269,6 +269,8 @@ def build(path: Path) -> Gate:
             owner_merges=bool(values["merge.by_owner"]),
             owner_comments=bool(values["notify.issue_comments"]),
             trigger_comments=_strings(values["checks.trigger_comments"]),
+            trigger_immediately=bool(values["checks.trigger_immediately"]),
+            pr_only_checks=_strings(values["checks.pr_only"]),
             decide_ambiguities=bool(values["autonomy.decide_ambiguities"]),
             release_outside_repo=bool(values["autonomy.release_outside_repo"]),
             auto_apply_checklist=bool(values["retro.auto_apply_checklist"]),
@@ -443,6 +445,9 @@ def build(path: Path) -> Gate:
     }
     if hasattr(forge, "pr_only_checks"):
         forge.pr_only_checks = pr_only_checks
+    immediate_pr_checks = {name: bool(per_repo[name]["checks.trigger_immediately"]) for name in repos}
+    if hasattr(forge, "immediate_pr_checks"):
+        forge.immediate_pr_checks = immediate_pr_checks
     runs_here = {name: spec for name, spec in accept_raw.items() if not spec.handoff}  # the rest: another host's
     both_close = sorted(set(runs_here) & set(delivery_raw))
     if both_close:

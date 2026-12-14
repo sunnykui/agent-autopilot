@@ -196,11 +196,15 @@ def prepare_spec(projects: Sequence[TestProject], keys: Mapping[str, str], node_
     ]
 
 
-# The install, shared by the scripts below. Once per room: a later run in the same room (the candidate's tests
-# over the base, after the base's own run) reuses it. The marker is outside the repository, where no staged
-# file can put one. A project with a cache tree copies that instead; if the copy fails, it installs.
-INSTALL = r"""
+# Shared dependency-cache staging for execution and writer rooms. Rather than physically copying
+# tens of thousands of package files on every round, each node_modules root, @scope folder, .bin shim
+# folder, writable tool scratch folder (.cache, .vite, .tmp, .turbo) and .pnpm/node_modules hoist folder
+# is materialized as a writable directory in the room, relative workspace symlinks are recreated verbatim
+# so cross-package edits resolve against the room's live working tree, and third-party package subtrees
+# point into the read-only cache via directory symlinks.
+_STAGE_HELPERS = r"""
 import hashlib, json, os, shutil, subprocess
+_WRITABLE_DIRS = {".cache", ".vite", ".tmp", ".turbo", ".parcel-cache", ".eslintcache"}
 def cached_node_modules(cache_dir):
     if not cache_dir:
         return []
@@ -219,6 +223,73 @@ def cached_node_modules(cache_dir):
             return []
         return []
     return ["node_modules"] if os.path.isdir(os.path.join(cache_dir, "node_modules")) else []
+def clear_trees(paths):
+    for p in paths:
+        if os.path.islink(p):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        elif os.path.exists(p):
+            for top, dirs, _ in os.walk(p, followlinks=False):
+                try:
+                    os.chmod(top, 0o700)
+                except OSError:
+                    pass
+                dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(top, d))]
+            shutil.rmtree(p, ignore_errors=True)
+def stage_tree(src, dst):
+    os.makedirs(dst, mode=0o755, exist_ok=True)
+    with os.scandir(src) as it:
+        for entry in it:
+            name, s, d = entry.name, entry.path, os.path.join(dst, entry.name)
+            if entry.is_symlink():
+                os.symlink(os.readlink(s), d)
+            elif entry.is_dir(follow_symlinks=False):
+                if name in _WRITABLE_DIRS:
+                    os.makedirs(d, mode=0o755, exist_ok=True)
+                elif name == ".bin":
+                    os.makedirs(d, mode=0o755, exist_ok=True)
+                    with os.scandir(s) as bit:
+                        for b in bit:
+                            bd = os.path.join(d, b.name)
+                            if b.is_symlink():
+                                os.symlink(os.readlink(b.path), bd)
+                            elif b.is_file(follow_symlinks=False):
+                                shutil.copyfile(b.path, bd)
+                                os.chmod(bd, 0o755)
+                            else:
+                                os.listdir(b.path)
+                                os.symlink(b.path, bd)
+                elif name.startswith("@"):
+                    stage_tree(s, d)
+                elif name == ".pnpm":
+                    os.makedirs(d, mode=0o755, exist_ok=True)
+                    with os.scandir(s) as pit:
+                        for p in pit:
+                            pd = os.path.join(d, p.name)
+                            if p.is_symlink():
+                                os.symlink(os.readlink(p.path), pd)
+                            elif p.name == "node_modules" and p.is_dir(follow_symlinks=False):
+                                stage_tree(p.path, pd)
+                            elif p.is_file(follow_symlinks=False):
+                                shutil.copyfile(p.path, pd)
+                                os.chmod(pd, 0o644)
+                            else:
+                                os.listdir(p.path)
+                                os.symlink(p.path, pd)
+                else:
+                    os.listdir(s)
+                    os.symlink(s, d)
+            else:
+                shutil.copyfile(s, d)
+                os.chmod(d, 0o644)
+"""
+
+# The install, shared by the scripts below. Once per room: a later run in the same room (the candidate's tests
+# over the base, after the base's own run) reuses it. The marker is outside the repository, where no staged
+# file can put one. A project with a cache tree links/stages that instead; if staging fails, it installs.
+INSTALL = _STAGE_HELPERS + r"""
 def install(project, where, env, run):
     marker = os.path.join(os.environ["HOME"],
                           ".gate-installed-" + hashlib.sha256(project["dir"].encode()).hexdigest()[:16])
@@ -226,36 +297,30 @@ def install(project, where, env, run):
         return None
     cache_dir = project.get("cache") or ""
     rels = cached_node_modules(cache_dir)
-    def clear(paths):
-        # The cache is read-only; a copy of it, too, until made writable: writable first, then removed.
-        for p in paths:
-            if os.path.lexists(p):
-                run(["chmod", "-R", "u+w", p], where, env)
-                shutil.rmtree(p, ignore_errors=True)
     if rels:
-        copied = []
+        staged = []
         ok = True
         for rel in rels:
             src = os.path.join(cache_dir, rel)
             dst = os.path.join(where, rel)
             if not os.path.isdir(src) or not os.path.isdir(os.path.dirname(dst)):
                 continue
-            clear([dst])
-            done = run(["cp", "-R", "--preserve=mode,timestamps,links", src, dst], where, env)
-            copied.append(dst)
-            # Tools write into node_modules (.vite, .cache): the room's copy is its own and writable.
-            if done.returncode != 0 or run(["chmod", "-R", "u+w", dst], where, env).returncode != 0:
+            clear_trees([dst])
+            staged.append(dst)
+            try:
+                stage_tree(src, dst)
+            except OSError:
                 ok = False
                 break
-        if ok and copied:
+        if ok and staged:
             open(marker, "w").close()
             return None
-        clear(copied)
+        clear_trees(staged)
     for command in project["install"]:
         done = run(["sh", "-c", command], where, env)
         if done.returncode != 0:
-            return f"{project['dir']}: {command!r} failed (exit {done.returncode}): " + \
-                done.stdout.decode("utf-8", "replace")[-1500:]
+            out = done.stdout.decode("utf-8", "replace")[-1500:]
+            return f"{project['dir']}: {command!r} failed (exit {done.returncode}): " + out
     open(marker, "w").close()
     return None
 """
@@ -409,31 +474,15 @@ for project in projects:
     print(f"failed {failed[-300:]}" if failed else f"kept {project['keep']}", flush=True)
 """
 
-# Runs in the writer's room with ``python3 -I``: argv = repo dir, JSON spec (writer_spec). Copies each project's
+# Runs in the writer's room with ``python3 -I``: argv = repo dir, JSON spec (writer_spec). Stages each project's
 # cached dependencies (the base's, from the read-only cache) so the writer can type-check and run related tests
 # before it hands its patch back. Nothing is installed here: a project without a cache tree is left as it is, and
 # one whose node_modules the snapshot already has is not touched. Each ready project's node_modules is added to
-# .git/info/exclude, so the copy is never part of the writer's patch. Prints "ready DIR" per project.
-WORK_DEPS = r"""
-import json, os, shutil, subprocess, sys
+# .git/info/exclude, so the staged tree is never part of the writer's patch. Prints "ready DIR" per project.
+WORK_DEPS = _STAGE_HELPERS + r"""
+import sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
 exclude = os.path.join(root, ".git", "info", "exclude")
-def cached_node_modules(cache_dir):
-    manifest = os.path.join(cache_dir, ".gate-deps-manifest.json")
-    if os.path.isfile(manifest):
-        try:
-            with open(manifest, encoding="utf-8") as handle:
-                entries = json.load(handle)
-            if isinstance(entries, list) and entries and all(
-                isinstance(e, str) and not os.path.isabs(e) and ".." not in e.split("/")
-                and (e == "node_modules" or e.endswith("/node_modules"))
-                for e in entries
-            ):
-                return entries
-        except Exception:
-            return []
-        return []
-    return ["node_modules"] if os.path.isdir(os.path.join(cache_dir, "node_modules")) else []
 for project in projects:
     where = os.path.join(root, project["dir"])
     if not os.path.isfile(os.path.join(where, "package.json")):
@@ -447,30 +496,24 @@ for project in projects:
         continue
     if any(os.path.lexists(os.path.join(where, rel)) for rel in rels):
         continue  # the repository has one of its own: never overwritten
-    # Excluded before anything is copied: a copy cut short (a time-out) must not reach the patch either.
+    # Excluded before anything is staged: a stage cut short (a time-out) must not reach the patch either.
     os.makedirs(os.path.dirname(exclude), exist_ok=True)
     prefix = project["dir"].strip("/") + "/" if project["dir"] != "." else ""
     with open(exclude, "a", encoding="utf-8") as handle:
         for rel in rels:
             handle.write("/" + prefix + rel + "/\n")
-    copied, ok = [], True
+    staged, ok = [], True
     for rel in rels:
         cached = os.path.join(project["cache"], rel)
         target = os.path.join(where, rel)
-        done = subprocess.run(["cp", "-R", "--preserve=mode,timestamps,links", cached, target],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        copied.append(target)
-        if done.returncode == 0:
-            done = subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if done.returncode != 0:
+        staged.append(target)
+        try:
+            stage_tree(cached, target)
+        except OSError:
             ok = False
             break
     if not ok:
-        for target in copied:
-            subprocess.run(["chmod", "-R", "u+w", target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-            shutil.rmtree(target, ignore_errors=True)
+        clear_trees(staged)
         continue
     print("ready " + project["dir"], flush=True)
 """

@@ -148,6 +148,7 @@ class GitHubForge:
     clock: Callable[[], float] = time.time  # seconds since the epoch: how long ago a required check failed
     extra_required_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     pr_only_checks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    immediate_pr_checks: Mapping[str, bool] = field(default_factory=dict)
     cache_ttl: float = 300.0  # seconds to cache branch required-checks and write-permission lookups
     _claim_texts: dict[str, str] = field(default_factory=dict, repr=False)  # claim commit -> its message
     _lesson_texts: dict[str, str] = field(default_factory=dict, repr=False)  # lesson commit -> its message
@@ -657,10 +658,15 @@ class GitHubForge:
         if not _SHA.match(sha):
             raise ValueError("bad commit id")
         asked = self._required_checks(repo, base_branch) & {c for c in self.pr_only_checks.get(repo, ()) if c}
-        if not asked or self.check_state(repo, sha, base_branch, settle=False) not in (
-            CheckState.PASSED, CheckState.NONE_REQUIRED
-        ):
-            return ()  # nothing PR-only is required, or the rest is not green (yet): nothing to ask for
+        if not asked:
+            return ()
+        allowed = (
+            (CheckState.PASSED, CheckState.NONE_REQUIRED, CheckState.PENDING)
+            if self.immediate_pr_checks.get(repo)
+            else (CheckState.PASSED, CheckState.NONE_REQUIRED)
+        )
+        if self.check_state(repo, sha, base_branch, settle=False) not in allowed:
+            return ()  # nothing PR-only is required, or the rest is not green (or already red): nothing to ask for
         reported = {str(run.get("name", "")) for run in self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs",
                                                                           "check_runs")}
         reported |= {str(s.get("context", "")) for s in self._get_pages(f"/repos/{repo}/commits/{sha}/status",

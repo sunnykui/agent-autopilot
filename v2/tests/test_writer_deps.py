@@ -45,23 +45,46 @@ class WorkDepsScriptTest(unittest.TestCase):
         return done.stdout.decode().split()
 
     def test_cached_dependencies_are_copied_writable_and_stay_out_of_the_patch(self) -> None:
+        # Include a .bin shim, a .cache scratch folder, and a workspace @scope relative symlink.
+        bin_dir = self.cache / "k-web" / "node_modules" / ".bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "tsc").write_text("#!/bin/sh\nexit 0\n")
+        (self.cache / "k-web" / "node_modules" / ".cache").mkdir()
+        scope_dir = self.cache / "k-web" / "node_modules" / "@org"
+        scope_dir.mkdir()
+        (scope_dir / "docs").symlink_to("../../../docs")
+        pnpm_hoist = self.cache / "k-web" / "node_modules" / ".pnpm" / "node_modules" / "@org"
+        pnpm_hoist.mkdir(parents=True)
+        (pnpm_hoist / "docs").symlink_to("../../../../../docs")
+
         said = self.run_script([
             {"dir": "web", "cache": str(self.cache / "k-web")}, {"dir": "api", "cache": str(self.cache / "k-api")},
             {"dir": "docs", "cache": str(self.cache / "missing")},
         ])  # fmt: skip
         self.assertEqual(said, ["ready", "web"])  # api has its own node_modules; docs has no cache tree
-        copied = self.home / "repo" / "web" / "node_modules" / "pkg" / "index.js"
-        self.assertEqual(copied.read_text(), "module k-web\n")
-        copied.write_text("a tool writes here\n")  # writable: the room's own copy
+        nm = self.home / "repo" / "web" / "node_modules"
+        self.assertTrue((nm / "pkg").is_symlink())  # third-party package subtree linked, not physically copied
+        self.assertEqual((nm / "pkg" / "index.js").read_text(), "module k-web\n")
+        self.assertFalse((nm / ".bin" / "tsc").is_symlink())  # shims stay real files so $0 basedir stays in repo/
+        (nm / ".cache" / "eslint.json").write_text("{}\n")  # scratch folders in node_modules are room-writable
+        (nm / ".vite").mkdir()
+        (nm / ".vite" / "deps.json").write_text("{}\n")
+        # Workspace @scope relative symlinks resolve against the writer's live repo/ tree, not the cache.
+        (self.home / "repo" / "docs" / "live.ts").write_text("export const x = 1;\n")
+        self.assertEqual((nm / "@org" / "docs" / "live.ts").read_text(), "export const x = 1;\n")
+        self.assertEqual(
+            (nm / ".pnpm" / "node_modules" / "@org" / "docs" / "live.ts").read_text(), "export const x = 1;\n"
+        )
         self.assertEqual((self.home / "repo" / "api" / "node_modules" / "own.js").read_text(), "the repository's own\n")
         (self.home / "repo" / "web" / "app.js").write_text("change\n")
         patch = sh(self.home, _PATCH, self.baseline)
         self.assertIn("web/app.js", patch)
+        self.assertIn("docs/live.ts", patch)
         self.assertNotIn("node_modules", patch)
 
 
     def test_a_node_modules_without_its_exclude_line_still_stays_out_of_the_patch(self) -> None:
-        # A copy cut short (a time-out) before the exclude line: the patch's own filter keeps it out.
+        # A stage cut short (a time-out) before the exclude line: the patch's own filter keeps it out.
         half = self.home / "repo" / "web" / "node_modules" / "pkg"
         half.mkdir(parents=True)
         (half / "index.js").write_text("half a copy\n")
@@ -72,7 +95,7 @@ class WorkDepsScriptTest(unittest.TestCase):
 
     def test_the_exclude_line_is_written_before_the_copy(self) -> None:
         script = jsprojects.WORK_DEPS
-        self.assertLess(script.index("handle.write"), script.index('"cp", "-R"'))
+        self.assertLess(script.rindex("handle.write"), script.rindex("stage_tree("))
 
 
 class WriterNoteTest(unittest.TestCase):

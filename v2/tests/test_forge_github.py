@@ -825,6 +825,10 @@ class TicketContextReadsTest(GitHubTest):
         runs[0] = {"name": "typecheck", "status": "completed", "conclusion": "failure", "id": 1}
         runs.pop()
         self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # red: no budget spent
+        forge.immediate_pr_checks = {"o/r": True}
+        self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ())  # still skips when already red
+        runs[0] = {"name": "typecheck", "status": "in_progress", "id": 1}
+        self.assertEqual(tuple(forge.unstarted_pr_checks("o/r", SHA, "main")), ("ai-review",))  # parallel while pending
 
 
     def test_failed_checks_surfaces_failing_sibling_subjob_from_same_workflow_run(self) -> None:

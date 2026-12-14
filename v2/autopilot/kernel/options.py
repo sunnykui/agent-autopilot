@@ -486,6 +486,14 @@ BUILTIN = Schema(
             " writes, and any budget the triggered check spends, is the owner's call.",
         ),
         Option(
+            "checks.trigger_immediately",
+            Kind.BOOL,
+            False,
+            "Post checks.trigger_comments as soon as a pull request head is published (in parallel with other"
+            " required checks, unless another required check has already failed) rather than waiting for every"
+            " other required check to finish first. Only the host file sets it.",
+        ),
+        Option(
             "doctor.gate_merges",
             Kind.BOOL,
             True,

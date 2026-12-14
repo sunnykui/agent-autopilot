@@ -259,6 +259,8 @@ class FakeForge:
     blocking_reviews: dict[tuple[str, int, str], list[ReviewNote]] = field(default_factory=dict)
     unresolved_threads: dict[tuple[str, int], list[dict[str, object]]] = field(default_factory=dict)
     resolved_thread_ids: list[str] = field(default_factory=list)
+    reruns: list[tuple[str, str]] = field(default_factory=list)
+    rerun_count: int = 0
     _claim_seq: int = 0
     _fail: tuple[bool, bool] = (False, False)
 
@@ -353,6 +355,10 @@ class FakeForge:
 
     def update_pull_request(self, repo: str, number: int, body: str) -> None:
         self._write(f"edit {repo} #{number}", lambda: self.bodies.__setitem__((repo, number), body))
+
+    def rerun_failed_checks(self, repo: str, sha: str) -> int:
+        self.reruns.append((repo, sha))
+        return self.rerun_count
 
     def comments(self, repo: str, number: int) -> Sequence[str]:
         return tuple(self.notes.get((repo, number), ()))

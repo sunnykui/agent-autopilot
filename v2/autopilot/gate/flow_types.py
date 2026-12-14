@@ -130,6 +130,7 @@ _CLOSING_WORD = re.compile(
 )
 PR_BODY_MAX_CHARS = 12000
 PR_BODY_ONLY_MAX_EDITS = 2
+CI_RETRY_SETTLE_SECONDS = 60  # grace window for a retried CI workflow or comment-triggered check to register
 PR_BODY_SETTLE_SECONDS = 30.0
 PR_BODY_RECHECK_SECONDS = 600.0
 PR_NOTES_KEPT = 500  # how many comment ids are remembered as handed over
@@ -332,6 +333,8 @@ class RepoConfig:
     owner_merges: bool = False  # option merge.by_owner: every change waits for the owner to merge it
     owner_comments: bool = False  # option notify.issue_comments: a ticket waiting for the owner says so on its issue
     trigger_comments: tuple[str, ...] = ()  # option checks.trigger_comments: asks for PR-only checks nothing started
+    trigger_immediately: bool = False  # option checks.trigger_immediately: post trigger_comments in parallel
+    pr_only_checks: tuple[str, ...] = ()  # option checks.pr_only: required checks that only run on PRs
     e2e_rules: e2e.E2eConfig = field(default_factory=lambda: e2e.E2eConfig())  # end-to-end specs for browser cases
     handoff: bool = False  # another host accepts its merged tickets ([repos."x".acceptance] handoff = true)
     decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
@@ -695,6 +698,14 @@ class _FlowBase:
         def _rework(self, ticket: str, feedback: list[str], hints: Sequence[str] = ()) -> Step:
             ...
         def _trigger_checks(self, ticket: str, cfg: RepoConfig, number: int, head: str) -> None:
+            ...
+        def _post_trigger_comments(
+            self, ticket: str, cfg: RepoConfig, number: int, tag_suffix: str, *, waiting: Sequence[str] = ()
+        ) -> bool:
+            ...
+        def _retry_failed_ci(
+            self, ticket: str, cfg: RepoConfig, number: int, head: str, facts: Mapping[str, object]
+        ) -> bool:
             ...
         def _ci_pending(self, ticket: str, head: str) -> None:
             ...

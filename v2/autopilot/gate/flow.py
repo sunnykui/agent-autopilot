@@ -1773,6 +1773,8 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             published_deferred=deferred, published_pr_body=custom_body, **kept,
         )
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason=f"pull request #{pull.number}")
+        if cfg.trigger_comments and cfg.trigger_immediately:
+            self._trigger_checks(ticket, cfg, pull.number, candidate.head_sha)
         return Step.PUBLISHED
 
     def _verify_specs(self, cfg: RepoConfig, candidate: Candidate) -> list[str]:

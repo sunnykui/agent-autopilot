@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ from autopilot.kernel.interfaces import (
     BranchProtection,
     Budget,
     CheckState,
+    FailedCheck,
     ForgeRejected,
     ReviewNote,
     Sandbox,
@@ -92,7 +94,7 @@ class RequiredChecksTest(unittest.TestCase):
 
 
 class TriggerChecksTest(FlowFixture):
-    """checks.trigger_comments: a PR-only required check nothing started (meme-sticker's ai-review runs on a
+    """checks.trigger_comments: a PR-only required check nothing started (a repository's ai-review runs on a
     comment) is asked for once per head, through the broker, after every other required check passed."""
 
     def setUp(self) -> None:
@@ -304,6 +306,123 @@ class BotReviewAndTemplateFlowTest(unittest.TestCase):
         self.assertEqual(parse_tier('{"tier": "simple", "why": "copy fix"}'), "simple")
         self.assertEqual(parse_tier('```json\n{"tier": "COMPLEX"}\n```'), "complex")
         self.assertIsNone(parse_tier('{"tier": "unknown"}'))
+
+    def test_trigger_immediately_posts_on_publish_and_retriggers_on_pr_body_refresh(self) -> None:
+        got = BUILTIN.resolve([LayerInput(Layer.HOST, "t", {})]).values
+        self.assertIs(got["checks.trigger_immediately"], False)
+        with self.assertRaises(ConfigError):
+            BUILTIN.resolve([LayerInput(Layer.REPO, "policy", {"checks.trigger_immediately": True})])
+
+        self._add_pr_template()
+        self.t.writer.script = FIX
+        self.t.writer.final_text = (
+            "Implemented.\n<pr-body>\n## 改了什么\nRefs #1\n## Quality pass\n- Q1: draft\n</pr-body>"
+        )
+        # Make FakeForge report ai-review as unstarted on any fresh head while checks are pending.
+        self.t.forge.unstarted_pr_checks = lambda repo, sha, base_branch: ("ai-review",)  # type: ignore[method-assign]
+        flow = self.t.flow()
+        flow.repos = {
+            REPO: dataclasses.replace(
+                flow.repos[REPO],
+                trigger_comments=("/review",),
+                trigger_immediately=True,
+                pr_only_checks=("ai-review",),
+            )
+        }
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+        notes = list(self.t.forge.notes.get((REPO, 1), []))
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("/review\n"))
+        self.assertIn(f"<!-- ap-trigger:0:{head} -->", notes[0])
+
+        # Now ai-review completes green on check-run but requests a PR-body-only Q1 fix on the same head.
+        self.t.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.t.forge.reviews[(REPO, 1)] = [
+            ReviewNote("review:20", "github-actions[bot]", "Fix Q1 prefix in Quality pass.", head, "")
+        ]
+        self.t.forge.blocking_reviews[(REPO, 1, head)] = [
+            ReviewNote("review:20", "github-actions[bot]", "Fix Q1 prefix in Quality pass.", head, "")
+        ]
+        self.t.writer.script = "true"  # no code change -> PR-body-only refresh on same head
+        self.t.writer.final_text = (
+            "Updated body.\n<pr-body>\n## 改了什么\nRefs #1\n## Quality pass\n- Q1: checked — ok.\n</pr-body>"
+        )
+        self.assertEqual(flow.run_once(), [(TICKET, Step.REWORK), (TICKET, Step.PUBLISHED)])
+        notes = list(self.t.forge.notes.get((REPO, 1), []))
+        self.assertEqual(len(notes), 2)
+        self.assertIn(f"<!-- ap-trigger:0:{head}:body:1 -->", notes[1])
+
+    def test_failed_pr_only_check_without_review_findings_retries_once_before_rework(self) -> None:
+        self.t.writer.script = FIX
+        flow = self.t.flow()
+        flow.repos = {
+            REPO: dataclasses.replace(
+                flow.repos[REPO],
+                trigger_comments=("/review",),
+                pr_only_checks=("ai-review",),
+            )
+        }
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+
+        # ai-review check-run crashes internally (e.g. run-codex step failure) with zero review findings.
+        self.t.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.t.forge.failures[(REPO, head)] = [FailedCheck("ai-review", "AI Review failed for PR #1.")]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(len(self.t.writer.started), 1)  # no writer rework charged!
+        notes = list(self.t.forge.notes.get((REPO, 1), []))
+        self.assertEqual(len(notes), 1)
+        self.assertIn(f"<!-- ap-trigger:0:{head}:retry:1 -->", notes[0])
+
+        # Within 60s startup grace window before GitHub creates the new in_progress check-run -> stays PENDING.
+        self.t.now[0] += 10.0
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(len(self.t.writer.started), 1)
+
+        # New check-run appears as PENDING, then passes -> merges cleanly without ever waking the writer.
+        self.t.forge.checks[(REPO, head)] = CheckState.PENDING
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.t.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(TICKET, Step.MERGED)])
+        self.assertEqual(len(self.t.writer.started), 1)
+
+    def test_transient_ci_runner_failure_reruns_once_while_compile_failure_reworks_immediately(self) -> None:
+        self.t.writer.script = FIX
+        flow = self.t.flow()
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+
+        # 1) Transient runner network glitch -> calls rerun_failed_checks once and waits.
+        self.t.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.t.forge.failures[(REPO, head)] = [
+            FailedCheck("typecheck", "ERR_PNPM_FETCH_429 ETIMEDOUT registry.npmjs.org")
+        ]
+        self.t.forge.rerun_count = 1
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(self.t.forge.reruns, [(REPO, head)])
+        self.assertEqual(len(self.t.writer.started), 1)
+
+        # If the rerun starts (PENDING) and then fails a second time -> stops retrying and reworks immediately.
+        self.t.forge.checks[(REPO, head)] = CheckState.PENDING
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.t.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.t.writer.script = "echo '# fix2' >> calc.py"
+        self.assertEqual(flow.run_once(), [(TICKET, Step.REWORK), (TICKET, Step.PUBLISHED)])
+        head2 = self.t.head_of(TICKET)
+        self.assertNotEqual(head2, head)
+
+        # 2) Real TypeScript compile error on head2 -> zero rerun, immediate rework!
+        self.t.forge.reruns.clear()
+        self.t.forge.checks[(REPO, head2)] = CheckState.FAILED
+        self.t.forge.failures[(REPO, head2)] = [
+            FailedCheck(
+                "typecheck", "src/app.ts(12,5): error TS2322: Type 'number' is not assignable to type 'string'."
+            )
+        ]
+        self.t.writer.script = "echo '# fix3' >> calc.py"
+        self.assertEqual(flow.run_once(), [(TICKET, Step.REWORK), (TICKET, Step.PUBLISHED)])
+        self.assertEqual(self.t.forge.reruns, [])
 
 
 if __name__ == "__main__":

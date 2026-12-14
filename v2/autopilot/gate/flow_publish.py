@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Mapping, Sequence
 
 from autopilot.gate import checklist
@@ -18,6 +19,7 @@ from autopilot.gate.flow_types import (
     _BOT_REVIEWERS,
     _OWNER_MERGE_WALK,
     CHECKS,
+    CI_RETRY_SETTLE_SECONDS,
     DEFERRED_NOTE,
     DIFF_HINT_BYTES,
     MAX_BASE_RED_WAITS,
@@ -46,6 +48,7 @@ from autopilot.gate.review import (
 from autopilot.gate.text import closing_keyword
 from autopilot.kernel.interfaces import (
     CheckState,
+    FailedCheck,
     ForgeRejected,
     ForgeTemporaryError,
     ReviewNote,
@@ -54,6 +57,39 @@ from autopilot.kernel.interfaces import (
 from autopilot.kernel.ledger import EventKind, IntentStatus, LedgerError, SlotsFull, Verdict
 from autopilot.kernel.redact import redact
 from autopilot.kernel.states import State
+
+_TRANSIENT_CI_LOG = re.compile(
+    r"ETIMEDOUT|ECONNRESET|EAI_AGAIN|ENOTFOUND|socket hang up|TLS handshake timeout"
+    r"|\b50[234]\b\s+(?:Bad Gateway|Service Unavailable|Gateway Time-?out)"
+    r"|runner has received a shutdown signal|lost communication with the server"
+    r"|The hosted runner:? .* lost communication|The operation was canceled"
+    r"|ERR_PNPM_FETCH_|rate limit|overloaded|\bAPI Error\b",
+    re.IGNORECASE,
+)
+_DEFINITE_CODE_FAILURE = re.compile(
+    r"\berror TS\d+:|AssertionError|\bSyntaxError:|\bReferenceError:|\bTypeError:"
+    r"|ESLint found|code style issues found|FAIL\s+\S+\.(?:test|spec)\.",
+)
+_PERMANENT_CI_REJECTION = re.compile(r"oversized PR", re.IGNORECASE)
+
+
+def _is_retryable_ci_failure(cfg: RepoConfig, failed: Sequence[FailedCheck]) -> bool:
+    """Whether every failed required check looks like an execution/runner glitch rather than a code defect."""
+    if not failed:
+        return False
+    pr_only = set(cfg.pr_only_checks)
+    for item in failed:
+        log = (item.log_tail or "").strip()
+        if item.name in pr_only and cfg.trigger_comments:
+            if _PERMANENT_CI_REJECTION.search(log):
+                return False
+            continue
+        if _DEFINITE_CODE_FAILURE.search(log):
+            return False
+        if not log or _TRANSIENT_CI_LOG.search(log):
+            continue
+        return False
+    return True
 
 
 class FlowPublishMixin(_FlowBase):
@@ -128,6 +164,9 @@ class FlowPublishMixin(_FlowBase):
             if step is not None:
                 return step
         if checks is CheckState.PENDING:
+            retry_fact = facts.get("ci_retry")
+            if isinstance(retry_fact, dict) and retry_fact.get("head") == head and not retry_fact.get("started"):
+                self._fact(ticket, ci_retry={**retry_fact, "started": True})
             if pull.mergeable is False:
                 # The change no longer merges into its base: the code host starts no CI on a conflicting pull
                 # request, so waiting only runs into the CI timeout (app #307 waited 1.5 hours). When the base
@@ -157,6 +196,16 @@ class FlowPublishMixin(_FlowBase):
                 # It waited for the base to recover, and the base has moved: the change is brought up to it first
                 # (its own checks then run again) before the writer is blamed.
                 return self._sync_base(ticket, cfg, running=False, why="")
+            if hasattr(self.forge, "changes_requested"):
+                with contextlib.suppress(ForgeTemporaryError, ForgeRejected):
+                    blocking_on_fail = self.forge.changes_requested(cfg.repo, number, head)
+                    if blocking_on_fail:
+                        seen_notes = set(_texts(self.ledger.facts(ticket).get("pr_notes_seen")))
+                        unseen = [n for n in blocking_on_fail if n.key not in seen_notes]
+                        if unseen:
+                            return self._rework_from_notes(ticket, cfg, number, unseen, seen_notes)
+            if self._retry_failed_ci(ticket, cfg, number, head, facts):
+                return Step.PENDING
             ci_fb, ci_hints, ci_reasons = self._ci_feedback_with_reasons(ticket, cfg, head)
             self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL, detail={"reasons": ci_reasons})
             return self._rework(ticket, ci_fb, ci_hints)
@@ -461,7 +510,7 @@ class FlowPublishMixin(_FlowBase):
             summary += f"\n\n{DEFERRED_NOTE}\n" + "\n".join(f"- {line}" for line in deferred)
         summary += "\n\n---\n\n" + pr_body
         try:
-            self.broker.open_pull_request(
+            pull = self.broker.open_pull_request(
                 cfg.repo, branch, cfg.base_branch, ticket_id=ticket, issue=number,
                 title=f"autopilot: {title}"[:200], summary=summary, generation=self.ledger.generation(),
                 refresh_body=True,
@@ -473,15 +522,18 @@ class FlowPublishMixin(_FlowBase):
         except (Refused, ForgeRejected) as error:
             return self._wait_human(ticket, f"could not update pull request body: {error}")
         self._resolve_pending_threads(ticket, cfg, facts)
+        edit_n = _int(facts.get("pr_body_only_edits")) + 1
         rerun = getattr(self.forge, "rerun_failed_checks", None)
         if callable(rerun):
             with contextlib.suppress(ForgeTemporaryError, ForgeRejected):
                 rerun(cfg.repo, head)
+        if cfg.trigger_comments:
+            self._post_trigger_comments(ticket, cfg, pull.number, f"{head}:body:{edit_n}")
         self._fact(
             ticket,
             pr_body=pr_body,
             published_pr_body=pr_body,
-            pr_body_only_edits=_int(facts.get("pr_body_only_edits")) + 1,
+            pr_body_only_edits=edit_n,
             pr_body_refreshed_at=self.clock(),
             pr_body_refreshed_head=head,
             pr_notes_pending=None,
@@ -540,34 +592,85 @@ class FlowPublishMixin(_FlowBase):
 
     # -- keeping up with the base, a red base, remote CI (SPEC §5.1, §5.4) ---------------------------------
 
+    def _post_trigger_comments(
+        self, ticket: str, cfg: RepoConfig, number: int, tag_suffix: str, *, waiting: Sequence[str] = ()
+    ) -> bool:
+        """Post ``cfg.trigger_comments`` on PR ``number`` with dedup ``tag_suffix``; True once every comment is sent."""
+        if not cfg.trigger_comments:
+            return False
+        generation = self.ledger.generation()
+        try:
+            posted = self.forge.comments(cfg.repo, number)
+        except (ForgeTemporaryError, ForgeRejected):
+            return False
+        try:
+            for index, text in enumerate(cfg.trigger_comments):
+                tag = f"<!-- ap-trigger:{index}:{tag_suffix} -->"
+                if not any(tag in body for body in posted):
+                    self.broker.comment(cfg.repo, number, f"{text}\n\n{tag}", ticket_id=ticket, generation=generation)
+        except (ForgeTemporaryError, OutcomeUnknown, LedgerError):
+            return False  # again on a later pass; the tags keep a sent comment from being sent twice
+        except (Refused, ForgeRejected) as error:
+            if waiting:
+                self._notify(ticket, f"checks not triggered {tag_suffix[:12]}", (
+                    f"{', '.join(waiting)} did not start on {tag_suffix[:12]} and asking for it on pull request"
+                    f" #{number} was refused: {str(error)[:200]}. Start it by hand; the ticket keeps waiting for it"
+                ), urgent=False)  # fmt: skip
+                return True
+            return False
+        return True
+
     def _trigger_checks(self, ticket: str, cfg: RepoConfig, number: int, head: str) -> None:
-        """Option checks.trigger_comments: once every other required check of ``head`` passed and a PR-only one
-        never started (it runs only when asked in a comment), post the configured comments through the broker,
-        once per head. Each carries a tag naming the head, so a comment sent but not recorded is never sent twice;
-        one the code host refuses is reported once and the ticket keeps waiting as before."""
+        """Option checks.trigger_comments: when a PR-only required check of ``head`` never started (once other
+        required checks passed, or immediately when ``checks.trigger_immediately`` is on), post the configured
+        comments through the broker once per head."""
         if self.ledger.facts(ticket).get("checks_triggered") == head:
             return
-        generation = self.ledger.generation()
         try:  # reading is not asking: a read refused or lost is tried again, never taken for a refused comment
             waiting = self.forge.unstarted_pr_checks(cfg.repo, head, cfg.base_branch)
-            posted = self.forge.comments(cfg.repo, number) if waiting else []
         except (ForgeTemporaryError, ForgeRejected):
             return
         if not waiting:
             return
+        if self._post_trigger_comments(ticket, cfg, number, head, waiting=waiting):
+            self._fact(ticket, checks_triggered=head)
+
+    def _retry_failed_ci(
+        self, ticket: str, cfg: RepoConfig, number: int, head: str, facts: Mapping[str, object]
+    ) -> bool:
+        """Retry transient CI runner crashes or failed comment-triggered PR checks once per head before rework."""
+        retry = facts.get("ci_retry")
+        now = self.clock()
+        if isinstance(retry, dict) and retry.get("head") == head:
+            # Wait only while the retried workflow or comment-triggered check-run has not registered as pending yet.
+            return bool(
+                not retry.get("started") and now - float(str(retry.get("at") or 0.0)) < CI_RETRY_SETTLE_SECONDS
+            )
         try:
-            for index, text in enumerate(cfg.trigger_comments):
-                tag = f"<!-- ap-trigger:{index}:{head} -->"
-                if not any(tag in body for body in posted):
-                    self.broker.comment(cfg.repo, number, f"{text}\n\n{tag}", ticket_id=ticket, generation=generation)
-        except (ForgeTemporaryError, OutcomeUnknown, LedgerError):
-            return  # again on a later pass; the tags keep a sent comment from being sent twice
-        except (Refused, ForgeRejected) as error:
-            self._notify(ticket, f"checks not triggered {head[:12]}", (
-                f"{', '.join(waiting)} did not start on {head[:12]} and asking for it on pull request #{number}"
-                f" was refused: {str(error)[:200]}. Start it by hand; the ticket keeps waiting for it"
-            ), urgent=False)  # fmt: skip
-        self._fact(ticket, checks_triggered=head)
+            failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+        except ForgeTemporaryError:
+            return True  # try reading again on the next pass before blaming the writer
+        except ForgeRejected:
+            return False
+        if not _is_retryable_ci_failure(cfg, failed):
+            return False
+        pr_only = set(cfg.pr_only_checks)
+        dispatched = False
+        rerun = getattr(self.forge, "rerun_failed_checks", None)
+        if callable(rerun) and any(item.name not in pr_only for item in failed):
+            with contextlib.suppress(ForgeTemporaryError, ForgeRejected):
+                if rerun(cfg.repo, head) > 0:
+                    dispatched = True
+        if (
+            cfg.trigger_comments
+            and any(item.name in pr_only for item in failed)
+            and self._post_trigger_comments(ticket, cfg, number, f"{head}:retry:1")
+        ):
+            dispatched = True
+        if not dispatched:
+            return False
+        self._fact(ticket, ci_retry={"head": head, "at": now, "started": False})
+        return True
 
     def _ci_pending(self, ticket: str, head: str) -> None:
         """Remote checks that stay pending: the owner hears once after ``ci_pending_notice_seconds``; the ticket
