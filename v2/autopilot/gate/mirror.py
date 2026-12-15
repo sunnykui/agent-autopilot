@@ -185,6 +185,12 @@ class Mirror:
         _mode, kind, _oid = found.split(b"\t", 1)[0].decode().split(" ")
         return kind == "tree"
 
+    def contains_text(self, commit: str, needle: str) -> bool:
+        """Whether any non-binary tracked file at ``commit`` contains ``needle`` literally."""
+        if not needle:
+            return False
+        return bool(self._git("grep", "-I", "-l", "-F", "-m", "1", "--", needle, commit, ok=(0, 1)))
+
     def overlay(self, base: str, source: str, paths: Sequence[str]) -> str:
         """The tree of ``base`` with ``paths`` taken from ``source`` (added, replaced or removed)."""
         with tempfile.TemporaryDirectory(prefix="index.", dir=self.git_dir) as scratch:

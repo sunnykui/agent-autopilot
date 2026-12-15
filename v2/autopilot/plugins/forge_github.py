@@ -52,6 +52,8 @@ _SHA = re.compile(r"^[0-9a-f]{40}$")
 _CLAIMS = "refs/autopilot/claims/"
 TRUSTED_REVIEW_BOTS = frozenset({"github-actions[bot]", "github-actions"})
 _LESSONS = "refs/autopilot/lessons/"
+_MEMORY_REF = "refs/autopilot/memory/v2"
+_MEMORY_TEXT_LIMIT = 128_000
 _HOST_KEY = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
 _LESSON_TEXT_LIMIT = 32_000
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -1042,6 +1044,46 @@ class GitHubForge:
                 raise ForgeTemporaryError(f"lessons {host}: {_tail(made.stderr)}")
         self._claim_ref_push(repo, git_dir, f"--force-with-lease={ref}:{expected or ''}", f"{oid}:{ref}")
         self._lesson_texts[oid] = text
+        return oid
+
+    def memory_ref(self, repo: str) -> ClaimRef | None:
+        git_dir = self.mirrors(repo)
+        listed = self._run_git(git_dir, "ls-remote", self._url(repo), _MEMORY_REF)
+        if listed.returncode != 0:
+            raise ForgeTemporaryError(f"memory of {repo}: {_tail(listed.stderr)}")
+        oid = ""
+        for line in listed.stdout.decode("utf-8", "replace").splitlines():
+            cand_oid, _, name = line.partition("\t")
+            if name == _MEMORY_REF and _SHA.match(cand_oid):
+                oid = cand_oid
+                break
+        if not oid:
+            return None
+        for _ in range(2):
+            shown = self._run_git(git_dir, "cat-file", "commit", oid)
+            if shown.returncode == 0:
+                text = shown.stdout.decode("utf-8", "replace").partition("\n\n")[2][:_MEMORY_TEXT_LIMIT]
+                return ClaimRef(oid, text)
+            self._run_git(
+                git_dir, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                "--no-auto-gc", "--no-auto-maintenance", self._url(repo), oid,
+            )
+        raise ForgeTemporaryError(f"memory of {repo}: commit {oid[:12]} could not be read")
+
+    def put_memory_ref(self, repo: str, text: str, *, expected: str | None) -> str:
+        if expected is not None and not _SHA.match(expected):
+            raise ValueError("bad commit id")
+        git_dir = self.mirrors(repo)
+        made = self._run_git(git_dir, "commit-tree", _EMPTY_TREE, "-m", text, identity=True)
+        oid = made.stdout.decode().strip()
+        if made.returncode != 0 or not _SHA.match(oid):
+            self._run_git(git_dir, "hash-object", "-t", "tree", "-w", "--stdin")
+            made = self._run_git(git_dir, "commit-tree", _EMPTY_TREE, "-m", text, identity=True)
+            oid = made.stdout.decode().strip()
+            if made.returncode != 0 or not _SHA.match(oid):
+                raise ForgeTemporaryError(f"memory {repo}: {_tail(made.stderr)}")
+        lease = f"--force-with-lease={_MEMORY_REF}:{expected or ''}"
+        self._claim_ref_push(repo, git_dir, lease, f"{oid}:{_MEMORY_REF}")
         return oid
 
     def _claim_ref_push(self, repo: str, git_dir: Path, lease: str, refspec: str) -> None:

@@ -612,5 +612,25 @@ BUILTIN = Schema(
             " text) and retirements when statistical thresholds are met.",
             stricter=Stricter.FALSE,
         ),
+        Option(
+            "retro.dream_min_lessons",
+            Kind.INT,
+            6,
+            "Unconsolidated repository lessons before an idle Dreaming consolidation pass runs.",
+            minimum=1,
+            maximum=50,
+            stricter=Stricter.LOWER,
+            tunable=True,
+        ),
+        Option(
+            "retro.dream_max_minutes",
+            Kind.INT,
+            10,
+            "Longest offline Dreaming memory consolidation pass.",
+            minimum=1,
+            maximum=30,
+            stricter=Stricter.LOWER,
+            tunable=True,
+        ),
     )
 )

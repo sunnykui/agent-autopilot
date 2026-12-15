@@ -57,6 +57,7 @@ from autopilot.gate.broker import Broker
 from autopilot.gate.claims import HOST_ID, ClaimBook
 from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
 from autopilot.gate.doctor import Doctor, RepoSpec, read_mounts, renews_itself
+from autopilot.gate.dream import Dreamer
 from autopilot.gate.e2e import E2eConfig
 from autopilot.gate.executor import BUILT_IN_PROTECTED, PatchRules, WriteExecutor
 from autopilot.gate.flow import PYTHON_TESTS, Limits, RepoConfig, TicketFlow
@@ -75,6 +76,8 @@ from autopilot.gate.routines import Routines
 from autopilot.gate.routines import parse as parse_routines
 from autopilot.gate.testcheck import LIVE_DEPS_CACHE, RunCache, TestChecker, TestRules
 from autopilot.gate.verify import Environment, RoomVerifier
+from autopilot.gate.workers import ticket_lock
+from autopilot.kernel import locks
 from autopilot.kernel.config import ConfigError, Value
 from autopilot.kernel.interfaces import (
     AgentAdapter,
@@ -140,6 +143,7 @@ class Gate:
     brake: Brake | None = None  # the quality brake: merging pauses when what was merged turns out bad (SPEC §6.5)
     doctor: Doctor | None = None  # host and repository checks; a blocking finding holds merges (SPEC §6.5)
     lesson_sync: LessonSync | None = None  # shares sanitized lessons across peer hosts via git refs
+    dreamer: Dreamer | None = None  # offline memory consolidation when the host is idle
 
 
 def build(path: Path) -> Gate:
@@ -527,6 +531,23 @@ def build(path: Path) -> Gate:
         else None,
         brake=brake, doctor=doctor,
         lesson_sync=LessonSync(ledger, forge, host_id, lambda: sorted(repos), _now) if host_id else None,
+        dreamer=Dreamer(
+            ledger=ledger,
+            mirrors=mirror,
+            rooms=rooms,
+            agents=tuple({a.name: a for a in (*analysts, *reviewers)}.values()),
+            repos=lambda: sorted(repos),
+            base_branch=lambda r: repos[r].base_branch,
+            snapshot_bytes=lambda r: number(per_repo[r], "snapshot.max_bytes"),
+            busy=lambda: (
+                pressure.busy() is not None
+                or any(locks.is_held(ticket_lock(ledger, t)) for t in ledger.tickets())
+            ),
+            host_id=host_id or "local",
+            min_new_lessons=number(host, "retro.dream_min_lessons"),
+            timeout_seconds=60 * number(host, "retro.dream_max_minutes"),
+            clock=_now,
+        ),
     )  # fmt: skip
 
 

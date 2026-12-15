@@ -29,6 +29,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
+from autopilot.gate.dream import current_memory
 from autopilot.gate.executor import is_protected
 from autopilot.gate.investigate import (
     EVIDENCE_CHARS,
@@ -40,7 +41,7 @@ from autopilot.gate.investigate import (
 )
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.review import extract_final_json, fence_for
-from autopilot.gate.rooms import precheck_login, stage_snapshot, stage_ticket_files
+from autopilot.gate.rooms import precheck_login, stage_memory_files, stage_snapshot, stage_ticket_files
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     AgentResult,
@@ -416,7 +417,12 @@ class Analyst:
         try:
             stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(base), max_bytes=self.snapshot_bytes))
             stage_ticket_files(room, files or {})  # the ticket's images, next to the repository
+            repo_name = ticket.partition("#")[0]
+            memory_book = current_memory(self.ledger, repo_name) if repo_name else None
+            if memory_book is not None:
+                stage_memory_files(room, memory_book.as_files())
             hints = (f"The ticket as filed:\n{body}", *((context,) if context else ()),
+                     *((memory_book.for_prompt(),) if memory_book is not None else ()),
                      *((_prior_hint(prior),) if prior is not None else ()), *extra)  # fmt: skip
             note = protected_note(protected_named(f"{title}\n{body}\n{context}", protected))
             task = TaskPackage(

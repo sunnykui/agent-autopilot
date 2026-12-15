@@ -88,6 +88,19 @@ def parser() -> argparse.ArgumentParser:
     checks_seed.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
     checks_seed.add_argument("repo", help="repository, for example owner/name")
     checks_seed.add_argument("file", type=Path, help="seed file, see install/checklist.seeds.example.toml")
+    mem = commands.add_parser("memory", help="four-layer repository memory and offline Dreaming").add_subparsers(
+        dest="action", required=True
+    )
+    mem_list = mem.add_parser("list", help="memory status, consolidated topics and pending lessons per repository")
+    mem_list.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    mem_show = mem.add_parser("show", help="print a repository's index.md and consolidated topic guides")
+    mem_show.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    mem_show.add_argument("repo", help="repository, for example owner/name")
+    mem_show.add_argument("--topic", default="", help="optional topic slug (default: index.md and all topics)")
+    mem_dream = mem.add_parser("dream", help="run an offline Dreaming consolidation pass now")
+    mem_dream.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    mem_dream.add_argument("--repo", default="", help="consolidate only this repository")
+    mem_dream.add_argument("--force", action="store_true", help="run even below retro.dream_min_lessons")
     approve = commands.add_parser("approve", help="the owner's signed approvals (SPEC §3)").add_subparsers(
         dest="action", required=True
     )
@@ -141,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
         return _approve(args)
     if args.command == "checklist":
         return _checklist_seed(args.config, args.repo, args.file) if args.action == "seed" else _checklist(args.config)
+    if args.command == "memory":
+        return _memory(args)
     if args.command == "doctor":
         return _doctor(args.config)
     if args.command == "brake":
@@ -305,7 +320,7 @@ def _pass(gate: Gate, workers: Workers, *, once: bool) -> None:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
     if gate.delivery is not None:
         gate.delivery.run_once()
-    for part in (gate.acceptance, gate.routines, getattr(gate, "lesson_sync", None)):
+    for part in (gate.acceptance, gate.routines, getattr(gate, "dreamer", None), getattr(gate, "lesson_sync", None)):
         if part is None:
             continue
         try:
@@ -349,6 +364,56 @@ def _tickets(config: Path) -> int:
     for name in gate.ledger.tickets():
         current = gate.ledger.ticket(name)
         print(f"{name}\t{current.state.value}\t{current.wake or ''}")
+    return 0
+
+
+def _memory(args: argparse.Namespace) -> int:
+    from autopilot.gate.dream import current_memory, unconsolidated_lessons
+    from autopilot.gate.retro import lessons_in
+    from autopilot.wiring import build
+
+    gate = build(args.config)
+    if args.action == "list":
+        for repo in sorted(gate.flow.repos):
+            all_l = lessons_in(gate.ledger, repo)
+            book = current_memory(gate.ledger, repo)
+            pend = unconsolidated_lessons(gate.ledger, repo, book)
+            if book is None:
+                print(f"{repo}\tno MemoryBook yet\tlessons={len(all_l)}\tpending={len(pend)}")
+            else:
+                topics = ",".join(s for s, _ in book.topics) or "-"
+                print(
+                    f"{repo}\tv{book.version} (base {book.base_sha[:10]}, host {book.host})\t"
+                    f"topics={topics}\tcovered={len(book.covered_lessons)}\tretired={len(book.retired_lessons)}\t"
+                    f"pending={len(pend)}"
+                )
+        return 0
+    if args.action == "show":
+        book = current_memory(gate.ledger, args.repo)
+        if book is None:
+            print(f"no MemoryBook for {args.repo}", file=sys.stderr)
+            return 1
+        if args.topic:
+            body = book.topic_map().get(args.topic)
+            if body is None:
+                print(f"no topic {args.topic!r} in {args.repo}", file=sys.stderr)
+                return 1
+            print(body)
+            return 0
+        print("=== .autopilot-memory/index.md ===")
+        print(book.index_md)
+        for slug, body in book.topics:
+            print(f"\n=== .autopilot-memory/{slug}.md ===")
+            print(body)
+        return 0
+    assert gate.dreamer is not None
+    notes = gate.dreamer.run_once(force=bool(args.force), only_repo=str(args.repo or ""))
+    if gate.lesson_sync is not None and notes:
+        notes += gate.lesson_sync.run_once(force=True)
+    for note in notes:
+        print(note)
+    if not notes:
+        print("nothing to consolidate (use --force to consolidate below retro.dream_min_lessons)")
     return 0
 
 

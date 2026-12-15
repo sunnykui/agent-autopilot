@@ -25,6 +25,7 @@ REPO_DIR = "repo"
 # refuse paths outside the working directory), and kept out of every patch twice: ``.git/info/exclude`` and the
 # patch's own path filter below.
 FILES_DIR = ".ticket-files"
+MEMORY_DIR = ".autopilot-memory"
 _STAGE_SECONDS = 300
 
 # Unpack the snapshot and make it the starting commit the writer's work is compared against.
@@ -50,8 +51,10 @@ CACHE_PATTERNS = ("**/__pycache__/**", "**/*.py[cod]", "**/.pytest_cache/**", "*
 DEPS_PATTERNS = ("**/node_modules/**",)
 # ``.ap2-task.md``: where ap2-agy puts a prompt too long for one argument; a run killed at its time limit leaves it
 # behind (2026-12-09 review), and it is never part of a change.
-_EXCLUDE = " ".join(f"':(glob,exclude){p}'"
-                    for p in (*CACHE_PATTERNS, *DEPS_PATTERNS, f"{FILES_DIR}/**", ".ap2-task.md"))
+_EXCLUDE = " ".join(
+    f"':(glob,exclude){p}'"
+    for p in (*CACHE_PATTERNS, *DEPS_PATTERNS, f"{FILES_DIR}/**", f"{MEMORY_DIR}/**", ".ap2-task.md")
+)
 _PATCH = (
     f"cd {REPO_DIR} && git add -A && git diff --cached --binary --no-color --no-ext-diff \"$1\" -- . {_EXCLUDE}"
 )
@@ -112,6 +115,36 @@ def stage_ticket_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
     ignore = f"{REPO_DIR}/.git/info"
     _sh(sandbox, f"mkdir -p {target} && tar -x -C {target} --no-same-owner -f -"
                  f' && {{ [ ! -d {ignore} ] || echo "/{FILES_DIR}/" >> {ignore}/exclude; }}', stdin=data.getvalue())
+
+
+_MEMORY_FILE = re.compile(r"(?:index|[a-z0-9]+(?:-[a-z0-9]+)*)\.md")
+
+
+def stage_memory_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
+    """Put consolidated repository memory notes in ``repo/.autopilot-memory/`` as read-only files.
+
+    Never part of a patch: git ignores the folder inside the room, ``collect_patch`` excludes it, and the patch
+    gate protects the path as defense in depth. Only ``index.md`` and kebab-case ``<topic>.md`` names are accepted.
+    """
+    if not files:
+        return
+    for name in files:
+        if len(name) > 48 or not _MEMORY_FILE.fullmatch(name):
+            raise IsolationError(f"not a memory file name: {name!r}")
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w") as archive:
+        for name, content in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(content), 0o444
+            archive.addfile(info, io.BytesIO(content))
+    target = f"{REPO_DIR}/{MEMORY_DIR}"
+    ignore = f"{REPO_DIR}/.git/info"
+    _sh(
+        sandbox,
+        f"mkdir -p {target} && tar -x -C {target} --no-same-owner -f -"
+        f' && {{ [ ! -d {ignore} ] || echo "/{MEMORY_DIR}/" >> {ignore}/exclude; }}',
+        stdin=data.getvalue(),
+    )
 
 
 def stage_workspace(sandbox: Sandbox, snapshot: bytes, *, base_patch: bytes = b"") -> str:

@@ -16,11 +16,15 @@ import json
 import posixpath
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import TypeGuard
+from typing import TYPE_CHECKING, TypeGuard
 
 from autopilot.gate.review import BLOCKING, CATEGORIES, fence_for
+from autopilot.gate.rooms import stage_snapshot
+
+if TYPE_CHECKING:
+    from autopilot.gate.mirror import Mirror
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     Budget,
@@ -315,6 +319,33 @@ def scope_of(paths: Sequence[str]) -> str:
     return common if _SAFE_SCOPE.fullmatch(common) else ""
 
 
+MAX_SCOPES = 4
+
+
+def scopes_of(paths: Sequence[str]) -> tuple[str, ...]:
+    """Distinct module directories touched by ``paths`` (up to ``MAX_SCOPES``), avoiding collapse to ``""`` when a
+    monorepo change touches two sibling trees such as an app folder and a shared contract folder."""
+    non_empty = [p for p in paths if p]
+    code_paths = [p for p in non_empty if not _DOC_PATH.search(p)]
+    chosen = code_paths or non_empty
+    raw_dirs: list[str] = []
+    for p in chosen:
+        d = posixpath.dirname(p)
+        if not d or not _SAFE_SCOPE.fullmatch(d):
+            continue
+        parts = d.split("/")
+        # Cluster deep leaf folders under their 3-segment module root when many files change across subtrees.
+        mod = "/".join(parts[:3]) if len(parts) > 3 else d
+        if _SAFE_SCOPE.fullmatch(mod) and mod not in raw_dirs:
+            raw_dirs.append(mod)
+    # Collapse child folders already covered by an ancestor in the list.
+    kept: list[str] = []
+    for cand in sorted(raw_dirs, key=lambda x: (len(x.split("/")), x)):
+        if not any(cand == prev or cand.startswith(prev + "/") for prev in kept):
+            kept.append(cand)
+    return tuple(kept[:MAX_SCOPES])
+
+
 def plain_sentence(text: str) -> str:
     """The lesson text if it is one plain sentence within the limit, else ""."""
     words = " ".join(text.split())
@@ -359,10 +390,14 @@ class Lesson:
     scope: str
     text: str
     source: str
+    scopes: tuple[str, ...] = ()
 
 
-def parse_lessons(text: str, scope: str, source: str) -> list[Lesson]:
+def parse_lessons(
+    text: str, scope: str, source: str, *, scopes: Sequence[str] = ()
+) -> list[Lesson]:
     """Lessons from the last JSON object of the answer; anything malformed is dropped, never repaired."""
+    clean_scopes = tuple(s for s in scopes if s and _SAFE_SCOPE.fullmatch(s))
     for start in [m.start() for m in re.finditer(r"\{", text)][::-1]:
         try:
             value, end = json.JSONDecoder().raw_decode(text, start)
@@ -380,7 +415,9 @@ def parse_lessons(text: str, scope: str, source: str) -> list[Lesson]:
             category = item.get("category")
             words = plain_sentence(item["text"])
             if words:
-                out.append(Lesson(category if category in CATEGORIES else "other", scope, words, source))
+                out.append(
+                    Lesson(category if category in CATEGORIES else "other", scope, words, source, clean_scopes)
+                )
         return out
     return []
 
@@ -388,6 +425,7 @@ def parse_lessons(text: str, scope: str, source: str) -> list[Lesson]:
 def learn(
     numbers_: Numbers, agent: AgentAdapter, rooms: IsolationBackend, ledger: Ledger, *, seconds: int,
     findings: Sequence[str] = (), test_failures: Sequence[str] = (), ci_failures: Sequence[str] = (),
+    mirror: Mirror | None = None, base_sha: str = "", snapshot_bytes: int = 50_000_000,
 ) -> list[Lesson]:  # fmt: skip
     """Ask a model for lessons (only after rework) and store them; the numbers are stored either way.
     ``findings``, ``test_failures`` and ``ci_failures``: reviewer, test-check and CI/verify failure summaries."""
@@ -405,7 +443,15 @@ def learn(
     )  # fmt: skip
     room = rooms.open(Role.REVIEW)
     try:
-        room.run(["mkdir", "-p", "repo"], timeout_seconds=30)  # agents start in repo/; nothing is in it
+        staged_tree = False
+        if mirror is not None and base_sha:
+            try:
+                stage_snapshot(room, mirror.snapshot(mirror.tree_of(base_sha), max_bytes=snapshot_bytes))
+                staged_tree = True
+            except Exception:  # noqa: BLE001 - retrospective stays best-effort if snapshot staging fails
+                staged_tree = False
+        if not staged_tree:
+            room.run(["mkdir", "-p", "repo"], timeout_seconds=30)  # agents start in repo/; nothing is in it
         result = agent.run(room, TaskPackage(numbers_.ticket, prompt, read_only=True), Budget(seconds))
     finally:
         room.close()
@@ -415,7 +461,9 @@ def learn(
         raise LoginUnavailable(f"{agent.name}: the login ran out during the retrospective")
     lessons = []
     if result.end_reason is EndReason.COMPLETED:
-        lessons = parse_lessons(result.final_text, scope_of(numbers_.paths), numbers_.ticket)
+        lessons = parse_lessons(
+            result.final_text, scope_of(numbers_.paths), numbers_.ticket, scopes=scopes_of(numbers_.paths)
+        )
     # The lessons and the mark that the ticket has been looked back on are one transaction: a restart between
     # them would ask the model again and keep every lesson twice. A failure before this point leaves the ticket
     # to be tried again.
@@ -433,6 +481,18 @@ def stored_lesson(raw: object, repo: str) -> TypeGuard[dict[str, object]]:
     return isinstance(raw, dict) and raw.get("repo") == repo and not process_platitude(str(raw.get("text", "")))
 
 
+def _raw_scopes(raw: Mapping[str, object]) -> tuple[str, ...]:
+    items = raw.get("scopes")
+    if not isinstance(items, list):
+        return ()
+    out: list[str] = []
+    for x in items[:MAX_SCOPES]:
+        cleaned = _clean_scope(x)
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return tuple(out)
+
+
 def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
     """Every lesson learned in ``repo``, oldest first (for the checklist, SPEC §7 upgrade ladder, and the report),
     generic process advice left out (:func:`stored_lesson`)."""
@@ -440,7 +500,11 @@ def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
     for event in ledger.events(kind=EventKind.FACT, contains=f'"{LESSON}"'):
         raw = event.payload.get(LESSON)
         if stored_lesson(raw, repo):
-            out.append({k: str(raw[k]) for k in ("category", "scope", "text", "source")})
+            item = {k: str(raw[k]) for k in ("category", "scope", "text", "source")}
+            extra = _raw_scopes(raw)
+            if extra:
+                item["scopes"] = ",".join(extra)
+            out.append(item)
     return out
 
 
@@ -451,10 +515,14 @@ def _lessons_with_timestamps(ledger: Ledger, repo: str) -> list[dict[str, object
         if stored_lesson(raw, repo):
             obs = raw.get("observed_at")
             ts = float(obs) if not isinstance(obs, bool) and isinstance(obs, (int, float)) else event.ts
-            out.append({
+            extra = _raw_scopes(raw)
+            entry: dict[str, object] = {
                 **{k: str(raw[k]) for k in ("category", "scope", "text", "source")},
                 "observed_at": round(ts, 3),
-            })
+            }
+            if extra:
+                entry["scopes"] = list(extra)
+            out.append(entry)
     return out
 
 
@@ -481,7 +549,15 @@ def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float 
             kind = (str(raw["category"]), str(raw["scope"]))
             if now is not None and now - latest[kind] > LESSON_DAYS * 86400:
                 continue
-            found.append(Lesson(str(raw["category"]), str(raw["scope"]), str(raw["text"]), str(raw["source"])))
+            found.append(
+                Lesson(
+                    str(raw["category"]),
+                    str(raw["scope"]),
+                    str(raw["text"]),
+                    str(raw["source"]),
+                    _raw_scopes(raw),
+                )
+            )
             if len(found) >= limit:
                 break
     return found
@@ -497,48 +573,94 @@ def lesson_id(lesson: Lesson) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
+def _matching_depth(lesson: Lesson, paths: Sequence[str]) -> int:
+    """Deepest folder segment count among ``lesson.scope`` and ``lesson.scopes`` covering any path in ``paths``."""
+    best = 0
+    for sc in ((lesson.scope,) if lesson.scope else ()) + lesson.scopes:
+        if sc and any(p == sc or p.startswith(sc + "/") for p in paths):
+            best = max(best, len(sc.split("/")))
+    return best
+
+
 def lessons_for_writer(ledger: Ledger, repo: str, paths: Sequence[str], limit: int, now: float) -> list[Lesson]:
-    """The lessons a writer round gets, newest first: those about a folder the round works in (a folder that is, or
-    holds, one of ``paths``), then whole-repository ones whose kind came from at least ``MIN_SOURCES`` tickets.
-    Nothing else: a lesson about somewhere else, or advice learned once, is read instead of the ticket (2026-12-09)."""
+    """The unconsolidated lessons a writer round gets, newest first: those about a folder the round works in
+    (matching ``scope`` or multi-folder ``scopes``), then whole-repository ones whose kind came from at least
+    ``MIN_SOURCES`` tickets. Lessons already consolidated into or retired by a ``MemoryBook`` are excluded so
+    top-level hints only carry fresh sticky notes learned since the last offline Dreaming pass."""
+    from autopilot.gate.dream import current_memory
+
     alive = lessons_for(ledger, repo, limit=10**6, now=now)
     sources: defaultdict[str, set[str]] = defaultdict(set)
     for lesson in alive:
-        if not lesson.scope:
+        if not lesson.scope and not lesson.scopes:
             sources[lesson.category].add(lesson.source)
-    def here(scope: str) -> bool:
-        return any(p == scope or p.startswith(scope + "/") for p in paths)
 
-    retired = _ineffective_lessons(ledger, repo)
-    if retired:
-        alive = [item for item in alive if lesson_id(item) not in retired]
-    # Prefer deepest matching folder scope first (preserving recency within the same depth), and cap per-source
-    # repetition so one noisy ticket never crowds out all other lessons.
-    scoped_candidates = [item for item in alive if item.scope and here(item.scope)]
-    scoped_candidates.sort(key=lambda x: -len(x.scope.split("/")))
+    book = current_memory(ledger, repo)
+    excluded = set(_ineffective_lessons(ledger, repo))
+    if book is not None:
+        excluded.update(book.covered_lessons)
+        excluded.update(book.retired_lessons)
+    if excluded:
+        alive = [item for item in alive if lesson_id(item) not in excluded]
+
+    scoped_pairs = [(item, _matching_depth(item, paths)) for item in alive]
+    scoped_candidates = [(item, depth) for item, depth in scoped_pairs if depth > 0]
+    scoped_candidates.sort(key=lambda pair: -pair[1])
     scoped: list[Lesson] = []
     per_scoped_src: Counter[str] = Counter()
-    for item in scoped_candidates:
+    for item, _depth in scoped_candidates:
         if per_scoped_src[item.source] < 2:
             per_scoped_src[item.source] += 1
             scoped.append(item)
+    scoped_ids = {lesson_id(x) for x in scoped}
     general: list[Lesson] = []
     seen_general_src: set[str] = set()
     for item in alive:
-        if not item.scope and len(sources[item.category]) >= MIN_SOURCES and item.source not in seen_general_src:
+        if (
+            lesson_id(item) not in scoped_ids
+            and not item.scope
+            and not item.scopes
+            and len(sources[item.category]) >= MIN_SOURCES
+            and item.source not in seen_general_src
+        ):
             seen_general_src.add(item.source)
             general.append(item)
     return (scoped + general)[:limit]
 
 
+def _ticket_review_defect_paths(ledger: Ledger, ticket: str) -> dict[str, list[str]] | None:
+    """Blocking review finding paths by category on ``ticket``, or ``None`` if no review evidence events exist."""
+    latest: dict[tuple[object, object], object] = {}
+    saw_review = False
+    for event in ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+        payload = event.payload
+        if payload.get("kind") == "review":
+            saw_review = True
+            latest[(payload.get("head_sha"), payload.get("family"))] = payload.get("findings")
+    if not saw_review:
+        return None
+    by_cat: dict[str, list[str]] = defaultdict(list)
+    for findings in latest.values():
+        for item in findings if isinstance(findings, list) else []:
+            if isinstance(item, dict) and item.get("severity") in BLOCKING:
+                cat = str(item.get("category") or "other")
+                by_cat[cat if cat in CATEGORIES else "other"].append(str(item.get("path") or ""))
+    return by_cat
+
+
 def _ineffective_lessons(ledger: Ledger, repo: str) -> set[str]:
-    """Closed-loop demotion: a lesson injected into >=4 finished tickets whose own defect category still recurred
-    (or the ticket exhausted) on >=75% of them is retired automatically so bad/noisy advice stops repeating."""
-    cat_by_id: dict[str, str] = {}
+    """Closed-loop demotion for raw unconsolidated sticky notes: a lesson injected into >=4 finished tickets whose
+    own defect category still recurred within the lesson's folder scope (or the ticket exhausted) on >=75% of them
+    is retired automatically. Unrelated review findings outside the lesson's folder scope do not penalize it."""
+    from autopilot.gate.dream import current_memory
+
+    book = current_memory(ledger, repo)
+    retired: set[str] = set(book.retired_lessons) if book is not None else set()
+    lesson_by_id: dict[str, Lesson] = {}
     for item in lessons_for(ledger, repo, limit=10**6):
-        cat_by_id[lesson_id(item)] = item.category
-    if not cat_by_id:
-        return set()
+        lesson_by_id[lesson_id(item)] = item
+    if not lesson_by_id:
+        return retired
     given_by_ticket: dict[str, set[str]] = defaultdict(set)
     for event in ledger.events(kind=EventKind.FACT, contains=f'"{GIVEN}"'):
         if event.ticket_id and event.ticket_id.startswith(repo + "#"):
@@ -546,7 +668,7 @@ def _ineffective_lessons(ledger: Ledger, repo: str) -> set[str]:
             if isinstance(ids, list):
                 given_by_ticket[event.ticket_id].update(str(x) for x in ids if isinstance(x, str))
     if not given_by_ticket:
-        return set()
+        return retired
     trials: Counter[str] = Counter()
     misses: Counter[str] = Counter()
     for event in ledger.events(kind=EventKind.FACT, contains=f'"{RETRO}"'):
@@ -557,14 +679,31 @@ def _ineffective_lessons(ledger: Ledger, repo: str) -> set[str]:
         defects = raw.get("defect_categories")
         defect_map = defects if isinstance(defects, dict) else {}
         exhausted = raw.get("outcome") == "exhausted"
+        finding_paths = _ticket_review_defect_paths(ledger, tid)
         for lid in given_by_ticket[tid]:
-            cat = cat_by_id.get(lid)
-            if not cat:
+            lesson = lesson_by_id.get(lid)
+            if lesson is None:
                 continue
+            cat = lesson.category
             trials[lid] += 1
-            if exhausted or int(defect_map.get(cat) or 0) > 0:
+            if exhausted:
                 misses[lid] += 1
-    return {lid for lid, n in trials.items() if n >= 4 and misses[lid] / n >= 0.75}
+                continue
+            if finding_paths is not None:
+                paths_for_cat = finding_paths.get(cat, ())
+                scopes = ((lesson.scope,) if lesson.scope else ()) + lesson.scopes
+                if not scopes:
+                    hit = bool(paths_for_cat)
+                else:
+                    hit = any(
+                        any(p == sc or p.startswith(sc + "/") for sc in scopes) for p in paths_for_cat
+                    )
+                if hit:
+                    misses[lid] += 1
+            elif int(defect_map.get(cat) or 0) > 0:
+                misses[lid] += 1
+    retired.update(lid for lid, n in trials.items() if n >= 4 and misses[lid] / n >= 0.75)
+    return retired
 
 
 SYNC_SECONDS = 1800  # how often a host exchanges lessons with peer hosts per repository
@@ -604,7 +743,7 @@ def _valid_peer_lesson(item: object, repo: str) -> Lesson | None:
     text = _one_line(raw_text, LESSON_CHARS)
     if not text or process_platitude(text) or not _PLAIN.fullmatch(text) or _LINK.search(text):
         return None
-    return Lesson(category, scope, text, source)
+    return Lesson(category, scope, text, source, _raw_scopes(item))
 
 
 @dataclass
@@ -635,7 +774,11 @@ class LessonSync:
         now = float(self.clock())
         for repo in self.repos():
             local = lessons_in(self.ledger, repo)
-            changed_locally = len(local) != self._local_counts.get(repo, -1)
+            from autopilot.gate.dream import current_memory as _cur_mem
+            cur_book = _cur_mem(self.ledger, repo)
+            book_ver = cur_book.version if cur_book is not None else 0
+            state_sig = len(local) * 10_000 + book_ver
+            changed_locally = state_sig != self._local_counts.get(repo, -1)
             last = self._last_sync.get(repo)
             if not force and not changed_locally and last is not None and now - last < self.interval:
                 continue
@@ -707,6 +850,44 @@ class LessonSync:
                     notes.append(f"lessons {repo}: published {len(payload_lessons)}")
                 except (ForgeRejected, ForgeTemporaryError, OSError):
                     pass
-            self._local_counts[repo] = len(local)
+            self._sync_memory_book(repo, notes)
+            cur_book = _cur_mem(self.ledger, repo)
+            self._local_counts[repo] = len(local) * 10_000 + (cur_book.version if cur_book is not None else 0)
             self._last_sync[repo] = now
         return notes
+
+    def _sync_memory_book(self, repo: str, notes: list[str]) -> None:
+        """Synchronize the consolidated ``MemoryBook`` across peer hosts via ``refs/autopilot/memory/v2``."""
+        from autopilot.gate.dream import MemoryBook, current_memory, record_memory
+        from autopilot.kernel.interfaces import ForgeRejected, ForgeTemporaryError
+
+        if not hasattr(self.forge, "memory_ref") or not hasattr(self.forge, "put_memory_ref"):
+            return
+        try:
+            remote_ref = self.forge.memory_ref(repo)
+        except (ForgeRejected, ForgeTemporaryError, OSError):
+            return
+        local_book = current_memory(self.ledger, repo)
+        remote_book: MemoryBook | None = None
+        if remote_ref is not None:
+            try:
+                remote_book = MemoryBook.from_raw(json.loads(remote_ref.text), expected_repo=repo)
+            except ValueError:
+                remote_book = None
+        if remote_book is not None and (
+            local_book is None
+            or (remote_book.version, remote_book.updated_at) > (local_book.version, local_book.updated_at)
+        ):
+            record_memory(self.ledger, remote_book)
+            notes.append(f"memory {repo}: imported v{remote_book.version} from {remote_book.host or 'peer'}")
+            return
+        if local_book is not None and (
+            remote_book is None
+            or (local_book.version, local_book.updated_at) > (remote_book.version, remote_book.updated_at)
+        ):
+            payload = json.dumps(local_book.to_dict(), sort_keys=True, separators=(",", ":"))
+            try:
+                self.forge.put_memory_ref(repo, payload, expected=remote_ref.oid if remote_ref is not None else None)
+                notes.append(f"memory {repo}: published v{local_book.version}")
+            except (ForgeRejected, ForgeTemporaryError, OSError):
+                pass

@@ -21,6 +21,7 @@ from autopilot.gate.analysis import STAGE as ANALYSIS_STAGE
 from autopilot.gate.approvals import RULES, ApprovalError
 from autopilot.gate.broker import OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.claims import CLAIMED
+from autopilot.gate.dream import MemoryBook, current_memory
 from autopilot.gate.executor import (
     APPROVAL,
     Candidate,
@@ -163,7 +164,7 @@ from autopilot.gate.review import (
     FixForward,
     fence_for,
 )
-from autopilot.gate.rooms import apply_seed, precheck_login, stage_ticket_files, stage_workspace
+from autopilot.gate.rooms import apply_seed, precheck_login, stage_memory_files, stage_ticket_files, stage_workspace
 from autopilot.gate.text import closing_keyword
 from autopilot.gate.workers import ticket_lock
 from autopilot.kernel import locks
@@ -336,8 +337,9 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             try:
                 paths: list[str] = []
                 features: checklist.Features | None = None
+                retro_mirror: Mirror | None = None
                 if facts.get("head") and facts.get("base"):
-                    mirror = self.mirrors(self.ledger.ticket_repo(ticket))
+                    mirror = retro_mirror = self.mirrors(self.ledger.ticket_repo(ticket))
                     changes = mirror.changes(str(facts["base"]), mirror.tree_of(str(facts["head"])))
                     paths = [c.path for c in changes]
                     try:
@@ -358,7 +360,9 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                     learn(figures, self.retro_agent, self.rooms, self.ledger, seconds=self.retro_seconds,
                           findings=blocking_findings(self.ledger, ticket),
                           test_failures=failed_test_checks(self.ledger, ticket),
-                          ci_failures=failed_ci_and_gate_checks(self.ledger, ticket))  # fmt: skip
+                          ci_failures=failed_ci_and_gate_checks(self.ledger, ticket),
+                          mirror=retro_mirror, base_sha=str(facts.get("base") or ""),
+                          snapshot_bytes=cfg.snapshot_bytes if cfg is not None else 50_000_000)  # fmt: skip
                     for entry in checklist.propose(self.ledger, repo, lessons_in(self.ledger, repo)):
                         self._notify(ticket, f"checklist {entry.id}", (
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
@@ -1201,11 +1205,22 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             )
         # At most WRITER_LESSONS, and only about where this round works (or whole-repository advice learned from two
         # tickets): the newest three alone were often about elsewhere, read instead of the ticket (2026-12-09).
+        memory_book = current_memory(self.ledger, cfg.repo)
+        if memory_book is not None:
+            hints = (*hints, memory_book.for_prompt())
         chosen = lessons_for_writer(self.ledger, cfg.repo, self._writer_scope(facts, mirror, cfg), cfg.writer_lessons,
                                     self.clock())  # fmt: skip
-        learned = [f"[{x.category}] {x.scope or 'whole repository'}: {x.text}" for x in chosen]
+        learned = [
+            f"[{x.category}] {x.scope or (', '.join(x.scopes) if x.scopes else 'whole repository')}: {x.text}"
+            for x in chosen
+        ]
         if learned:
-            hints = (*hints, "Lessons from earlier tickets in this repository:\n- " + "\n- ".join(learned))
+            heading = (
+                "Recent unconsolidated notes since last memory synthesis:\n- "
+                if memory_book is not None
+                else "Lessons from earlier tickets in this repository:\n- "
+            )
+            hints = (*hints, heading + "\n- ".join(learned))
         given = {GIVEN: [lesson_id(x) for x in chosen]} if chosen else {}  # recorded with the round: the report counts
         analysis = self._analysis(facts)
         forward = self._fix_forward_of(facts)
@@ -1288,14 +1303,16 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         # The writer, then each backup in turn when its login or quota is out: a missing login is no reason
         # to wait while another family can write (reviews then come from a family other than the one that wrote).
         try:
-            return self._write_with(ticket, cfg, facts, task, mirror, start, runs, given=given)
+            return self._write_with(
+                ticket, cfg, facts, task, mirror, start, runs, given=given, memory_book=memory_book
+            )
         except Interrupted:  # the gate is restarting: this run was cut short, not the writer's doing
             self._fact(ticket, writer_runs=runs)
             raise
 
     def _write_with(
         self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object], task: TaskPackage, mirror: Mirror,
-        start: str, runs: int, *, given: Mapping[str, object] | None = None,
+        start: str, runs: int, *, given: Mapping[str, object] | None = None, memory_book: MemoryBook | None = None,
     ) -> Step | None:  # fmt: skip
         """The rest of :meth:`_write`: the writers in turn, then the candidate."""
         missing: list[tuple[str, str]] = []  # (agent, why) whose login was out
@@ -1368,6 +1385,8 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                     room, mirror, str(facts.get("base") or start), start, cfg.snapshot_bytes
                 )
                 stage_ticket_files(room, self._images(ticket, facts))  # next to the repository, never in a patch
+                if memory_book is not None:
+                    stage_memory_files(room, memory_book.as_files())
                 if seed and not apply_seed(room, seed):
                     seed = b""  # does not apply here: this run starts from the plain snapshot
                 # The base's cached dependencies, so the writer type-checks and runs related tests itself before it

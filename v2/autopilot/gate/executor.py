@@ -80,7 +80,7 @@ class Candidate:
 # starting with ``**/`` matches at any depth, the top level included. Matching ignores case.
 BUILT_IN_PROTECTED: tuple[str, ...] = (
     # What decides how work is checked and who must look at it.
-    ".github/**", ".autopilot/**", "**/.gitattributes", "**/CODEOWNERS", ".gitmodules",
+    ".github/**", ".autopilot/**", ".autopilot-memory/**", "**/.gitattributes", "**/CODEOWNERS", ".gitmodules",
     # Instructions and tools of the agents themselves.
     "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", "**/.claude/**", "**/.codex/**", "**/.agents/**",
     "**/.agent/**", "**/_agent/**", "**/_agents/**", "**/.gemini/**", "**/.cursor/**", "**/.cursorrules",

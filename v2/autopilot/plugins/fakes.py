@@ -256,6 +256,7 @@ class FakeForge:
     claims: dict[tuple[str, int], ClaimRef] = field(default_factory=dict)  # refs/autopilot/claims/<issue>
     claim_error: Exception | None = None  # what reading the claims raises, when set
     lesson_refs_store: dict[tuple[str, str], ClaimRef] = field(default_factory=dict)  # refs/autopilot/lessons/<host>
+    memory_refs_store: dict[str, ClaimRef] = field(default_factory=dict)  # refs/autopilot/memory/v2
     blocking_reviews: dict[tuple[str, int, str], list[ReviewNote]] = field(default_factory=dict)
     unresolved_threads: dict[tuple[str, int], list[dict[str, object]]] = field(default_factory=dict)
     resolved_thread_ids: list[str] = field(default_factory=list)
@@ -476,6 +477,23 @@ class FakeForge:
         self._write(
             f"lessons {repo} {host}",
             lambda: self.lesson_refs_store.__setitem__((repo, host), ClaimRef(oid, text)),
+        )
+        return oid
+
+    def memory_ref(self, repo: str) -> ClaimRef | None:
+        if self.claim_error is not None:
+            raise self.claim_error
+        return self.memory_refs_store.get(repo)
+
+    def put_memory_ref(self, repo: str, text: str, *, expected: str | None) -> str:
+        cur = self.memory_refs_store.get(repo)
+        if (cur.oid if cur else None) != expected:
+            raise ForgeRejected(f"memory {repo}: lease mismatch")
+        self._claim_seq += 1
+        oid = f"{self._claim_seq:040x}"
+        self._write(
+            f"memory {repo}",
+            lambda: self.memory_refs_store.__setitem__(repo, ClaimRef(oid, text)),
         )
         return oid
 
