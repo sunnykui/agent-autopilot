@@ -1145,6 +1145,49 @@ class FlowTest(unittest.TestCase):
         self.assertEqual(facts.get("writer_family"), "backup-family")  # reviews must come from another family
         self.assertEqual(facts.get("writer_runs"), 1)
 
+    def test_a_writer_that_times_out_with_no_edits_falls_over_in_the_same_pass(self) -> None:
+        self.writer.script = "true"
+        self.writer.end_reason = EndReason.TIMEOUT
+        backup = FakeAgent(family="backup-family", script=FIX, name="backup")
+        flow = self.flow()
+        flow.backup_writers = [backup]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        facts = self.ledger.facts("o/r#1")
+        self.assertEqual(facts.get("head_writer_family"), "backup-family")
+        self.assertEqual(facts.get("stalled_writers"), [self.writer.name])
+        self.assertEqual(facts.get("writer_runs"), 1)
+
+    def test_a_writer_that_crashes_with_no_edits_falls_over_in_the_same_pass(self) -> None:
+        self.writer.script = "true"
+        self.writer.end_reason = EndReason.CRASHED
+        backup = FakeAgent(family="backup-family", script=FIX, name="backup")
+        flow = self.flow()
+        flow.backup_writers = [backup]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+        facts = self.ledger.facts("o/r#1")
+        self.assertEqual(facts.get("head_writer_family"), "backup-family")
+        self.assertEqual(facts.get("stalled_writers"), [self.writer.name])
+        self.assertEqual(facts.get("writer_runs"), 1)
+
+    def test_a_writer_that_times_out_with_no_edits_across_two_tickets_is_benched(self) -> None:
+        self.issue(2, "second")
+        self.issue(3, "third")
+        self.writer.script = "true"
+        self.writer.end_reason = EndReason.TIMEOUT
+        backup = FakeAgent(family="backup-family", script=FIX, name="backup")
+        flow = self.flow(bench_after_faults=2, slots=3)
+        flow.backup_writers = [backup]
+        for _ in range(3):
+            flow.run_once()
+        decisions = [
+            e.payload
+            for e in self.ledger.events(kind=EventKind.GATE_DECISION)
+            if e.payload.get("decision") == "agent_benched"
+        ]
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual((decisions[0].get("agent"), decisions[0].get("role")), (self.writer.name, "work"))
+        self.assertEqual(len(self.writer.started), 2)  # ticket #3 skipped the benched writer completely
+
     def test_the_backup_is_tried_when_the_login_is_missing_before_the_run(self) -> None:
         def no_login(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
             raise LoginUnavailable("claude: expires too soon")

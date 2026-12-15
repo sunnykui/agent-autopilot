@@ -733,12 +733,14 @@ class FlowReviewMixin(_FlowBase):
         if not spots:
             return None
         wrote = self._wrote_all(facts)
+        stalled = set(_texts(facts.get("stalled_writers")))
         reviewer_families = {a.capabilities().family for a in self.review_agents}
         other = next(
             (
                 fam
                 for w in self.backup_writers
                 if (fam := w.capabilities().family) not in wrote
+                and w.name not in stalled
                 and not self._quota_back(fam)
                 and not self._benched(w.name, BENCH_WORK)
                 and bool(reviewer_families - {fam})

@@ -706,7 +706,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             "fault_retries": 0, "fault_code": None, "adjudicated_heads": [], "adjudication": None,
             "adjudicators_failed": [], "writer_said": None, "retro_failures": 0, **_env_reset(),
             "assumptions": [], "published_assumptions": [], "outside_release_of": None, "outside_release_text": None,
-            "protected_warned": None, "family_reset_done": None, "preferred_writer_family": None,
+            "protected_warned": None, "family_reset_done": None, "preferred_writer_family": None, "stalled_writers": [],
             "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
             "retro": None, "adopted_claim": None, "adopted_from": None,
             "claimed_elsewhere": None, "notified_foreign_claim": None, "adopted_branch_head": None,
@@ -1335,9 +1335,12 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         reset = facts.get("family_reset_done")
         # And it keeps the line it began: a rework by the first family on top of its head would make both families
         # writers of it, and a two-family host would then have no independent family left to review it.
+        initial_stalled = set(_texts(facts.get("stalled_writers")))
+        stalled = set(initial_stalled)
+        stalled_failure, stalled_in_pass = "", False
         lead = preferred if isinstance(preferred, str) and preferred else reset if isinstance(reset, str) else ""
-        if lead:
-            writers.sort(key=lambda w: w.capabilities().family != lead)
+        if lead or stalled:
+            writers.sort(key=lambda w: (w.name in stalled, bool(lead) and w.capabilities().family != lead))
         raw_since = facts.get("handover_wait_since")
         handover_since: float | None = (
             float(raw_since) if not isinstance(raw_since, bool) and isinstance(raw_since, (int, float)) else None
@@ -1346,7 +1349,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         for writer in writers:
             family = writer.capabilities().family
             benched = self._benched(writer.name, BENCH_WORK)
-            if benched:  # its model cannot be used (``_bench_model``): no room for it until its bench ends
+            if benched:  # its model cannot be used or timed out repeatedly: no room for it until its bench ends
                 out_of_quota = out_of_quota or f"{writer.name}: benched until {_when(benched)}"
                 back.append(benched)
                 continue
@@ -1354,6 +1357,8 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             if known:  # another ticket found it out of quota: no room, no run, until its reset
                 out_of_quota = out_of_quota or f"{writer.name}: out of quota until {_when(known)}"
                 back.append(known)
+                continue
+            if (stalled_in_pass or initial_stalled) and not back and self._leaves_no_reviewer(contributors, family):
                 continue
             if back and self._leaves_no_reviewer(contributors, family):
                 since = self.clock() if handover_since is None else handover_since
@@ -1442,12 +1447,45 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                 out_of_quota = out_of_quota or f"{writer.name}: its model cannot be used, benched until {_when(until)}"
                 back.append(until)
                 continue
+            if (
+                result.end_reason in (EndReason.TIMEOUT, EndReason.CRASHED)
+                and not patch.strip()
+                and not diagnosis.classify(result.detail).environment
+            ):
+                stalled.add(writer.name)
+                self._fact(ticket, stalled_writers=sorted(stalled))
+                until = (
+                    self._agent_fault(
+                        ticket,
+                        writer.name,
+                        BENCH_WORK,
+                        f"writer {result.end_reason.value} with no edits: {result.detail[-200:]}",
+                    )
+                    if writer.name not in initial_stalled
+                    else 0.0
+                )
+                if until:
+                    out_of_quota = out_of_quota or f"{writer.name}: benched until {_when(until)}"
+                    back.append(until)
+                else:
+                    stalled_failure = stalled_failure or (
+                        f"writer ended with {result.end_reason.value}: {result.detail[-600:]}"
+                    )
+                    stalled_in_pass = True
+                continue
+            if result.end_reason is EndReason.COMPLETED or patch.strip():
+                self._agent_ok(writer.name, BENCH_WORK)
+                if writer.name in stalled:
+                    stalled.discard(writer.name)
+                    self._fact(ticket, stalled_writers=sorted(stalled))
             break
         else:
             if partial and partial_writer is not None:
                 # Nobody could finish, but one writer got some way: its edits become the candidate (SPEC §5.4
                 # rule 9); the run counts. If they do not pass the patch gate they are kept for the next run.
                 patch, writer, salvage = partial, partial_writer, "ran out of quota"
+            elif stalled_failure and not missing and not back:
+                return self._retry_or_human(ticket, facts, stalled_failure, runs=runs)
             else:
                 self._fact(ticket, writer_runs=runs)  # nobody could write: not counted as a run
                 if missing and not out_of_quota:
@@ -2075,6 +2113,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             drop = set(_texts(pend.get("keys")))
             reset["pr_notes_seen"] = [k for k in _texts(after_facts.get("pr_notes_seen")) if k not in drop]
             reset["pr_notes_pending"] = None
+        reset["stalled_writers"] = []
         if fresh:
             # A new candidate from the base: nobody wrote it yet (2026-12-09: the old writers stayed and a host with
             # two families had no independent reviewer left).
