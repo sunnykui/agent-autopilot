@@ -180,7 +180,8 @@ def verify_spec(
     """The touched projects that declare a verify command."""
     return [
         {"dir": p.dir, "install": list(p.install), "verify": p.verify,
-         "path": posixpath.join(node_root, p.node, "bin") if p.node else "", "cache": (cached or {}).get(p.dir, "")}
+         "path": posixpath.join(node_root, p.node, "bin") if p.node else "", "cache": (cached or {}).get(p.dir, ""),
+         "files": p.files(paths)}
         for p in projects
         if p.verify and any(p.owns(path) for path in paths)
     ]  # fmt: skip
@@ -410,7 +411,7 @@ def run(argv, cwd, env):
 code = 0
 for project in projects:
     where = os.path.join(root, project["dir"])
-    env = dict(os.environ, CI="1")
+    env = dict(os.environ, CI="1", AUTOPILOT_CHANGED_FILES="\n".join(project.get("files") or ()))
     if project["path"]:
         env["PATH"] = project["path"] + os.pathsep + env.get("PATH", "")
     # Right after the test run in the same room, the install is done already (the test runner's marker).

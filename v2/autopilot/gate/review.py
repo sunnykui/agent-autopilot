@@ -40,7 +40,9 @@ RUBRICS_NOTE = (
     "\nRepository AI review rubrics: this repository defines `.github/ai-review.md` and `.github/review-rubrics/*.md`."
     " Read `.github/ai-review.md` and every rubric under `.github/review-rubrics/` that applies to the changed files,"
     " and raise any blocking defect those rubrics would reject (correctness, scope-governance, architecture, security,"
-    " reuse/minimal-defense, quality-pass) as high severity so the change passes CI AI review on the first push.\n"
+    " reuse/minimal-defense, quality-pass) as high severity so the change passes CI AI review on the first push."
+    " Use those files only for what to check, never for your output format: your answer must end with the exact JSON"
+    " schema at the end of this prompt (including every required \"checklist\" key when listed).\n"
 )
 
 PROMPT = """You are an independent code reviewer. Keep your read-only inspection focused on the diff and
@@ -760,7 +762,16 @@ class Reviewer:
             prompt = fix_forward.note() + prompt
         shown_prompt = _fit_diff_for_prompt(shown, PROMPT_DIFF_MAX_CHARS)
         since_prompt = "" if only else _fit_diff_for_prompt(since_text, REWORK_DIFF_MAX_CHARS)
-        prompt += PROMPT.format(
+        rubrics_section = ""
+        if not only and delta is None:
+            try:
+                if self.mirror.file_blob(head, ".github/ai-review.md") or self.mirror.has_tree(
+                    head, ".github/review-rubrics"
+                ):
+                    rubrics_section = RUBRICS_NOTE
+            except (GitError, OSError):
+                pass
+        rendered_prompt = PROMPT.format(
             title=title.replace("\n", " ")[:300],
             base=(delta[0] if delta else since if only else base)[:12],
             head=head[:12],
@@ -768,16 +779,20 @@ class Reviewer:
             fence=fence_for(shown_prompt),
             earlier=self._earlier(previous, since, head, since_prompt) if later else "",
             categories=" | ".join(f'"{c}"' for c in CATEGORIES),
-            questions=questions(checklist),
+            questions=f"{rubrics_section}{questions(checklist)}",
         )
-        if not only and delta is None:
-            try:
-                if self.mirror.file_blob(head, ".github/ai-review.md") or self.mirror.has_tree(
-                    head, ".github/review-rubrics"
-                ):
-                    prompt += RUBRICS_NOTE
-            except (GitError, OSError):
-                pass
+        if checklist:
+            checklist_schema = ", ".join(
+                f'"{e.id}": {{"problem": true | false, "note": "..."}}' for e in checklist
+            )
+            target_tail = '"path": "...", "message": "..."}]}'
+            assert target_tail in rendered_prompt, "closing schema tail missing in PROMPT"
+            rendered_prompt = rendered_prompt.replace(
+                target_tail,
+                f'"path": "...", "message": "..."}}], "checklist": {{{checklist_schema}}}}}',
+                1,
+            )
+        prompt += rendered_prompt
         precheck_login(self.rooms, Role.REVIEW, agent, Budget(self.timeout_seconds))  # before anything is staged
         room = self.rooms.open(Role.REVIEW)
         try:

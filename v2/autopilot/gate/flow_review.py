@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Set as AbstractSet, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -91,9 +92,10 @@ class FlowReviewMixin(_FlowBase):
                 ticket, cfg, facts, base, head, required, family, paths, asked, risks, everyone,
                 earlier_rounds, late, raised,
             )
-        login_out: set[str] = set()
+        unavailable: set[str] = set()
         login_missing: tuple[str, str] | None = None
-        for agent in self._agents_to_ask(ticket, cfg, head, required, family, asked, findings, login_out):
+        first_fault = ""
+        for agent in self._agents_to_ask(ticket, cfg, head, required, family, asked, findings, unavailable):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
                 continue
             # Later rounds: what the round before found, and where, as that family saw it (a family that never
@@ -155,18 +157,22 @@ class FlowReviewMixin(_FlowBase):
                     if result.outcome is ReviewOutcome.REVIEWER_FAULT and diagnosis.classify(first).environment:
                         benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
             except LoginUnavailable as error:
-                login_out.add(agent.name)
+                unavailable.add(agent.name)
                 login_missing = login_missing or (agent.name, f"reviewer {agent.name}: {error}")
                 continue
             except SandboxBusy as error:
                 return self._wait_resource(ticket, f"reviewer {agent.name}: {error}", seconds=ROOM_WAIT)
             except IsolationError as error:
-                return self._reviewer_fault(ticket, f"reviewer {agent.name}: room failed: {error}")
+                unavailable.add(agent.name)
+                first_fault = first_fault or f"reviewer {agent.name}: room failed: {error}"
+                continue
             if result.outcome is ReviewOutcome.REVIEWER_FAULT and benched:
                 out_until.append(benched)  # benched now: skipped like a family out of quota, a stand-in may take over
                 continue
             if result.outcome is ReviewOutcome.REVIEWER_FAULT:
-                return self._reviewer_fault(ticket, f"reviewer {agent.name} keeps failing: {result.note}")
+                unavailable.add(agent.name)
+                first_fault = first_fault or f"reviewer {agent.name} keeps failing: {result.note}"
+                continue
             self._login_ok(ticket, agent.name)
             if result.outcome is not ReviewOutcome.OUT_OF_QUOTA:
                 self._agent_ok(agent.name, BENCH_REVIEW)
@@ -215,7 +221,9 @@ class FlowReviewMixin(_FlowBase):
         if policy.satisfied_by(passed) and not checklist.families_failed(self.ledger, ticket, head):
             if allow_sf and not (passed - {family} - wrote_all):
                 self._fact(ticket, review_quota_fallback_head=head)
-            return None  # a family out of quota was replaced by one that is not: nothing waits for its reset
+            return None  # a family out of quota or a faulted agent was replaced by a stand-in
+        if first_fault:
+            return self._reviewer_fault(ticket, first_fault)
         if login_missing is not None:
             return self._wait_login(ticket, login_missing[0], login_missing[1])
         if out_until:  # what the others could do is done; the rest waits for the family whose quota is back first
@@ -252,8 +260,10 @@ class FlowReviewMixin(_FlowBase):
         incremental = False
         rework_round = len(earlier_rounds) + 1
         seen: set[str] = set()
-        login_out: set[str] = set()
+        unavailable: set[str] = set()
         login_missing: tuple[str, str] | None = None
+        saved_exc: tuple[AgentAdapter, Exception] | None = None
+        saved_fault: tuple[AgentAdapter, str] | None = None
 
         title, raw_body = str(facts.get("title", "")), str(facts.get("body", ""))
         analysis = self._analysis(facts)
@@ -270,7 +280,7 @@ class FlowReviewMixin(_FlowBase):
 
         while not findings:
             batch = [
-                a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked, login_out)
+                a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked, unavailable)
                 if a.name not in seen
             ]
             if not batch:
@@ -330,19 +340,23 @@ class FlowReviewMixin(_FlowBase):
                 and any(f.severity != "low" for f in ro.findings)
                 for _, ro in raw_results
             )
-            deferred_exc: tuple[AgentAdapter, Exception] | None = None
-            deferred_fault: tuple[AgentAdapter, str] | None = None
+            busy_exc: tuple[AgentAdapter, SandboxBusy] | None = None
 
             for (agent, _orig_delta, prev, snc, rwk, jdg), (used_delta, outcome) in zip(
                 specs, raw_results, strict=True
             ):
                 if isinstance(outcome, LoginUnavailable):
-                    login_out.add(agent.name)
+                    unavailable.add(agent.name)
                     login_missing = login_missing or (agent.name, f"reviewer {agent.name}: {outcome}")
                     continue
+                if isinstance(outcome, SandboxBusy):
+                    if not any_defects and busy_exc is None:
+                        busy_exc = (agent, outcome)
+                    continue
                 if isinstance(outcome, Exception):
-                    if not any_defects and deferred_exc is None:
-                        deferred_exc = (agent, outcome)
+                    unavailable.add(agent.name)
+                    if not any_defects and saved_exc is None:
+                        saved_exc = (agent, outcome)
                     continue
                 result = outcome
                 incremental = incremental or used_delta is not None
@@ -357,8 +371,7 @@ class FlowReviewMixin(_FlowBase):
                     result.outcome is ReviewOutcome.REVIEWER_FAULT
                     and not benched
                     and not any_defects
-                    and deferred_exc is None
-                    and deferred_fault is None
+                    and busy_exc is None
                 ):
                     try:
                         result = self.reviewers(cfg.repo).review(
@@ -368,15 +381,26 @@ class FlowReviewMixin(_FlowBase):
                         )
                         if result.outcome is ReviewOutcome.REVIEWER_FAULT and diagnosis.classify(first).environment:
                             benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
-                    except (LoginUnavailable, SandboxBusy, IsolationError) as err:
-                        deferred_exc = (agent, err)
+                    except LoginUnavailable as err:
+                        unavailable.add(agent.name)
+                        login_missing = login_missing or (agent.name, f"reviewer {agent.name}: {err}")
+                        continue
+                    except SandboxBusy as err:
+                        if busy_exc is None:
+                            busy_exc = (agent, err)
+                        continue
+                    except IsolationError as err:
+                        unavailable.add(agent.name)
+                        if saved_exc is None:
+                            saved_exc = (agent, err)
                         continue
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT and benched:
                     out_until.append(benched)
                     continue
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT:
-                    if not any_defects and deferred_fault is None:
-                        deferred_fault = (agent, result.note)
+                    unavailable.add(agent.name)
+                    if not any_defects and saved_fault is None:
+                        saved_fault = (agent, result.note)
                     continue
                 self._login_ok(ticket, agent.name)
                 if result.outcome is not ReviewOutcome.OUT_OF_QUOTA:
@@ -394,16 +418,8 @@ class FlowReviewMixin(_FlowBase):
                 return self._wait_unfixable(ticket, cfg, blocked, paths)
             if findings:
                 break
-            if deferred_exc is not None:
-                ag, saved_exc = deferred_exc
-                if isinstance(saved_exc, LoginUnavailable):
-                    return self._wait_login(ticket, ag.name, f"reviewer {ag.name}: {saved_exc}")
-                if isinstance(saved_exc, SandboxBusy):
-                    return self._wait_resource(ticket, f"reviewer {ag.name}: {saved_exc}", seconds=ROOM_WAIT)
-                return self._reviewer_fault(ticket, f"reviewer {ag.name}: room failed: {saved_exc}")
-            if deferred_fault is not None:
-                ag, note = deferred_fault
-                return self._reviewer_fault(ticket, f"reviewer {ag.name} keeps failing: {note}")
+            if busy_exc is not None:
+                return self._wait_resource(ticket, f"reviewer {busy_exc[0].name}: {busy_exc[1]}", seconds=ROOM_WAIT)
 
         if findings:
             after = "" if incremental else self._blocked_after_triage_reset(ticket, facts, head)
@@ -440,6 +456,12 @@ class FlowReviewMixin(_FlowBase):
             if allow_sf and not (passed - {family} - wrote_all):
                 self._fact(ticket, review_quota_fallback_head=head)
             return None
+        if saved_exc is not None:
+            ag, exc = saved_exc
+            return self._reviewer_fault(ticket, f"reviewer {ag.name}: room failed: {exc}")
+        if saved_fault is not None:
+            ag, note = saved_fault
+            return self._reviewer_fault(ticket, f"reviewer {ag.name} keeps failing: {note}")
         if login_missing is not None:
             return self._wait_login(ticket, login_missing[0], login_missing[1])
         if out_until:

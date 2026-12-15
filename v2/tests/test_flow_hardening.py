@@ -218,5 +218,180 @@ class VerifyOnlyProjectTest(unittest.TestCase):
             verdict, inherited = checker_fail.run_record_judged("o/r#2", base, head)
             self.assertEqual((verdict, inherited), (Verdict.FAIL, False))
 
+    def test_verify_passes_autopilot_changed_files_in_gitless_exec_room(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from autopilot.gate import jsprojects
+        from autopilot.gate.mirror import Mirror
+        from autopilot.gate.testcheck import TestChecker, TestRules
+        from autopilot.kernel.ledger import Ledger, Verdict
+        from autopilot.plugins.isolation_local import LocalIsolation
+
+        def git(cwd: Path, *args: str) -> str:
+            return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            remote.mkdir()
+            git(remote, "init", "-q")
+            (remote / "package.json").write_text("{}\n")
+            (remote / "src").mkdir()
+            (remote / "src" / "a.ts").write_text("export const x = 1;\n")
+            (remote / "src" / "untouched.ts").write_text("export const u = 1;\n")
+            git(remote, "add", "-A")
+            git(remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+            base = git(remote, "rev-parse", "HEAD")
+
+            (remote / "src" / "a.ts").write_text("export const x = 2;\n")
+            (remote / "src" / "b.ts").write_text("export const y = 3;\n")
+            git(remote, "add", "-A")
+            git(remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "cand")
+            head = git(remote, "rev-parse", "HEAD")
+
+            subprocess.run(["git", "clone", "-q", "--bare", str(remote), str(root / "mirror.git")], check=True)
+            mirror = Mirror(root / "mirror.git")
+            ledger = Ledger(root / "l.db")
+            self.addCleanup(ledger.close)
+            ledger.create_ticket("o/r#3", "o/r")
+
+            verify_cmd = (
+                "python3 -c \"import os; "
+                "assert not os.path.isdir('.git'); "
+                "files = sorted(os.environ.get('AUTOPILOT_CHANGED_FILES', '').splitlines()); "
+                "assert files == ['src/a.ts', 'src/b.ts'], files\""
+            )
+            rules = TestRules(
+                python=False,
+                required=False,
+                projects=jsprojects.parse(
+                    {"python": False, "projects": [{"dir": ".", "tool": "none", "verify": verify_cmd}]}, "t"
+                )[1],
+            )
+            checker = TestChecker(mirror, ledger, LocalIsolation(), rules=rules)
+            self.assertEqual(checker.run_record_judged("o/r#3", base, head), (Verdict.PASS, False))
+
+
+class ReviewSchemaAndFailoverTest(unittest.TestCase):
+    def test_rubrics_note_precedes_final_schema_and_includes_checklist_keys(self) -> None:
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from autopilot.gate.checklist import BLOCK, Entry
+        from autopilot.gate.mirror import Mirror
+        from autopilot.gate.review import Outcome, Reviewer
+        from autopilot.kernel.ledger import Ledger
+        from autopilot.plugins.isolation_local import LocalIsolation
+        from tests.test_flow import ScriptedReviewer
+
+        def git(cwd: Path, *args: str) -> str:
+            return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            remote.mkdir()
+            git(remote, "init", "-q")
+            (remote / ".github" / "review-rubrics").mkdir(parents=True)
+            (remote / ".github" / "ai-review.md").write_text("# Rubrics\n")
+            (remote / "a.py").write_text("x = 1\n")
+            git(remote, "add", "-A")
+            git(remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+            base = git(remote, "rev-parse", "HEAD")
+
+            (remote / "a.py").write_text("x = 2\n")
+            git(remote, "add", "-A")
+            git(remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "cand")
+            head = git(remote, "rev-parse", "HEAD")
+
+            subprocess.run(["git", "clone", "-q", "--bare", str(remote), str(root / "mirror.git")], check=True)
+            mirror = Mirror(root / "mirror.git")
+            ledger = Ledger(root / "l.db")
+            self.addCleanup(ledger.close)
+            ledger.create_ticket("o/r#10", "o/r")
+
+            entry = Entry(
+                id="bdb8b606adb0",
+                repo="o/r",
+                category="security",
+                scope="",
+                examples=(),
+                sources=("o/r#1", "o/r#2"),
+                status=BLOCK,
+                question="Can any input or caller gain access it should not?",
+            )
+            valid_json = json.dumps(
+                {
+                    "verdict": "pass",
+                    "findings": [],
+                    "checklist": {"bdb8b606adb0": {"problem": False, "note": "checked auth guards"}},
+                }
+            )
+            agent = ScriptedReviewer("google", [valid_json], name="agy-neon")
+            reviewer = Reviewer(mirror, ledger, LocalIsolation(), timeout_seconds=30)
+            res = reviewer.review(agent, "o/r#10", base, head, "Fix x", "Issue body", checklist=(entry,))
+            self.assertIs(res.outcome, Outcome.PASSED)
+
+            sent = agent.seen[0].instructions
+            rubrics_pos = sent.index("Repository AI review rubrics:")
+            checklist_pos = sent.index("Checklist questions for this change")
+            schema_pos = sent.index("End your answer with exactly one JSON object and nothing after it")
+            self.assertTrue(rubrics_pos < checklist_pos < schema_pos)
+            tail = sent[schema_pos:]
+            self.assertIn('"checklist": {"bdb8b606adb0": {"problem": true | false, "note": "..."}}', tail)
+
+    def test_reviewer_fault_fails_over_to_stand_in_in_parallel_and_serial_modes(self) -> None:
+        from autopilot.gate.flow import Step
+        from autopilot.kernel.states import State
+        from tests.test_flow import PASS, FlowTest, ScriptedReviewer
+
+        for parallel in (True, False):
+            with self.subTest(parallel=parallel):
+                harness = FlowTest("test_issue_to_merge")
+                harness.setUp()
+                try:
+                    # High-risk file (.github/ci.yml is protected, so touch auth/guard.py or require 2 review_families)
+                    broken_google = ScriptedReviewer("google", ["no json here", "still no json"], name="agy-neon")
+                    standin_google = ScriptedReviewer("google", [PASS], name="agy-carbon")
+                    healthy_openai = ScriptedReviewer("openai", [PASS], name="codex")
+                    harness.review_agent = broken_google
+                    flow = harness.flow(review_families=2, review_parallel=parallel)
+                    flow.review_agents = (broken_google, healthy_openai, standin_google)
+
+                    self.assertEqual(flow.run_once(), [("o/r#1", Step.PUBLISHED)])
+                    self.assertIs(harness.ledger.ticket("o/r#1").state, State.PUBLISHED)
+                    self.assertEqual(len(broken_google.seen), 2)  # initial try + 1 retry
+                    self.assertEqual(len(standin_google.seen), 1)  # immediate failover to same-family stand-in
+                    self.assertEqual(len(healthy_openai.seen), 1)
+                    self.assertEqual(harness.ledger.facts("o/r#1").get("reviewer_faults", 0), 0)
+                finally:
+                    harness.doCleanups()
+
+    def test_reviewer_fault_without_stand_in_still_triggers_graduated_wait(self) -> None:
+        from autopilot.gate.flow import Step
+        from autopilot.kernel.states import State
+        from tests.test_flow import PASS, FlowTest, ScriptedReviewer
+
+        for parallel in (True, False):
+            with self.subTest(parallel=parallel):
+                harness = FlowTest("test_issue_to_merge")
+                harness.setUp()
+                try:
+                    broken_google = ScriptedReviewer("google", ["no json", "still no json"], name="agy-neon")
+                    healthy_openai = ScriptedReviewer("openai", [PASS], name="codex")
+                    flow = harness.flow(review_families=2, review_parallel=parallel)
+                    flow.review_agents = (broken_google, healthy_openai)
+
+                    self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+                    self.assertIs(harness.ledger.ticket("o/r#1").state, State.WAITING_RESOURCE)
+                    self.assertEqual(harness.ledger.facts("o/r#1").get("reviewer_faults"), 1)
+                finally:
+                    harness.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()
