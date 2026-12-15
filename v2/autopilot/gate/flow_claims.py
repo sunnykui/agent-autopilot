@@ -15,6 +15,7 @@ from autopilot.gate.executor import (
     is_protected,
 )
 from autopilot.gate.flow_types import (
+    HOLD_LABEL,
     _BEFORE_MERGE,
     _FINISH_WALK,
     INTAKE_TROUBLE_PASSES,
@@ -395,6 +396,40 @@ class FlowClaimsMixin(_FlowBase):
                      "open is left as it is", urgent=False)  # fmt: skip
         return Step.RELEASED
 
+    def hold_and_release(self, ticket: str, why: str = "taken over by the owner") -> Step:
+        """Put the repository's hold label on the issue, move the ticket to ``RELEASED``, and drop this host's
+        remote claim so neither this host nor any peer host re-claims the open issue while the owner works it."""
+        repo = self.ledger.ticket_repo(ticket)
+        cfg = self.repos[repo]
+        facts = self.ledger.facts(ticket)
+        number = _int(facts.get("issue"))
+        label = cfg.hold_labels[0] if cfg.hold_labels else HOLD_LABEL
+        if number > 0:
+            self.broker.add_label(cfg.repo, number, label, ticket_id=ticket, generation=self.ledger.generation())
+        current = self.ledger.ticket(ticket).state
+        if current not in TERMINAL:
+            self.ledger.move_ticket(
+                ticket,
+                State.RELEASED,
+                reason=why,
+                by_owner=True,
+                along=[
+                    (EventKind.FACT, {"owner_released_key": self._key(facts)}),
+                    (EventKind.GATE_DECISION, {"gate": "flow", "decision": "released", "note": why, "hold_label": label}),
+                ],
+            )
+        else:
+            self._fact(ticket, owner_released_key=self._key(facts))
+        if number > 0:
+            self._unclaim_remote(cfg, number)
+        self._notify(
+            ticket,
+            "released",
+            f"held with {label} and let go: {why}. Remove {label} on the issue to hand it back.",
+            urgent=False,
+        )
+        return Step.RELEASED
+
     def _halt(self, ticket: str, cfg: RepoConfig) -> Step | None:
         """Before the gate writes anything for a ticket being worked: its issue is read afresh. Closed or taken
         from the owner: the ticket is let go. A hold label: nothing is written until it is removed."""
@@ -504,6 +539,10 @@ class FlowClaimsMixin(_FlowBase):
             request.ticket, APPROVAL, head, Verdict.PASS, family=category,
             detail={"approval": request.id, "repo": repo, "target": branch},
         )  # fmt: skip
+        if category == RULES:
+            base = str(self.ledger.facts(request.ticket).get("base") or "")
+            if base:
+                self._fact(request.ticket, rules_signed={"base": base, "head": head})
 
     def _approved(self, ticket: str) -> bool:
         wanted = self.ledger.facts(ticket).get("needs_approval")

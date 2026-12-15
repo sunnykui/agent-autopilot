@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import re
 from collections.abc import Mapping, Sequence
@@ -14,6 +15,7 @@ from autopilot.gate.executor import (
     PatchRejected,
     Reason,
     is_protected,
+    looks_secret,
 )
 from autopilot.gate.flow_types import (
     _BOT_REVIEWERS,
@@ -22,6 +24,7 @@ from autopilot.gate.flow_types import (
     CI_RETRY_SETTLE_SECONDS,
     DEFERRED_NOTE,
     DIFF_HINT_BYTES,
+    SEED_MAX_BYTES,
     MAX_BASE_RED_WAITS,
     MAX_PR_NOTES,
     PR_BODY_RECHECK_SECONDS,
@@ -766,9 +769,11 @@ class FlowPublishMixin(_FlowBase):
                                             " made; the gate stops keeping up with it by itself")  # fmt: skip
         tree, conflicts = mirror.merge_trees(old_base, new_base, old_head)
         if conflicts:
-            return self._redo_on_base(ticket, mirror, new_base, running, "conflicts with it in "
-                                      + ", ".join(conflicts[:10]) + (" and more" if len(conflicts) > 10 else ""),
-                                      keep_findings=keep_findings)  # fmt: skip
+            return self._redo_on_base(
+                ticket, mirror, new_base, running,
+                "conflicts with it in " + ", ".join(conflicts[:10]) + (" and more" if len(conflicts) > 10 else ""),
+                keep_findings=keep_findings, merged_tree=tree, conflicts=conflicts,
+            )
         number = int(str(facts["issue"]))
         try:
             candidate = self.executors(cfg.repo).accept_patch(
@@ -859,21 +864,45 @@ class FlowPublishMixin(_FlowBase):
         return Step.REWORK
 
     def _redo_on_base(
-        self, ticket: str, mirror: Mirror, new_base: str, running: bool, what: str, keep_findings: bool = False
+        self, ticket: str, mirror: Mirror, new_base: str, running: bool, what: str, keep_findings: bool = False,
+        *, merged_tree: str = "", conflicts: Sequence[str] = (),
     ) -> Step:  # fmt: skip
-        """The change cannot be put on the new base mechanically: a writer round starts from the new base and is
-        shown the change it made before (counted as a writer run like any other)."""
+        """The change cannot be put on the new base mechanically: a writer round starts from the new base (with any
+        cleanly merged non-conflicting files already staged as a seed) and resolves the conflicting files."""
         facts = self.ledger.facts(ticket)
         old_base, old_head = str(facts["base"]), str(facts["head"])
+        seed = b""
+        clean_paths: list[str] = []
+        if merged_tree and conflicts:
+            conflict_set = set(conflicts)
+            changed_paths = [c.path for c in mirror.changes(old_base, mirror.tree_of(old_head))]
+            clean_paths = [p for p in changed_paths if p not in conflict_set]
+            if clean_paths:
+                try:
+                    partial = mirror.overlay(new_base, merged_tree, clean_paths)
+                    cand_seed = mirror.patch_between(new_base, partial)
+                    if cand_seed and len(cand_seed) <= SEED_MAX_BYTES and not looks_secret(cand_seed):
+                        seed = cand_seed
+                except GitError:
+                    seed = b""
         try:
             shown = mirror.diff(old_base, old_head, max_bytes=DIFF_HINT_BYTES)
         except TooLarge:
             shown = "(too large to show here; it touched: " + ", ".join(c.path for c in mirror.changes(
                 old_base, mirror.tree_of(old_head))[:30]) + ")"  # fmt: skip
-        feedback = [
-            f"The base branch moved ({old_base[:12]} -> {new_base[:12]}) and your change {what}. The working tree is "
-            "the new base. Make your change again on top of it: keep what the base has now and what your change did."
-        ]
+        if seed:
+            feedback = [
+                f"The base branch moved ({old_base[:12]} -> {new_base[:12]}) and your change {what}. "
+                f"Your {len(clean_paths)} non-conflicting file(s) are already merged into your working tree on top of "
+                f"the new base; only {', '.join(conflicts[:10])} remain at the new base's version. Port your changes "
+                "for those conflicting file(s) from your earlier diff, preserving both what the new base added and "
+                "what your change did."
+            ]
+        else:
+            feedback = [
+                f"The base branch moved ({old_base[:12]} -> {new_base[:12]}) and your change {what}. The working tree is "
+                "the new base. Make your change again on top of it: keep what the base has now and what your change did."
+            ]
         hint = f"Your earlier change, as a diff against the old base:\n{shown}"
         hints = [hint]
         failures = refusals = 0
@@ -881,9 +910,14 @@ class FlowPublishMixin(_FlowBase):
             feedback += list(_texts(facts.get("feedback")))
             hints = [*_texts(facts.get("hints")), hint]
             failures, refusals = _int(facts.get("writer_failures")), _int(facts.get("writer_verify_refusals"))
-        update: dict[str, object] = {"head": "", "base": new_base, "feedback": feedback, "writer_failures": failures,
-                                     "writer_verify_refusals": refusals, "hints": hints, "ci_base_waits": 0,
-                                     "base_red_waits": 0}  # fmt: skip
+        seed_fams = sorted(self._wrote_all(facts) - {""}) if seed else None
+        update: dict[str, object] = {
+            "head": "", "base": new_base, "feedback": feedback, "writer_failures": failures,
+            "writer_verify_refusals": refusals, "hints": hints, "ci_base_waits": 0, "base_red_waits": 0,
+            "seed_patch": base64.b64encode(seed).decode("ascii") if seed else None,
+            "seed_start": new_base if seed else None,
+            "seed_families": seed_fams,
+        }
         return self._adopt(ticket, update, f"{new_base[:12]}: the change conflicts with the moved base", running)
 
     def _carry_rules_signature(
@@ -907,6 +941,7 @@ class FlowPublishMixin(_FlowBase):
         kept = {k: v for k, v in signed.items() if k not in ("kind", "head_sha", "verdict", "family")}
         self.ledger.record_evidence(ticket, APPROVAL, head, Verdict.PASS, family=RULES,
                                     detail={**kept, "carried_from": old_head})  # fmt: skip
+        self._fact(ticket, rules_signed={"base": new_base, "head": head})
 
     def _approval_of(self, ticket: str, head: str, category: str) -> Mapping[str, object] | None:
         """The latest approval record of ``category`` for ``head`` when it is a pass (the owner signed it)."""

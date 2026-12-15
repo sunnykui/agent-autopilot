@@ -114,8 +114,8 @@ Description=Keep the autopilot custodian's model logins in step with the host's
 
 [Timer]
 OnBootSec=1min
-OnUnitActiveSec=5min
-AccuracySec=30s
+OnUnitActiveSec=1min
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target

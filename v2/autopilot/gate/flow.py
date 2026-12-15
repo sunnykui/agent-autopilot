@@ -667,6 +667,10 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         """A finished ticket whose issue is open and assigned to the owner again (the listing says so, and so does
         the issue itself read by number). Only a while after the gate's own last move on the ticket: the gate closes
         issues itself, and a listing that lags behind its close is no reopening."""
+        facts = self.ledger.facts(ticket)
+        released_key = facts.get("owner_released_key")
+        if isinstance(released_key, str) and released_key and released_key == self._key(facts):
+            return False
         moved = [e.ts for e in self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)]
         if not moved or self.clock() - moved[-1] < REOPEN_GRACE_SECONDS:
             return False
@@ -710,7 +714,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
             "retro": None, "adopted_claim": None, "adopted_from": None,
             "claimed_elsewhere": None, "notified_foreign_claim": None, "adopted_branch_head": None,
-            "resolve_threads": [], "pr_body": "", "published_pr_body": "", "pr_notes_pending": None,
+            "resolve_threads": [], "pr_body": "", "published_pr_body": "", "pr_notes_pending": None, "rules_signed": None, "owner_released_key": None,
             "owner_resumes": 0,
             "cost_allowance_base": round(self._ticket_cost(ticket), 4),  # a new life: the full cost allowance again
         }  # fmt: skip
@@ -754,9 +758,11 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             self._fact(ticket, base=base)
         # A candidate already tested, reviewed and signed only has to be pushed: that opens no room, so neither a
         # loaded host nor an install's drain holds it back (app #304, 2026-12-08).
+        ready = self._no_room_left(ticket, cfg)
         step = (
             self._prerequisite_wait(ticket, cfg, facts)
-            or (None if self._no_room_left(ticket, cfg) else self._host_busy(ticket)) or self._analyse(ticket, cfg)
+            or (None if ready else self._host_busy(ticket))
+            or (None if ready else self._analyse(ticket, cfg))
         )  # fmt: skip
         if step is not None:
             return step
@@ -789,6 +795,10 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                              urgent=False)  # fmt: skip
                 return Step.EXHAUSTED
             if not pending:  # a writer round starts from the base as it is now, not from where the ticket began
+                step = self._analyse(ticket, cfg)
+                if step is not None:
+                    return step
+                facts = self.ledger.facts(ticket)
                 step = self._catch_up_base(ticket, cfg, facts)
                 if step is Step.AGAIN:
                     continue
@@ -865,8 +875,6 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         if not isinstance(head, str) or not head or not isinstance(base, str) or _texts(facts.get("feedback")):
             return False
         if self.ledger.latest_evidence(ticket, head).get(("test_validity", None)) is not Verdict.PASS:
-            return False
-        if self.analysts and self.analyst is not None and facts.get("analysis_of") not in (None, self._key(facts)):
             return False
         mirror = self.mirrors(cfg.repo)
         paths = [c.path for c in mirror.changes(base, mirror.tree_of(head))]
@@ -1579,6 +1587,35 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             shown = _inert(redact(line))[:300]
             if shown and not closing_keyword(shown) and shown not in assumed:
                 assumed.append(shown)
+        base_now = str(facts.get("base") or start)
+        if base_now and start != base_now:
+            before = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(base_now, mirror.tree_of(start))}
+            after = {
+                c.path: (c.new_mode, c.new_blob)
+                for c in mirror.changes(base_now, mirror.tree_of(candidate.head_sha))
+            }
+            self._carry_rules_signature(
+                ticket, cfg, mirror, (base_now, start), (base_now, candidate.head_sha), before, after
+            )
+        rs = facts.get("rules_signed")
+        if (
+            isinstance(rs, Mapping)
+            and rs.get("base")
+            and rs.get("head")
+            and self.ledger.latest_evidence(ticket, candidate.head_sha).get((APPROVAL, RULES)) is not Verdict.PASS
+        ):
+            s_base, s_head = str(rs["base"]), str(rs["head"])
+            try:
+                before = {c.path: (c.new_mode, c.new_blob) for c in mirror.changes(s_base, mirror.tree_of(s_head))}
+                after = {
+                    c.path: (c.new_mode, c.new_blob)
+                    for c in mirror.changes(base_now, mirror.tree_of(candidate.head_sha))
+                }
+                self._carry_rules_signature(
+                    ticket, cfg, mirror, (s_base, s_head), (base_now, candidate.head_sha), before, after
+                )
+            except GitError:
+                pass
         body_updates: dict[str, object] = {
             "pr_body_only_edits": 0,
             **({"writer_runs": runs, "base_redo": False} if facts.get("base_redo") else {}),
@@ -1912,8 +1949,25 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
         facts: Mapping[str, object] | None = None,
     ) -> int:  # fmt: skip
         """The review families the change needs. With ``facts``: a fix forward that changes acceptance assets
-        (``_acceptance_assets``) needs as many as a high-risk change."""
-        if self._high_risk(paths, cfg, risks) or (facts is not None and self._acceptance_assets(facts, cfg, paths)):
+        (``_acceptance_assets``) needs as many as a high-risk change. Once a pull request is already open and the
+        repository enforces an external PR review check (``pr_only_checks``), incremental PR-comment rework commits
+        without supply-chain signals or unapproved protected edits need one local independent family alongside the
+        external PR review check."""
+        if facts is not None and self._acceptance_assets(facts, cfg, paths):
+            return (cfg.limits_high_risk or self._lim(cfg)).review_families_high_risk
+        if (
+            facts is not None
+            and not risks
+            and bool(facts.get("pull"))
+            and facts.get("head")
+            and any("review" in c.lower() for c in cfg.pr_only_checks)
+        ):
+            has_protected = any(is_protected(p, cfg.protected) for p in paths)
+            rs = facts.get("rules_signed")
+            protected_approved = isinstance(rs, Mapping) and rs.get("head") == facts.get("head")
+            if not has_protected or protected_approved:
+                return self._lim(cfg).review_families
+        if self._high_risk(paths, cfg, risks):
             return (cfg.limits_high_risk or self._lim(cfg)).review_families_high_risk
         return self._lim(cfg).review_families
 
@@ -2120,7 +2174,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             reset.update(head="", base="", seed_patch=None, seed_start=None, seed_families=None,
                          protected_warned=None, family_reset_done=None, preferred_writer_family=None,
                          writer_families=[], head_writer_family=None, assumptions=[],
-                         deferred_followups=[], pr_notes_pending=None)  # fmt: skip
+                         deferred_followups=[], pr_notes_pending=None, rules_signed=None)  # fmt: skip
         # One transaction: with every slot taken nothing is written (the approval is applied once one frees),
         # and a crash never leaves the ticket moved with the candidate the owner asked to drop.
         human_event: dict[str, object] = {"action": "resume", "fresh": fresh, "approval": approval}

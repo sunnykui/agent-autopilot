@@ -54,6 +54,10 @@ def parser() -> argparse.ArgumentParser:
     ticket = commands.add_parser("ticket", help="see and steer tickets").add_subparsers(dest="action", required=True)
     listing = ticket.add_parser("list", help="every ticket with its state and what it waits for")
     listing.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    holding = ticket.add_parser("hold", help="put the hold label on an issue, release the ticket, and drop its claim")
+    holding.add_argument("--config", type=Path, required=True, help="host configuration file (TOML)")
+    holding.add_argument("--reason", default="taken over by the owner", help="why the ticket is held and released")
+    holding.add_argument("ticket", help="ticket id, for example owner/repo#123")
     delivery = commands.add_parser("delivery", help="see and steer deployment").add_subparsers(
         dest="action", required=True
     )
@@ -143,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "exam":
         return _exam(args.config, args.questions, args.out, args.agents, args.parallel)
     if args.command == "ticket":
-        return _tickets(args.config)
+        return _ticket_hold(args.config, args.ticket, args.reason) if args.action == "hold" else _tickets(args.config)
     if args.command == "run":
         return _run(args.config, once=args.once, interval=args.interval)
     if args.command == "work-ticket":
@@ -364,6 +368,18 @@ def _tickets(config: Path) -> int:
     for name in gate.ledger.tickets():
         current = gate.ledger.ticket(name)
         print(f"{name}\t{current.state.value}\t{current.wake or ''}")
+    return 0
+
+
+def _ticket_hold(config: Path, ticket: str, reason: str) -> int:
+    from autopilot.gate.workers import ticket_lock
+    from autopilot.kernel import locks
+    from autopilot.wiring import build
+
+    gate = build(config)
+    with locks.held(ticket_lock(gate.ledger.path, ticket)):
+        gate.flow.hold_and_release(ticket, reason)
+    print(f"held and released {ticket}")
     return 0
 
 

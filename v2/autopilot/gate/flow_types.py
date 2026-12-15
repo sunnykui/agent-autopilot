@@ -6,7 +6,7 @@ import base64
 import enum
 import fnmatch
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -733,7 +733,8 @@ class _FlowBase:
         def _adopt(self, ticket: str, update: dict[str, object], reason: str, running: bool) -> Step:
             ...
         def _redo_on_base(
-            self, ticket: str, mirror: Mirror, new_base: str, running: bool, what: str, keep_findings: bool = False
+            self, ticket: str, mirror: Mirror, new_base: str, running: bool, what: str, keep_findings: bool = False,
+            *, merged_tree: str = "", conflicts: Sequence[str] = (),
         ) -> Step:
             ...
         def _carry_rules_signature(
@@ -797,11 +798,12 @@ class _FlowBase:
             ...
         def _agents_to_ask(
             self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
-            findings: Sequence[str],
+            findings: Sequence[str], unavailable: AbstractSet[str] = frozenset(),
         ) -> Iterator[AgentAdapter]:
             ...
         def _with_stand_ins(
-            self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry]
+            self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
+            unavailable: AbstractSet[str] = frozenset(),
         ) -> list[AgentAdapter]:
             ...
         def _leaves_no_reviewer(self, contributors: set[str], family: str) -> bool:
@@ -886,6 +888,8 @@ class _FlowBase:
         def _merge_may_have_landed(self, ticket: str) -> bool:
             ...
         def _release(self, ticket: str, why: str) -> Step:
+            ...
+        def hold_and_release(self, ticket: str, why: str = "taken over by the owner") -> Step:
             ...
         def _halt(self, ticket: str, cfg: RepoConfig) -> Step | None:
             ...

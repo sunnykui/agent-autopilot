@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -91,7 +91,9 @@ class FlowReviewMixin(_FlowBase):
                 ticket, cfg, facts, base, head, required, family, paths, asked, risks, everyone,
                 earlier_rounds, late, raised,
             )
-        for agent in self._agents_to_ask(ticket, cfg, head, required, family, asked, findings):
+        login_out: set[str] = set()
+        login_missing: tuple[str, str] | None = None
+        for agent in self._agents_to_ask(ticket, cfg, head, required, family, asked, findings, login_out):
             if self._reviewed(ticket, head, agent.capabilities().family, asked):
                 continue
             # Later rounds: what the round before found, and where, as that family saw it (a family that never
@@ -153,7 +155,9 @@ class FlowReviewMixin(_FlowBase):
                     if result.outcome is ReviewOutcome.REVIEWER_FAULT and diagnosis.classify(first).environment:
                         benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
             except LoginUnavailable as error:
-                return self._wait_login(ticket, agent.name, f"reviewer {agent.name}: {error}")
+                login_out.add(agent.name)
+                login_missing = login_missing or (agent.name, f"reviewer {agent.name}: {error}")
+                continue
             except SandboxBusy as error:
                 return self._wait_resource(ticket, f"reviewer {agent.name}: {error}", seconds=ROOM_WAIT)
             except IsolationError as error:
@@ -212,6 +216,8 @@ class FlowReviewMixin(_FlowBase):
             if allow_sf and not (passed - {family} - wrote_all):
                 self._fact(ticket, review_quota_fallback_head=head)
             return None  # a family out of quota was replaced by one that is not: nothing waits for its reset
+        if login_missing is not None:
+            return self._wait_login(ticket, login_missing[0], login_missing[1])
         if out_until:  # what the others could do is done; the rest waits for the family whose quota is back first
             return self._wait_resource(ticket, "a reviewer is out of quota or benched until " + _when(min(out_until)),
                                        seconds=self._seconds_until(min(out_until)))  # fmt: skip
@@ -246,6 +252,8 @@ class FlowReviewMixin(_FlowBase):
         incremental = False
         rework_round = len(earlier_rounds) + 1
         seen: set[str] = set()
+        login_out: set[str] = set()
+        login_missing: tuple[str, str] | None = None
 
         title, raw_body = str(facts.get("title", "")), str(facts.get("body", ""))
         analysis = self._analysis(facts)
@@ -261,7 +269,10 @@ class FlowReviewMixin(_FlowBase):
         files = {**self._files_arg(ticket, facts), **self._fix_forward_arg(facts, cfg, paths)}
 
         while not findings:
-            batch = [a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked) if a.name not in seen]
+            batch = [
+                a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked, login_out)
+                if a.name not in seen
+            ]
             if not batch:
                 break
             specs: list[
@@ -325,6 +336,10 @@ class FlowReviewMixin(_FlowBase):
             for (agent, _orig_delta, prev, snc, rwk, jdg), (used_delta, outcome) in zip(
                 specs, raw_results, strict=True
             ):
+                if isinstance(outcome, LoginUnavailable):
+                    login_out.add(agent.name)
+                    login_missing = login_missing or (agent.name, f"reviewer {agent.name}: {outcome}")
+                    continue
                 if isinstance(outcome, Exception):
                     if not any_defects and deferred_exc is None:
                         deferred_exc = (agent, outcome)
@@ -425,6 +440,8 @@ class FlowReviewMixin(_FlowBase):
             if allow_sf and not (passed - {family} - wrote_all):
                 self._fact(ticket, review_quota_fallback_head=head)
             return None
+        if login_missing is not None:
+            return self._wait_login(ticket, login_missing[0], login_missing[1])
         if out_until:
             return self._wait_resource(
                 ticket,
@@ -1014,14 +1031,17 @@ class FlowReviewMixin(_FlowBase):
 
     def _agents_to_ask(
         self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
-        findings: Sequence[str],
+        findings: Sequence[str], unavailable: AbstractSet[str] = frozenset(),
     ) -> Iterator[AgentAdapter]:  # fmt: skip
-        """The reviewers to ask, each agent once. A family found out of quota, or an agent benched, while asking
-        changes who is wanted: the list is made again for the stand-ins (for a benched agent, first another agent of
-        its own family) before the ticket goes to sleep until that family's reset or that bench's end."""
+        """The reviewers to ask, each agent once. A family found out of quota, or an agent benched or logged out, while
+        asking changes who is wanted: the list is made again for the stand-ins (first another agent of its own family)
+        before the ticket goes to sleep until that family's reset, login renewal or bench end."""
         seen: set[str] = set()
         while not findings:  # defects are going back to the writer anyway: no more rooms for this round
-            batch = [a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked) if a.name not in seen]
+            batch = [
+                a for a in self._with_stand_ins(ticket, cfg, head, required, family, asked, unavailable)
+                if a.name not in seen
+            ]
             if not batch:
                 return
             for agent in batch:
@@ -1031,15 +1051,16 @@ class FlowReviewMixin(_FlowBase):
                 yield agent
 
     def _with_stand_ins(
-        self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry]
+        self, ticket: str, cfg: RepoConfig, head: str, required: int, family: str, asked: Sequence[checklist.Entry],
+        unavailable: AbstractSet[str] = frozenset(),
     ) -> list[AgentAdapter]:  # fmt: skip
         """The reviewers to ask: ``_pick_reviewers``, but a family out of quota whose review is still needed gives
         way to another family of the same kind (the writer's or not) that is not out. None to give way to: it stays
-        in the list, and the review waits for its reset. A benched agent is only that agent: another agent of its
-        family that is not benched takes its place first (the family's review counts the same)."""
+        in the list, and the review waits for its reset. A benched or logged-out agent is only that agent: another
+        agent of its family that is available takes its place first (the family's review counts the same)."""
         wanted = self._pick_reviewers(required, family, self._wrote_all(self.ledger.facts(ticket)))
         out = {a.capabilities().family for a in self.review_agents if self._quota_back(a.capabilities().family)}
-        benched = {a.name for a in self.review_agents if self._benched(a.name, BENCH_REVIEW)}
+        benched = {a.name for a in self.review_agents if self._benched(a.name, BENCH_REVIEW)} | set(unavailable)
         used = {a.capabilities().family for a in wanted}
         wrote = {family} | self._wrote_all(self.ledger.facts(ticket))
         picked: list[AgentAdapter] = []

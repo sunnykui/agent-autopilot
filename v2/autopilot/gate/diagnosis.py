@@ -74,8 +74,11 @@ _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
         r"stream (?:closed|disconnected|reset)\b|connection closed before message completed|"
         r"unexpected eof while reading", re.I)),
     (FailureClass.ROOM, re.compile(
-        r"room command failed|sandbox|bwrap|bubblewrap|landlock|cannot (?:create|enter) (?:the )?(?:room|namespace)|"
-        r"unshare: |namespace|failed to (?:start|create) (?:the )?(?:room|container)|"
+        r"room command failed|\bbwrap\b|bubblewrap|landlock|"
+        r"cannot (?:create|enter|set up) (?:the )?(?:room|sandbox|namespace)|"
+        r"creating new namespace failed|unshare(?::| failed)|"
+        r"failed to (?:start|create|enter) (?:the )?(?:room|container|sandbox|namespace)|"
+        r"sandbox (?:failed|error|unavailable|could not)|"
         r"no (?:work|execution|review) room|room (?:did not|could not|is gone)|\bcgroup\b", re.I)),
     (FailureClass.TOOL_CRASH, re.compile(
         r"segmentation fault|core dumped|\bSIGSEGV\b|\bSIGKILL\b|killed by signal|out of memory|\bOOM\b|"

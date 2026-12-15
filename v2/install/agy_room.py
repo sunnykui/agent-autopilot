@@ -29,10 +29,31 @@ TASK_FILE = ".ap2-task.md"
 
 def outer():
     runtime = os.path.expanduser("~/.ap2/run")
-    os.makedirs(runtime, mode=0o700, exist_ok=True)
-    env = dict(os.environ, AP2_AGY_INNER="1", XDG_RUNTIME_DIR=runtime)
+    empty_share = os.path.join(runtime, "empty-share")
+    os.makedirs(os.path.join(empty_share, "dbus-1", "services"), mode=0o700, exist_ok=True)
+    env = dict(
+        os.environ,
+        AP2_AGY_INNER="1",
+        XDG_RUNTIME_DIR=runtime,
+        AP2_ORIG_XDG_DATA_DIRS=os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share"),
+        AP2_ORIG_XDG_DATA_HOME=os.environ.get("XDG_DATA_HOME", ""),
+        XDG_DATA_DIRS=empty_share,
+        XDG_DATA_HOME=empty_share,
+    )
     script = os.path.abspath(__file__)
     os.execvpe("dbus-run-session", ["dbus-run-session", "--", sys.executable, "-I", script, *sys.argv[1:]], env)
+
+
+def _secrets_on_bus() -> bool:
+    done = subprocess.run(
+        [
+            "dbus-send", "--session", "--dest=org.freedesktop.DBus", "--type=method_call",
+            "--print-reply", "/org/freedesktop/DBus", "org.freedesktop.DBus.NameHasOwner",
+            "string:org.freedesktop.secrets",
+        ],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    return done.returncode == 0 and "boolean true" in done.stdout
 
 
 def inner():
@@ -47,16 +68,21 @@ def inner():
     daemon = subprocess.Popen(["gnome-keyring-daemon", "--foreground", "--unlock", "--components=secrets"],
                               stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
+        assert daemon.stdin is not None
         daemon.stdin.write(secrets.token_hex(16).encode())
         daemon.stdin.close()
+        for _ in range(50):
+            if daemon.poll() is not None or _secrets_on_bus():
+                break
+            time.sleep(0.1)
         stored = False
-        for _ in range(20):  # until the daemon is on the bus
+        for _ in range(20):  # until the daemon accepts the entry
             done = subprocess.run(["secret-tool", "store", "--label", LABEL, *ENTRY], input=login.encode(),
                                   capture_output=True, timeout=30, check=False)
             if done.returncode == 0:
                 stored = True
                 break
-            time.sleep(0.5)
+            time.sleep(0.25)
         os.remove(LOGIN)
         if not stored:
             print("not logged in: the run's keyring refused the agy login", file=sys.stderr)
@@ -109,9 +135,20 @@ def run_agy():
             handle.write(prompt)
         prompt = (f"Your whole task is in the file {TASK_FILE} in your working directory. Read all of it first, "
                   "then do exactly what it says. Do not change or delete that file.")  # fmt: skip
+    child_env = dict(os.environ)
+    orig_dirs = child_env.pop("AP2_ORIG_XDG_DATA_DIRS", "")
+    orig_home = child_env.pop("AP2_ORIG_XDG_DATA_HOME", "")
+    if orig_dirs:
+        child_env["XDG_DATA_DIRS"] = orig_dirs
+    else:
+        child_env.pop("XDG_DATA_DIRS", None)
+    if orig_home:
+        child_env["XDG_DATA_HOME"] = orig_home
+    else:
+        child_env.pop("XDG_DATA_HOME", None)
     try:
         done = subprocess.run([AGY, *sys.argv[1:], "-p=" + prompt], stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, check=False)  # fmt: skip
+                              stdout=subprocess.PIPE, env=child_env, check=False)  # fmt: skip
     finally:
         if task is not None and os.path.lexists(task):
             os.remove(task)

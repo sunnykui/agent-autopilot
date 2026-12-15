@@ -423,7 +423,7 @@ class Acceptance:
                      "acceptance_failures": 0, "acceptance_error": redact(reason)[:400], "acceptance_round": run_id,
                      "acceptance_failed": run_id,
                      "fix_forward_wait": "", "fixed_merge_sha": sha, "protected_warned": None,
-                     "family_reset_done": None, "preferred_writer_family": None, "stalled_writers": [],
+                     "family_reset_done": None, "preferred_writer_family": None, "stalled_writers": [], "rules_signed": None,
                      # a new change: the stuck review may be triaged once again, and the old follow-ups were its pull's
                      "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
                      # the merged pull is done with: its owner-merge and migration marks are not the next one's
