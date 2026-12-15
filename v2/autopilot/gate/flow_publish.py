@@ -448,6 +448,123 @@ class FlowPublishMixin(_FlowBase):
         except (GitError, OSError):
             return False
 
+    def _writer_rubric_hint(self, mirror: Mirror, commit: str, scope_paths: Sequence[str]) -> str:
+        """Path-matched blocking rubrics from ``.github/review-rubrics/*.md`` for round-one writer self-check."""
+        import posixpath
+        import re
+
+        sec_re = re.compile(
+            r"(?:^|/)(?:auth|guard|session|jwt|oauth|token|role|permission|rbac|upload|cors|csrf|csp|secret|"
+            r"webhook|callback|proxy|nginx|docker|security|admin|dashboard|user)(?:[./_-]|s[./_-]|$)",
+            re.I,
+        )
+        eco_re = re.compile(
+            r"(?:^|/)(?:economy|migration|payment|billing|wallet|ledger|settlement|tournament|round|subscription|"
+            r"credit|coin|diamond|stripe|wechat|paypal|apple|purchase|checkout|pricing|balance|transaction|order)"
+            r"(?:[./_-]|s[./_-]|$)",
+            re.I,
+        )
+        arch_re = re.compile(
+            r"(?:^|/)(?:contracts?|openapi|packages|shared|api|controllers?|routes?|domains?)(?:[./_-]|$)",
+            re.I,
+        )
+        skip = {"README.md", "_common.md", "operability-manageability.md", "quality-pass.md"}
+        try:
+            entries = [(p, oid) for p, oid in mirror.list_dir(commit, ".github/review-rubrics")
+                       if p.endswith(".md") and posixpath.basename(p) not in skip]  # fmt: skip
+        except (GitError, OSError):
+            return ""
+        if not entries:
+            return ""
+        want_sec = not scope_paths or any(sec_re.search(p) for p in scope_paths)
+        want_eco = any(eco_re.search(p) for p in scope_paths)
+        want_arch = not scope_paths or any(arch_re.search(p) for p in scope_paths)
+        chosen: list[tuple[str, str]] = []
+        for path, oid in entries:
+            name = posixpath.basename(path)
+            if name == "security-auth.md" and not want_sec:
+                continue
+            if name == "economy-data.md" and not want_eco:
+                continue
+            if name == "architecture-api.md" and not want_arch:
+                continue
+            chosen.append((path, oid))
+        if not chosen:
+            return ""
+        try:
+            sizes = mirror.sizes([oid for _, oid in chosen])
+            blobs = mirror.blobs(
+                [oid for _, oid in chosen if sizes.get(oid, 0) <= 20_000], max_total_bytes=60_000
+            )
+        except (GitError, TooLarge, OSError):
+            return ""
+        sections: list[str] = []
+        budget = 14_000
+        for path, oid in chosen:
+            raw = blobs.get(oid)
+            if not raw:
+                continue
+            text = redact(raw.decode("utf-8", "replace")).strip()[:3500]
+            block = f"### {path}\n{text}"
+            if sum(len(s) for s in sections) + len(block) > budget:
+                break
+            sections.append(block)
+        if not sections:
+            return ""
+        joined = "\n\n".join(sections)
+        fence = fence_for(joined)
+        return f"Applicable repository review rubrics (self-check before finishing):\n{fence}\n{joined}\n{fence}"
+
+    def _finding_context_hint(self, mirror: Mirror, commit: str, finding_lines: Sequence[str]) -> str:
+        """Numbered code excerpts around ``path:LINE`` spots cited in blocking review findings."""
+        import re
+
+        from autopilot.gate.review import locate
+
+        spots: list[tuple[str, int]] = []
+        seen: set[tuple[str, int]] = set()
+        for item in finding_lines:
+            rest = re.sub(r"^\[(?:high|medium|low)\]\s*", "", item.strip(), flags=re.I)
+            head_part = rest.split(": ", 1)[0].strip()
+            path, line_no = locate(head_part)
+            clean_path = path.strip().strip("`'\"").removeprefix("./")
+            target_line = line_no or 1
+            key = (clean_path, (target_line - 1) // 20)
+            if not clean_path or key in seen:
+                continue
+            seen.add(key)
+            spots.append((clean_path, target_line))
+            if len(spots) >= 6:
+                break
+        if not spots:
+            return ""
+        excerpts: list[str] = []
+        total = 0
+        for path, line_no in spots:
+            try:
+                oid = mirror.file_blob(commit, path)
+                if not oid or mirror.sizes([oid]).get(oid, 0) > 200_000:
+                    continue
+                content = mirror.blobs([oid], max_total_bytes=200_000)[oid].decode("utf-8", "replace")
+            except (GitError, TooLarge, OSError, KeyError):
+                continue
+            lines = content.splitlines()
+            if not lines:
+                continue
+            lo = max(1, min(line_no, len(lines)) - 15)
+            hi = min(len(lines), max(1, line_no) + 15)
+            numbered = "\n".join(f"{idx:4d}: {lines[idx - 1]}" for idx in range(lo, hi + 1))
+            snippet = f"# {path}:{lo}-{hi}\n{redact(numbered)}"
+            if total + len(snippet) > 8_000:
+                break
+            excerpts.append(snippet)
+            total += len(snippet)
+        if not excerpts:
+            return ""
+        body = "\n\n".join(excerpts)
+        fence = fence_for(body)
+        return f"Code around the flagged lines in your starting tree:\n{fence}\n{body}\n{fence}"
+
     def _pr_template(self, mirror: Mirror, commit: str) -> str:
         for path in (".github/pull_request_template.md", ".github/PULL_REQUEST_TEMPLATE.md"):
             try:

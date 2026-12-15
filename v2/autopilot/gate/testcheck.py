@@ -514,6 +514,8 @@ class TestChecker:
             ready.extend(p["dir"] for p in wanted if p["dir"] in done)
         return jsprojects.writer_note([p for p in wanted if p["dir"] in done])
 
+    last_writer_verified_clean: bool = False
+
     def writer_verify(self, room: Sandbox, ready: Sequence[str], patch: bytes, baseline: str) -> str:
         """The writer stage's exit gate, run by the gate in the writer's own room after its patch was collected and
         before the three test runs: the verify command (a type check) of each project in ``ready`` (its dependencies
@@ -529,20 +531,29 @@ class TestChecker:
         unit runs, the files of the end-to-end suite (``_unit_paths``) count here too."""
         # Every changed path, the end-to-end suite's too: its specs and fixtures run only at acceptance, but they
         # must compile, and the staged dependencies make that check cheap here.
+        self.last_writer_verified_clean = False
         paths = list(parse_delta(patch.decode("utf-8", "replace")).lines)
+        wanted = [p for p in self.rules.projects if p.verify and any(p.owns(q) for q in paths)]
         projects = [
-            p for p in self.rules.projects
-            if p.dir in ready and p.verify and any(p.owns(q) for q in paths)
+            p for p in wanted
+            if p.dir in ready
             and not any(fnmatch.fnmatchcase(f, pattern) for f in p.files(paths) for pattern in p.cache_inputs)
         ]  # fmt: skip
         try:
             failed = []
+            timed_out = False
             for project in projects:
                 outcome = room.run(self._room_verify(project), timeout_seconds=WRITER_VERIFY_SECONDS)
-                if outcome.exit_code != 0 and not outcome.timed_out:
+                if outcome.timed_out:
+                    timed_out = True
+                elif outcome.exit_code != 0:
                     failed.append((project, outcome))
-            if not failed or room.run(["sh", "-c", _ROOM_RESET, "sh", baseline],
-                                      timeout_seconds=WORK_DEPS_SECONDS).exit_code != 0:  # fmt: skip
+            if not failed:
+                if projects and len(projects) == len(wanted) and not timed_out and not self.rules.python:
+                    self.last_writer_verified_clean = True
+                return ""
+            if room.run(["sh", "-c", _ROOM_RESET, "sh", baseline],
+                        timeout_seconds=WORK_DEPS_SECONDS).exit_code != 0:  # fmt: skip
                 return ""
             told = []
             for project, outcome in failed:

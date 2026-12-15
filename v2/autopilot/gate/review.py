@@ -717,9 +717,10 @@ class Reviewer:
     def review(
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
         checklist: Sequence[Entry] = (), delta: tuple[str, str] | None = None, *,
-        previous: Sequence[Prior] = (), since: str = "", files: Mapping[str, bytes] | None = None,
-        rework_only: bool = False, late: bool = False, raised: Sequence[Prior] = (),
-        adjudicator: AgentAdapter | None = None, fix_forward: FixForward | None = None,
+        previous: Sequence[Prior] = (), since: str = "", since_base: str = "",
+        files: Mapping[str, bytes] | None = None, rework_only: bool = False, late: bool = False,
+        raised: Sequence[Prior] = (), adjudicator: AgentAdapter | None = None,
+        fix_forward: FixForward | None = None,
     ) -> ReviewResult:  # fmt: skip
         """``delta`` (two tree-ish ids): an incremental review of just what changed between them (SPEC §5.1,
         keeping up with the base); the evidence is marked so that it does not count as a review round.
@@ -746,10 +747,20 @@ class Reviewer:
         the ticket the base already holds."""
         family = agent.capabilities().family
         since_text, since_delta = "", None
-        if since and since != head and delta is None and not self._base_moved(base, since):
+        if since and since != head and delta is None:
             try:
-                since_text = self.mirror.diff(since, head, max_bytes=self.max_diff_bytes)
-                since_delta = parse_delta(since_text)
+                if not self._base_moved(base, since):
+                    since_text = self.mirror.diff(since, head, max_bytes=self.max_diff_bytes)
+                    since_delta = parse_delta(since_text)
+                elif since_base and since_base != base:
+                    p1 = {c.path for c in self.mirror.changes(since_base, self.mirror.tree_of(since))}
+                    p2 = {c.path for c in self.mirror.changes(base, self.mirror.tree_of(head))}
+                    b_chg = {c.path for c in self.mirror.changes(since_base, self.mirror.tree_of(base))}
+                    touched = sorted(p1 | p2)
+                    if touched and not (b_chg & (p1 | p2)):
+                        projected = self.mirror.overlay(since, self.mirror.tree_of(head), touched)
+                        since_text = self.mirror.diff(since, projected, max_bytes=self.max_diff_bytes)
+                        since_delta = parse_delta(since_text)
             except (GitError, TooLarge):  # no delta to show: the reviewer reads the whole change, nothing is lowered
                 since_text, since_delta = "", None
         later = since_delta is not None

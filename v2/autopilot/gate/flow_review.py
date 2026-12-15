@@ -122,7 +122,8 @@ class FlowReviewMixin(_FlowBase):
             delta = self._sync_delta(ticket, head, agent.capabilities().family)
             # A rework round of a family that reviewed this ticket's earlier head on the same base looks at what
             # the writer changed since, plus the open findings; the whole change is shown again otherwise.
-            rework = not delta and self._rework_only(ticket, since, agent.capabilities().family, base)
+            sbase = "" if delta else self._rework_since_base(ticket, since, agent.capabilities().family, base, head)
+            rework = bool(sbase)
             # A late rework round's new high finding about code the round did not change is judged before it blocks
             # (from round 3 on high-risk tickets as well, so untouched code cannot stall convergence indefinitely).
             rework_round = len(earlier_rounds) + 1
@@ -131,13 +132,13 @@ class FlowReviewMixin(_FlowBase):
                 try:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             rework_only=rework, late=late, raised=raised, adjudicator=judge,
-                                             **files)  # fmt: skip
+                                             since_base=sbase, rework_only=rework, late=late, raised=raised,
+                                             adjudicator=judge, **files)  # fmt: skip
                 except TooLarge:
                     delta = None  # the update is too large to show alone: a full review, counted as one
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, previous=previous,
-                                             since=since, rework_only=rework, late=late, raised=raised,
-                                             adjudicator=judge, **files)  # fmt: skip
+                                             since=since, since_base=sbase, rework_only=rework, late=late,
+                                             raised=raised, adjudicator=judge, **files)  # fmt: skip
                 incremental = incremental or delta is not None
                 benched, first = 0.0, ""
                 gone = diagnosis.model_unavailable(result.note) is not None
@@ -150,8 +151,8 @@ class FlowReviewMixin(_FlowBase):
                 if result.outcome is ReviewOutcome.REVIEWER_FAULT and not benched:
                     result = reviewer.review(agent, ticket, base, head, title, body, asked, delta=delta,
                                              previous=() if delta else previous, since="" if delta else since,
-                                             rework_only=rework, late=late, raised=raised, adjudicator=judge,
-                                             **files)  # fmt: skip
+                                             since_base="" if delta else sbase, rework_only=rework, late=late,
+                                             raised=raised, adjudicator=judge, **files)  # fmt: skip
                     # The attempt and its retry count once: the retry only when the first was not counted (it was
                     # the environment's trouble).
                     if result.outcome is ReviewOutcome.REVIEWER_FAULT and diagnosis.classify(first).environment:
@@ -286,7 +287,7 @@ class FlowReviewMixin(_FlowBase):
             if not batch:
                 break
             specs: list[
-                tuple[AgentAdapter, tuple[str, str] | None, Sequence[Prior], str, bool, AgentAdapter | None]
+                tuple[AgentAdapter, tuple[str, str] | None, Sequence[Prior], str, str, bool, AgentAdapter | None]
             ] = []
             for agent in batch:
                 seen.add(agent.name)
@@ -299,29 +300,30 @@ class FlowReviewMixin(_FlowBase):
                     continue
                 since, previous = self._earlier_round(ticket, head, afam)
                 delta = self._sync_delta(ticket, head, afam)
-                rework = not delta and self._rework_only(ticket, since, afam, base)
+                sbase = "" if delta else self._rework_since_base(ticket, since, afam, base, head)
+                rework = bool(sbase)
                 judge = self._late_adjudicator(facts, agent) if (late or rework_round >= 3) and rework else None
-                specs.append((agent, delta, previous, since, rework, judge))
+                specs.append((agent, delta, previous, since, sbase, rework, judge))
             if not specs:
                 continue
 
             def run_one(
-                item: tuple[AgentAdapter, tuple[str, str] | None, Sequence[Prior], str, bool, AgentAdapter | None],
+                item: tuple[AgentAdapter, tuple[str, str] | None, Sequence[Prior], str, str, bool, AgentAdapter | None],
             ) -> tuple[tuple[str, str] | None, Any]:
-                ag, dlt, prev, snc, rwk, jdg = item
+                ag, dlt, prev, snc, sb, rwk, jdg = item
                 rev = self.reviewers(cfg.repo)
                 try:
                     try:
                         res = rev.review(
                             ag, ticket, base, head, title, raw_body, asked, delta=dlt,
-                            previous=() if dlt else prev, since="" if dlt else snc,
+                            previous=() if dlt else prev, since="" if dlt else snc, since_base="" if dlt else sb,
                             rework_only=rwk, late=late, raised=raised, adjudicator=jdg, **files,
                         )
                         return dlt, res
                     except TooLarge:
                         res = rev.review(
                             ag, ticket, base, head, title, raw_body, asked,
-                            previous=prev, since=snc, rework_only=rwk, late=late, raised=raised,
+                            previous=prev, since=snc, since_base=sb, rework_only=rwk, late=late, raised=raised,
                             adjudicator=jdg, **files,
                         )
                         return None, res
@@ -342,7 +344,7 @@ class FlowReviewMixin(_FlowBase):
             )
             busy_exc: tuple[AgentAdapter, SandboxBusy] | None = None
 
-            for (agent, _orig_delta, prev, snc, rwk, jdg), (used_delta, outcome) in zip(
+            for (agent, _orig_delta, prev, snc, sb, rwk, jdg), (used_delta, outcome) in zip(
                 specs, raw_results, strict=True
             ):
                 if isinstance(outcome, LoginUnavailable):
@@ -377,7 +379,8 @@ class FlowReviewMixin(_FlowBase):
                         result = self.reviewers(cfg.repo).review(
                             agent, ticket, base, head, title, raw_body, asked, delta=used_delta,
                             previous=() if used_delta else prev, since="" if used_delta else snc,
-                            rework_only=rwk, late=late, raised=raised, adjudicator=jdg, **files,
+                            since_base="" if used_delta else sb, rework_only=rwk, late=late, raised=raised,
+                            adjudicator=jdg, **files,
                         )
                         if result.outcome is ReviewOutcome.REVIEWER_FAULT and diagnosis.classify(first).environment:
                             benched = self._agent_fault(ticket, agent.name, BENCH_REVIEW, result.note)
@@ -492,17 +495,38 @@ class FlowReviewMixin(_FlowBase):
         other = [a for a in free if a.capabilities().family != reviewer.capabilities().family]
         return next(iter(other or free), None)
 
-    def _rework_only(self, ticket: str, since: str, family: str, base: str) -> bool:
-        """Whether ``family`` may be shown just the change since ``since`` (the head it last reviewed): it did
-        review that head, on this same base. A review that did not record its base (or any other base) is a full one."""
-        if not since:
-            return False
+    def _rework_since_base(self, ticket: str, since: str, family: str, base: str, head: str = "") -> str:
+        """The recorded base of ``since`` when ``family`` may be shown just the rework since ``since``: either
+        ``base`` is unchanged, or ``head`` is given and the base advance touched none of the files changed in
+        ``since`` or ``head``."""
+        if not since or not base:
+            return ""
         for event in reversed(self.ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket)):
             payload = event.payload
             if (payload.get("kind") == "review" and payload.get("head_sha") == since and payload.get("family") == family
                     and not payload.get("incremental")):  # fmt: skip
-                return bool(base) and payload.get("base") == base
-        return False
+                since_base = str(payload.get("base") or "")
+                if not since_base:
+                    return ""
+                if since_base == base:
+                    return since_base
+                if not head:
+                    return ""
+                try:
+                    mirror = self.mirrors(self.ledger.ticket_repo(ticket))
+                    p1 = {c.path for c in mirror.changes(since_base, mirror.tree_of(since))}
+                    p2 = {c.path for c in mirror.changes(base, mirror.tree_of(head))}
+                    b_chg = {c.path for c in mirror.changes(since_base, mirror.tree_of(base))}
+                    if (p1 | p2) and not (b_chg & (p1 | p2)):
+                        return since_base
+                except GitError:
+                    return ""
+                return ""
+        return ""
+
+    def _rework_only(self, ticket: str, since: str, family: str, base: str, head: str = "") -> bool:
+        """Whether ``family`` may be shown just the change since ``since`` (the head it last reviewed)."""
+        return bool(self._rework_since_base(ticket, since, family, base, head))
 
     def _adjudicate(
         self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object], writer: AgentAdapter, disputes: Sequence[str]

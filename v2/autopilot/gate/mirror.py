@@ -185,6 +185,21 @@ class Mirror:
         _mode, kind, _oid = found.split(b"\t", 1)[0].decode().split(" ")
         return kind == "tree"
 
+    def list_dir(self, treeish: str, path: str) -> list[tuple[str, str]]:
+        """Regular files directly under directory ``path`` in ``treeish`` as ``(path, blob_sha)`` pairs."""
+        prefix = path.strip("/") + "/"
+        raw = self._git("ls-tree", "-z", "--full-tree", treeish, "--", prefix)
+        out: list[tuple[str, str]] = []
+        for entry in raw.split(b"\0"):
+            if not entry or b"\t" not in entry:
+                continue
+            meta, rel = entry.split(b"\t", 1)
+            mode, kind, oid = meta.decode().split(" ")
+            rel_str = rel.decode("utf-8", "surrogateescape")
+            if kind == "blob" and mode in (REGULAR, EXECUTABLE) and "/" not in rel_str.removeprefix(prefix):
+                out.append((rel_str, oid))
+        return sorted(out)
+
     def contains_text(self, commit: str, needle: str) -> bool:
         """Whether any non-binary tracked file at ``commit`` contains ``needle`` literally."""
         if not needle:

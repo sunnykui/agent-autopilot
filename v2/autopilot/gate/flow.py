@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import fnmatch
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -161,6 +162,7 @@ from autopilot.gate.retro import (
 )
 from autopilot.gate.retro import numbers as retro_numbers
 from autopilot.gate.review import (
+    parse_delta as review_parse_delta,
     FixForward,
     fence_for,
 )
@@ -1258,6 +1260,14 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                 " finishing, and verify your change satisfies every blocking check (do NOT modify `AGENTS.md`,"
                 " `.github/`, or any rubric file unless the ticket explicitly asks for it)."
             )
+            if not feedback:
+                rubric_digest = self._writer_rubric_hint(mirror, start, self._writer_scope(facts, mirror, cfg))
+                if rubric_digest:
+                    hints = (*hints, rubric_digest)
+        if feedback and _reviewers_only(feedback):
+            flagged_ctx = self._finding_context_hint(mirror, start, _texts(facts.get("hints")))
+            if flagged_ctx:
+                hints = (*hints, flagged_ctx)
         pr_template = self._pr_template(mirror, start)
         if pr_template:
             real_base = str(facts.get("base") or start)[:12]
@@ -1336,6 +1346,8 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                                                                     if seed else set())  # fmt: skip
         partial, partial_writer = b"", None  # the latest unfinished edits of a writer that ran out of quota
         refused = ""  # what the writer room's exit gate sends back ("" to go on)
+        verified_staged: list[str] = []
+        room_verified = False
         writers = [self.writer, *self.backup_writers]
         preferred = facts.get("preferred_writer_family")
         if isinstance(preferred, str) and preferred:  # chosen by a family reset: it goes first
@@ -1405,19 +1417,24 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                 # The base's cached dependencies, so the writer type-checks and runs related tests itself before it
                 # hands the patch back (2026-12-08: rounds were spent on type errors the writer could not see).
                 staged: list[str] = []
+                room_verified = False
+                checker = self.checkers(cfg.repo)
+                checker.last_writer_verified_clean = False
                 dep_base = str(facts.get("base") or start)
-                ready = self.checkers(cfg.repo).stage_writer_deps(room, mirror.tree_of(dep_base),
-                                                                  self._writer_scope(facts, mirror, cfg),
-                                                                  ready=staged)  # fmt: skip
+                ready = checker.stage_writer_deps(room, mirror.tree_of(dep_base),
+                                                  self._writer_scope(facts, mirror, cfg),
+                                                  ready=staged)  # fmt: skip
                 run_task = dataclasses.replace(task, instructions=task.instructions + ready) if ready else task
                 result = writer.run(room, run_task, Budget(self._lim(cfg).work_timeout))
                 patch = _collect(room, baseline, result)
                 # The exit gate: the gate type-checks what the writer hands back in this room, before the test runs.
                 # Only a patch that can be kept as the next run's start: a refused one is never thrown away.
-                refused = self.checkers(cfg.repo).writer_verify(room, staged, patch, baseline) if (
+                refused = checker.writer_verify(room, staged, patch, baseline) if (
                     staged and patch.strip() and result.end_reason is EndReason.COMPLETED and not quota.hit(result)
                     and len(patch) <= SEED_MAX_BYTES and not looks_secret(patch)
                     and _int(facts.get("writer_verify_refusals")) < WRITER_VERIFY_TRIES) else ""  # fmt: skip
+                room_verified = bool(not refused and checker.last_writer_verified_clean)
+                verified_staged = list(staged)
             except LoginUnavailable as error:
                 missing.append((writer.name, f"model login: {error}"))
                 continue
@@ -1580,6 +1597,26 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
             note = f"the writer {salvage}; its edits were kept"
             salvaged = {"gate": "writer", "decision": "salvaged", "note": note}
             self.ledger.record(EventKind.GATE_DECISION, ticket, salvaged)
+        elif room_verified:
+            chk = self.checkers(cfg.repo)
+            b_sha = str(facts.get("base") or start)
+            try:
+                cum_paths = [c.path for c in mirror.changes(b_sha, mirror.tree_of(candidate.head_sha))]
+                patch_files = set(review_parse_delta(patch.decode("utf-8", "replace")).lines)
+                cum_wanted = [p for p in chk.rules.projects if p.verify and any(p.owns(q) for q in cum_paths)]
+                all_ran = bool(cum_wanted) and all(
+                    p.dir in verified_staged
+                    and any(p.owns(q) for q in patch_files)
+                    and not any(fnmatch.fnmatchcase(f, pat) for f in p.files(cum_paths) for pat in p.cache_inputs)
+                    for p in cum_wanted
+                )
+            except GitError:
+                all_ran = False
+            if all_ran and chk._verify_script(b_sha) is None:
+                self.ledger.record_evidence(
+                    ticket, "run_record", candidate.head_sha, Verdict.PASS,
+                    detail={"exit": 0, "timed_out": False, "with": "writer_verify"},
+                )
         # A new candidate is progress: earlier failures of the writer no longer count against it.
         family = writer.capabilities().family
         assumed = _texts(facts.get("assumptions"))  # every run's choices count: a rework keeps the earlier ones

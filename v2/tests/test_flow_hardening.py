@@ -393,5 +393,176 @@ class ReviewSchemaAndFailoverTest(unittest.TestCase):
                     harness.doCleanups()
 
 
+
+class TwoXSpeedupFeaturesTest(unittest.TestCase):
+    def test_conflict_free_base_advance_keeps_rework_only_and_strips_unrelated_main_commits(self) -> None:
+        import json
+
+        from autopilot.gate.review import Finding, Outcome, Prior
+        from autopilot.kernel.ledger import Verdict
+        from tests.test_flow import FlowTest, ScriptedReviewer, git
+
+        harness = FlowTest("test_issue_to_merge")
+        harness.setUp()
+        try:
+            (harness.origin / "app.py").write_text("x = 1\n")
+            (harness.origin / "unrelated.py").write_text("u = 1\n")
+            git(harness.origin, "add", "-A")
+            git(harness.origin, "commit", "-q", "-m", "init files")
+            base1 = git(harness.origin, "rev-parse", "HEAD")
+
+            git(harness.origin, "checkout", "-q", "-b", "cand1", base1)
+            (harness.origin / "app.py").write_text("x = 2\n")
+            git(harness.origin, "commit", "-qam", "round 1")
+            head1 = git(harness.origin, "rev-parse", "HEAD")
+
+            git(harness.origin, "checkout", "-q", "main")
+            (harness.origin / "unrelated.py").write_text("u = 999_OTHER_TICKET\n")
+            git(harness.origin, "commit", "-qam", "other ticket on main")
+            base2 = git(harness.origin, "rev-parse", "HEAD")
+
+            git(harness.origin, "checkout", "-q", "-b", "cand2", base2)
+            (harness.origin / "app.py").write_text("x = 3\n")
+            git(harness.origin, "commit", "-qam", "round 2 on base2")
+            head2 = git(harness.origin, "rev-parse", "HEAD")
+
+            git(harness.origin, "checkout", "-q", "main")
+            (harness.origin / "app.py").write_text("x = 500\n")
+            git(harness.origin, "commit", "-qam", "main touched app.py")
+            base3 = git(harness.origin, "rev-parse", "HEAD")
+            git(harness.origin, "checkout", "-q", "-b", "cand3", base3)
+            (harness.origin / "app.py").write_text("x = 501\n")
+            git(harness.origin, "commit", "-qam", "round 3 on base3")
+            head3 = git(harness.origin, "rev-parse", "HEAD")
+
+            for ref in (base1, head1, base2, head2, base3, head3):
+                git(harness.origin, "push", "-q", str(harness.mirror.git_dir), f"{ref}:refs/keep/{ref[:12]}")
+
+            flow = harness.flow()
+            harness.ledger.create_ticket("o/r#77", "o/r")
+            finding_dict = {"severity": "high", "path": "app.py", "message": "use 3", "category": "correctness"}
+            harness.ledger.record_evidence(
+                "o/r#77", "review", head1, Verdict.FAIL, family="google",
+                detail={"base": base1, "findings": [finding_dict]},
+            )
+
+            self.assertFalse(flow._rework_only("o/r#77", head1, "google", base2))
+            self.assertEqual(flow._rework_since_base("o/r#77", head1, "google", base2, head2), base1)
+            self.assertTrue(flow._rework_only("o/r#77", head1, "google", base2, head2))
+            self.assertFalse(flow._rework_only("o/r#77", head1, "google", base3, head3))
+
+            agent = ScriptedReviewer("google", [json.dumps({"verdict": "pass", "findings": []})], name="agy-neon")
+            prior = Prior("google", Finding("high", "app.py", "use 3", "correctness"))
+            res = harness.reviewer.review(
+                agent, "o/r#77", base2, head2, "Fix x", "Body",
+                previous=(prior,), since=head1, since_base=base1, rework_only=True,
+            )
+            self.assertIs(res.outcome, Outcome.PASSED)
+            prompt_sent = " ".join(agent.seen[0].instructions.split())
+            self.assertIn("only what the writer changed since the last round", prompt_sent)
+            self.assertIn("+x = 3", agent.seen[0].instructions)
+            self.assertNotIn("999_OTHER_TICKET", agent.seen[0].instructions)
+        finally:
+            harness.doCleanups()
+
+    def test_writer_verify_sets_verified_clean_only_when_untouched_cache_inputs(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        from autopilot.gate import jsprojects
+        from autopilot.gate.mirror import Mirror
+        from autopilot.gate.rooms import stage_workspace
+        from autopilot.gate.testcheck import TestChecker, TestRules
+        from autopilot.kernel.interfaces import Role
+        from autopilot.kernel.ledger import Ledger
+        from autopilot.plugins.isolation_local import LocalIsolation
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote"
+            remote.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=remote, check=True)
+            (remote / "package.json").write_text("{}\n")
+            (remote / "a.ts").write_text("export const a = 1;\n")
+            subprocess.run(["git", "add", "-A"], cwd=remote, check=True)
+            git_commit = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "b"]
+            subprocess.run(git_commit, cwd=remote, check=True)
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=remote, text=True).strip()
+            subprocess.run(["git", "clone", "-q", "--bare", str(remote), str(root / "m.git")], check=True)
+            mirror = Mirror(root / "m.git")
+            ledger = Ledger(root / "l.db")
+            self.addCleanup(ledger.close)
+            _, projects = jsprojects.parse(
+                {
+                    "python": False,
+                    "projects": [
+                        {
+                            "dir": ".",
+                            "tool": "none",
+                            "install": ["true"],
+                            "cache_inputs": ["package.json"],
+                            "verify": "grep -q 'a = 2' a.ts",
+                        }
+                    ],
+                },
+                "t",
+            )
+            rules = TestRules(python=False, required=False, projects=projects)
+            checker = TestChecker(mirror, ledger, LocalIsolation(), rules=rules)
+            room = LocalIsolation().open(Role.WORK)
+            self.addCleanup(room.close)
+            baseline = stage_workspace(room, mirror.snapshot(mirror.tree_of(base), max_bytes=1_000_000))
+            room.run(["sh", "-c", "printf 'export const a = 2;\n' > repo/a.ts"], timeout_seconds=10)
+            patch = room.run(["git", "-C", "repo", "diff", baseline], timeout_seconds=10).stdout
+
+            self.assertEqual(checker.writer_verify(room, ["."], patch, baseline), "")
+            self.assertTrue(checker.last_writer_verified_clean)
+
+            room.run(["sh", "-c", "echo updated > repo/package.json"], timeout_seconds=10)
+            patch_pkg = room.run(["git", "-C", "repo", "diff", baseline], timeout_seconds=10).stdout
+            self.assertEqual(checker.writer_verify(room, ["."], patch_pkg, baseline), "")
+            self.assertFalse(checker.last_writer_verified_clean)
+
+    def test_writer_rubric_hint_and_finding_context_hint(self) -> None:
+        from tests.test_flow import FlowTest, git
+
+        harness = FlowTest("test_issue_to_merge")
+        harness.setUp()
+        try:
+            rub_dir = harness.origin / ".github" / "review-rubrics"
+            rub_dir.mkdir(parents=True)
+            (rub_dir / "README.md").write_text("skip readme\n")
+            (rub_dir / "_common.md").write_text("skip common\n")
+            (rub_dir / "correctness.md").write_text("Rule C1: no JSX-returning stateful hook\n")
+            (rub_dir / "economy-data.md").write_text("Rule E1: ledger mutations must be idempotent\n")
+            (rub_dir / "security-auth.md").write_text("Rule S1: verify session role in transaction\n")
+            src_lines = [f"line_{i} = {i}" for i in range(1, 51)]
+            (harness.origin / "apps" / "economy").mkdir(parents=True)
+            (harness.origin / "apps" / "economy" / "wallet.ts").write_text("\n".join(src_lines) + "\n")
+            git(harness.origin, "add", "-A")
+            git(harness.origin, "commit", "-q", "-m", "add rubrics and wallet")
+            commit = git(harness.origin, "rev-parse", "HEAD")
+            git(harness.origin, "push", "-q", str(harness.mirror.git_dir), f"{commit}:refs/heads/main")
+
+            flow = harness.flow()
+            digest = flow._writer_rubric_hint(harness.mirror, commit, ["apps/economy/wallet.ts"])
+            self.assertIn("correctness.md", digest)
+            self.assertIn("economy-data.md", digest)
+            self.assertNotIn("security-auth.md", digest)
+            self.assertNotIn("skip readme", digest)
+
+            ctx = flow._finding_context_hint(
+                harness.mirror,
+                commit,
+                ["[high] apps/economy/wallet.ts:30: non-idempotent credit write"],
+            )
+            self.assertIn("apps/economy/wallet.ts:15-45", ctx)
+            self.assertIn("  30: line_30 = 30", ctx)
+            self.assertNotIn("line_1 = 1", ctx)
+        finally:
+            harness.doCleanups()
+
+
 if __name__ == "__main__":
     unittest.main()
