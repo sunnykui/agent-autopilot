@@ -52,7 +52,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
 
-## 自动处置影子（2026-12-17，分支 `feat/autonomy-shadow`，未部署）
+## 自动处置影子（2026-12-17，`d6aa580` + `de3befa`，两台已部署，只开 meme-sticker）
 
 主人 2026-12-17 同意“让 v2 无人时自己放行”的方案，先跑影子：只记录“本会怎么做”，不少等一次人、不少要一次签名、不多合并一个 PR。
 
@@ -61,6 +61,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 - 等人工单（wake `owner:`）：不调模型，按暂停原因归类为挂起等前置 / 自动续跑 / 摘出留言 / 提问后摘出 / 等资源 / 仍需人；每次暂停记一条 gate decision `dispose`。
 - 开关（主机配置，按仓库）：`autonomy.rules_auto`、`autonomy.owner_waits` 取 off / shadow / on，默认 off；本版本把 on 当 shadow 并在日志写明“on 尚未启用”。
 - 裁判只在主机不忙且没有任何工单锁被持有（没有真实工单在跑）时启动（`referee_busy`）。`wiring.py` 里 dreamer 的 `busy=lambda: pressure.busy() is not None ...` 同样问题（`HostPressure.busy()` 不忙时返回 `""`，`is not None` 恒为真，dreamer 因此从不运行），未修，待所有者决定：修了会让 dreamer 从此开始在线上运行。
+- 部署记录（2026-12-17）：两台都用 `app.sh` 安装（`FORCE_DRIFT=1`：`/opt/ap2/app` 是在 12-15 手工换成 `236c248` 的，和安装记录不一致但与 `236c248` 逐文件相同，没有丢改动）；原 `/opt/ap2/app/autopilot.bak-*` 与安装前的线上副本另存在 `/opt/ap2/app-bak-preserved-20261217/`。两台 `host.toml` 只在 `[repos."one2x-ai/meme-sticker".options]` 加了三行（rules_auto / owner_waits = shadow，daily_limit = 10），备份 `host.toml.bak-20261217`；再跑一次 `app.sh` 等空闲重启读入。回滚：两台检出 `236c248` 跑 `sudo FORCE_DRIFT=1 v2/install/app.sh install /opt/ap2/app`，并恢复 `host.toml.bak-20261217`（只关影子：三行改 off 或删掉后重启即可）。
 - 顺带修了 `autopilot ticket hold` 的 `AttributeError: 'PosixPath' object has no attribute 'lock_path'`。
 
 ## 免人工 + 两台主机一起接单（2026-12-08）
