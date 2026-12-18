@@ -413,6 +413,7 @@ class RulesTest(Base):
         shadow.run_once()
         self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
         self.assertEqual([d["decision"] for d in self.decisions(RULES_GATE)][-1], "let_go")
+        self.assertTrue(flow.repos[REPO].hold_on(self.forge.open_issues[REPO][0].labels))  # not taken again
 
     def test_a_verdict_made_in_shadow_is_not_acted_on_when_on_begins(self) -> None:
         flow = self.waiting_rule_change(mode="shadow")
@@ -565,6 +566,29 @@ class DisposeTest(Base):
         self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
         [done] = self.decisions(DISPOSE_GATE)
         self.assertEqual((done["decision"], done["would"]), ("let_go", HUMAN))
+
+    def test_on_a_ticket_let_go_is_held_so_a_persons_merge_does_not_start_it_again(self) -> None:
+        # 2026-12-18: the pull request only refers to its issue, so after a person merged it the issue was still open
+        # and assigned, and the let-go ticket was taken again as fresh work (here, or by another host).
+        flow = self.flow()
+        self.configure(flow, owner_waits="on")
+        flow.run_once()
+        flow._wait_human(TICKET, "the repository's own review still did not pass after 1 rework(s) for it")
+        self.shadow(flow).run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        self.assertTrue(flow.repos[REPO].hold_on(self.forge.open_issues[REPO][0].labels))
+        writers = len(self.writer.started)
+        number = int(str(self.ledger.facts(TICKET)["pull"]))
+        self.forge.pulls[(REPO, number)] = dataclasses.replace(self.forge.pulls[(REPO, number)], merged=True)
+        self.now[0] += 100_000
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        self.assertEqual(len(self.writer.started), writers)
+        # A person takes the label off, without a word or an edit: that alone hands it back.
+        issue = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = dataclasses.replace(issue, labels=frozenset())
+        flow.run_once()
+        self.assertEqual(self.ledger.facts(TICKET).get("reopens"), 1)
 
     def test_on_a_ticket_parked_for_a_prerequisite_is_looked_at_again_later(self) -> None:
         self.issue(7, "the prerequisite")

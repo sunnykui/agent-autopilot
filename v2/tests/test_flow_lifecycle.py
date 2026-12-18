@@ -139,9 +139,11 @@ class ReopenTest(Merged):
         self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
         number = int(str(self.ledger.facts(TICKET)["pull"]))
         self.forge.pulls[(REPO, number)] = replace(self.forge.pulls[(REPO, number)], closed=True)
+        self.ledger.record(EventKind.FACT, TICKET, {"local_review": {"head": "x", "verdict": "fail", "reworks": 1}})
         flow.run_once()
         self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
         self.assertEqual(self.ledger.facts(TICKET)["reopens"], 1)
+        self.assertIsNone(self.ledger.facts(TICKET)["local_review"])  # a new life: its reworks are counted again
 
     def test_a_hold_keeps_the_gate_from_closing_a_merged_issue(self) -> None:
         flow = self.flow()

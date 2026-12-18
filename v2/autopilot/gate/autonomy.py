@@ -51,7 +51,7 @@ from typing import TYPE_CHECKING
 from autopilot.gate import quota, supplychain
 from autopilot.gate.approvals import RULES
 from autopilot.gate.executor import APPROVAL, BUILT_IN_PROTECTED, PATCH_GATE, is_protected
-from autopilot.gate.flow_types import ResumeError, prerequisites
+from autopilot.gate.flow_types import _BEFORE_MERGE, ResumeError, prerequisites
 from autopilot.gate.review import REVIEW, extract_final_json, fence_for
 from autopilot.gate.workers import ticket_lock
 from autopilot.kernel import locks
@@ -380,7 +380,7 @@ class AutonomyShadow:
         listed = ", ".join(str(x) for x in failed) if isinstance(failed, list) else ""
         why = (str(said.get("reason")) if isinstance(said, dict) else "") or str(
             verdict.payload.get("referee_fault") or listed)
-        self.flow._release(ticket, f"an independent referee did not approve the change to protected files: {why}"[:600])
+        self._let_go(ticket, f"an independent referee did not approve the change to protected files: {why}"[:600])
         self._record(ticket, RULES_GATE, LET_GO, head=head, repo=cfg.repo, of=verdict.seq, mode=ON)
 
     def _exhausted(self, ticket: str, cfg: RepoConfig) -> None:
@@ -409,10 +409,20 @@ class AutonomyShadow:
             except ResumeError as error:
                 why, would = f"{why}; resuming was refused ({error})", RELEASE
         if would in (RELEASE, QUESTION, HUMAN):
-            self.flow._release(ticket, f"{why}: {redact(reason)[:300]}" if reason else why)
+            self._let_go(ticket, f"{why}: {redact(reason)[:300]}" if reason else why)
             done = LET_GO
         self._record(ticket, DISPOSE_GATE, done or would, repo=cfg.repo, pause=pause, would=would, why=why,
                      reason=redact(reason)[:300], checks=detail, configured=cfg.owner_waits, mode=ON)  # fmt: skip
+
+    def _let_go(self, ticket: str, why: str) -> None:
+        """Let the ticket go with the hold label on its issue: the pull request only refers to the issue, so after a
+        person merges (or closes) it the issue is still open and assigned, and without the label this host or
+        another one would take it again as fresh work. After the merge nothing is let go (and nothing labelled: the
+        label would stop the gate from finishing the ticket)."""
+        if self.ledger.ticket(ticket).position in _BEFORE_MERGE | {State.EXHAUSTED}:
+            self.flow.hold_and_release(ticket, why)
+        else:
+            self.flow._release(ticket, why)
 
     def _used_today(self, repo: str) -> int:
         since = self.clock() - DAY

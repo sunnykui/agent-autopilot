@@ -670,10 +670,6 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
         """A finished ticket whose issue is open and assigned to the owner again (the listing says so, and so does
         the issue itself read by number). Only a while after the gate's own last move on the ticket: the gate closes
         issues itself, and a listing that lags behind its close is no reopening."""
-        facts = self.ledger.facts(ticket)
-        released_key = facts.get("owner_released_key")
-        if isinstance(released_key, str) and released_key and released_key == self._key(facts):
-            return False
         moved = [e.ts for e in self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)]
         if not moved or self.clock() - moved[-1] < REOPEN_GRACE_SECONDS:
             return False
@@ -717,8 +713,8 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
             "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
             "retro": None, "adopted_claim": None, "adopted_from": None,
             "claimed_elsewhere": None, "notified_foreign_claim": None, "adopted_branch_head": None,
-            "resolve_threads": [], "pr_body": "", "published_pr_body": "", "pr_notes_pending": None, "rules_signed": None, "owner_released_key": None,
-            "owner_resumes": 0,
+            "resolve_threads": [], "pr_body": "", "published_pr_body": "", "pr_notes_pending": None, "rules_signed": None,
+            "owner_resumes": 0, "local_review": None,
             "cost_allowance_base": round(self._ticket_cost(ticket), 4),  # a new life: the full cost allowance again
         }  # fmt: skip
         self.ledger.reopen_ticket(

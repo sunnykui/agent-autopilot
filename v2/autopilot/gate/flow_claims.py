@@ -398,7 +398,8 @@ class FlowClaimsMixin(_FlowBase):
 
     def hold_and_release(self, ticket: str, why: str = "taken over by the owner") -> Step:
         """Put the repository's hold label on the issue, move the ticket to ``RELEASED``, and drop this host's
-        remote claim so neither this host nor any peer host re-claims the open issue while the owner works it."""
+        remote claim so neither this host nor any peer host re-claims the open issue while the owner works it.
+        The label alone decides: taken off, the issue is handed back, with no edit or comment needed."""
         repo = self.ledger.ticket_repo(ticket)
         cfg = self.repos[repo]
         facts = self.ledger.facts(ticket)
@@ -414,12 +415,9 @@ class FlowClaimsMixin(_FlowBase):
                 reason=why,
                 by_owner=True,
                 along=[
-                    (EventKind.FACT, {"owner_released_key": self._key(facts)}),
                     (EventKind.GATE_DECISION, {"gate": "flow", "decision": "released", "note": why, "hold_label": label}),
                 ],
             )
-        else:
-            self._fact(ticket, owner_released_key=self._key(facts))
         if number > 0:
             self._unclaim_remote(cfg, number)
         self._notify(
