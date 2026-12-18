@@ -5,8 +5,13 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
-from autopilot.__main__ import _hold_lock
+from autopilot.__main__ import _hold_lock, _ticket_hold
+from autopilot.gate.workers import ticket_lock
+from autopilot.kernel import locks
+from autopilot.kernel.ledger import Ledger
 
 
 class LockTest(unittest.TestCase):
@@ -23,6 +28,25 @@ class LockTest(unittest.TestCase):
             self.assertIsNotNone(again)
             assert again is not None
             again.close()
+
+
+class TicketHoldTest(unittest.TestCase):
+    def test_hold_takes_the_tickets_lock_from_the_ledger(self) -> None:
+        # Both hosts, 2026-12-17: `autopilot ticket hold` died with AttributeError: 'PosixPath' object has no
+        # attribute 'lock_path' (it handed the ledger's file path where the ledger belongs).
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.db")
+            self.addCleanup(ledger.close)
+            held: list[bool] = []
+
+            def hold_and_release(ticket: str, why: str) -> None:
+                held.append(locks.is_held(ticket_lock(ledger, ticket)))
+
+            gate = SimpleNamespace(ledger=ledger, flow=SimpleNamespace(hold_and_release=hold_and_release))
+            with mock.patch("autopilot.wiring.build", return_value=gate):
+                self.assertEqual(_ticket_hold(Path(tmp) / "host.toml", "o/r#1", "taken over"), 0)
+            self.assertEqual(held, [True])
+            self.assertFalse(locks.is_held(ticket_lock(ledger, "o/r#1")))
 
 
 if __name__ == "__main__":

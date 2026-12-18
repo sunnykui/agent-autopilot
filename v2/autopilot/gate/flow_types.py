@@ -339,6 +339,9 @@ class RepoConfig:
     handoff: bool = False  # another host accepts its merged tickets ([repos."x".acceptance] handoff = true)
     decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
     release_outside_repo: bool = False  # option autonomy.release_outside_repo
+    rules_auto: str = "off"  # option autonomy.rules_auto (gate/autonomy.py; this version: off or shadow)
+    owner_waits: str = "off"  # option autonomy.owner_waits (gate/autonomy.py; this version: off or shadow)
+    shadow_daily_limit: int = 10  # option autonomy.shadow_daily_limit
     auto_apply_checklist: bool = False  # option retro.auto_apply_checklist
     writer_lessons: int = WRITER_LESSONS  # option retro.writer_lessons
     # options intake.prerequisites (+ _patterns, _patterns_extra): the phrases that name a ticket's prerequisites;

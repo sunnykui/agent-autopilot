@@ -21,6 +21,7 @@ from autopilot.gate.mirror import GitError, Mirror, TooLarge
 from autopilot.gate.rooms import precheck_login, stage_snapshot, stage_ticket_files
 from autopilot.kernel.interfaces import (
     AgentAdapter,
+    AgentResult,
     Budget,
     EndReason,
     IsolationBackend,
@@ -1004,6 +1005,24 @@ class Reviewer:
         if result.end_reason is not EndReason.COMPLETED:
             return None
         return parse_triage(result.final_text, len(findings))
+
+    def ask_read_only(
+        self, agent: AgentAdapter, ticket_id: str, head: str, prompt: str, hint: str, stage: str
+    ) -> AgentResult:  # fmt: skip
+        """One read-only run of ``agent`` on a snapshot of ``head`` with ``prompt``. Not a review round and no
+        evidence of a review: the caller reads ``final_text`` itself (the autonomy shadow's rules referee,
+        gate/autonomy.py). Its cost is recorded as ``stage`` under no ticket (``for`` names it): it is not the
+        ticket's spending, so the ticket's cost stop and resume allowance never count it."""
+        room = self.rooms.open(Role.REVIEW)
+        try:
+            stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
+            result = agent.run(room, TaskPackage(ticket_id, prompt, hints=(hint,), read_only=True),
+                               Budget(self.timeout_seconds))  # fmt: skip
+        finally:
+            room.close()
+        self.ledger.record(EventKind.COST, None, {"stage": stage, "agent": agent.name, "for": ticket_id,
+                                                  **cost_fields(result.usage)})  # fmt: skip
+        return result
 
     def _base_moved(self, base: str, since: str) -> bool:
         """The earlier round's head was not built on ``base``: the base moved since and the gate merged it into

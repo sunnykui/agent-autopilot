@@ -174,6 +174,36 @@ BUILTIN = Schema(
             " instead of waiting for the owner. Removing the label lets it be picked up again.",
             stricter=Stricter.FALSE,
         ),
+        # The autonomy shadow (gate/autonomy.py): what the gate WOULD decide at a stop for the owner, recorded next
+        # to what the owner did. This version acts on nothing: "on" is read as "shadow" (on is not enabled yet).
+        Option(
+            "autonomy.rules_auto",
+            Kind.STR,
+            "off",
+            "A change to protected paths waiting for the owner's signature is judged by machine checks and an"
+            " independent model family; the verdict is recorded (gate decision autoapprove). off: not judged;"
+            " shadow: judged and recorded only; on: not enabled in this version, read as shadow.",
+            choices=("off", "shadow", "on"),
+        ),
+        Option(
+            "autonomy.owner_waits",
+            Kind.STR,
+            "off",
+            "A ticket waiting for the owner (wake owner:...) is classified: wait for its prerequisite, resume by"
+            " itself, let go with a comment, or keep for the owner; the class is recorded (gate decision dispose)."
+            " off: not classified; shadow: recorded only; on: not enabled in this version, read as shadow.",
+            choices=("off", "shadow", "on"),
+        ),
+        Option(
+            "autonomy.shadow_daily_limit",
+            Kind.INT,
+            10,
+            "Per repository: at most this many model verdicts of autonomy.rules_auto in 24 hours (each costs a"
+            " review run). 0: no model verdicts; the machine checks are still recorded.",
+            minimum=0,
+            maximum=200,
+            stricter=Stricter.LOWER,
+        ),
         # -- review -----------------------------------------------------------
         Option(
             "review.families",

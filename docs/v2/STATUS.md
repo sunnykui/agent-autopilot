@@ -52,6 +52,16 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
 
+## 自动处置影子（2026-12-17，分支 `feat/autonomy-shadow`，未部署）
+
+主人 2026-12-17 同意“让 v2 无人时自己放行”的方案，先跑影子：只记录“本会怎么做”，不少等一次人、不少要一次签名、不多合并一个 PR。
+
+- 代码：`v2/autopilot/gate/autonomy.py`（反例清单在模块文档串，逐条有测试 `v2/tests/test_autonomy_shadow.py`）；每轮调度在 `_pass` 末尾调用；日报 ③ 多一节“自动处置影子”。
+- 受保护路径（wake `approval:`）：路径分级、削弱词、改动行数、工单是否点名、密钥扫描、审查家数、供应链，全过才请一家没写过这个 head 的模型做四问裁判；记 gate decision `autoapprove`（`shadow_allow` / `shadow_deny`，带 head、路径、各项检查、裁判与家族、原始答复、策略版本）。同一 head 只判一次，每仓库每 24 小时最多 `autonomy.shadow_daily_limit` 次（默认 10），裁判一次一个、在线程里跑，费用记在无工单名下（`for` 字段指向工单）。
+- 等人工单（wake `owner:`）：不调模型，按暂停原因归类为挂起等前置 / 自动续跑 / 摘出留言 / 提问后摘出 / 等资源 / 仍需人；每次暂停记一条 gate decision `dispose`。
+- 开关（主机配置，按仓库）：`autonomy.rules_auto`、`autonomy.owner_waits` 取 off / shadow / on，默认 off；本版本把 on 当 shadow 并在日志写明“on 尚未启用”。
+- 顺带修了 `autopilot ticket hold` 的 `AttributeError: 'PosixPath' object has no attribute 'lock_path'`。
+
 ## 免人工 + 两台主机一起接单（2026-12-08）
 
 主人要求：新单约 15 秒内被接、端到端做完；两台主机（主机一、主机二）一起接单，不重复干活、不撞测试账号。新行为都在默认关闭的选项后面，只在宿主机配置里打开。

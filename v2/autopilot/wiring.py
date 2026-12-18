@@ -52,6 +52,7 @@ from autopilot.gate.acceptance import Acceptance, AcceptSpec
 from autopilot.gate.acceptance import parse as parse_acceptance
 from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import Approvals
+from autopilot.gate.autonomy import AutonomyShadow
 from autopilot.gate.brake import Brake, Rules, reverted_tickets
 from autopilot.gate.broker import Broker
 from autopilot.gate.claims import HOST_ID, ClaimBook
@@ -144,6 +145,7 @@ class Gate:
     doctor: Doctor | None = None  # host and repository checks; a blocking finding holds merges (SPEC §6.5)
     lesson_sync: LessonSync | None = None  # shares sanitized lessons across peer hosts via git refs
     dreamer: Dreamer | None = None  # offline memory consolidation when the host is idle
+    autonomy: AutonomyShadow | None = None  # what the gate would decide at the owner's stops (shadow only)
 
 
 def build(path: Path) -> Gate:
@@ -277,6 +279,9 @@ def build(path: Path) -> Gate:
             pr_only_checks=_strings(values["checks.pr_only"]),
             decide_ambiguities=bool(values["autonomy.decide_ambiguities"]),
             release_outside_repo=bool(values["autonomy.release_outside_repo"]),
+            rules_auto=str(values["autonomy.rules_auto"]),
+            owner_waits=str(values["autonomy.owner_waits"]),
+            shadow_daily_limit=number(values, "autonomy.shadow_daily_limit"),
             auto_apply_checklist=bool(values["retro.auto_apply_checklist"]),
             writer_lessons=number(values, "retro.writer_lessons"),
             limits=limits_of(values),
@@ -548,6 +553,7 @@ def build(path: Path) -> Gate:
             timeout_seconds=60 * number(host, "retro.dream_max_minutes"),
             clock=_now,
         ),
+        autonomy=AutonomyShadow(flow, ledger, _now, busy=lambda: pressure.busy() is not None),
     )  # fmt: skip
 
 

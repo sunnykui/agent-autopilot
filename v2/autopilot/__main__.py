@@ -232,6 +232,8 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         print("another gate is running on this ledger; not starting a second one", file=sys.stderr)
         return 75
     workers = gate.flow.workers = _workers(config, gate)
+    if once and gate.autonomy is not None:  # one pass: the shadow's referee finishes within it, not in a thread
+        gate.autonomy.spawn = lambda work: work()
     if gate.doctor is not None:
         try:  # looked at again on every start (and then once a day); a failed look keeps the old verdict
             for note in gate.doctor.run_once(force=True):
@@ -324,7 +326,8 @@ def _pass(gate: Gate, workers: Workers, *, once: bool) -> None:
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
     if gate.delivery is not None:
         gate.delivery.run_once()
-    for part in (gate.acceptance, gate.routines, getattr(gate, "dreamer", None), getattr(gate, "lesson_sync", None)):
+    for part in (gate.acceptance, gate.routines, getattr(gate, "dreamer", None), getattr(gate, "lesson_sync", None),
+                 getattr(gate, "autonomy", None)):  # the autonomy shadow records only; its referee runs in a thread
         if part is None:
             continue
         try:
@@ -377,7 +380,7 @@ def _ticket_hold(config: Path, ticket: str, reason: str) -> int:
     from autopilot.wiring import build
 
     gate = build(config)
-    with locks.held(ticket_lock(gate.ledger.path, ticket)):
+    with locks.held(ticket_lock(gate.ledger, ticket)):  # the ledger itself, not its file path
         gate.flow.hold_and_release(ticket, reason)
     print(f"held and released {ticket}")
     return 0

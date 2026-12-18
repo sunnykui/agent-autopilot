@@ -29,6 +29,7 @@ from typing import Any
 
 from autopilot.gate import checklist
 from autopilot.gate.approvals import GIVE_COMMAND, SIGN_COMMAND, approve_command
+from autopilot.gate.autonomy import shadow_lines
 from autopilot.gate.brake import KEY as BRAKE
 from autopilot.gate.claims import CLAIMED, UNKNOWN
 from autopilot.gate.doctor import HOST as DOCTOR_HOST
@@ -268,6 +269,8 @@ class Reports:
                 section("自动收敛的延后项（近 7 日）", self._deferred(now), empty="近 7 日没有自动延后的事项"),
                 section("已合并 PR 留下的后续项（近 7 日）", self._followups(now), empty="近 7 日没有记录"),
                 section("近 7 日瓶颈与优化建议", self._bottlenecks(now)),
+                section("自动处置影子（近 24h，只记录不执行）", shadow_lines(self.ledger, now),
+                        empty="近 24h 没有影子判定（autonomy.rules_auto / autonomy.owner_waits 为 off）"),
             )),  # fmt: skip
             Module("④ 异常、返工热点与成本预警", (
                 section("烧钱无产出预警（近 7 日）", self._burning(now)),
