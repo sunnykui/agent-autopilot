@@ -11,7 +11,9 @@ Two stops are looked at, each with its own option (host-only, per repository, de
   the owner. Recorded as gate decision ``dispose``.
 
 Left as it is, on purpose: a referee run takes a review room and the referee family's quota like any review
-(bounded by ``autonomy.shadow_daily_limit``, one at a time, none while the host is under pressure). Its cost is
+(bounded by ``autonomy.shadow_daily_limit``, one at a time, none while the host is under pressure or any ticket
+is being worked: :func:`referee_busy`). Review rooms are not exclusive (launcher ``exclusive_roles``), so a ticket
+that starts while a referee runs is not refused a room. Its cost is
 recorded under no ticket, so no ticket's cost stop or resume allowance counts it.
 
 THIS VERSION ACTS ON NOTHING. ``shadow`` records; ``on`` is read as ``shadow`` (:data:`ON_NOT_ENABLED`) and says
@@ -49,6 +51,8 @@ from autopilot.gate.approvals import RULES
 from autopilot.gate.executor import BUILT_IN_PROTECTED, PATCH_GATE, is_protected
 from autopilot.gate.flow_types import prerequisites
 from autopilot.gate.review import REVIEW, extract_final_json, fence_for
+from autopilot.gate.workers import ticket_lock
+from autopilot.kernel import locks
 from autopilot.kernel.interfaces import AgentAdapter, EndReason
 from autopilot.kernel.ledger import Event, EventKind, Ledger, Verdict
 from autopilot.kernel.options import PREREQUISITE_PATTERNS
@@ -151,6 +155,12 @@ def effective_mode(configured: str) -> tuple[str, str]:
     return OFF, f"unknown value {configured!r}: read as off"
 
 
+def referee_busy(pressure_why: Callable[[], str], ledger: Ledger) -> bool:
+    """No referee starts while the host is under pressure (``HostPressure.busy`` says why, "" when it is not) or a
+    real ticket is being worked (any ticket's lock is held): the shadow never competes with the flow for a room."""
+    return bool(pressure_why()) or any(locks.is_held(ticket_lock(ledger, t)) for t in ledger.tickets())
+
+
 def _spawn_thread(work: Callable[[], None]) -> None:
     threading.Thread(target=work, name="autonomy-referee", daemon=True).start()
 
@@ -198,7 +208,7 @@ class AutonomyShadow:
     flow: TicketFlow
     ledger: Ledger
     clock: Callable[[], float]
-    busy: Callable[[], bool] = lambda: False  # the host is under pressure: no referee is started this pass
+    busy: Callable[[], bool] = lambda: False  # true: no referee is started this pass (wiring: referee_busy)
     spawn: Callable[[Callable[[], None]], None] = _spawn_thread
     _inflight: set[tuple[str, str]] = field(default_factory=set, init=False)
     _told: set[tuple[str, str, str]] = field(default_factory=set, init=False)

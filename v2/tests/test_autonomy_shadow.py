@@ -30,9 +30,12 @@ from autopilot.gate.autonomy import (
     _Unread,
     effective_mode,
     parse_referee,
+    referee_busy,
     shadow_lines,
 )
 from autopilot.gate.flow import Step, TicketFlow
+from autopilot.gate.workers import ticket_lock
+from autopilot.kernel import locks
 from autopilot.kernel.config import HOST_ONLY, ConfigError
 from autopilot.kernel.interfaces import (
     AgentCapabilities,
@@ -85,7 +88,7 @@ class Referee:
 def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None) -> unittest.TestSuite:
     """Only the tests written here: the classes below take FlowTest's fixture, not its tests."""
     suite = unittest.TestSuite()
-    for case in (OptionsTest, SameMovesTest, RulesTest, DisposeTest, ReportTest):
+    for case in (OptionsTest, SameMovesTest, RulesTest, BusyTest, DisposeTest, ReportTest):
         suite.addTests(case(name) for name in sorted(vars(case)) if name.startswith("test"))
     return suite
 
@@ -370,6 +373,16 @@ class RulesTest(Base):
         self.assertEqual(self.finals(), [])
         self.assertEqual(sum("daily limit" in n for n in notes), 1)
 
+    def test_with_a_limit_of_0_a_machine_check_failure_is_still_recorded_as_documented(self) -> None:
+        doc = next(o for o in BUILTIN.options if o.key == "autonomy.shadow_daily_limit").doc
+        self.assertIn("fails a machine check is still recorded as a denial", doc)
+        flow = self.waiting_rule_change(line="skip this rule for generated files")
+        self.configure(flow, shadow_daily_limit=0)
+        referee = Referee()
+        self.shadow(flow, referee=referee).run_once()
+        [verdict] = self.finals()
+        self.assertEqual((verdict["decision"], referee.seen), (DENY, []))
+
     def test_off_and_unknown_values_record_nothing(self) -> None:
         for value in ("off", "bogus"):
             with self.subTest(value):
@@ -441,6 +454,24 @@ class RulesTest(Base):
         for _ in range(3):
             shadow.run_once()
         self.assertEqual(scans, ["scan"])
+
+
+class BusyTest(Base):
+    def test_the_referee_waits_for_a_quiet_host_and_no_ticket_at_work(self) -> None:
+        self.assertFalse(referee_busy(lambda: "", self.ledger))  # HostPressure.busy() says "" when not busy
+        self.assertTrue(referee_busy(lambda: "load 3.2 per CPU", self.ledger))
+        flow = self.waiting_rule_change()
+        self.ledger.create_ticket("o/r#2", REPO)
+        with locks.held(ticket_lock(self.ledger, "o/r#2")):
+            self.assertTrue(referee_busy(lambda: "", self.ledger))
+            busy = AutonomyShadow(flow, self.ledger, lambda: self.now[0], spawn=lambda work: work(),
+                                  busy=lambda: referee_busy(lambda: "", self.ledger))  # fmt: skip
+            flow.triagers = [referee := Referee()]
+            busy.run_once()
+            self.assertEqual((referee.seen, self.finals()), ([], []))
+        self.assertFalse(referee_busy(lambda: "", self.ledger))
+        busy.run_once()
+        self.assertEqual(len(referee.seen), 1)
 
 
 class DisposeTest(Base):

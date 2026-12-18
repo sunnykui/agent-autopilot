@@ -60,6 +60,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 - 受保护路径（wake `approval:`）：路径分级、削弱词、改动行数、工单是否点名、密钥扫描、审查家数、供应链，全过才请一家没写过这个 head 的模型做四问裁判；记 gate decision `autoapprove`（`shadow_allow` / `shadow_deny`，带 head、路径、各项检查、裁判与家族、原始答复、策略版本）。同一 head 只判一次，每仓库每 24 小时最多 `autonomy.shadow_daily_limit` 次（默认 10），裁判一次一个、在线程里跑，费用记在无工单名下（`for` 字段指向工单）。
 - 等人工单（wake `owner:`）：不调模型，按暂停原因归类为挂起等前置 / 自动续跑 / 摘出留言 / 提问后摘出 / 等资源 / 仍需人；每次暂停记一条 gate decision `dispose`。
 - 开关（主机配置，按仓库）：`autonomy.rules_auto`、`autonomy.owner_waits` 取 off / shadow / on，默认 off；本版本把 on 当 shadow 并在日志写明“on 尚未启用”。
+- 裁判只在主机不忙且没有任何工单锁被持有（没有真实工单在跑）时启动（`referee_busy`）。`wiring.py` 里 dreamer 的 `busy=lambda: pressure.busy() is not None ...` 同样问题（`HostPressure.busy()` 不忙时返回 `""`，`is not None` 恒为真，dreamer 因此从不运行），未修，待所有者决定：修了会让 dreamer 从此开始在线上运行。
 - 顺带修了 `autopilot ticket hold` 的 `AttributeError: 'PosixPath' object has no attribute 'lock_path'`。
 
 ## 免人工 + 两台主机一起接单（2026-12-08）

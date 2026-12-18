@@ -52,7 +52,7 @@ from autopilot.gate.acceptance import Acceptance, AcceptSpec
 from autopilot.gate.acceptance import parse as parse_acceptance
 from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import Approvals
-from autopilot.gate.autonomy import AutonomyShadow
+from autopilot.gate.autonomy import AutonomyShadow, referee_busy
 from autopilot.gate.brake import Brake, Rules, reverted_tickets
 from autopilot.gate.broker import Broker
 from autopilot.gate.claims import HOST_ID, ClaimBook
@@ -553,7 +553,7 @@ def build(path: Path) -> Gate:
             timeout_seconds=60 * number(host, "retro.dream_max_minutes"),
             clock=_now,
         ),
-        autonomy=AutonomyShadow(flow, ledger, _now, busy=lambda: pressure.busy() is not None),
+        autonomy=AutonomyShadow(flow, ledger, _now, busy=lambda: referee_busy(pressure.busy, ledger)),
     )  # fmt: skip
 
 

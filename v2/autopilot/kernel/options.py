@@ -199,7 +199,8 @@ BUILTIN = Schema(
             Kind.INT,
             10,
             "Per repository: at most this many model verdicts of autonomy.rules_auto in 24 hours (each costs a"
-            " review run). 0: no model verdicts; the machine checks are still recorded.",
+            " review run). 0: no referee runs; a change that fails a machine check is still recorded as a denial,"
+            " one that passes them is not recorded.",
             minimum=0,
             maximum=200,
             stricter=Stricter.LOWER,
