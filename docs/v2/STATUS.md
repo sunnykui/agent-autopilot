@@ -52,6 +52,25 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
 
+## 大脑与手脚分工、仓库上下文分层（2026-12-18，`4277b60`，两台已部署）
+
+起因：7 天两台约 $1,327（折算），写代码占 77%；其中审查返工 34%、CI 红后返工 7%（拿到的日志里没有一行真实报错）、云端审查额度用尽被当成代码问题返工 3%；写 7 次以上的单占 10 天花费的 70%。分析只占 6%，而且分析提示只许读 issue 点名的文件、不读仓库规则；阻断意见约一半（迁移、踩坑同步、i18n/契约）其实写在仓库规则里。
+
+**分层原则（主人 2026-12-18）**：agent-autopilot 只放通用的规则、流程和验收机制；某个项目的上下文、规则文件、审查规则和门禁属于该项目，只在配置里声明（`[repos."x".options]` 或仓库策略），代码里不出现任何仓库路径、规则文件名或业务词。
+
+- 主机配置（两台，`host.toml.bak-20261218-step1`、`agents.toml.bak-20261218-step1`）：`writer = "codex"`，`backup_writers = ["agy-carbon", "claude"]`；`analysts = ["claude-fable", "codex-astra"]`，每张单都由最强模型分析（`claude-fable` 改为真正的 `claude-fable-5-2`，`codex-astra` 加 `model_reasoning_effort="xhigh"`）；`analyst_routers` 与 `[team.analyst_tiers]`（只看标题分档）注释掉。
+- 通用代码（`4277b60`）：
+  - 新选项 `context.rules`（默认 `AGENTS.md`、`CLAUDE.md`）、`context.rubrics`（默认空）、`analysis.timeout_seconds`（默认 1800，原来借用审查超时）。
+  - 分析读声明的规则文件全文并按其中“改 X 先读 Y”的导航补读；输出施工单：本单适用的规则（带出处）、适用的审查规则文件、与 CI 一致的自查命令。写手和审查员都拿到规则；写手拿到自查命令。
+  - 删掉代码里写死的 `.github/ai-review.md`、`.github/review-rubrics`、`security-auth.md`/`economy-data.md` 与 coin/diamond 等业务正则（flow.py、flow_publish.py、review.py、autonomy.py）。
+  - 审查规则提示不再要求“一律报高危”（它绕过了第 2 轮起只拦高危的规则），按真实影响定级，第 1 轮报全。
+  - 返工时，此前各轮的阻断意见作为“已修、保持修好”一起给写手（#2683 在两条意见之间来回摆 18 轮）。
+  - CI：汇总型检查的失败子任务日志按“错误行 + 上下文”摘录并放在末尾；依赖服务额度用尽 / 429 的检查按递增等待重试，不再返工。
+- meme-sticker 配置（两台，`host.toml.bak-20261218-context`）：`context.rules = ["AGENTS.md", "docs/agent/code.md", "docs/knowledge/pitfalls.md"]`，`context.rubrics = [".github/review-rubrics/*.md"]`。videoclaw 没有审查规则目录，默认的 `AGENTS.md` 已覆盖，无需配置。
+- 检查：全量 1816 个测试通过；mypy、ruff 与基线持平（mypy 9 条、ruff 13 条都是原有的）。
+- 回滚：两台检出 `08aa289` 跑 `sudo v2/install/app.sh install /opt/ap2/app`，并恢复上面两份 `.bak-20261218-*`。
+- 衡量：一次通过率（写一次就合并、无返工的单占比）与每张合并单的花费，按 7 天同口径对比。
+
 ## 自动处置影子（2026-12-17，`d6aa580` + `de3befa`，两台已部署，只开 meme-sticker）
 
 主人 2026-12-17 同意“让 v2 无人时自己放行”的方案，先跑影子：只记录“本会怎么做”，不少等一次人、不少要一次签名、不多合并一个 PR。
