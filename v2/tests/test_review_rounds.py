@@ -416,6 +416,19 @@ class WriterToldTest(Rounds):
         self.assertIn("restate the invariant", second)
         self.assertIn("every instance of that class", second)
 
+    def test_the_findings_of_earlier_rounds_stay_in_view_so_a_fix_cannot_undo_one(self) -> None:
+        # 2026-12-17: a writer that saw only the newest round fixed it by undoing the round before, and back again,
+        # for 18 rounds. Every earlier blocking finding stays in the reference material as "keep it fixed".
+        self.t.review_agent.answers = [FAIL, verdict("high", "other.py", "a different place"), PASS]
+        self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py", FIX + " && echo '# tidy2' >> calc.py")
+        flow = self.t.flow(max_writer_runs=8, max_rounds=12)
+        flow.run_once()
+        first, second = self.told()[:2]
+        self.assertNotIn("already fixed: keep every one of them fixed", first)  # nothing earlier yet
+        self.assertIn("already fixed: keep every one of them fixed", second)
+        self.assertIn("calc.py: wrong", second)  # the first round's finding
+        self.assertIn("other.py: a different place", second)  # the new one, to fix now
+
     def test_a_different_file_flagged_in_the_next_round_is_not_a_repeat(self) -> None:
         self.t.review_agent.answers = [FAIL, verdict("high", "other.py", "a different place"), PASS]
         self.writer_scripts(FIX, FIX + " && echo '# tidy' >> calc.py", FIX + " && echo '# tidy2' >> calc.py")

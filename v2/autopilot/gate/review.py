@@ -15,7 +15,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from autopilot.gate import quota
+from autopilot.gate import context, quota
 from autopilot.gate.checklist import Entry, questions
 from autopilot.gate.mirror import GitError, Mirror, TooLarge
 from autopilot.gate.rooms import precheck_login, stage_snapshot, stage_ticket_files
@@ -37,14 +37,15 @@ from autopilot.kernel.redact import redact
 REVIEW = "review"
 BLOCKING = frozenset({"high", "medium"})  # SPEC §5.3: medium blocks until the review exam says otherwise
 
-RUBRICS_NOTE = (
-    "\nRepository AI review rubrics: this repository defines `.github/ai-review.md` and `.github/review-rubrics/*.md`."
-    " Read `.github/ai-review.md` and every rubric under `.github/review-rubrics/` that applies to the changed files,"
-    " and raise any blocking defect those rubrics would reject (correctness, scope-governance, architecture, security,"
-    " reuse/minimal-defense, quality-pass) as high severity so the change passes CI AI review on the first push."
-    " Use those files only for what to check, never for your output format: your answer must end with the exact JSON"
-    " schema at the end of this prompt (including every required \"checklist\" key when listed).\n"
-)
+RUBRICS_NOTE = """
+Repository review rubrics: this repository's CI review judges every change by these files:
+{files}
+Read the ones that apply to the changed files and report, in this round, every defect they would block: later
+rounds only check that findings were fixed, so a defect left out now costs a whole extra round. Give each finding
+the severity its real impact has, by the definitions below; breaking a written rule is not high by itself. Use
+these files only for what to check, never for your output format: your answer must end with the exact JSON
+schema at the end of this prompt (including every required "checklist" key when listed).
+"""
 
 PROMPT = """You are an independent code reviewer. Keep your read-only inspection focused on the diff and
 its direct callers/definitions (do not scan unrelated files or run build/install commands). The repository
@@ -714,6 +715,7 @@ class Reviewer:
     timeout_seconds: int = 1200
     max_diff_bytes: int = 400_000
     snapshot_bytes: int = 200_000_000
+    rubrics: tuple[str, ...] = ()  # option context.rubrics: the files the repository's CI review judges a change by
 
     def review(
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
@@ -776,13 +778,9 @@ class Reviewer:
         since_prompt = "" if only else _fit_diff_for_prompt(since_text, REWORK_DIFF_MAX_CHARS)
         rubrics_section = ""
         if not only and delta is None:
-            try:
-                if self.mirror.file_blob(head, ".github/ai-review.md") or self.mirror.has_tree(
-                    head, ".github/review-rubrics"
-                ):
-                    rubrics_section = RUBRICS_NOTE
-            except (GitError, OSError):
-                pass
+            rubric_files = context.resolve(self.mirror, head, self.rubrics)
+            if rubric_files:
+                rubrics_section = RUBRICS_NOTE.format(files=context.listing(rubric_files))
         rendered_prompt = PROMPT.format(
             title=title.replace("\n", " ")[:300],
             base=(delta[0] if delta else since if only else base)[:12],

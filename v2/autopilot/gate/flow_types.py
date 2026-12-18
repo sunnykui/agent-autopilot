@@ -335,6 +335,8 @@ class RepoConfig:
     trigger_comments: tuple[str, ...] = ()  # option checks.trigger_comments: asks for PR-only checks nothing started
     trigger_immediately: bool = False  # option checks.trigger_immediately: post trigger_comments in parallel
     pr_only_checks: tuple[str, ...] = ()  # option checks.pr_only: required checks that only run on PRs
+    context_rules: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")  # option context.rules: the repository's rule files
+    context_rubrics: tuple[str, ...] = ()  # option context.rubrics: the files its CI review judges a change by
     e2e_rules: e2e.E2eConfig = field(default_factory=lambda: e2e.E2eConfig())  # end-to-end specs for browser cases
     handoff: bool = False  # another host accepts its merged tickets ([repos."x".acceptance] handoff = true)
     decide_ambiguities: bool = False  # option autonomy.decide_ambiguities
@@ -686,9 +688,11 @@ class _FlowBase:
             ...
         def _has_tests(self, cfg: RepoConfig) -> bool:
             ...
-        def _has_repo_rubrics(self, mirror: Mirror, commit: str) -> bool:
+        def _rubric_paths(
+            self, cfg: RepoConfig, mirror: Mirror, commit: str, chosen: Sequence[str] = ()
+        ) -> list[str]:
             ...
-        def _writer_rubric_hint(self, mirror: Mirror, commit: str, scope_paths: Sequence[str]) -> str:
+        def _writer_rubric_hint(self, mirror: Mirror, commit: str, paths: Sequence[str]) -> str:
             ...
         def _finding_context_hint(self, mirror: Mirror, commit: str, finding_lines: Sequence[str]) -> str:
             ...

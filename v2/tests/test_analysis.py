@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from autopilot.gate.analysis import PROMPT, Analysis, parse, text_key
+from autopilot.gate.analysis import PROMPT, RULES_SECTION, Analysis, parse, text_key
 
 
 def answer(**fields: object) -> str:
@@ -52,6 +52,36 @@ class AnalysisTest(unittest.TestCase):
         found = parse(answer(invariants=[f"path {n}" for n in range(9)]))
         assert found is not None
         self.assertEqual(len(found.invariants), 4)
+
+    def test_the_work_order_carries_the_rules_rubrics_and_self_check_to_writer_and_reviewers(self) -> None:
+        found = parse(answer(rules=["migrations are generated, never hand-written (AGENTS.md)"],
+                             rubrics=[".github/review-rubrics/economy-data.md"],
+                             self_check=["python3 .github/scripts/check_i18n_locales.py"]))  # fmt: skip
+        assert found is not None
+        writer, review = found.for_writer(), found.for_review()
+        self.assertIn("- migrations are generated, never hand-written (AGENTS.md)", writer)
+        self.assertIn("- migrations are generated, never hand-written (AGENTS.md)", review)
+        self.assertIn(".github/review-rubrics/economy-data.md", writer)
+        self.assertIn("- python3 .github/scripts/check_i18n_locales.py", writer)
+        self.assertNotIn("check_i18n_locales", review)  # the reviewers judge the change, not the writer's commands
+        self.assertEqual(Analysis.from_fact(found.to_fact()), found)
+
+    def test_a_record_written_before_the_work_order_loads_without_it(self) -> None:
+        record = parse(answer())
+        assert record is not None
+        fact = record.to_fact()
+        for key in ("rules", "rubrics", "self_check"):
+            del fact[key]
+        loaded = Analysis.from_fact(fact)
+        assert loaded is not None
+        self.assertEqual((loaded.rules, loaded.rubrics, loaded.self_check), ((), (), ()))
+
+    def test_the_prompt_reads_the_repository_rules_and_asks_for_ci_equal_self_checks(self) -> None:
+        text = " ".join(PROMPT.split())
+        self.assertNotIn("inspect only the files named", text)  # the analysis is given the reading it needs
+        self.assertIn("self_check", text)
+        self.assertIn("{rules}", RULES_SECTION)
+        self.assertIn("Read every one in full", " ".join(RULES_SECTION.split()))
 
     def test_the_prompt_asks_for_the_invariants_the_change_must_not_break(self) -> None:
         text = " ".join(PROMPT.split())

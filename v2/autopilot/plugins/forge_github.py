@@ -69,7 +69,7 @@ _FAILED_CHECKS = 5  # failing checks reported to the writer
 # How long a failed required check reads pending while another check run of its commit still runs (a later round
 # of the workflow may replace it). Past this it is a failure, so a run that never completes cannot hold it forever.
 FAILURE_SETTLE_SECONDS = 20 * 60
-_LOG_TAIL = 6000  # the end of a log handed on; the gate masks credentials in it, then keeps its last 3000 characters
+_LOG_TAIL = 6000  # what of a failing job is handed on: its error lines with context, then its end (error_excerpt)
 _LOG_BYTES = 300_000  # the most of a CI log that is ever read: the end of it
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -798,17 +798,22 @@ class GitHubForge:
                     if (slog := (self._job_log(repo, s.get("id")) or _run_output(s)))
                 ]
                 if sib_parts:
-                    own_keep = min(len(own_log), _LOG_TAIL // 2)
+                    # A required check that only sums up other jobs ("quality did not succeed") says nothing the
+                    # writer can act on: the failing jobs it summed up are where the errors are. They go last, so a
+                    # reader that keeps the end of the text keeps them (2026-12-17: 76 reworks got the summing job's
+                    # own script and environment, and not one line of the real error).
+                    own_keep = min(len(own_log), _LOG_TAIL // 6)
                     sib_budget = max(0, _LOG_TAIL - own_keep - (2 if own_log else 0))
                     per_sib = max(200, sib_budget // len(sib_parts))
                     sib_text = "\n\n".join(
-                        f"[{sname}]\n{slog[-max(1, per_sib - len(sname) - 4):]}" for sname, slog in sib_parts
+                        f"[{sname}]\n{error_excerpt(slog, max(1, per_sib - len(sname) - 4))}"
+                        for sname, slog in sib_parts
                     )[:sib_budget]
-                    own_tail = own_log[-own_keep:]
-                    combined = f"{sib_text}\n\n{own_tail}" if (sib_text and own_tail) else (sib_text or own_tail)
+                    own_tail = error_excerpt(own_log, own_keep) if own_keep else ""
+                    combined = f"{own_tail}\n\n{sib_text}" if (sib_text and own_tail) else (sib_text or own_tail)
                     out.append(FailedCheck(name, combined[-_LOG_TAIL:]))
                 else:
-                    out.append(FailedCheck(name, own_log))
+                    out.append(FailedCheck(name, error_excerpt(own_log, _LOG_TAIL)))
         return tuple(out)
 
     def _job_log(self, repo: str, job: object) -> str:
@@ -827,7 +832,7 @@ class GitHubForge:
             return ""
         if status not in (200, 206):
             return ""
-        return _ANSI.sub("", data[:_LOG_BYTES].decode("utf-8", "replace")).strip()[-_LOG_TAIL:]
+        return _ANSI.sub("", data[:_LOG_BYTES].decode("utf-8", "replace")).strip()
 
     # -- writes -----------------------------------------------------------
 
@@ -1133,6 +1138,41 @@ def _rate_limited(reply: Response) -> bool:
 
 
 _WORKFLOW_RUN_URL = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+
+
+_ERROR_LINE = re.compile(
+    r"##\[error\]|\berror\b|\bERROR\b|\bError:|\bFAIL(?:ED)?\b|\bfailed\b|Traceback|\bexception\b|✖|✗|"
+    r"\b429\b|\brate.?limit|\bquota\b|exit code [1-9]",
+    re.IGNORECASE,
+)
+_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s?")
+
+
+def error_excerpt(log: str, budget: int) -> str:
+    """What of a CI job log a writer can act on, in ``budget`` characters: the end of the log, then the lines that
+    report an error, each with the two lines before it. The errors of a job are rarely its last lines (the runner's
+    clean-up follows them), and a long log cut from its end loses them."""
+    if len(log) <= budget:
+        return log
+    lines = [_TIMESTAMP.sub("", line) for line in log.splitlines()]
+    keep: list[int] = []
+    for i, line in enumerate(lines):
+        if _ERROR_LINE.search(line):
+            keep += [j for j in range(max(0, i - 2), i + 1) if not keep or j > keep[-1]]
+    if not keep:
+        return "\n".join(lines)[-budget:]
+    picked, last = [], -2
+    for j in keep:
+        if j != last + 1:
+            picked.append("...")
+        picked.append(lines[j])
+        last = j
+    errors = "\n".join(picked)[-(budget * 2 // 3):]
+    room = min(budget // 4, budget - len(errors) - 60)
+    # The errors go last: whoever keeps only the end of the text keeps them.
+    tail = "\n".join(lines)[-room:] if room > 40 else ""
+    text = f"(end of the log)\n{tail}\n(the lines that report errors, in order)\n{errors}" if tail else errors
+    return text[-budget:]
 
 
 def _run_group(run: Mapping[str, object]) -> str:

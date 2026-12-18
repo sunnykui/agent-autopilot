@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from autopilot.gate import checklist, diagnosis, e2e, quota, ramp, seeds, supplychain
+from autopilot.gate import checklist, context, diagnosis, e2e, quota, ramp, seeds, supplychain
 from autopilot.gate.analysis import BLOCKED, Analysis, protected_named, text_key
 from autopilot.gate.analysis import STAGE as ANALYSIS_STAGE
 from autopilot.gate.approvals import RULES, ApprovalError
@@ -1253,15 +1253,21 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMi
                     " and do not add test files unless the ticket asks for one)."
                 )
             hints = (analysis.for_writer(), *hints)
-        if self._has_repo_rubrics(mirror, start):
+        rule_files = context.resolve(mirror, start, cfg.context_rules)
+        if rule_files:
             instructions += (
-                "\nThis repository enforces `.github/ai-review.md` and `.github/review-rubrics/*.md` in CI."
-                " Read `.github/ai-review.md` and every applicable file under `.github/review-rubrics/` before"
-                " finishing, and verify your change satisfies every blocking check (do NOT modify `AGENTS.md`,"
-                " `.github/`, or any rubric file unless the ticket explicitly asks for it)."
+                "\nThis repository's own working rules are in " + ", ".join(rule_files[:12]) + ": follow them"
+                " (do not modify them unless the ticket asks for it)."
+            )
+        rubric_files = self._rubric_paths(cfg, mirror, start, analysis.rubrics if analysis is not None else ())
+        if rubric_files:
+            instructions += (
+                "\nThis repository's CI review judges every change by " + ", ".join(rubric_files[:12]) + "."
+                " Before finishing, check your change against every blocking item in them that applies, so that"
+                " review finds nothing new (do not modify these files unless the ticket asks for it)."
             )
             if not feedback:
-                rubric_digest = self._writer_rubric_hint(mirror, start, self._writer_scope(facts, mirror, cfg))
+                rubric_digest = self._writer_rubric_hint(mirror, start, rubric_files)
                 if rubric_digest:
                     hints = (*hints, rubric_digest)
         if feedback and _reviewers_only(feedback):

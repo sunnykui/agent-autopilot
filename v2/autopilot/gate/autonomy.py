@@ -99,7 +99,8 @@ WEAKENING = re.compile(
     re.IGNORECASE,
 )
 # Protected files where removing a line removes a check.
-CHECK_FILES = (".github/scripts/**", "**/check_*", "**/check-*", ".github/workflows/**", ".github/review-rubrics/**")
+# A repository's own review rubrics (option context.rubrics) count as check files too: they are its declaration.
+CHECK_FILES = (".github/scripts/**", "**/check_*", "**/check-*", ".github/workflows/**")
 SELF_REPOS = ("agent-autopilot",)  # the gate's own repository: nothing in it is ever auto-approvable
 
 RULES_GUARD = """You are an independent gatekeeper. A change to protected files of a repository (its rules: CI
@@ -363,7 +364,7 @@ class AutonomyShadow:
         for path, section in sections:
             added, removed = _changed(section)
             changed += len(added) + len(removed)
-            removes_check = is_protected(path, CHECK_FILES) and any(line.strip() for line in removed)
+            removes_check = is_protected(path, CHECK_FILES + cfg.context_rubrics) and any(x.strip() for x in removed)
             if removes_check or any(WEAKENING.search(line) for line in added):
                 weakening.append(path)
             if is_protected(path, WORKFLOWS) and any(WORKFLOW_SENSITIVE.search(x) for x in (*added, *removed)):

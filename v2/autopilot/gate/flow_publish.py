@@ -44,6 +44,7 @@ from autopilot.gate.flow_types import (
     _texts,
     is_high_risk,
 )
+from autopilot.gate import context
 from autopilot.gate.mirror import GitError, Mirror, TooLarge
 from autopilot.gate.review import (
     fence_for,
@@ -74,6 +75,24 @@ _DEFINITE_CODE_FAILURE = re.compile(
     r"|ESLint found|code style issues found|FAIL\s+\S+\.(?:test|spec)\.",
 )
 _PERMANENT_CI_REJECTION = re.compile(r"oversized PR", re.IGNORECASE)
+# A service the check calls ran out of its quota or rate limit: nothing in the change can fix it, and retrying at
+# once only spends more of it. The check is retried after a growing wait, never sent back to the writer.
+_RESOURCE_CI_LOG = re.compile(
+    r"\b429\b[^\n]{0,40}Too Many Requests|rate[ _-]?limit(?:ed| exceeded| reached)|exceeded (?:your |the )?"
+    r"(?:current )?quota|insufficient_quota|usage limit (?:reached|exceeded)|You've hit your [\w -]{0,20}limit",
+    re.IGNORECASE,
+)
+RESOURCE_WAIT_SECONDS = 900  # the first wait for a check out of its service's quota; each further wait adds as much
+RESOURCE_WAIT_MAX_SECONDS = 3600
+
+
+def _is_resource_ci_failure(failed: Sequence[FailedCheck]) -> bool:
+    """Whether every failed required check failed because a service it calls ran out of quota (see
+    ``_RESOURCE_CI_LOG``), with no sign of a defect in the change itself."""
+    return bool(failed) and all(
+        _RESOURCE_CI_LOG.search(f.log_tail or "") and not _DEFINITE_CODE_FAILURE.search(f.log_tail or "")
+        for f in failed
+    )
 
 
 def _is_retryable_ci_failure(cfg: RepoConfig, failed: Sequence[FailedCheck]) -> bool:
@@ -89,7 +108,7 @@ def _is_retryable_ci_failure(cfg: RepoConfig, failed: Sequence[FailedCheck]) -> 
             continue
         if _DEFINITE_CODE_FAILURE.search(log):
             return False
-        if not log or _TRANSIENT_CI_LOG.search(log):
+        if not log or _TRANSIENT_CI_LOG.search(log) or _RESOURCE_CI_LOG.search(log):
             continue
         return False
     return True
@@ -440,68 +459,23 @@ class FlowPublishMixin(_FlowBase):
         rules = self.checkers(cfg.repo).rules
         return bool(rules.required or rules.python or any(p.tool != "none" for p in rules.projects))
 
-    def _has_repo_rubrics(self, mirror: Mirror, commit: str) -> bool:
-        try:
-            return bool(
-                mirror.file_blob(commit, ".github/ai-review.md") or mirror.has_tree(commit, ".github/review-rubrics")
-            )
-        except (GitError, OSError):
-            return False
+    def _rubric_paths(self, cfg: RepoConfig, mirror: Mirror, commit: str, chosen: Sequence[str] = ()) -> list[str]:
+        """The rubric files of the repository's CI review (option context.rubrics) that exist at ``commit``; the
+        analysis's choice (``chosen``) narrows them to the ones that apply to this change when it named any."""
+        declared = context.resolve(mirror, commit, cfg.context_rubrics)
+        picked = [p for p in declared if p in set(chosen)]
+        return picked or declared
 
-    def _writer_rubric_hint(self, mirror: Mirror, commit: str, scope_paths: Sequence[str]) -> str:
-        """Path-matched blocking rubrics from ``.github/review-rubrics/*.md`` for round-one writer self-check."""
-        import posixpath
-        import re
-
-        sec_re = re.compile(
-            r"(?:^|/)(?:auth|guard|session|jwt|oauth|token|role|permission|rbac|upload|cors|csrf|csp|secret|"
-            r"webhook|callback|proxy|nginx|docker|security|admin|dashboard|user)(?:[./_-]|s[./_-]|$)",
-            re.I,
-        )
-        eco_re = re.compile(
-            r"(?:^|/)(?:economy|migration|payment|billing|wallet|ledger|settlement|tournament|round|subscription|"
-            r"credit|coin|diamond|stripe|wechat|paypal|apple|purchase|checkout|pricing|balance|transaction|order)"
-            r"(?:[./_-]|s[./_-]|$)",
-            re.I,
-        )
-        arch_re = re.compile(
-            r"(?:^|/)(?:contracts?|openapi|packages|shared|api|controllers?|routes?|domains?)(?:[./_-]|$)",
-            re.I,
-        )
-        skip = {"README.md", "_common.md", "operability-manageability.md", "quality-pass.md"}
-        try:
-            entries = [(p, oid) for p, oid in mirror.list_dir(commit, ".github/review-rubrics")
-                       if p.endswith(".md") and posixpath.basename(p) not in skip]  # fmt: skip
-        except (GitError, OSError):
-            return ""
-        if not entries:
-            return ""
-        want_sec = not scope_paths or any(sec_re.search(p) for p in scope_paths)
-        want_eco = any(eco_re.search(p) for p in scope_paths)
-        want_arch = not scope_paths or any(arch_re.search(p) for p in scope_paths)
-        chosen: list[tuple[str, str]] = []
-        for path, oid in entries:
-            name = posixpath.basename(path)
-            if name == "security-auth.md" and not want_sec:
-                continue
-            if name == "economy-data.md" and not want_eco:
-                continue
-            if name == "architecture-api.md" and not want_arch:
-                continue
-            chosen.append((path, oid))
-        if not chosen:
-            return ""
-        try:
-            sizes = mirror.sizes([oid for _, oid in chosen])
-            blobs = mirror.blobs(
-                [oid for _, oid in chosen if sizes.get(oid, 0) <= 20_000], max_total_bytes=60_000
-            )
-        except (GitError, TooLarge, OSError):
-            return ""
+    def _writer_rubric_hint(self, mirror: Mirror, commit: str, paths: Sequence[str]) -> str:
+        """The rubric files ``paths`` at ``commit``, for the writer's self-check before handing in (first round)."""
         sections: list[str] = []
         budget = 14_000
-        for path, oid in chosen:
-            raw = blobs.get(oid)
+        for path in paths:
+            try:
+                oid = mirror.file_blob(commit, path)
+                raw = mirror.blobs([oid], max_total_bytes=60_000).get(oid) if oid else None
+            except (GitError, TooLarge, OSError):
+                continue
             if not raw:
                 continue
             text = redact(raw.decode("utf-8", "replace")).strip()[:3500]
@@ -761,11 +735,32 @@ class FlowPublishMixin(_FlowBase):
         """Retry transient CI runner crashes or failed comment-triggered PR checks once per head before rework."""
         retry = facts.get("ci_retry")
         now = self.clock()
+        waiting = facts.get("ci_resource_wait")
+        waiting = waiting if isinstance(waiting, dict) and waiting.get("head") == head else {}
+        if waiting and now < float(str(waiting.get("until") or 0.0)):
+            return True  # a check out of its service's quota: retried when the wait is over
         if isinstance(retry, dict) and retry.get("head") == head:
             # Wait only while the retried workflow or comment-triggered check-run has not registered as pending yet.
-            return bool(
-                not retry.get("started") and now - float(str(retry.get("at") or 0.0)) < CI_RETRY_SETTLE_SECONDS
-            )
+            if not retry.get("started") and now - float(str(retry.get("at") or 0.0)) < CI_RETRY_SETTLE_SECONDS:
+                return True
+            try:  # the retry ran and failed again: out of quota still is a wait, not the writer's to fix
+                again = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+            except ForgeTemporaryError:
+                return True
+            except ForgeRejected:
+                return False
+            if not _is_resource_ci_failure(again):
+                return False
+            count = _int(waiting.get("count")) + 1
+            wait = min(RESOURCE_WAIT_MAX_SECONDS, RESOURCE_WAIT_SECONDS * count)
+            self._fact(ticket, ci_resource_wait={"head": head, "until": now + wait, "count": count}, ci_retry=None)
+            if count == 1:
+                self._notify(ticket, f"ci quota {head[:12]}", (
+                    f"a required check of {head[:12]} failed because a service it calls is out of quota or rate"
+                    f" limited ({', '.join(f.name for f in again)}); it is retried after growing waits, and the change"
+                    " is not sent back to the writer"
+                ), urgent=False)  # fmt: skip
+            return True
         try:
             failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
         except ForgeTemporaryError:
@@ -784,7 +779,7 @@ class FlowPublishMixin(_FlowBase):
         if (
             cfg.trigger_comments
             and any(item.name in pr_only for item in failed)
-            and self._post_trigger_comments(ticket, cfg, number, f"{head}:retry:1")
+            and self._post_trigger_comments(ticket, cfg, number, f"{head}:retry:{_int(waiting.get('count')) + 1}")
         ):
             dispatched = True
         if not dispatched:
@@ -1122,7 +1117,7 @@ class FlowPublishMixin(_FlowBase):
         for f in failed:
             masked = redact(f.log_tail) if f.log_tail else ""
             hints.append(
-                f'The CI check "{f.name}" failed. The end of its log:\n{masked[-3000:]}'
+                f'The CI check "{f.name}" failed. Its errors and the end of its log:\n{masked[-6000:]}'
                 if masked
                 else f'The CI check "{f.name}" failed; the code host gave no log.'
             )

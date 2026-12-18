@@ -387,6 +387,35 @@ class BotReviewAndTemplateFlowTest(unittest.TestCase):
         self.assertEqual(flow.run_once(), [(TICKET, Step.MERGED)])
         self.assertEqual(len(self.t.writer.started), 1)
 
+    def test_a_check_out_of_its_service_quota_waits_and_retries_and_never_wakes_the_writer(self) -> None:
+        # 2026-12-17: the CI review ran out of its model quota (429); after the one retry the writer was sent back
+        # to "fix" it, round after round. Nothing in the change can fix a quota: the check waits and is retried.
+        self.t.writer.script = FIX
+        flow = self.t.flow()
+        flow.repos = {REPO: dataclasses.replace(flow.repos[REPO], trigger_comments=("/review",),
+                                                pr_only_checks=("ai-review",))}  # fmt: skip
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = self.t.head_of(TICKET)
+        quota = FailedCheck("ai-review", 'Run Codex review {"type":"error","message":"exceeded retry limit,'
+                                         ' last status: 429 Too Many Requests"}\nAI Review failed for PR #1.')
+        self.t.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.t.forge.failures[(REPO, head)] = [quota]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])  # the usual one retry
+        self.t.now[0] += 120.0
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])  # failed again, out of quota still: a wait
+        self.assertEqual(len(self.t.writer.started), 1)
+        self.assertEqual(len(self.t.forge.notes.get((REPO, 1), [])), 1)
+        self.t.now[0] += 600.0
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])  # still within the wait: nothing is asked
+        self.assertEqual(len(self.t.forge.notes.get((REPO, 1), [])), 1)
+        self.t.now[0] += 600.0
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])  # the wait is over: asked again
+        self.assertEqual(len(self.t.forge.notes.get((REPO, 1), [])), 2)
+        self.assertEqual(len(self.t.writer.started), 1)
+        self.t.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.assertEqual(flow.run_once(), [(TICKET, Step.MERGED)])
+        self.assertEqual(len(self.t.writer.started), 1)
+
     def test_transient_ci_runner_failure_reruns_once_while_compile_failure_reworks_immediately(self) -> None:
         self.t.writer.script = FIX
         flow = self.t.flow()

@@ -332,12 +332,12 @@ class ReviewSchemaAndFailoverTest(unittest.TestCase):
                 }
             )
             agent = ScriptedReviewer("google", [valid_json], name="agy-neon")
-            reviewer = Reviewer(mirror, ledger, LocalIsolation(), timeout_seconds=30)
+            reviewer = Reviewer(mirror, ledger, LocalIsolation(), timeout_seconds=30, rubrics=(".github/ai-review.md",))
             res = reviewer.review(agent, "o/r#10", base, head, "Fix x", "Issue body", checklist=(entry,))
             self.assertIs(res.outcome, Outcome.PASSED)
 
             sent = agent.seen[0].instructions
-            rubrics_pos = sent.index("Repository AI review rubrics:")
+            rubrics_pos = sent.index("Repository review rubrics:")
             checklist_pos = sent.index("Checklist questions for this change")
             schema_pos = sent.index("End your answer with exactly one JSON object and nothing after it")
             self.assertTrue(rubrics_pos < checklist_pos < schema_pos)
@@ -525,7 +525,9 @@ class TwoXSpeedupFeaturesTest(unittest.TestCase):
             self.assertFalse(checker.last_writer_verified_clean)
 
     def test_writer_rubric_hint_and_finding_context_hint(self) -> None:
-        from tests.test_flow import FlowTest, git
+        import dataclasses
+
+        from tests.test_flow import REPO, FlowTest, git
 
         harness = FlowTest("test_issue_to_merge")
         harness.setUp()
@@ -546,11 +548,20 @@ class TwoXSpeedupFeaturesTest(unittest.TestCase):
             git(harness.origin, "push", "-q", str(harness.mirror.git_dir), f"{commit}:refs/heads/main")
 
             flow = harness.flow()
-            digest = flow._writer_rubric_hint(harness.mirror, commit, ["apps/economy/wallet.ts"])
+            # The rubrics are the repository's declaration (option context.rubrics); the analysis narrows them to
+            # the ones that apply. No file name or business word is wired into the gate.
+            cfg = dataclasses.replace(flow.repos[REPO], context_rubrics=(".github/review-rubrics/*.md",))
+            declared = flow._rubric_paths(cfg, harness.mirror, commit)
+            self.assertIn(".github/review-rubrics/security-auth.md", declared)
+            chosen = flow._rubric_paths(cfg, harness.mirror, commit, [".github/review-rubrics/correctness.md",
+                                                                      ".github/review-rubrics/economy-data.md"])
+            digest = flow._writer_rubric_hint(harness.mirror, commit, chosen)
             self.assertIn("correctness.md", digest)
             self.assertIn("economy-data.md", digest)
             self.assertNotIn("security-auth.md", digest)
             self.assertNotIn("skip readme", digest)
+            undeclared = flow._rubric_paths(flow.repos[REPO], harness.mirror, commit)
+            self.assertEqual(undeclared, [])
 
             ctx = flow._finding_context_hint(
                 harness.mirror,

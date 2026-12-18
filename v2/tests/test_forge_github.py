@@ -869,6 +869,43 @@ class TicketContextReadsTest(GitHubTest):
         self.assertIn("Process completed with exit code 1.", found[0].log_tail)
         self.assertLessEqual(len(found[0].log_tail), 6000)
 
+    def test_a_summing_check_hands_on_the_real_error_of_the_job_it_summed_up(self) -> None:
+        # 2026-12-17: a required check that only sums up other jobs had a long log of its own script and environment;
+        # the real error sat in the middle of a sibling's log, before the runner's clean-up. A reader that keeps the
+        # end of the text must still get the error.
+        base = "/repos/o/r"
+        routes = {
+            ("GET", f"{base}/branches/main/protection/required_status_checks"):
+                Response(200, {"contexts": ["typecheck"]}, {}),
+            ("GET", f"{base}/commits/{SHA}/check-runs"): Response(200, {"check_runs": [
+                {"id": 21, "name": "typecheck", "status": "completed", "conclusion": "failure",
+                 "details_url": "https://github.com/o/r/actions/runs/777/job/21"},
+                {"id": 22, "name": "quality", "status": "completed", "conclusion": "failure",
+                 "details_url": "https://github.com/o/r/actions/runs/777/job/22"},
+            ]}, {}),
+            ("GET", f"{base}/commits/{SHA}/status"): Response(200, {"statuses": []}, {}),
+            ("GET", f"{base}/actions/jobs/21/logs"):
+                Response(302, None, {"Location": "https://logs.example.invalid/21"}),
+            ("GET", f"{base}/actions/jobs/22/logs"):
+                Response(302, None, {"Location": "https://logs.example.invalid/22"}),
+        }  # fmt: skip
+        forge, _ = self.forge(routes)
+        summing = "\n".join(f"  RESULTS line {n}: {{}}" for n in range(400)) + "\nquality did not succeed\n"
+        quality = ("\n".join(f"lint ok {n}" for n in range(300))
+                   + "\napps/x/src/a.ts:12:5  error  'foo' is never reassigned  prefer-const\n"
+                   + "\n".join(f"Post job cleanup {n}" for n in range(300)))  # fmt: skip
+
+        def raw(url: str, headers: Mapping[str, str], limit: int) -> tuple[int, Mapping[str, str], bytes]:
+            del headers, limit
+            return 200, {}, (summing if url.endswith("/21") else quality).encode()
+
+        forge.raw = raw
+        found = forge.failed_checks("o/r", SHA, "main")
+        kept = found[0].log_tail[-3000:]  # what a reader keeping only the end still has
+        self.assertIn("'foo' is never reassigned", kept)
+        self.assertIn("[quality]", kept)
+        self.assertLessEqual(len(found[0].log_tail), 6000)
+
     def test_rerun_failed_checks_reruns_only_completed_failures(self) -> None:
         calls: list[tuple[str, str]] = []
 

@@ -277,6 +277,8 @@ def build(path: Path) -> Gate:
             trigger_comments=_strings(values["checks.trigger_comments"]),
             trigger_immediately=bool(values["checks.trigger_immediately"]),
             pr_only_checks=_strings(values["checks.pr_only"]),
+            context_rules=_strings(values["context.rules"]),
+            context_rubrics=_strings(values["context.rubrics"]),
             decide_ambiguities=bool(values["autonomy.decide_ambiguities"]),
             release_outside_repo=bool(values["autonomy.release_outside_repo"]),
             rules_auto=str(values["autonomy.rules_auto"]),
@@ -366,6 +368,7 @@ def build(path: Path) -> Gate:
             # The review diff carries more context than the patch; any accepted patch must fit.
             max_diff_bytes=2 * number(per_repo[repo], "patch.max_bytes"),
             snapshot_bytes=number(per_repo[repo], "snapshot.max_bytes"),
+            rubrics=_strings(per_repo[repo]["context.rubrics"]),
         )  # fmt: skip
 
     limits = Limits(
@@ -415,9 +418,11 @@ def build(path: Path) -> Gate:
         ticket_files=Path(f"{ledger.path}.ticket-files"),
         pressure=pressure.busy, light_pressure=pressure.light, pressure_wait_seconds=number(host, "host.wait_seconds"),
         analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
-                                     "review.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
+                                     "analysis.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
                                      "snapshot.max_bytes"),
-                                     investigate=investigate_raw.get(repo), owner=owner),
+                                     investigate=investigate_raw.get(repo), owner=owner,
+                                     rules=_strings(per_repo[repo]["context.rules"]),
+                                     rubrics=_strings(per_repo[repo]["context.rubrics"])),
         claims=ClaimBook(forge, host_id, _now) if host_id else None,
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None

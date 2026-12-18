@@ -499,6 +499,35 @@ BUILTIN = Schema(
             stricter=Stricter.SUPERSET,
         ),
         Option(
+            "context.rules",
+            Kind.STR_LIST,
+            ("AGENTS.md", "CLAUDE.md"),
+            "Files of the repository (paths, or globs with * inside one directory) that hold its own working rules:"
+            " conventions, pitfalls, migration and review rules. The analyst reads every one that exists in full before"
+            " planning and names, in the plan, the rules this change must follow; the writer and the reviewers get that"
+            " list. A repository fact, not a gate rule: each repository declares its own.",
+        ),
+        Option(
+            "context.rubrics",
+            Kind.STR_LIST,
+            (),
+            "Files of the repository (paths, or globs with * inside one directory) that its CI review judges a change"
+            " by. The analyst picks the ones that apply to this change; the writer checks the change against them"
+            " before handing it in and the reviewers judge with them, so CI review finds nothing new. Empty: none.",
+        ),
+        Option(
+            "analysis.timeout_seconds",
+            Kind.INT,
+            1800,
+            "Longest analysis before work. The analysis reads the ticket, the repository's rules and the code it"
+            " concerns and writes the plan every later step follows: it is given time.",
+            minimum=60,
+            maximum=7200,
+            stricter=Stricter.LOWER,
+            tunable=True,
+            settable_in=ANY_LAYER,
+        ),
+        Option(
             "checks.pr_only",
             Kind.STR_LIST,
             (),
