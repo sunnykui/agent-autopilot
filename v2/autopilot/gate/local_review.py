@@ -10,6 +10,7 @@ The repository names how in ``[repos."x".local_review]``; nothing here knows any
     other_family = false              # prefer a family that wrote none of the change (default true)
     timeout_seconds = 3600            # how long a run may take
     max_failures = 2                  # runs on one head that gave no verdict before the cloud check is asked for
+    max_reworks = 0                   # fails sent back to the writer on one ticket; the next waits for a person
     max_running = 2                   # runs at once on this host
     release_wait_seconds = 1200       # after the release, how long the check may stay unstarted before asking again
 
@@ -20,7 +21,9 @@ the repository wants published, and writes ``$AP_RUN_DIR/result.json``::
 
     {"head": "<the commit it reviewed>", "verdict": "pass" | "fail", "report": "the findings, as text"}
 
-A pass on the current head is released with ``release_comment``; a fail goes back to the writer with the report; no
+A pass on the current head is released with ``release_comment``; a fail goes back to the writer with the report (with
+``max_reworks``, only that many times on one ticket: the fail after them waits for a person, who releases the check
+or says what to fix, since a tool that finds something new on every head never ends by itself); no
 readable result is a failure of the tool, never of the change. When the tool keeps failing, or a release starts
 nothing, the repository's ``checks.trigger_comments`` (its cloud check) are asked for instead.
 """
@@ -34,8 +37,8 @@ from typing import Any
 
 KEY = "local_review"
 REPORT_CHARS = 20_000  # what of a report goes to the writer
-_KEYS = {"command", "release_comment", "providers", "other_family", "timeout_seconds", "max_failures", "max_running",
-         "release_wait_seconds"}  # fmt: skip
+_KEYS = {"command", "release_comment", "providers", "other_family", "timeout_seconds", "max_failures", "max_reworks",
+         "max_running", "release_wait_seconds"}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,7 @@ class LocalReviewSpec:
     max_failures: int = 2
     max_running: int = 2
     release_wait_seconds: int = 1200
+    max_reworks: int = 0  # 0: every fail goes back to the writer
 
 
 def _whole(raw: Mapping[str, Any], key: str, default: int, low: int, where: str) -> int:
@@ -77,6 +81,7 @@ def parse(raw: Mapping[str, Any], where: str) -> LocalReviewSpec:
         command.strip(), release.strip(), dict(providers), other,
         _whole(raw, "timeout_seconds", 3600, 60, where), _whole(raw, "max_failures", 2, 1, where),
         _whole(raw, "max_running", 2, 1, where), _whole(raw, "release_wait_seconds", 1200, 60, where),
+        _whole(raw, "max_reworks", 0, 0, where),
     )  # fmt: skip
 
 

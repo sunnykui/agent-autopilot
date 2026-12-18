@@ -30,6 +30,11 @@ class LocalReviewTest(FlowFixture):
         self.writer.script = FIX
         self.owner = FakeOwner()
 
+    def local(self) -> dict[str, object]:
+        raw = self.ledger.facts(TICKET)[KEY]
+        assert isinstance(raw, dict)
+        return raw
+
     def published(self, spec: LocalReviewSpec = SPEC) -> tuple[TicketFlow, str]:
         flow = self.flow(trigger_comments=("/review",), pr_only_checks=("ai-review",))
         flow.owner, flow.local_reviews = self.owner, {REPO: spec}
@@ -64,6 +69,51 @@ class LocalReviewTest(FlowFixture):
         self.assertEqual(self.notes(), [])
         self.assertEqual(len(self.writer.started), 2)
         self.assertIn("the read lock comes after the clock", str(self.writer.started[-1]))
+
+    def test_with_max_reworks_a_fail_after_that_many_reworks_waits_for_a_person_and_starts_no_writer(self) -> None:
+        flow, head = self.published(LocalReviewSpec("repo-review", "iamconfident", {"openai": "codex"}, max_reworks=1))
+        flow.run_once()
+        self.owner.files = verdict(head, "fail", "[warning] first")
+        self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))
+        self.assertEqual(self.local()["reworks"], 1)
+        self.owner.files = {}
+        for _ in range(8):  # the writer's rework is published as a new head
+            flow.run_once()
+            if self.ledger.ticket(TICKET).state is State.PUBLISHED and self.ledger.facts(TICKET)["head"] != head:
+                break
+        second = str(self.ledger.facts(TICKET)["head"])
+        self.assertNotEqual(second, head)
+        self.forge.unstarted[(REPO, second)] = ("ai-review",)
+        writers = len(self.writer.started)
+        for _ in range(4):
+            flow.run_once()
+            if len(self.owner.started) == 2:
+                break
+        self.assertEqual(self.owner.started[1][2]["AP_HEAD"], second)
+        self.owner.files = verdict(second, "fail", "[warning] second")
+        flow.run_once()
+        current = self.ledger.ticket(TICKET)
+        self.assertIs(current.state, State.WAITING_HUMAN)
+        self.assertEqual(len(self.writer.started), writers)  # no further writer run
+        self.assertEqual(self.notes(), [])  # and nothing released
+        flow.run_once()
+        self.assertEqual(len(self.owner.started), 2)  # nor is the review run again
+        self.assertEqual(self.local()["verdict"], "fail")
+        # Resumed while nobody released the check: it waits for a person again, not for a check that never starts.
+        self.ledger.move_ticket(TICKET, State.PUBLISHED, reason="resumed", by_owner=True)
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        # Resumed once a person released it (the check started): the flow goes on by the checks alone.
+        self.forge.unstarted[(REPO, second)] = ()
+        self.ledger.move_ticket(TICKET, State.PUBLISHED, reason="resumed", by_owner=True)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        self.assertEqual((len(self.writer.started), len(self.owner.started), self.notes()), (writers, 2, []))
+
+    def test_without_max_reworks_every_fail_goes_back_to_the_writer(self) -> None:
+        self.assertEqual(parse({"command": "c", "release_comment": "x", "providers": {"a": "b"}}, "t").max_reworks, 0)
+        with self.assertRaises(ValueError):
+            parse({"command": "c", "release_comment": "x", "providers": {"a": "b"}, "max_reworks": -1}, "t")
 
     def test_a_tool_that_gives_no_verdict_is_run_again_then_the_cloud_check_is_asked_for(self) -> None:
         flow, head = self.published()
