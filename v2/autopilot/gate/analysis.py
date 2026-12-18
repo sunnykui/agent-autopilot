@@ -76,6 +76,9 @@ Tiers:
 - "complex": database migrations or irreversible schema changes, billing/money/credits/auth-security redesign,
   cross-service production debugging needing live logs/threads, or ambiguous large epics.
 
+When the ticket could be either of two tiers, pick the higher one: a plan made by too weak a model costs a whole
+rework later, far more than a stronger analysis costs now.
+
 Reply with ONE JSON object and nothing else:
 {{"tier": "simple" | "medium" | "complex", "why": "<short one-line reason>"}}
 """

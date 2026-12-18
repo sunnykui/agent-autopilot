@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from autopilot.gate.analysis import PROMPT, RULES_SECTION, Analysis, parse, text_key
+from autopilot.gate.analysis import PROMPT, ROUTE_PROMPT, RULES_SECTION, Analysis, parse, text_key
 
 
 def answer(**fields: object) -> str:
@@ -82,6 +82,10 @@ class AnalysisTest(unittest.TestCase):
         self.assertIn("self_check", text)
         self.assertIn("{rules}", RULES_SECTION)
         self.assertIn("Read every one in full", " ".join(RULES_SECTION.split()))
+
+    def test_the_router_picks_the_higher_tier_when_unsure(self) -> None:
+        # The owner, 2026-12-18: a plan made by too weak a model costs a rework; a stronger analysis costs little.
+        self.assertIn("pick the higher one", " ".join(ROUTE_PROMPT.split()))
 
     def test_the_prompt_asks_for_the_invariants_the_change_must_not_break(self) -> None:
         text = " ".join(PROMPT.split())

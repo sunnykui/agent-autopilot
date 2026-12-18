@@ -59,6 +59,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 **分层原则（主人 2026-12-18）**：agent-autopilot 只放通用的规则、流程和验收机制；某个项目的上下文、规则文件、审查规则和门禁属于该项目，只在配置里声明（`[repos."x".options]` 或仓库策略），代码里不出现任何仓库路径、规则文件名或业务词。
 
 - 主机配置（两台，`host.toml.bak-20261218-step1`、`agents.toml.bak-20261218-step1`）：`writer = "codex"`，`backup_writers = ["agy-carbon", "claude"]`；`analysts = ["claude-fable", "codex-astra"]`，每张单都由最强模型分析（`claude-fable` 改为真正的 `claude-fable-5-2`，`codex-astra` 加 `model_reasoning_effort="xhigh"`）；`analyst_routers` 与 `[team.analyst_tiers]`（只看标题分档）注释掉。
+  - 同日稍后（主人确认，备份 `host.toml.bak-20261218-tiers`）：恢复前置判档（`analyst_routers = ["agy-neon", "codex", "claude-sonnet"]`，读完整个 issue 正文与评论、不看代码），档位整体上提：complex → `claude-fable`、`codex-astra`；medium → `claude-opus`（Opus 5.5）、`codex-astra`；simple → `claude-sonnet`（Sonnet 5.5）、`codex`；`analysts` 作为各档之后与判档无答复时的兜底。判档提示加“拿不准时取高一档”。原来的分档里没有 Fable（`claude-fable` 实际指向 Opus），过去 7 天约 80% 的单由 Codex 普通档或 agy-neon 做计划。
 - 通用代码（`4277b60`）：
   - 新选项 `context.rules`（默认 `AGENTS.md`、`CLAUDE.md`）、`context.rubrics`（默认空）、`analysis.timeout_seconds`（默认 1800，原来借用审查超时）。
   - 分析读声明的规则文件全文并按其中“改 X 先读 Y”的导航补读；输出施工单：本单适用的规则（带出处）、适用的审查规则文件、与 CI 一致的自查命令。写手和审查员都拿到规则；写手拿到自查命令。
