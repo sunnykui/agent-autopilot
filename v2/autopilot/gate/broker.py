@@ -35,7 +35,7 @@ REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity",
 PURE_REVERT = "pure_revert"  # the gate checked mechanically that a commit only takes a merged change back out
 ABSENT = "absent"
 # The intent kinds this broker writes and reconciles; other kinds belong to other writers (delivery).
-KINDS = frozenset({"push", "open_pr", "comment", "merge", "close_issue", "reopen_issue", "add_label"})
+KINDS = frozenset({"push", "open_pr", "comment", "command", "merge", "close_issue", "reopen_issue", "add_label"})
 _SLUG_LENGTH = 60
 
 
@@ -339,6 +339,26 @@ class Broker:
         self._ledger.complete_intent(op_id, {})
 
     @_one_writer
+    def command(self, repo: str, number: int, text: str, *, ticket_id: str, generation: int) -> None:
+        """A comment the code host reads as a command (a workflow that matches its whole text, such as a release
+        word): sent exactly as given, without the gate's marker. Reconciliation counts the comments with exactly
+        this text: more than before the send means it was sent."""
+        text = text.strip()
+        if not text or redact(text) != text or closing_keyword(text):
+            raise Refused("a command comment is plain text with no secret and no issue-closing keyword")
+        self._require_repo(ticket_id, repo)
+        before = sum(1 for body in self._forge.comments(repo, number) if body.strip() == text)
+        op_id = self._ledger.prepare_intent(
+            "command",
+            f"{repo}#{number}",
+            generation=generation,
+            ticket_id=ticket_id,
+            detail={"repo": repo, "number": number, "text": text, "before": before},
+        )
+        self._send(op_id, lambda: self._forge.comment(repo, number, text))
+        self._ledger.complete_intent(op_id, {})
+
+    @_one_writer
     def merge(
         self, repo: str, number: int, base_branch: str, policy: ReviewPolicy, *, ticket_id: str, generation: int
     ) -> str:
@@ -499,6 +519,11 @@ class Broker:
             number = detail["number"]
             assert isinstance(number, int)
             return any(marker_of(body) == intent.op_id for body in self._forge.comments(repo, number))
+        if intent.kind == "command":
+            number, earlier = detail["number"], detail["before"]
+            assert isinstance(number, int) and isinstance(earlier, int)
+            said = str(detail["text"])
+            return sum(1 for body in self._forge.comments(repo, number) if body.strip() == said) > earlier
         if intent.kind == "merge":
             number = detail["number"]
             assert isinstance(number, int)

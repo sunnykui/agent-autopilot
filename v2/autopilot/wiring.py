@@ -66,6 +66,8 @@ from autopilot.gate.investigate import InvestigateSpec
 from autopilot.gate.investigate import parse as parse_investigate
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.jsprojects import parse as parse_tests
+from autopilot.gate.local_review import LocalReviewSpec
+from autopilot.gate.local_review import parse as parse_local_review
 from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.pagefetch import valid_pattern
 from autopilot.gate.pressure import DRAIN_FILE, HostPressure, PressureLimits
@@ -310,6 +312,7 @@ def build(path: Path) -> Gate:
     try:
         accept_raw = acceptance_config(raw)
         investigate_raw = investigate_config(raw)
+        local_reviews = local_review_config(raw)
         routine_specs = parse_routines(_table(raw, "routines", ""))
     except ValueError as error:
         raise ConfigError(str(error)) from error
@@ -424,6 +427,7 @@ def build(path: Path) -> Gate:
                                      rules=_strings(per_repo[repo]["context.rules"]),
                                      rubrics=_strings(per_repo[repo]["context.rubrics"])),
         claims=ClaimBook(forge, host_id, _now) if host_id else None,
+        owner=owner, local_reviews=local_reviews,
     )  # fmt: skip
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
     delivery = None
@@ -736,6 +740,19 @@ def investigate_config(raw: Mapping[str, object]) -> dict[str, InvestigateSpec]:
             name: parse_investigate(_table(block, "investigate", f'repos."{name}"'), f'repos."{name}".investigate')
             for name, block in _table(raw, "repos", "").items()
             if "investigate" in block
+        }
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+
+
+def local_review_config(raw: Mapping[str, object]) -> dict[str, LocalReviewSpec]:
+    """Each repository's ``local_review`` table, validated (also what ``config check`` runs)."""
+    try:
+        return {
+            name: parse_local_review(_table(block, "local_review", f'repos."{name}"'),
+                                     f'repos."{name}".local_review')  # fmt: skip
+            for name, block in _table(raw, "repos", "").items()
+            if "local_review" in block
         }
     except ValueError as error:
         raise ConfigError(str(error)) from error

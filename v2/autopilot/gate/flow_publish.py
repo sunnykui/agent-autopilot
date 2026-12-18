@@ -200,7 +200,11 @@ class FlowPublishMixin(_FlowBase):
                 if moved:
                     return self._sync_base(ticket, cfg, running=False,
                                            why=f"pull request #{number} has a merge conflict")  # fmt: skip
-            if cfg.trigger_comments:
+            if cfg.repo in self.local_reviews:
+                step = self._local_review(ticket, cfg, number, head, red=False)
+                if step is not None and step is not Step.PENDING:
+                    return step
+            elif cfg.trigger_comments:
                 self._trigger_checks(ticket, cfg, number, head)
             self._ci_pending(ticket, head)
             return Step.PENDING
@@ -226,6 +230,10 @@ class FlowPublishMixin(_FlowBase):
                         unseen = [n for n in blocking_on_fail if n.key not in seen_notes]
                         if unseen:
                             return self._rework_from_notes(ticket, cfg, number, unseen, seen_notes)
+            if cfg.repo in self.local_reviews:  # a red pull-request-only check: the local review decides it
+                step = self._local_review(ticket, cfg, number, head, red=True)
+                if step is not None:
+                    return step
             if self._retry_failed_ci(ticket, cfg, number, head, facts):
                 return Step.PENDING
             ci_fb, ci_hints, ci_reasons = self._ci_feedback_with_reasons(ticket, cfg, head)

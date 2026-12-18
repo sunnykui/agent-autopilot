@@ -176,11 +176,12 @@ def main(argv: list[str] | None = None) -> int:
         policy = read_toml(args.policy) if args.policy else None
         if args.action == "check":
             validate_host(BUILTIN, host, str(args.host or "host config"))
-            from autopilot.wiring import acceptance_config, investigate_config, tests_config
+            from autopilot.wiring import acceptance_config, investigate_config, local_review_config, tests_config
 
             tests_config(host)
             acceptance_config(host)
             investigate_config(host)
+            local_review_config(host)
             if policy is not None:
                 validate_policy(BUILTIN, policy, str(args.policy))
             print("ok")

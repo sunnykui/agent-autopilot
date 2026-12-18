@@ -52,6 +52,17 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
 
+## 本地审查放行 PR-only 检查（2026-12-18 夜，两台已部署，只开 meme-sticker）
+
+主人 2026-12-18：「开始做本地审查自动放行。」meme-sticker 的 `ai-review` 是必过检查，云端每天只有 5 美元；仓库规则首选本地跑同一工具、`--post` 贴出绑定最新 head 且判定 `pass` 的板子，再由 write+ 协作者评论 `iamconfident`。只剩警告时须作者以外的人放行，autopilot 就是作者，所以警告一律交回写手修。
+
+- **通用机制**（`gate/local_review.py`、`gate/flow_local_review.py`，配置 `[repos."x".local_review]`）：PR-only 检查没启动（或红了且只红在 PR-only 检查）时，启动主人白名单命令（`AP_PR`/`AP_HEAD`/`AP_PROVIDER`），轮询，读 `$AP_RUN_DIR/result.json`（`head`、`verdict`、`report`）。`pass` 且是当前 head：经 broker 新方法 `command` 原样发 `release_comment`（不带闸门标记，工作流要整段匹配；对账按“同文评论数比发送前多”判断）。`fail`：报告围栏后交回写手。没有可读结论（崩溃、超时、head 不符、起不来）不算改动的错，重跑一次，`max_failures` 次后改为请求云端检查（`checks.trigger_comments`）。放行后 `release_wait_seconds` 内检查仍没起来或变红，也改走云端。同机同时最多 `max_running` 个。提供方按配置顺序挑额度未用完的家族，`other_family = true` 时优先没写过本单的家族。
+- **分层**：闸门里没有任何 meme-sticker 的路径或口令。meme-sticker 只有两处：主人命令 `~/.local/share/agent-autopilot/routines/meme-sticker-local-review.py`（从 origin/main 的独立 worktree 跑 `ai_review.py dry-run --post`，绝不跑 PR 里的脚本；`decision == pass` 且板子 meta `release == pass` 才判 pass），以及 host.toml 的表。
+- **meme-sticker 配置**（两台，`host.toml.bak-20261218-localreview`；`owner-commands.json.bak-20261218-localreview`）：`command = "meme-sticker-local-review"`，`release_comment = "iamconfident"`，`providers = {openai = "codex", anthropic = "claude"}`，`other_family = false`，`max_running = 2`。**决定**：固定先用 Codex（主人：Codex 额度多），不强制换家族：发布前闸门自己已做过跨家族审查，这一步是仓库要求的同工具复核；Codex 额度用完才用 Claude。`/review` 留作云端兜底。
+- **冒烟**：两台经 `autopilot-owner-run` 真跑：dev1 #2721 约 4 分钟出结论 `fail`（4 条 warning，板子已贴），`result.json` 回读正确。
+- **检查**：新增 10 个测试；全量 1833 个通过；mypy、ruff 与基线持平。
+- **回滚**：两台恢复上面两个 `.bak-20261218-localreview`，装回上一版。
+
 ## 全权接管：不发邮件，自治 on（2026-12-18 晚，两台已部署，只开 meme-sticker）
 
 主人 2026-12-18：「[Autopilot 待你处理] 这种邮件以后不要发，杜绝任何邮件；agent-autopilot 全权接管，做决定、上线、部署。」

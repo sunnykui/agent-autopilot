@@ -33,6 +33,7 @@ from autopilot.gate.executor import (
 )
 from autopilot.gate.flow_bench import FlowBenchMixin
 from autopilot.gate.flow_claims import FlowClaimsMixin
+from autopilot.gate.flow_local_review import FlowLocalReviewMixin
 from autopilot.gate.flow_publish import FlowPublishMixin
 from autopilot.gate.flow_review import FlowReviewMixin
 from autopilot.gate.flow_types import _AFTER_MERGE as _AFTER_MERGE
@@ -193,7 +194,7 @@ from autopilot.kernel.states import TERMINAL, State, TransitionError
 
 
 @dataclass
-class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowReviewMixin, FlowBenchMixin):
+class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowReviewMixin, FlowBenchMixin):
     def run_once(self) -> list[tuple[str, Step]]:
         """One pass: settle unknown writes, wake due waits, follow published work, continue, take new work."""
         done: list[tuple[str, Step]] = []

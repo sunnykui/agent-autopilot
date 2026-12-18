@@ -1,0 +1,164 @@
+"""[repos."x".local_review]: a pull-request-only check released by the repository's own review, run locally."""
+
+from __future__ import annotations
+
+import json
+import unittest
+
+from autopilot.gate.flow import Step, TicketFlow
+from autopilot.gate.local_review import KEY, LocalReviewSpec, parse
+from autopilot.kernel.interfaces import CheckState, FailedCheck, OwnerRunError
+from autopilot.kernel.ledger import IntentStatus, Verdict
+from autopilot.kernel.states import State
+from tests import test_flow
+from tests.test_investigate import FakeOwner
+from tests.test_owner_comments import FlowFixture
+
+FIX = test_flow.FIX
+REPO = test_flow.REPO
+TICKET = f"{REPO}#1"
+SPEC = LocalReviewSpec("repo-review", "iamconfident", {"openai": "codex", "anthropic": "claude"}, other_family=False)
+
+
+def verdict(head: str, word: str, report: str = "") -> dict[str, str]:
+    return {"result.json": json.dumps({"head": head, "verdict": word, "report": report})}
+
+
+class LocalReviewTest(FlowFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.writer.script = FIX
+        self.owner = FakeOwner()
+
+    def published(self, spec: LocalReviewSpec = SPEC) -> tuple[TicketFlow, str]:
+        flow = self.flow(trigger_comments=("/review",), pr_only_checks=("ai-review",))
+        flow.owner, flow.local_reviews = self.owner, {REPO: spec}
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PUBLISHED)])
+        head = str(self.ledger.facts(TICKET)["head"])
+        self.forge.unstarted[(REPO, head)] = ("ai-review",)
+        return flow, head
+
+    def test_a_pass_on_the_head_is_released_with_the_exact_comment_once_and_the_cloud_is_never_asked(self) -> None:
+        flow, head = self.published()
+        self.owner.polls = 1
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(self.owner.started[0][0], "repo-review")
+        self.assertEqual(self.owner.started[0][2], {"AP_PR": "1", "AP_HEAD": head, "AP_PROVIDER": "codex"})
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])  # still running
+        self.assertEqual(self.notes(), [])
+        self.owner.files = verdict(head, "pass")
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(self.notes(), ["iamconfident"])  # the workflow matches the whole text: no marker
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(self.notes(), ["iamconfident"])
+        self.assertEqual(len(self.owner.started), 1)
+        self.forge.checks[(REPO, head)] = CheckState.PASSED
+        flow.run_once()  # past the checks: what follows (tests, merge) is no business of the local review
+        self.assertIs(self.ledger.latest_evidence(TICKET, head).get(("checks", None)), Verdict.PASS)
+
+    def test_a_fail_goes_back_to_the_writer_with_the_report(self) -> None:
+        flow, head = self.published()
+        flow.run_once()
+        self.owner.files = verdict(head, "fail", "[warning] the read lock comes after the clock @ a.ts:3")
+        self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(len(self.writer.started), 2)
+        self.assertIn("the read lock comes after the clock", str(self.writer.started[-1]))
+
+    def test_a_tool_that_gives_no_verdict_is_run_again_then_the_cloud_check_is_asked_for(self) -> None:
+        flow, head = self.published()
+        flow.run_once()
+        self.owner.files = {}  # crashed: no result.json
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(self.notes(), [])
+        flow.run_once()  # started again
+        self.assertEqual(len(self.owner.started), 2)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])  # no verdict a second time
+        self.assertEqual(len(self.notes()), 1)
+        self.assertEqual(self.notes()[0].splitlines()[0], "/review")
+        self.assertEqual(len(self.writer.started), 1)  # never the writer's to fix
+
+    def test_a_verdict_about_another_commit_is_no_verdict(self) -> None:
+        flow, head = self.published()
+        flow.run_once()
+        self.owner.files = verdict("b" * 40, "pass")
+        flow.run_once()
+        self.assertEqual(self.notes(), [])
+        self.assertEqual(self.ledger.facts(TICKET)[KEY], {**self.ledger.facts(TICKET)[KEY], "failures": 1})  # type: ignore[dict-item]
+
+    def test_a_red_cloud_check_is_decided_by_the_local_review_not_retried_in_the_cloud(self) -> None:
+        flow, head = self.published()
+        self.forge.unstarted[(REPO, head)] = ()
+        self.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.forge.failures[(REPO, head)] = [FailedCheck("ai-review", "429 Too Many Requests")]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(len(self.owner.started), 1)
+        self.owner.files = verdict(head, "pass")
+        flow.run_once()
+        self.assertEqual(self.notes(), ["iamconfident"])
+        self.assertEqual(len(self.writer.started), 1)
+
+    def test_a_red_code_check_is_not_the_local_reviews(self) -> None:
+        flow, head = self.published()
+        self.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.forge.failures[(REPO, head)] = [FailedCheck("typecheck", "src/a.ts(1,1): error TS2322: bad")]
+        self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))
+        self.assertEqual(self.owner.started, [])
+
+    def test_runs_at_once_are_limited_and_a_failed_start_counts_as_no_verdict(self) -> None:
+        flow, head = self.published()
+        self.owner.start_error = OwnerRunError("helper not reachable")
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertEqual(self.ledger.facts(TICKET)[KEY], {**self.ledger.facts(TICKET)[KEY], "failures": 1})  # type: ignore[dict-item]
+        self.assertEqual(flow._local_running(REPO), 0)
+
+    def test_the_provider_skips_a_family_out_of_quota_and_with_other_family_the_writers(self) -> None:
+        flow, _ = self.published(LocalReviewSpec("repo-review", "iamconfident",
+                                                 {"openai": "codex", "anthropic": "claude"}))  # fmt: skip
+        wrote = flow._wrote_all(self.ledger.facts(TICKET))
+        family, name = flow._local_provider(TICKET, flow.local_reviews[REPO])
+        self.assertNotIn(family, wrote)
+        flow._quota_out("openai", "try again in 2 hours")
+        flow.local_reviews = {REPO: SPEC}
+        self.assertEqual(flow._local_provider(TICKET, SPEC), ("anthropic", "claude"))
+        del name
+
+    def test_a_crash_after_the_release_was_sent_does_not_send_it_again(self) -> None:
+        flow, head = self.published()
+        flow.run_once()
+        self.owner.files = verdict(head, "pass")
+        original = self.forge.comment
+
+        def lost(repo: str, number: int, body: str) -> None:
+            original(repo, number, body)
+            from autopilot.kernel.interfaces import ForgeTemporaryError
+
+            raise ForgeTemporaryError("timeout after the write")
+
+        self.forge.comment = lost  # type: ignore[method-assign]
+        flow.run_once()
+        self.forge.comment = original  # type: ignore[method-assign]
+        flow.broker.reconcile()
+        self.assertEqual(self.notes(), ["iamconfident"])
+        statuses = [i.status for i in self.ledger.unresolved_intents() if i.kind == "command"]
+        self.assertNotIn(IntentStatus.NEEDS_HUMAN, statuses)
+        flow.run_once()
+        self.assertEqual(self.notes(), ["iamconfident"])
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+
+
+class ParseTest(unittest.TestCase):
+    def test_a_table_is_validated(self) -> None:
+        got = parse({"command": "c", "release_comment": "iamconfident", "providers": {"openai": "codex"},
+                     "other_family": False, "max_running": 3}, "t")  # fmt: skip
+        self.assertEqual((got.command, got.max_running, got.other_family), ("c", 3, False))
+        for bad in ({"release_comment": "x", "providers": {"a": "b"}},
+                    {"command": "c", "release_comment": "two\nlines", "providers": {"a": "b"}},
+                    {"command": "c", "release_comment": "x", "providers": {}},
+                    {"command": "c", "release_comment": "x", "providers": {"a": "b"}, "surprise": 1}):  # fmt: skip
+            with self.assertRaises(ValueError):
+                parse(bad, "t")
+
+
+if __name__ == "__main__":
+    unittest.main()

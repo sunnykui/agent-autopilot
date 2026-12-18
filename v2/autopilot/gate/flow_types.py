@@ -23,6 +23,7 @@ from autopilot.gate.executor import (
     WriteExecutor,
     is_protected,
 )
+from autopilot.gate.local_review import LocalReviewSpec
 from autopilot.gate.mirror import Change, Mirror, TooLarge
 from autopilot.gate.pagefetch import PageFetcher
 from autopilot.gate.review import (
@@ -46,6 +47,7 @@ from autopilot.kernel.interfaces import (
     Issue,
     IssueView,
     Notifier,
+    OwnerCommands,
     ReviewNote,
     Sandbox,
     TaskPackage,
@@ -443,6 +445,9 @@ class _FlowBase:
     pressure_wait_seconds: int = 30  # 2026-12-08: a local room frees in seconds, not minutes
     claims: ClaimBook | None = None  # several hosts share the repositories (gate/claims.py); None: this host alone
     ticket_files: Path | None = None  # where the images attached to tickets are saved (None: they are not fetched)
+    owner: OwnerCommands | None = None  # the owner's allow-listed commands (a repository's local review)
+    # Repositories whose pull-request-only check their own review releases, run locally (gate/local_review.py).
+    local_reviews: Mapping[str, LocalReviewSpec] = field(default_factory=dict)
     _texts_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # repo -> last refresh
     _context_seen: dict[str, float] = field(default_factory=dict, init=False, repr=False)  # ticket -> last refresh
     # ticket -> when its linked material was last read, when that read changed nothing and so was not written
@@ -710,6 +715,9 @@ class _FlowBase:
             ...
         def _rework(self, ticket: str, feedback: list[str], hints: Sequence[str] = ()) -> Step:
             ...
+        def _local_review(self, ticket: str, cfg: RepoConfig, number: int, head: str, *, red: bool) -> Step | None:
+            ...
+
         def _trigger_checks(self, ticket: str, cfg: RepoConfig, number: int, head: str) -> None:
             ...
         def _post_trigger_comments(
