@@ -52,6 +52,20 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
 
+## 全权接管：不发邮件，自治 on（2026-12-18 晚，两台已部署，只开 meme-sticker）
+
+主人 2026-12-18：「[Autopilot 待你处理] 这种邮件以后不要发，杜绝任何邮件；agent-autopilot 全权接管，做决定、上线、部署。」
+
+- **邮件全停**（两台）：`autopilot-notify-mail.timer` 停用；它和 `autopilot-notify-mail.service`（网关 `OnFailure=` 也会拉起它）的 unit 文件移到 `/etc/autopilot/disabled-units-20261218/`，再 `systemctl mask`，任何途径都启动不了。通知照常写 `notices.log`，日报照常生成，只是不再发出。恢复：`systemctl unmask` 两个 unit，把文件移回 `/etc/systemd/system/`，`daemon-reload`，`enable --now` 定时器。
+- **自治 on**（`autonomy.py`，策略版本 `autonomy-2026-12-18.1`）：
+  - 受保护路径：一票否决只剩硬红线（凭据与环境文件、workflow 的权限/密钥/触发/部署行、密钥扫描、审查未过、供应链、本仓库）。删行、放松词、行数、ticket 未点名的路径改为提示，交给独立家族裁判逐项核对（影子 5 次判定全是“加强被判削弱”的误报）。裁判问题写明“检查被改写得更严不是削弱”“新增或更严的仓库检查不算改变自身裁决方式”。on 时裁判放行就按主人签名同一路径记 `APPROVAL PASS` + `rules_signed`，流程照常继续；裁判拒绝则摘出并在 issue 留言原因。影子里做出的判定不在 on 下执行，on 下重新判。
+  - 等主人的单与轮次用尽的单：续跑（`resume(automated=True)`，受原有续跑次数与花费上限约束）、等前置（30 分钟复查，前置关闭后再处理）、其余在 issue 留言后摘出。“要不要等前置 #N”这类提问在前置仍开着时归为等前置（#2606 的误判）；前置关键词加了“前置子单/工单/任务”。
+  - videoclaw 不开：会自动部署到生产，还有需人工发布的数据库迁移，撤不回。
+- meme-sticker 配置（两台，`host.toml.bak-20261218-autonomy-on`）：`autonomy.rules_auto = "on"`，`autonomy.owner_waits = "on"`，`autonomy.shadow_daily_limit = 40`。
+- 检查：全量 1823 个测试通过；mypy、ruff 与基线持平。
+- 基线（2026-12-18 日报，近 7 日）：一次过率 dev1 12% / vps2 15%，平均写手 5.1 / 4.6 轮，单均结单 8.14 / 8.62 USD。日报已有这两项，用来对比。
+- 关于迁移回滚检查：不做。meme-sticker 规定迁移必须是生成器原样产物，#2683 的回滚列序错误来自生成器本身，“down 对称”与“不许手改迁移”在那张单上互相矛盾；应由分析在开工前读出规则、判定矛盾并拆单或停下，而不是再加一道让合规产物也过不了的检查。
+
 ## 大脑与手脚分工、仓库上下文分层（2026-12-18，`4277b60`，两台已部署）
 
 起因：7 天两台约 $1,327（折算），写代码占 77%；其中审查返工 34%、CI 红后返工 7%（拿到的日志里没有一行真实报错）、云端审查额度用尽被当成代码问题返工 3%；写 7 次以上的单占 10 天花费的 70%。分析只占 6%，而且分析提示只许读 issue 点名的文件、不读仓库规则；阻断意见约一半（迁移、踩坑同步、i18n/契约）其实写在仓库规则里。

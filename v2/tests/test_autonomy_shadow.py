@@ -18,7 +18,6 @@ from autopilot.gate.autonomy import (
     DISPOSE_GATE,
     HUMAN,
     MAX_STARTS,
-    ON_NOT_ENABLED,
     PARK,
     QUESTION,
     RELEASE,
@@ -47,7 +46,7 @@ from autopilot.kernel.interfaces import (
     TaskPackage,
     Usage,
 )
-from autopilot.kernel.ledger import EventKind
+from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.states import State
 from autopilot.settings import validate_host
@@ -164,8 +163,8 @@ class OptionsTest(unittest.TestCase):
             validate_host(BUILTIN, raw, "host.toml")
         validate_host(BUILTIN, {"repos": {REPO: {"options": {"autonomy.rules_auto": "shadow"}}}}, "host.toml")
 
-    def test_on_is_read_as_shadow_and_anything_unknown_as_off(self) -> None:
-        self.assertEqual(effective_mode("on"), ("shadow", ON_NOT_ENABLED))
+    def test_on_is_on_and_anything_unknown_is_off(self) -> None:
+        self.assertEqual(effective_mode("on"), ("on", ""))
         self.assertEqual(effective_mode("shadow"), ("shadow", ""))
         self.assertEqual(effective_mode("off"), ("off", ""))
         self.assertEqual(effective_mode("")[0], "off")
@@ -209,12 +208,9 @@ class SameMovesTest(Base):
     def test_a_rule_change_waits_for_the_signature_the_same_way(self) -> None:
         off, none = self.scenario("off", self.waiting_rules)
         shadow, recorded = self.scenario("shadow", self.waiting_rules)
-        on, recorded_on = self.scenario("on", self.waiting_rules)
         self.assertEqual(none, 0)
         self.assertGreater(recorded, 0)
-        self.assertGreater(recorded_on, 0)
         self.assertEqual(off, shadow)
-        self.assertEqual(off, on)
 
     def owner_wait_then_resumed(self) -> TicketFlow:
         flow = self.owner_wait()
@@ -234,10 +230,8 @@ class SameMovesTest(Base):
     def test_an_owner_wait_stays_the_owners_the_same_way(self) -> None:
         off, none = self.scenario("off", self.owner_wait)
         shadow, recorded = self.scenario("shadow", self.owner_wait)
-        on, _ = self.scenario("on", self.owner_wait)
         self.assertEqual((none, recorded), (0, 1))
         self.assertEqual(off, shadow)
-        self.assertEqual(off, on)
 
 
 class RulesTest(Base):
@@ -275,22 +269,26 @@ class RulesTest(Base):
         self.assertIn("never_auto_paths", str(verdict["failed"]))
         self.assertEqual(referee.seen, [])
 
-    def test_weakening_words_are_denied_without_a_referee(self) -> None:
+    def test_weakening_words_are_a_signal_the_referee_is_shown_not_a_denial_by_themselves(self) -> None:
+        # 2026-12-17: five of five shadow denials were checks made stricter, refused for removed lines or size.
         flow = self.waiting_rule_change(line="skip this rule for generated files")
-        referee = Referee()
+        referee = Referee(text=WEAKENS)
         self.shadow(flow, referee=referee).run_once()
         [verdict] = self.finals()
-        self.assertIn("weakening", str(verdict["failed"]))
-        self.assertEqual(referee.seen, [])
+        self.assertEqual(verdict["decision"], DENY)  # the referee's call, not the word's
+        self.assertIsNone(verdict.get("failed"))
+        self.assertIn("weakening: signal:", referee.seen[0].instructions)
 
     def test_a_protected_file_the_ticket_does_not_name_is_outside_its_scope(self) -> None:
         flow = self.waiting_rule_change()
         self.forge.open_issues[REPO] = []
         facts = self.ledger.facts(TICKET)
         self.ledger.record(EventKind.FACT, TICKET, {"body": "Fix add().", "analysis": None, "title": facts["title"]})
-        self.shadow(flow, referee=Referee()).run_once()
+        referee = Referee()
+        self.shadow(flow, referee=referee).run_once()
         [verdict] = self.finals()
-        self.assertIn("in_scope", str(verdict["failed"]))
+        self.assertIn("signal:", str(verdict["checks"]["in_scope"]))  # type: ignore[index]
+        self.assertIn("in_scope: signal:", referee.seen[0].instructions)
 
     def test_counterexample_1_a_crash_in_the_middle_is_tried_again_then_denied(self) -> None:
         flow = self.waiting_rule_change()
@@ -376,7 +374,7 @@ class RulesTest(Base):
     def test_with_a_limit_of_0_a_machine_check_failure_is_still_recorded_as_documented(self) -> None:
         doc = next(o for o in BUILTIN.options if o.key == "autonomy.shadow_daily_limit").doc
         self.assertIn("fails a machine check is still recorded as a denial", doc)
-        flow = self.waiting_rule_change(line="skip this rule for generated files")
+        flow = self.waiting_rule_change(path=".autopilot/verify", line="true")
         self.configure(flow, shadow_daily_limit=0)
         referee = Referee()
         self.shadow(flow, referee=referee).run_once()
@@ -391,14 +389,41 @@ class RulesTest(Base):
                 self.shadow(flow, referee=Referee()).run_once()
                 self.assertEqual(self.decisions(RULES_GATE), [])
 
-    def test_on_is_read_as_shadow_and_says_so_once(self) -> None:
+    def test_on_an_approval_is_recorded_as_the_owners_and_the_ticket_goes_on(self) -> None:
+        # The owner, 2026-12-18: the gate decides; nothing waits for a signature an independent referee can give.
         flow = self.waiting_rule_change(mode="on")
         shadow = self.shadow(flow, referee=Referee())
-        notes = shadow.run_once() + shadow.run_once()
-        self.assertEqual(sum(ON_NOT_ENABLED in n for n in notes), 1)  # once per repository and gate
+        shadow.run_once()  # judged
         [verdict] = self.finals()
-        self.assertEqual((verdict["configured"], verdict["mode"]), ("on", "shadow"))
-        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual((verdict["decision"], verdict["mode"]), (ALLOW, "on"))
+        shadow.run_once()  # carried out
+        head = self.head_of(TICKET)
+        self.assertIs(self.ledger.latest_evidence(TICKET, head).get(("approval", "rules")), Verdict.PASS)
+        self.assertEqual(self.ledger.facts(TICKET)["rules_signed"]["head"], head)  # type: ignore[index]
+        flow.run_once()
+        self.assertIsNot(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual([d["decision"] for d in self.decisions(RULES_GATE)][-1], "applied")
+
+    def test_on_a_refusal_lets_the_ticket_go_with_the_reason(self) -> None:
+        flow = self.waiting_rule_change(mode="on")
+        refusal = json.loads(CLEAN)
+        refusal.update(weakens_gate=True, reason="drops the size check")
+        shadow = self.shadow(flow, referee=Referee(text=json.dumps(refusal)))
+        shadow.run_once()
+        shadow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        self.assertEqual([d["decision"] for d in self.decisions(RULES_GATE)][-1], "let_go")
+
+    def test_a_verdict_made_in_shadow_is_not_acted_on_when_on_begins(self) -> None:
+        flow = self.waiting_rule_change(mode="shadow")
+        self.shadow(flow, referee=Referee()).run_once()
+        self.configure(flow, rules_auto="on")
+        shadow = self.shadow(flow, referee=Referee())
+        shadow.run_once()  # judged again, on
+        shadow.run_once()  # carried out
+        self.assertEqual([d.get("mode") for d in self.finals()], ["shadow", "on"])
+        flow.run_once()
+        self.assertIsNot(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
 
     def test_a_fault_of_the_shadow_itself_is_recorded_and_swallowed(self) -> None:
         flow = self.waiting_rule_change()
@@ -511,6 +536,50 @@ class DisposeTest(Base):
         flow.run_once()  # changes nothing again: a new pause
         shadow.run_once()
         self.assertEqual(len(self.decisions(DISPOSE_GATE)), 2)
+
+    def test_a_question_about_waiting_for_open_prerequisites_is_a_wait(self) -> None:
+        # 2026-12-17 (#2606): "the prerequisites #7 are not merged yet; wait?" was read as a product decision.
+        self.issue(7, "the prerequisite")
+        asked = "the writer needs a decision only you can make: 前置子单 #7 还没合并，要不要等"
+        self.assertEqual(self.classify(asked), PARK)
+        self.forge.closed_issues.add((REPO, 7))
+        self.assertEqual(self.classify(asked), QUESTION)
+
+    def test_on_an_owner_wait_is_resumed_by_the_gate(self) -> None:
+        self.writer.script = "printf 'def add(a, b):\\n    return a + b\\n' > calc.py"  # changes nothing
+        flow = self.flow()
+        self.configure(flow, owner_waits="on")
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.shadow(flow).run_once()
+        self.assertIsNot(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        [done] = self.decisions(DISPOSE_GATE)
+        self.assertEqual((done["decision"], done["mode"]), ("resumed", "on"))
+
+    def test_on_what_would_wait_for_the_owner_is_let_go_with_the_reason(self) -> None:
+        flow = self.flow()
+        self.configure(flow, owner_waits="on")
+        flow.run_once()
+        flow._wait_human(TICKET, "failed acceptance on the live environment after 2 fix(es)")
+        self.shadow(flow).run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        [done] = self.decisions(DISPOSE_GATE)
+        self.assertEqual((done["decision"], done["would"]), ("let_go", HUMAN))
+
+    def test_on_a_ticket_parked_for_a_prerequisite_is_looked_at_again_later(self) -> None:
+        self.issue(7, "the prerequisite")
+        flow = self.flow()
+        self.configure(flow, owner_waits="on")
+        flow.run_once()
+        flow._wait_human(TICKET, "the writer needs a decision only you can make: 前置 #7 还没合并")
+        shadow = self.shadow(flow)
+        shadow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        self.assertEqual(self.decisions(DISPOSE_GATE), [])  # nothing done: looked at again later
+        self.forge.closed_issues.add((REPO, 7))
+        self.now[0] += 1801
+        shadow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)  # closed now: the question itself remains
 
     def test_a_prerequisite_that_cannot_be_read_is_not_classified_now(self) -> None:
         self.forge.read_error = RuntimeError("502")
