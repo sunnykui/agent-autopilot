@@ -52,6 +52,16 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
 
+## 四处卡单修复（2026-12-20）
+
+主人 2026-12-20：「修这四个问题。」都来自当天 meme-sticker 接单的实测。
+
+- **裁判没跑成不算「不批」**（`gate/autonomy.py`）：受保护路径的独立裁判登录快过期（剩 356 秒、要 360 秒）或额度用完时，以前记 `shadow_deny`，`on` 模式下直接把已做完的单放手（#2648、#2608）。现在登录不可用、`NOT_LOGGED_IN`、额度用完记 `referee_retry`，`RETRY_SECONDS`（300 秒）后再判，`MAX_RETRIES`（6）次仍跑不成才拒。超时、崩溃、答非所问仍是拒绝（反例 4 的其余部分不变）。重试不计入 `MAX_STARTS`。
+- **去掉保留标签即交还，开着的 PR 接着用**（`gate/flow.py` `_handed_back`）：带保留标签放手的单，PR 还开着时去掉标签以前永远不会重开（通知却说会）。现在 PR 是这张单自己分支上的、且最后一次放手带了保留标签，就照常重开，新一轮推到同一分支、复用同一 PR。没带标签放手的旧单（12-18 之前）仍等 PR 关闭。
+- **两台先后做同一张单不再「分支被外部改动」**（`_reopen` 记 `adopted_branch_head`）：重开时把远端分支当前的头记下，broker 推送时认作闸门自己的（以前此字段只被清空、从没被设置）。之前另一台在它那一轮推过，本机按自己账本的旧头比对就拒推（#2673）。
+- **格式化交给格式化工具**（`gate/testcheck.py` `writer_format`，测试项目新键 `format`）：写手交回补丁后、出口门禁之前，闸门在写手房间里对改过的文件跑项目的 `format` 命令（文件作为 `"$@"`，相对 `dir`），再重新收补丁。以前 prettier `--check` 不过要整轮重跑写手（#2681、#2682、#2802、#2804 都出现过）。格式化失败或超时（`WRITER_FORMAT_SECONDS` 120 秒）不拦，交给 verify。meme-sticker 两台配 `format`（prettier `--write`）。
+- **检查**：新增 5 个测试（裁判重试 3 种 + 恢复后判、交还续用 PR、格式化 3 个）；反例 4 原测试拆分；ruff、mypy 与基线持平。
+
 ## 本地审查放行 PR-only 检查（2026-12-18 夜，两台已部署，只开 meme-sticker）
 
 主人 2026-12-18：「开始做本地审查自动放行。」meme-sticker 的 `ai-review` 是必过检查，云端每天只有 5 美元；仓库规则首选本地跑同一工具、`--post` 贴出绑定最新 head 且判定 `pass` 的板子，再由 write+ 协作者评论 `iamconfident`。只剩警告时须作者以外的人放行，autopilot 就是作者，所以警告一律交回写手修。

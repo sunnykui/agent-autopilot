@@ -61,6 +61,9 @@ class TestProject:
     verify: str = ""
     hint: str = ""
     cache_inputs: tuple[str, ...] = ()
+    # Run by the gate in the writer's room on the files the writer changed (passed as arguments, relative to
+    # ``dir``), before the patch is checked: formatting is the formatter's job, not a writer round's.
+    format: str = ""
 
     def owns(self, path: str) -> bool:
         return self.dir == "." or path.startswith(self.dir.rstrip("/") + "/")  # ".": the repository root
@@ -102,7 +105,7 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
         raise ProjectError(f"{where}.projects: a list of tables")
     for index, item in enumerate(declared):
         at = f"{where}.projects[{index}]"
-        fields = {"dir", "tool", "command", "install", "node", "verify", "hint", "cache_inputs"}
+        fields = {"dir", "tool", "command", "install", "node", "verify", "hint", "cache_inputs", "format"}
         if not isinstance(item, dict) or set(item) - fields:
             raise ProjectError(f"{at}: a table with {sorted(fields)}")
         directory, tool, command = item.get("dir"), item.get("tool"), item.get("command")
@@ -124,7 +127,7 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
         node = item.get("node", "")
         if not isinstance(node, str) or (node and not re.fullmatch(r"[0-9]+", node)):
             raise ProjectError(f"{at}.node: a major version such as \"26\"")
-        for key in ("verify", "hint"):
+        for key in ("verify", "hint", "format"):
             if not isinstance(item.get(key, ""), str):
                 raise ProjectError(f"{at}.{key}: text")
         if tool == "none" and not str(item.get("verify", "")).strip():
@@ -140,6 +143,7 @@ def parse(raw: Mapping[str, Any], where: str) -> tuple[bool, tuple[TestProject, 
             TestProject(
                 directory, str(tool), command, tuple(install), node,
                 str(item.get("verify", "")), str(item.get("hint", "")), tuple(inputs),
+                format=str(item.get("format", "")),
             )
         )
     if len({p.dir for p in projects}) != len(projects):

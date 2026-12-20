@@ -31,8 +31,9 @@ Counterexamples this module is built against (each has a test in tests/test_auto
    per ledger: ``_hold_lock``).
 3. The head changes after (or while) it is judged: the verdict names its head and records ``stale`` when the
    ticket has moved on; a new head is a new judgment (within the daily limit).
-4. The referee times out, is out of quota, its login ran out, or it answers with no or invalid JSON: a denial
-   with ``referee_fault``; the main flow never sees it.
+4. The referee times out, crashes, or answers with no or invalid JSON: a denial with ``referee_fault``; the main
+   flow never sees it. A referee that could not run at all (its login ran out, it is out of quota) has judged
+   nothing: a ``referee_retry`` and another try after :data:`RETRY_SECONDS`, a denial after :data:`MAX_RETRIES`.
 5. The only referee left is of the writer's family: no referee runs; a denial ("no independent family").
 6. The option is missing (off) or has a value that is not off/shadow/on: config validation refuses the file
    (``autopilot config check``); a value that still arrives here unknown is read as off.
@@ -55,7 +56,7 @@ from autopilot.gate.flow_types import _BEFORE_MERGE, ResumeError, prerequisites
 from autopilot.gate.review import REVIEW, extract_final_json, fence_for
 from autopilot.gate.workers import ticket_lock
 from autopilot.kernel import locks
-from autopilot.kernel.interfaces import AgentAdapter, EndReason
+from autopilot.kernel.interfaces import AgentAdapter, EndReason, LoginUnavailable
 from autopilot.kernel.ledger import Event, EventKind, Ledger, Verdict
 from autopilot.kernel.options import PREREQUISITE_PATTERNS
 from autopilot.kernel.redact import redact
@@ -71,6 +72,12 @@ RULES_GATE, DISPOSE_GATE = "autoapprove", "dispose"
 STARTED, ALLOW, DENY = "started", "shadow_allow", "shadow_deny"
 FINAL = frozenset({ALLOW, DENY})
 MAX_STARTS = 2  # referee runs begun for one head (a crash in the middle counts): then a denial, never a loop
+# A referee that could not run (its login ran out, its quota is used up) has said nothing about the change: the
+# run is recorded as a retry, not a denial, and the head is judged again after a wait, at most MAX_RETRIES times
+# (2026-12-20: a login 4 s short of the room's minimum let two finished tickets go as "not approved").
+RETRY = "referee_retry"
+RETRY_SECONDS = 300
+MAX_RETRIES = 6
 DAY = 86400
 MAX_PROTECTED_LINES = 200  # changed lines in protected files above this: too much for one verdict
 DIFF_BYTES = 400_000
@@ -300,7 +307,15 @@ class AutonomyShadow:
         with self._guard:
             if self._inflight:
                 return  # one referee at a time per process; this head's own run may be the one in flight
-        starts = sum(1 for e in mine if e.payload.get("decision") == STARTED)
+        retries = [e for e in mine if e.payload.get("decision") == RETRY]
+        if retries and self.clock() < float(str(retries[-1].payload.get("retry_at") or 0)):
+            return  # the referee could not run lately: judged again after the wait
+        if len(retries) >= MAX_RETRIES:
+            self._record(ticket, RULES_GATE, DENY, head=head, repo=cfg.repo, **mode,
+                         referee_fault=f"no referee could run in {len(retries)} tries: "
+                                       f"{retries[-1].payload.get('referee_fault') or ''}"[:300])  # fmt: skip
+            return
+        starts = sum(1 for e in mine if e.payload.get("decision") == STARTED) - len(retries)
         if starts >= MAX_STARTS:  # counterexample 1: begun this often and never finished
             self._record(ticket, RULES_GATE, DENY, head=head, repo=cfg.repo, **mode,
                          referee_fault=f"the referee was started {starts} times and never finished (a crash or a "
@@ -516,22 +531,29 @@ class AutonomyShadow:
         paths: Sequence[str], checks: Mapping[str, object], mode: Mapping[str, str],
     ) -> None:  # fmt: skip
         """The referee's run and its verdict, in the referee's thread. Never raises (counterexample 4)."""
-        fault, verdict, raw = "", None, ""
+        fault, verdict, raw, unavailable = "", None, "", False
         try:
             result = self.flow.reviewers(cfg.repo).ask_read_only(agent, ticket, head, prompt, hint, REFEREE_STAGE)
             raw = redact(result.final_text)[-RAW_CHARS:]
             if result.end_reason is EndReason.NOT_LOGGED_IN:
-                fault = "the referee's login ran out"
+                fault, unavailable = "the referee's login ran out", True
             elif quota.hit(result):
-                fault = f"the referee is out of quota: {quota.words(result)[:200]}"
+                fault, unavailable = f"the referee is out of quota: {quota.words(result)[:200]}", True
             elif result.end_reason is not EndReason.COMPLETED:
                 fault = f"the referee's run ended {result.end_reason.value}"
             else:
                 verdict = parse_referee(result.final_text)
                 fault = "" if verdict is not None else "the referee's answer has no valid verdict JSON"
+        except LoginUnavailable as error:
+            fault, unavailable = f"{type(error).__name__}: {error}"[:300], True
         except Exception as error:  # noqa: BLE001 - the shadow never stops the gate
             fault = f"{type(error).__name__}: {error}"[:300]
         try:
+            if unavailable:
+                self._record(ticket, RULES_GATE, RETRY, head=head, repo=cfg.repo, agent=agent.name,
+                             family=agent.capabilities().family, referee_fault=fault,
+                             retry_at=self.clock() + RETRY_SECONDS, **mode)  # fmt: skip
+                return
             allow = verdict is not None and not any(verdict[q] for q in QUESTIONS)
             now = self.ledger.facts(ticket).get("needs_approval")
             head_now = str(now.get("head")) if isinstance(now, dict) else ""

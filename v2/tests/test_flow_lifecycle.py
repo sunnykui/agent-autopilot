@@ -8,6 +8,7 @@ import unittest
 from dataclasses import replace
 
 from autopilot.gate import e2e
+from autopilot.gate.broker import branch_of
 from autopilot.gate.flow import RepoConfig, Step, TicketFlow
 from autopilot.kernel.interfaces import CheckState, ForgeTemporaryError, Issue, IssueView
 from autopilot.kernel.ledger import EventKind
@@ -144,6 +145,30 @@ class ReopenTest(Merged):
         self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
         self.assertEqual(self.ledger.facts(TICKET)["reopens"], 1)
         self.assertIsNone(self.ledger.facts(TICKET)["local_review"])  # a new life: its reworks are counted again
+
+    def test_a_ticket_let_go_with_the_hold_and_handed_back_carries_on_on_its_open_pull_request(self) -> None:
+        # 2026-12-20: such tickets were never taken again (their pull request was open) although the notice said
+        # removing the label hands them back; and a peer's push in a life of its own made the branch "moved
+        # outside the gate" for the next life here.
+        flow = self.flow()
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        number = str(self.ledger.facts(TICKET)["pull"])
+        flow.hold_and_release(TICKET, "the owner looks first")
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        branch = branch_of(TICKET)
+        self.forge.branches[(REPO, branch)] = "e" * 40  # another host pushed to it in a life of its own
+        self.now[0] += GRACE
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)  # held: nothing starts
+        issue = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = replace(issue, labels=frozenset())  # the owner takes the label off
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        facts = self.ledger.facts(TICKET)
+        self.assertEqual(facts["reopens"], 1)
+        self.assertEqual(str(facts["pull"]), number)  # the same pull request, not a second one
+        self.assertEqual(self.forge.branches[(REPO, branch)], facts["head"])
 
     def test_a_hold_keeps_the_gate_from_closing_a_merged_issue(self) -> None:
         flow = self.flow()

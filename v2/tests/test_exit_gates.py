@@ -122,6 +122,51 @@ class WriterRoomVerifyTest(unittest.TestCase):
             self.assertEqual(self.checker.writer_verify(room, ["web"], patch, baseline), "")
 
 
+class WriterRoomFormatTest(unittest.TestCase):
+    """``TestChecker.writer_format``: a project's formatter runs on the files the writer changed, in its room, so a
+    formatter ``--check`` in the verify command never sends a round back to the writer (2026-12-20)."""
+
+    def setUp(self) -> None:
+        self.rooms = LocalIsolation()
+        # A stand-in formatter: rewrites each file it is given to upper case, so its effect shows in the patch.
+        project = TestProject("web", "none", "", verify="! grep -rln '[a-z]' src",
+                              format='for f in "$@"; do [ -f "$f" ] && tr a-z A-Z < "$f" > "$f.t" && mv "$f.t" "$f"; done',
+                              cache_inputs=("package.json",), install=("npm ci",))  # fmt: skip
+        self.checker = TestChecker(None, None, self.rooms, TestRules(python=False, projects=(project,)))  # type: ignore[arg-type]
+
+    def room_with(self, edit: str) -> tuple[Sandbox, str, bytes]:
+        room = self.rooms.open(Role.WORK)
+        self.addCleanup(room.close)
+        baseline = stage_workspace(room, snapshot({"web/package.json": "{}\n", "web/src/a.ts": "OK\n",
+                                                   "web/src/keep.ts": "untouched\n", "docs/x.md": "x\n"}))  # fmt: skip
+        done = room.run(["sh", "-c", f"cd repo && {edit}"], timeout_seconds=30)
+        self.assertEqual(done.exit_code, 0, done.stderr)
+        return room, baseline, collect_patch(room, baseline)
+
+    def test_the_formatter_runs_on_the_changed_files_only_and_the_patch_takes_its_output(self) -> None:
+        room, baseline, patch = self.room_with("echo 'new code' > web/src/a.ts && echo more > docs/x.md")
+        self.assertTrue(self.checker.writer_format(room, ["web"], patch))
+        again = collect_patch(room, baseline).decode()
+        self.assertIn("+NEW CODE", again)
+        self.assertNotIn("UNTOUCHED", again)  # a file the writer did not change is not formatted
+
+    def test_nothing_runs_without_staged_dependencies_a_format_command_or_a_touched_project(self) -> None:
+        room, _, patch = self.room_with("echo 'new code' > web/src/a.ts")
+        self.assertFalse(self.checker.writer_format(room, [], patch))
+        room, _, patch = self.room_with("echo more > docs/x.md")
+        self.assertFalse(self.checker.writer_format(room, ["web"], patch))
+        self.checker.rules = TestRules(python=False, projects=(TestProject("web", "none", "", verify="true"),))
+        room, _, patch = self.room_with("echo 'new code' > web/src/a.ts")
+        self.assertFalse(self.checker.writer_format(room, ["web"], patch))
+
+    def test_a_failing_formatter_changes_nothing_and_leaves_the_decision_to_verify(self) -> None:
+        self.checker.rules = TestRules(python=False, projects=(
+            TestProject("web", "none", "", verify="true", format="exit 3"),))  # fmt: skip
+        room, baseline, patch = self.room_with("echo 'new code' > web/src/a.ts")
+        self.assertTrue(self.checker.writer_format(room, ["web"], patch))
+        self.assertEqual(collect_patch(room, baseline), patch)
+
+
 class WriterExitGateFlowTest(Rounds):
     """The gate in the writer round (flow): what happens with what ``writer_verify`` says."""
 

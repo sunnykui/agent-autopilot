@@ -17,12 +17,15 @@ from autopilot.gate.autonomy import (
     DENY,
     DISPOSE_GATE,
     HUMAN,
+    MAX_RETRIES,
     MAX_STARTS,
     PARK,
     QUESTION,
     RELEASE,
     RESOURCE,
     RESUME,
+    RETRY,
+    RETRY_SECONDS,
     RULES_GATE,
     STARTED,
     AutonomyShadow,
@@ -42,6 +45,7 @@ from autopilot.kernel.interfaces import (
     Budget,
     EndReason,
     Issue,
+    LoginUnavailable,
     Sandbox,
     TaskPackage,
     Usage,
@@ -334,8 +338,6 @@ class RulesTest(Base):
     def test_counterexample_4_every_referee_failure_is_a_denial_with_its_fault(self) -> None:
         cases = {
             "timeout": Referee(end=EndReason.TIMEOUT, text=""),
-            "quota": Referee(end=EndReason.QUOTA, text="", detail="You've hit your limit"),
-            "login": Referee(end=EndReason.NOT_LOGGED_IN, text=""),
             "invalid": Referee(text="{not json"),
             "schema": Referee(text=PASS),
             "raises": Referee(error=RuntimeError("the room broke")),
@@ -350,6 +352,42 @@ class RulesTest(Base):
                 self.assertEqual(verdict["decision"], DENY)
                 self.assertTrue(verdict["referee_fault"], verdict)
                 self.assertEqual(self.state(), before)
+
+    def test_counterexample_4_a_referee_that_could_not_run_is_tried_again_then_denied(self) -> None:
+        # 2026-12-20: a login 4 s short of the room's minimum let two finished tickets go as "not approved".
+        cases = {
+            "quota": Referee(end=EndReason.QUOTA, text="", detail="You've hit your limit"),
+            "login": Referee(end=EndReason.NOT_LOGGED_IN, text=""),
+            "precheck": Referee(error=LoginUnavailable("login 'agy' stays valid for 356s, 360s needed")),
+        }
+        for name, referee in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                flow = self.waiting_rule_change()
+                before = self.state()
+                self.shadow(flow, referee=referee).run_once()
+                self.assertEqual(self.finals(), [])
+                self.assertEqual(self.decisions(RULES_GATE)[-1]["decision"], RETRY)
+                self.shadow(flow, referee=referee).run_once()  # within the wait: not started again
+                self.assertEqual(len(referee.seen), 1)
+                for _ in range(MAX_RETRIES - 1):
+                    self.now[0] += RETRY_SECONDS
+                    self.shadow(flow, referee=referee).run_once()
+                self.assertEqual(self.finals(), [])
+                self.now[0] += RETRY_SECONDS
+                self.shadow(flow, referee=referee).run_once()
+                [verdict] = self.finals()
+                self.assertEqual(verdict["decision"], DENY)
+                self.assertIn(f"no referee could run in {MAX_RETRIES} tries", str(verdict["referee_fault"]))
+                self.assertEqual(self.state(), before)
+
+    def test_a_referee_back_after_a_retry_judges_the_head(self) -> None:
+        flow = self.waiting_rule_change()
+        self.shadow(flow, referee=Referee(end=EndReason.NOT_LOGGED_IN, text="")).run_once()
+        self.now[0] += RETRY_SECONDS
+        self.shadow(flow, referee=Referee()).run_once()
+        [verdict] = self.finals()
+        self.assertEqual(verdict["decision"], ALLOW)
 
     def test_counterexample_5_no_referee_of_another_family_no_run(self) -> None:
         flow = self.waiting_rule_change()

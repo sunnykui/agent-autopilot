@@ -182,6 +182,7 @@ from autopilot.kernel.interfaces import (
     Issue,
     LoginUnavailable,
     Notice,
+    PullRequest,
     Role,
     Sandbox,
     SandboxBusy,
@@ -686,15 +687,32 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
                 old = self.forge.pull_request(cfg.repo, int(pull))
             except (ForgeTemporaryError, ForgeRejected):
                 return False
-            if old is not None and not old.merged and not old.closed:
+            if old is not None and not old.merged and not old.closed and not self._handed_back(ticket, old):
                 # Its pull request is still open (someone may be working on it): new work would push over it.
                 return False
         return True
+
+    def _handed_back(self, ticket: str, pull: PullRequest) -> bool:
+        """Whether an open pull request is the gate's own one, left when the gate let the ticket go with the hold
+        label: the label is off again, so the owner hands the ticket back and the new life carries on on the same
+        branch and pull request (2026-12-20: such tickets were never taken again while the notice said they would
+        be). A ticket let go without the label (before 2026-12-18) keeps waiting for its pull request to close."""
+        if pull.head_branch != branch_of(ticket):
+            return False
+        released = [e for e in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket)
+                    if e.payload.get("gate") == "flow" and e.payload.get("decision") == "released"]  # fmt: skip
+        return bool(released and released[-1].payload.get("hold_label"))
 
     def _reopen(self, ticket: str, issue: Issue) -> None:
         """Start a finished ticket again as fresh work: its history stays in the log, its per-attempt facts and
         counters start over (a claim after this is a claim like any other), ``reopens`` counts the new lives."""
         reopens = _int(self.ledger.facts(ticket).get("reopens")) + 1
+        # The branch as the code host has it now: the earlier lives' pushes (this host's or a peer's) are the gate's
+        # own, so the new life may push over them (``Broker.push``), and an open pull request on it is reused.
+        try:
+            branch_head = self.forge.branch_head(self.ledger.ticket_repo(ticket), branch_of(ticket)) or None
+        except (ForgeTemporaryError, ForgeRejected):
+            branch_head = None
         fresh: dict[str, object] = {
             "reopens": reopens, "head": "", "base": "", "pull": "", "merge_sha": "", "feedback": [], "hints": [],
             "writer_failures": 0, "writer_verify_refusals": 0, "writer_families": [], "writer_runs": 0,
@@ -712,7 +730,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
             "protected_warned": None, "family_reset_done": None, "preferred_writer_family": None, "stalled_writers": [],
             "stuck_triage_done": None, "stuck_triage": None, "deferred_followups": [],
             "retro": None, "adopted_claim": None, "adopted_from": None,
-            "claimed_elsewhere": None, "notified_foreign_claim": None, "adopted_branch_head": None,
+            "claimed_elsewhere": None, "notified_foreign_claim": None, "adopted_branch_head": branch_head,
             "resolve_threads": [], "pr_body": "", "published_pr_body": "", "pr_notes_pending": None, "rules_signed": None,
             "owner_resumes": 0, "local_review": None,
             "cost_allowance_base": round(self._ticket_cost(ticket), 4),  # a new life: the full cost allowance again
@@ -1430,6 +1448,9 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
                 run_task = dataclasses.replace(task, instructions=task.instructions + ready) if ready else task
                 result = writer.run(room, run_task, Budget(self._lim(cfg).work_timeout))
                 patch = _collect(room, baseline, result)
+                if (staged and patch.strip() and result.end_reason is EndReason.COMPLETED and not quota.hit(result)
+                        and checker.writer_format(room, staged, patch)):
+                    patch = _collect(room, baseline, result)  # what the formatter made of it
                 # The exit gate: the gate type-checks what the writer hands back in this room, before the test runs.
                 # Only a patch that can be kept as the next run's start: a refused one is never thrown away.
                 refused = checker.writer_verify(room, staged, patch, baseline) if (

@@ -41,9 +41,12 @@ from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 from autopilot.kernel.redact import redact
 
 WORK_DEPS_SECONDS = 300  # copying the cached dependencies into a writer's room
+WRITER_FORMAT_SECONDS = 120  # one project's format command in the writer's room, before the exit gate
 WRITER_VERIFY_SECONDS = 120  # one project's verify command in the writer's room (the writer stage's exit gate)
 # Runs a project's verify command in the writer's room: argv = project directory, toolchain bin ("" for none), command.
 _ROOM_VERIFY = 'cd "$1" && export CI=1 PATH="${2:+$2:}$PATH" && exec sh -c "$3" 2>&1'
+# The same, with the changed files after the command: ``format`` sees them as "$@".
+_ROOM_FORMAT = 'cd "$1" && export CI=1 PATH="${2:+$2:}$PATH" && c="$3" && shift 3 && exec sh -c "$c" sh "$@" 2>&1'
 # Puts the writer's room back on the tree the writer started from (after its patch was collected): the edits, new
 # files and commits go; ignored files (the staged node_modules, the ticket's files) stay.
 _ROOM_RESET = f'cd {REPO_DIR} && git reset -q --hard "$1" && git clean -fdq'
@@ -515,6 +518,30 @@ class TestChecker:
         return jsprojects.writer_note([p for p in wanted if p["dir"] in done])
 
     last_writer_verified_clean: bool = False
+
+    def writer_format(self, room: Sandbox, ready: Sequence[str], patch: bytes) -> bool:
+        """The ``format`` command of each project in ``ready`` that ``patch`` touches, run by the gate in the writer's
+        room on the files it changed, before the patch is collected again and checked (2026-12-20: writer rounds
+        were spent on formatter ``--check`` refusals the formatter fixes by itself). Returns whether any command ran;
+        a failing or slow formatter changes nothing here: the verify command still decides."""
+        paths = list(parse_delta(patch.decode("utf-8", "replace")).lines)
+        ran = False
+        for project in self.rules.projects:
+            files = project.files(paths)
+            if not project.format or project.dir not in ready or not files:
+                continue
+            where = posixpath.join(REPO_DIR, project.dir)
+            node = posixpath.join(self.rules.node_root, project.node, "bin") if project.node else ""
+            try:
+                outcome = room.run(["sh", "-c", _ROOM_FORMAT, "sh", where, node, project.format, *files],
+                                   timeout_seconds=WRITER_FORMAT_SECONDS)  # fmt: skip
+            except IsolationError as error:
+                log.warning("format in the writer's room: %s", error)
+                return ran
+            ran = True
+            if outcome.timed_out or outcome.exit_code != 0:
+                log.info("format in the writer's room: %s exit %s", project.dir, outcome.exit_code)
+        return ran
 
     def writer_verify(self, room: Sandbox, ready: Sequence[str], patch: bytes, baseline: str) -> str:
         """The writer stage's exit gate, run by the gate in the writer's own room after its patch was collected and

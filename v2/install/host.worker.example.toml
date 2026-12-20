@@ -50,3 +50,5 @@ install = ["npm ci --ignore-scripts"]
 cache_inputs = ["package.json", "package-lock.json"]
 command = "node_modules/.bin/vitest"
 verify = "node_modules/.bin/tsc --noEmit"
+# Optional: run by the gate in the writer's room on the changed files ("$@", relative to dir) before the patch is checked.
+format = 'node_modules/.bin/prettier --write --ignore-unknown --no-error-on-unmatched-pattern "$@"'
