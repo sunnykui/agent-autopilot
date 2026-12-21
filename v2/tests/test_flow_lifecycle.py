@@ -149,8 +149,11 @@ class ReopenTest(Merged):
     def test_a_ticket_let_go_with_the_hold_and_handed_back_carries_on_on_its_open_pull_request(self) -> None:
         # 2026-12-20: such tickets were never taken again (their pull request was open) although the notice said
         # removing the label hands them back; and a peer's push in a life of its own made the branch "moved
-        # outside the gate" for the next life here.
+        # outside the gate" for the next life here. Must also work when multi-host ClaimBook is enabled.
+        from autopilot.gate.claims import ClaimBook
+
         flow = self.flow()
+        flow.claims = ClaimBook(self.forge, "host-a", clock=lambda: int(self.now[0]))
         flow.run_once()
         self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
         number = str(self.ledger.facts(TICKET)["pull"])

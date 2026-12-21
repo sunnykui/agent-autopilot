@@ -64,8 +64,11 @@ class FlowClaimsMixin(_FlowBase):
             if claim is not None and (claim.state == MERGED or self.claims.fresh(claim)):
                 return False
             # No claim, or one a host stopped renewing long ago: claimed (taken over), unless a pull request of the
-            # ticket is open (a host may still be at it, or worked it before claims were on; the owner decides).
-            if self.forge.find_pull_request(cfg.repo, branch_of(f"{cfg.repo}#{number}")) is not None:
+            # ticket is open that was not handed back to this host from a hold (a host may still be at it, or worked
+            # it before claims were on; the owner decides).
+            ticket = f"{cfg.repo}#{number}"
+            open_pr = self.forge.find_pull_request(cfg.repo, branch_of(ticket))
+            if open_pr is not None and not self._handed_back(ticket, open_pr):
                 return False
             taken = self.claims.take(cfg.repo, number, expected=claim)
             if claim is None:
