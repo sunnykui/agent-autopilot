@@ -15,6 +15,7 @@ naming deleted files or removed symbols so stale architecture facts and wrong ov
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 import time
@@ -527,7 +528,17 @@ class Dreamer:
     timeout_seconds: int = 600
     cooldown_seconds: int = DREAM_COOLDOWN_SECONDS
     clock: Callable[[], float] = time.time
+    sync_peer: Callable[[], Sequence[str]] | None = None
     _next_try: dict[str, float] = field(default_factory=dict, repr=False)
+    _ready_since: dict[str, float] = field(default_factory=dict, repr=False)
+
+    def _peer_jitter_seconds(self, repo: str) -> float:
+        """Deterministic per-host stagger (0..180s) when peer sync is enabled so two idle hosts do not launch
+        duplicate expensive Dreaming runs in the exact same scheduler tick."""
+        if self.sync_peer is None or not self.host_id or self.host_id == "local":
+            return 0.0
+        digest = hashlib.sha256(f"{self.host_id}\0{repo}".encode("utf-8")).digest()
+        return float(int.from_bytes(digest[:2], "big") % 180)
 
     def _resolve_base(self, repo: str) -> str | None:
         mirror = self.mirrors(repo)
@@ -551,7 +562,23 @@ class Dreamer:
             book = current_memory(self.ledger, repo)
             pending = unconsolidated_lessons(self.ledger, repo, book)
             if not force and len(pending) < self.min_new_lessons:
+                self._ready_since.pop(repo, None)
                 continue
+            if not force:
+                jitter = self._peer_jitter_seconds(repo)
+                if jitter > 0:
+                    first_ready = self._ready_since.setdefault(repo, now)
+                    if now - first_ready < jitter:
+                        continue
+            if self.sync_peer is not None:
+                with_notes = list(self.sync_peer())
+                notes.extend(with_notes)
+                book = current_memory(self.ledger, repo)
+                pending = unconsolidated_lessons(self.ledger, repo, book)
+                if not force and len(pending) < self.min_new_lessons:
+                    self._ready_since.pop(repo, None)
+                    continue
+            self._ready_since.pop(repo, None)
             base_sha = self._resolve_base(repo)
             if not base_sha:
                 continue
@@ -578,6 +605,8 @@ class Dreamer:
                     f"dream {repo}: memory v{updated.version} ({len(updated.topics)} topic(s),"
                     f" {len(updated.covered_lessons)} covered, {len(updated.retired_lessons)} retired)"
                 )
+                if self.sync_peer is not None:
+                    notes.extend(self.sync_peer())
                 if not force:
                     break  # at most one background Dreaming consolidation per idle scheduler pass
         return notes

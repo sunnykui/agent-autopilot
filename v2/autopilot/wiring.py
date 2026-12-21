@@ -549,6 +549,7 @@ def build(path: Path) -> Gate:
         weekday=int(report.get("weekday", 0)),
         live_option=live_host_option,
     )  # fmt: skip
+    lesson_sync = LessonSync(ledger, forge, host_id, lambda: sorted(repos), _now) if host_id else None
     return Gate(
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
@@ -558,7 +559,7 @@ def build(path: Path) -> Gate:
         if runs_here
         else None,
         brake=brake, doctor=doctor,
-        lesson_sync=LessonSync(ledger, forge, host_id, lambda: sorted(repos), _now) if host_id else None,
+        lesson_sync=lesson_sync,
         dreamer=Dreamer(
             ledger=ledger,
             mirrors=mirror,
@@ -572,6 +573,7 @@ def build(path: Path) -> Gate:
             min_new_lessons=number(host, "retro.dream_min_lessons"),
             timeout_seconds=60 * number(host, "retro.dream_max_minutes"),
             clock=_now,
+            sync_peer=(lambda: lesson_sync.run_once(force=True)) if lesson_sync is not None else None,
         ),
         autonomy=AutonomyShadow(flow, ledger, _now, busy=lambda: referee_busy(pressure.busy, ledger)),
     )  # fmt: skip

@@ -112,6 +112,60 @@ class WiringAndTuningRsiTest(unittest.TestCase):
             self.assertIsNotNone(gate.dreamer)
             assert gate.dreamer is not None
             self.assertFalse(gate.dreamer.busy())
+            self.assertIsNotNone(gate.dreamer.sync_peer)
+
+    def test_peer_sync_before_dream_prevents_duplicate_two_host_dream_cost(self) -> None:
+        """When peer host already consolidated and published MemoryBook, sync_peer imports it and skips 2nd model call."""
+        from autopilot.gate.dream import Dreamer, MemoryBook, record_memory
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "w"
+            work.mkdir()
+            _git(work, "init", "-q", "-b", "main")
+            (work / "a.py").write_text("x = 1\n")
+            _git(work, "add", "-A")
+            _git(work, "commit", "-q", "-m", "base")
+            base_sha = _git(work, "rev-parse", "HEAD")
+            mirror = Mirror.init(root / "m.git")
+            _git(work, "push", "-q", str(mirror.git_dir), "main")
+
+            ledger = Ledger(root / "l.db")
+            lids: list[str] = []
+            from autopilot.gate.retro import Lesson, lesson_id
+            for idx in range(1, 7):
+                txt = f"Keep endpoint_{idx} status 200 aligned with client schema_{idx}."
+                ls = Lesson("correctness", "api", txt, f"o/r#{idx}")
+                lids.append(lesson_id(ls))
+                ledger.record(EventKind.FACT, None, {"lesson": {"repo": "o/r", **asdict(ls)}})
+
+            dream_agent = _ScriptedAgent("claude-fable", "anthropic", ["{}"])
+            now = [10_000.0]
+
+            def fake_sync() -> list[str]:
+                record_memory(
+                    ledger,
+                    MemoryBook(
+                        repo="o/r", version=1, base_sha=base_sha, updated_at=now[0], host="peer-vps",
+                        index_md="# Memory\n- Rule 1", covered_lessons=tuple(lids),
+                    ),
+                )
+                return ["memory o/r: imported v1 from peer-vps"]
+
+            dreamer = Dreamer(
+                ledger=ledger, mirrors=lambda _r: mirror, rooms=LocalIsolation(), agents=(dream_agent,),
+                repos=lambda: ("o/r",), base_branch=lambda _r: "main", snapshot_bytes=lambda _r: 10_000_000,
+                host_id="claude-vps2", min_new_lessons=6, clock=lambda: now[0], sync_peer=fake_sync,
+            )
+            # First tick hits deterministic jitter window -> defers without calling model.
+            if dreamer._peer_jitter_seconds("o/r") > 0:
+                self.assertEqual(dreamer.run_once(), [])
+                self.assertEqual(dream_agent.calls, 0)
+                now[0] += 200.0
+            # Once jitter elapses, sync_peer imports peer v1 -> 0 model calls!
+            notes = dreamer.run_once()
+            self.assertEqual(dream_agent.calls, 0)
+            self.assertIn("memory o/r: imported v1 from peer-vps", notes)
 
     def test_tuning_layer_wires_into_build_and_rolls_back_on_weekly_patrol(self) -> None:
         with tempfile.TemporaryDirectory() as td:
