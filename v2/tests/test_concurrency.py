@@ -14,7 +14,7 @@ from autopilot.gate import ramp
 from autopilot.gate.broker import Broker
 from autopilot.gate.report import Digest
 from autopilot.gate.rooms import QueuedRooms
-from autopilot.gate.workers import MAX_CRASHES, Workers, ticket_lock
+from autopilot.gate.workers import MAX_CRASHES, Workers, holding_lock, ticket_lock
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Notice, Role, SandboxBusy
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, SlotsFull
@@ -282,6 +282,27 @@ class WorkersTest(Base):
         holder.wait()
         self.assertTrue(workers.start("o/r#1"))
         workers.wait_all()
+
+    def test_stopping_a_held_worker_does_not_count_as_a_crash(self) -> None:
+        self.ledger.create_ticket("o/r#1", "o/r")
+        workers, failed, cleaned = self.workers([-1], deadline=30)
+        self.assertTrue(workers.start("o/r#1"))
+        self.assertEqual(workers.running_tickets(), ["o/r#1"])
+        self.assertTrue(workers.stop("o/r#1"))
+        self.assertEqual(workers.alive(), 0)
+        self.assertEqual(cleaned, [1])
+        self.assertEqual(failed, [])
+        self.assertNotIn("worker_crashes", self.ledger.facts("o/r#1"))
+
+    def test_holding_lock_keeps_reap_from_counting_a_crash_or_restarting(self) -> None:
+        self.ledger.create_ticket("o/r#1", "o/r")
+        workers, _, _ = self.workers([143], deadline=30)
+        self.assertTrue(workers.start("o/r#1"))
+        time.sleep(0.3)
+        with locks.held(holding_lock(self.ledger, "o/r#1")):
+            self.assertEqual(workers.reap(), [("o/r#1", "held")])
+            self.assertFalse(workers.start("o/r#1"))
+        self.assertNotIn("worker_crashes", self.ledger.facts("o/r#1"))
 
 
 class RoomQueueTest(Base):

@@ -52,6 +52,17 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
 
+## 成本预检、暂停联动、生成物自愈与 meme-sticker 真机验收闭环（2026-12-20，双机已部署）
+
+主人 2026-12-20：「按推荐止血并根治，解放人力，解单→部署→端到端测试 SOP 每一步不缺，高质高效一轮搞定。」
+
+- **换家族重写前先查剩余预算**（`gate/flow.py` `_remaining_cost_allowance`、`gate/flow_review.py` `_family_reset`）：剩余额度不足 `$3.0` 时不再清空已有候选、切去高价备选写手从零重写（#2815 在 `$6.82` 时切 `agy-carbon` 单次烧 `$7.04` 直冲 `$13.86`）。双机 `work.ticket_cost_stop_usd = 8.0`，`backup_writers = ["claude", "agy-carbon"]`（优先低均价 Claude 备选）。
+- **远端挂暂停标/关单 15 秒内主动停在途 worker + `ticket hold` 持锁零竞态**（`gate/workers.py` `holding_lock`/`stop`、`gate/flow.py` `_stop_halted_workers`、`__main__.py` `_ticket_hold`、`plugins/isolation_launcher.py`）：调度器每轮发现已确认的 `hold_labels` 或关单/撤指派即优雅终止对应 worker 进程组并销毁沙箱房间（瞬态网络错误绝不误杀）；`ticket hold` 持 `holding_lock` 停止进程组，避免 `reap()` 误记崩溃或抢先拉起新 worker。
+- **消除云端 `/review` 与本地 `iamconfident` 左右互搏 + 沙箱自动同步生成物 + 合并后 `knowledge-stg` 自动真机验收**（双机 `host.toml` & `owner-commands.json`）：
+  - `meme-sticker` 设 `"checks.trigger_immediately" = false`（仅保留 `/review` 作本地评审连续崩溃兜底），将 `"agent:blocked"` 置为 `intake.hold_labels` 首项对齐仓内 `pick` 线互斥；
+  - `meme-sticker` 测试项目 `format` 自动按改动范围重生成 `tokens.ts`、`keylineIcons.ts` 与三处 `openapi/*.json`，`verify` 同步断言生成物无漂移；
+  - 新增主人验收命令 `meme-sticker-accept-stg`（`claude-vps2` 执行、`claude-vps` `handoff = true` 均衡双机负载）：合并后等 `deploy.yml` 与 `knowledge-stg` `/api/meta` `buildId` 就位，跑接口与无头 Chrome DOM/5xx/`ProtocolError` 实测并回帖关单，失败自动 `fix-forward`（至多 2 次）。
+
 ## 四处卡单修复（2026-12-20，`2718eec`，两台已部署）
 
 主人 2026-12-20：「修这四个问题。」都来自当天 meme-sticker 接单的实测。

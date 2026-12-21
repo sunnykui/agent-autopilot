@@ -288,6 +288,23 @@ class StuckTest(Rounds):
         self.assertEqual((len(self.t.writer.started), len(backup.started)), (2, STUCK_ROUNDS))
         self.assertIn("does not converge", self.notifier_text())
 
+    def test_family_reset_is_skipped_when_remaining_cost_allowance_is_under_three_usd(self) -> None:
+        from dataclasses import replace
+
+        backup = FakeAgent(family="backup-family", script=self.CHURN, name="backup")
+        self.t.review_agent.answers = [verdict("high", "calc.py", "still wrong")]
+        self.t.writer.script = self.CHURN
+        original = self.t.writer.run
+
+        def priced_run(sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
+            return replace(original(sandbox, task, budget), usage=Usage(known=True, cost_usd=2.6, source="test"))
+
+        self.t.writer.run = priced_run  # type: ignore[method-assign]
+        flow = self.t.flow(max_writer_runs=10, max_rounds=10, ticket_cost_stop_usd=8.0)  # type: ignore[arg-type]
+        flow.backup_writers = [backup]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertEqual(len(backup.started), 0)
+
     def notifier_text(self) -> str:
         return self.t.notifier.sent[-1].body
 

@@ -813,6 +813,14 @@ class FlowReviewMixin(_FlowBase):
         counted from here; stuck again, the owner decides as before."""
         if facts.get("family_reset_done") or facts.get("pull"):  # a published pull keeps its own line of commits
             return None
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        if cfg is not None:
+            # A full rewrite from base plus cross-family reviews needs real headroom; never blow past the cost stop
+            # by starting a 5-7 USD backup writer when the ticket is already near its allowance (2026-12-20: #2815
+            # jumped from 6.82 USD to 13.86 USD on a family reset).
+            rem = self._remaining_cost_allowance(ticket, cfg)
+            if rem is not None and rem < 3.0:
+                return None
         _, spots = self._stuck_spots(ticket, STUCK_ROUNDS - 1)
         if not spots:
             return None

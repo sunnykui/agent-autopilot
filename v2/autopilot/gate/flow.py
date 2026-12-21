@@ -204,6 +204,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
         if self.claims is not None:
             self.claims.new_pass()  # and so are the claims of the other hosts
         done += self.reap_workers()
+        self._stop_halted_workers()
         self._ramp()
         self.broker.reconcile()
         self._wake_due()
@@ -300,7 +301,35 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
         self._ramp()
 
     def reap_workers(self) -> list[tuple[str, Step]]:
-        return [] if self.workers is None else [(t, Step.CRASHED) for t, what in self.workers.reap() if what != "done"]
+        if self.workers is None:
+            return []
+        return [(t, Step.CRASHED) for t, what in self.workers.reap() if what not in ("done", "held")]
+
+    def _stop_halted_workers(self) -> None:
+        """Stop in-flight workers whose issue now carries a confirmed hold label or is closed/unassigned on the code
+        host, freeing ``ticket_lock`` so ``_let_go`` and ``_park_held`` settle them in this same pass instead of
+        letting a 20-minute model call burn out. Transient code-host errors never stop an active worker."""
+        if self.workers is None:
+            return
+        for ticket in self.workers.running_tickets():
+            if self._confirmed_held(ticket) or bool(self.issue_gone(ticket)):
+                self.workers.stop(ticket)
+
+    def _confirmed_held(self, ticket: str) -> bool:
+        """Whether ``ticket`` is definitely held (repository hold or a confirmed hold label on the code host);
+        ``False`` when the code host cannot be read so a passing network fault never kills a live worker."""
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        if cfg is None or bool(cfg.hold):
+            return True
+        number = _int(self.ledger.facts(ticket).get("issue"))
+        if number <= 0:
+            return False
+        try:
+            held = any(self.forge.held(cfg.repo, number, label) for label in cfg.holds())
+        except Exception:  # noqa: BLE001 - a transient read error never stops a live worker
+            return False
+        self._holds[(cfg.repo, number)] = held
+        return held
 
     def _ramp(self) -> None:
         """The throughput ramp (``ramp``): one step a pass; a change is news for the owner."""
@@ -833,6 +862,19 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
     def _ticket_cost(self, ticket: str) -> float:
         """What the ticket's model runs have cost so far (USD), every stage, every life (``Ledger.spent``)."""
         return self.ledger.spent(ticket)
+
+    def _remaining_cost_allowance(self, ticket: str, cfg: RepoConfig) -> float | None:
+        """Remaining USD before ``work.ticket_cost_stop_usd`` is reached, or ``None`` when the cost stop is off."""
+        limit = self._lim(cfg).ticket_cost_stop_usd
+        if limit <= 0:
+            return None
+        raw = self.ledger.facts(ticket).get("cost_allowance_base")
+        spent = self._ticket_cost(ticket)
+        if raw is None:
+            self._fact(ticket, cost_allowance_base=round(spent, 4))
+            return limit
+        base = float(raw) if not isinstance(raw, bool) and isinstance(raw, (int, float)) else 0.0
+        return max(0.0, base + limit - spent)
 
     def _cost_stop(self, ticket: str, cfg: RepoConfig) -> Step | None:
         """The hard cost stop (option work.ticket_cost_stop_usd; 0: off): a ticket whose cost since its allowance

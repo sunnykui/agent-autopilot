@@ -34,6 +34,12 @@ def ticket_lock(ledger: Ledger, ticket: str) -> Path:
     return ledger.lock_path("ticket-" + hashlib.sha256(ticket.encode()).hexdigest()[:16])
 
 
+def holding_lock(ledger: Ledger, ticket: str) -> Path:
+    """Held while ``autopilot ticket hold`` stops a worker and takes the ticket's lock: keeps the scheduler from
+    counting the stop as a crash or starting another worker before ``hold_and_release`` runs."""
+    return ledger.lock_path("holding-" + hashlib.sha256(ticket.encode()).hexdigest()[:16])
+
+
 @dataclass
 class _Running:
     proc: subprocess.Popen[bytes]
@@ -56,7 +62,26 @@ class Workers:
     _dirty: bool = False
 
     def busy(self, ticket: str) -> bool:
-        return ticket in self._live or locks.is_held(ticket_lock(self.ledger, ticket))
+        return (
+            ticket in self._live
+            or locks.is_held(ticket_lock(self.ledger, ticket))
+            or locks.is_held(holding_lock(self.ledger, ticket))
+        )
+
+    def running_tickets(self) -> list[str]:
+        return list(self._live)
+
+    def stop(self, ticket: str) -> bool:
+        """Stop a running worker whose issue is now held or gone on the code host: never counted as a crash."""
+        running = self._live.pop(ticket, None)
+        if running is None:
+            return False
+        self._dirty = True
+        _stop(running.proc)
+        if not self._live:
+            self._dirty = False
+            self.clean_rooms()
+        return True
 
     def alive(self) -> int:
         return len(self._live)
@@ -84,6 +109,9 @@ class Workers:
                 if self.ledger.facts(ticket).get("worker_crashes"):
                     self.ledger.record(EventKind.FACT, ticket, {"worker_crashes": 0})
                 out.append((ticket, "done"))
+            elif locks.is_held(holding_lock(self.ledger, ticket)):
+                self._dirty = True
+                out.append((ticket, "held"))
             else:
                 out.append((ticket, self._crashed(ticket, f"exited with status {code}")))
         if self._dirty and not self._live:

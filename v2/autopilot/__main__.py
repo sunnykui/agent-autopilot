@@ -420,22 +420,23 @@ def _stop_ticket_workers(ticket: str, wait: float = 60.0) -> list[int]:
 
 
 def _ticket_hold(config: Path, ticket: str, reason: str) -> int:
-    from autopilot.gate.workers import ticket_lock
+    from autopilot.gate.workers import holding_lock, ticket_lock
     from autopilot.kernel import locks
     from autopilot.wiring import build
 
     gate = build(config)
     try:
-        stopped = _stop_ticket_workers(ticket)
-    except PermissionError as error:
-        print(f"cannot stop the worker of {ticket}: {error} (run with sudo)", file=sys.stderr)
-        return 1
-    if stopped:
-        print(f"stopped the worker of {ticket} (pid {', '.join(map(str, stopped))})")
-    try:
-        # A worker may still be shutting down: wait a little for the lock, never for ever.
-        with locks.held(ticket_lock(gate.ledger, ticket), wait=120.0):  # the ledger itself, not its file path
-            gate.flow.hold_and_release(ticket, reason)
+        with locks.held(holding_lock(gate.ledger, ticket), wait=15.0):
+            try:
+                stopped = _stop_ticket_workers(ticket)
+            except PermissionError as error:
+                print(f"cannot stop the worker of {ticket}: {error} (run with sudo)", file=sys.stderr)
+                return 1
+            if stopped:
+                print(f"stopped the worker of {ticket} (pid {', '.join(map(str, stopped))})")
+            # A worker may still be shutting down: wait a little for the lock, never for ever.
+            with locks.held(ticket_lock(gate.ledger, ticket), wait=120.0):  # the ledger itself, not its file path
+                gate.flow.hold_and_release(ticket, reason)
     except locks.Busy:
         print(f"{ticket} is still locked by another process after 120 s; nothing was changed", file=sys.stderr)
         return 75
