@@ -40,7 +40,7 @@ def _whole(raw: Mapping[str, Any], key: str, default: int, low: int, high: int, 
     value = raw.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
         raise ValueError(f"{where}.{key}: a whole number from {low} to {high}")
-    return value
+    return int(value)
 
 
 def parse(raw: Mapping[str, Any], where: str) -> InvestigateSpec:

@@ -30,7 +30,7 @@ def _whole(raw: Mapping[str, Any], key: str, default: int, low: int, where: str)
     value = raw.get(key, default)
     if isinstance(value, bool) or not isinstance(value, int) or value < low:
         raise ValueError(f"{where}.{key}: a whole number, {low} or more")
-    return value
+    return int(value)
 
 
 def parse(raw: Mapping[str, Any], where: str) -> LocalReviewSpec:
