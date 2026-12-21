@@ -73,6 +73,11 @@ class LauncherSandbox:
         except subprocess.TimeoutExpired as error:
             stop()
             raise IsolationError("the launcher did not return in time") from error
+        except BaseException:
+            stop()
+            with contextlib.suppress(IsolationError):
+                self.close()
+            raise
         finally:
             if stop.requested:
                 # Give the launcher time to kill the run; ``close`` verifies nothing is left.
@@ -131,7 +136,8 @@ class _StopOnce:
         with self._lock:
             if not self.requested:
                 self.requested = True
-                self._proc.terminate()
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    self._proc.terminate()
 
 
 class _Collector(threading.Thread):

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import sys
 import time
 import traceback
@@ -375,14 +377,68 @@ def _tickets(config: Path) -> int:
     return 0
 
 
+def _ticket_workers(ticket: str, proc: Path = Path("/proc")) -> list[int]:
+    """Pids of the ``work-ticket`` workers running this very ticket (the ticket is the worker's last argument)."""
+    found: list[int] = []
+    for entry in proc.iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        words = [a.decode("utf-8", "replace") for a in argv if a]
+        if "work-ticket" in words and words[-1] == ticket:
+            found.append(int(entry.name))
+    return found
+
+
+def _signal_worker(pid: int, sig: int) -> None:
+    """Signal a worker's whole process group when it leads one (as ``Workers`` spawns it), else the pid."""
+    with contextlib.suppress(ProcessLookupError):
+        if os.getpgid(pid) == pid:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+
+def _stop_ticket_workers(ticket: str, wait: float = 60.0) -> list[int]:
+    """Stop a worker that is working the ticket, so the hold below does not queue behind it for as long as it
+    runs (a worker holds the ticket's lock for its whole turn: 2026-12-20, a hold waited three minutes and
+    would have waited until the writer finished). Its pids; TERM first, then KILL after ``wait`` seconds."""
+    import signal
+
+    pids = _ticket_workers(ticket)
+    for pid in pids:
+        _signal_worker(pid, signal.SIGTERM)
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline and any(_ticket_workers(ticket)):
+        time.sleep(0.5)
+    for pid in _ticket_workers(ticket):
+        _signal_worker(pid, signal.SIGKILL)
+    return pids
+
+
 def _ticket_hold(config: Path, ticket: str, reason: str) -> int:
     from autopilot.gate.workers import ticket_lock
     from autopilot.kernel import locks
     from autopilot.wiring import build
 
     gate = build(config)
-    with locks.held(ticket_lock(gate.ledger, ticket)):  # the ledger itself, not its file path
-        gate.flow.hold_and_release(ticket, reason)
+    try:
+        stopped = _stop_ticket_workers(ticket)
+    except PermissionError as error:
+        print(f"cannot stop the worker of {ticket}: {error} (run with sudo)", file=sys.stderr)
+        return 1
+    if stopped:
+        print(f"stopped the worker of {ticket} (pid {', '.join(map(str, stopped))})")
+    try:
+        # A worker may still be shutting down: wait a little for the lock, never for ever.
+        with locks.held(ticket_lock(gate.ledger, ticket), wait=120.0):  # the ledger itself, not its file path
+            gate.flow.hold_and_release(ticket, reason)
+    except locks.Busy:
+        print(f"{ticket} is still locked by another process after 120 s; nothing was changed", file=sys.stderr)
+        return 75
     print(f"held and released {ticket}")
     return 0
 

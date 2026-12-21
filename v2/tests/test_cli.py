@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from autopilot.__main__ import _hold_lock, _ticket_hold
+from autopilot.__main__ import _hold_lock, _ticket_hold, _ticket_workers
 from autopilot.gate.workers import ticket_lock
 from autopilot.kernel import locks
 from autopilot.kernel.ledger import Ledger
@@ -47,6 +47,43 @@ class TicketHoldTest(unittest.TestCase):
                 self.assertEqual(_ticket_hold(Path(tmp) / "host.toml", "o/r#1", "taken over"), 0)
             self.assertEqual(held, [True])
             self.assertFalse(locks.is_held(ticket_lock(ledger, "o/r#1")))
+
+    def test_hold_stops_the_tickets_running_worker_first(self) -> None:
+        # 2026-12-20: a hold on a ticket with a worker running queued behind the worker's lock for minutes.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.db")
+            self.addCleanup(ledger.close)
+            gate = SimpleNamespace(ledger=ledger, flow=SimpleNamespace(hold_and_release=lambda t, w: None))
+            with (
+                mock.patch("autopilot.wiring.build", return_value=gate),
+                mock.patch("autopilot.__main__._stop_ticket_workers", return_value=[4242]) as stop,
+            ):
+                self.assertEqual(_ticket_hold(Path(tmp) / "host.toml", "o/r#1", "taken over"), 0)
+            stop.assert_called_once_with("o/r#1")
+
+    def test_a_worker_is_found_by_its_last_argument_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            cases = (("101", ["py", "work-ticket", "--config", "c", "o/r#1"]), ("102", ["py", "work-ticket", "o/r#12"]))
+            for pid, argv in cases:
+                (proc / pid).mkdir()
+                (proc / pid / "cmdline").write_bytes(b"\x00".join(w.encode() for w in argv) + b"\x00")
+            (proc / "self").mkdir()
+            self.assertEqual(_ticket_workers("o/r#1", proc), [101])
+
+    def test_hold_reports_permission_error_when_stopping_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Ledger(Path(tmp) / "ledger.db")
+            self.addCleanup(ledger.close)
+            gate = SimpleNamespace(ledger=ledger, flow=SimpleNamespace(hold_and_release=lambda t, w: None))
+            with (
+                mock.patch("autopilot.wiring.build", return_value=gate),
+                mock.patch(
+                    "autopilot.__main__._stop_ticket_workers",
+                    side_effect=PermissionError("Operation not permitted"),
+                ),
+            ):
+                self.assertEqual(_ticket_hold(Path(tmp) / "host.toml", "o/r#1", "taken over"), 1)
 
 
 if __name__ == "__main__":

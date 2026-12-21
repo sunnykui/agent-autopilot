@@ -152,6 +152,28 @@ class LauncherBackendTest(unittest.TestCase):
         with self.assertRaises(api.IsolationError):
             self.backend.open(api.Role.REVIEW)
 
+    def test_interrupting_run_destroys_the_room_at_once(self) -> None:
+        import os
+        import signal
+        import threading
+
+        def raise_interrupted(signum: int, frame: object) -> None:
+            raise api.Interrupted(f"signal {signum}")
+
+        sandbox = self.backend.open(api.Role.WORK)
+        self.assertTrue((self.state / "work").exists())
+        prev = signal.signal(signal.SIGUSR1, raise_interrupted)
+        self.addCleanup(signal.signal, signal.SIGUSR1, prev)
+        timer = threading.Timer(0.15, os.kill, args=(os.getpid(), signal.SIGUSR1))
+        timer.start()
+        try:
+            with self.assertRaises(api.Interrupted):
+                sandbox.run(["sh", "-c", "sleep 10"], timeout_seconds=20)
+        finally:
+            timer.cancel()
+        self.assertTrue(sandbox.closed)
+        self.assertFalse((self.state / "work").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
