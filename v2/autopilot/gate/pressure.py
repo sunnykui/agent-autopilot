@@ -1,10 +1,4 @@
-"""Is the host too busy to start a heavy room? A zero-token look at the machine (SPEC §4.1).
-
-A writer, a test run or a review each take a whole room's worth of CPU and disk. When the machine is already
-loaded (load per CPU, CPU time stolen by neighbouring virtual machines) or nearly out of disk, starting
-another one makes everything slower and can fill the disk; the ticket waits a few minutes instead, as for any
-resource. Reading /proc that fails never blocks work: an unreadable measure counts as fine.
-"""
+"""Is the host too busy to start a heavy room? A zero-token look at the machine."""
 
 from __future__ import annotations
 
@@ -41,11 +35,7 @@ def _cpu_ticks(stat: Path) -> tuple[int, int] | None:
 
 @dataclass
 class HostPressure:
-    """``busy()``: why a CPU-heavy room (a writer) should not start now, or ``""``. ``light()``: the same for a
-    room that mostly waits on a remote model or is already limited by its own lane (analysis, review, test
-    runs): only a short disk stops it. Samples are shared for ``cache_seconds`` (one process looks at the host
-    once however many tickets ask). ``drain`` names a file whose presence (fresher than ``DRAIN_SECONDS``)
-    means a new version is being installed: no room of either kind starts until it is gone."""
+    """``busy()``: why a CPU-heavy room (a writer) should not start now, or ``\"\"``."""
 
     limits: PressureLimits = field(default_factory=PressureLimits)
     disk_paths: Sequence[Path] = ()
@@ -61,8 +51,7 @@ class HostPressure:
     wall: Callable[[], float] = time.time
 
     def draining(self) -> str:
-        """A new version waits to be installed (install/app.sh): the rooms that run finish, no new one starts.
-        A mark older than DRAIN_SECONDS is a leftover of an install that died, not a reason to stop."""
+        """A new version waits to be installed (install/app.sh): the rooms that run finish, no new one starts."""
         if self.drain is None:
             return ""
         try:

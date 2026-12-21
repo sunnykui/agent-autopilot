@@ -47,8 +47,8 @@ from autopilot.kernel.interfaces import (
 )
 from autopilot.kernel.ledger import EventKind
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeForge
 from tests import test_flow
+from tests.fakes import FakeForge
 from tests.test_flow import REPO, ScriptedReviewer
 
 READY = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "p", "files": [],

@@ -16,7 +16,7 @@ from autopilot.gate.references import collect
 from autopilot.gate.review import Finding
 from autopilot.kernel.interfaces import Issue, ReviewNote
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeForge
+from tests.fakes import FakeForge
 from tests.test_diagnosis import TICKET, Harness
 from tests.test_flow import FIX, PASS, REPO, ScriptedReviewer
 

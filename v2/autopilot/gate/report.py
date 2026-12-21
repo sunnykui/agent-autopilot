@@ -1,20 +1,4 @@
-"""The owner's view: one daily report, a weekly global patrol, and notices merged into the report (SPEC §3, §7).
-
-* ``Digest`` stands in front of the real notification channel. Every notice is kept in the ledger once
-  per cause; an urgent one (anything at the production stage) goes out at once, the others wait for the
-  daily report, merged by ticket.
-* The daily report is written in Chinese, as text (``Notice.body``) and as an e-mail page (``Notice.html``), both
-  from one structured page (``report_render``). It puts first what waits for the owner, as a table with why, for
-  how long and the one command that moves it (what has waited longer than ``pin_days`` apart: it stays safe and is
-  not approved by default, and nobody is nagged twice); then the headline numbers, delivery per repository and the
-  tickets finished in the last day, self-evolution (lessons, checklist entries, deferred follow-ups, the week's
-  bottlenecks), and anomalies (money without output, rework, stuck tickets, long waits, why the owner was called,
-  the notices since the last report). Every number is read from the ledger; one it does not record says so.
-* The weekly patrol adds up the segment times of the tickets finished that week, names the largest one
-  or two and their recurring causes, proposes one improvement for the largest with the number it should
-  move and by how much, and checks earlier proposals against the same number. It also names reviewers
-  whose last ten verdicts were all passes or all rejections (SPEC §5.3).
-"""
+"""The owner's view: one daily report, a weekly global patrol, and notices merged into the report."""
 
 from __future__ import annotations
 
@@ -27,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from autopilot.gate import checklist, tuning
+from autopilot.gate import checklist
 from autopilot.gate.approvals import GIVE_COMMAND, SIGN_COMMAND, approve_command
 from autopilot.gate.autonomy import shadow_lines
 from autopilot.gate.brake import KEY as BRAKE
@@ -66,22 +50,16 @@ EXPECTED_GAIN = 0.25  # a proposal says it cuts its number by a quarter; below t
 MIN_TICKETS = 3  # fewer finished tickets than this: no conclusion either way
 STREAK = 10
 NORMAL_REWORK = 1  # a ticket sent back this often or less did what review is for: it says nothing
-# The gate's own words when a ticket goes to the owner because acceptance failed or review went round in circles:
-# the painful cases the retrospective (finished tickets only) never sees. Matched in the gate's reason, not free text.
 STUCK_KINDS = (("failed acceptance", "failed acceptance"), ("does not converge", "review does not converge"))
 STUCK_PATHS = 8  # touched paths listed per stuck ticket
 LONG_WAIT_HOURS = 4  # a wait for a resource (a login, a tool) longer than this is news in the daily report
 COST_FACTOR, COST_MIN_TICKETS = 5.0, 5  # a ticket costing this many times its repository's median is flagged,
-# once the repository has this many other priced tickets to take a median of
 COST_FLOOR_USD = 1.0  # ... and only above this much: a cheap ticket doubling its price is no finding
-# Reasons the gate itself gives when it asks the owner because something broke, not because a decision is
-# the owner's. Anchored at the start (the reasons are the gate's own words), never searched in free text.
 _FAULT_PREFIXES = (
     "unexpected ", "code host", "could not publish", "the outcome of merging", "the code host refused",
     "merge refused", "work room failed", "test runs failed", "reviewer ", "cannot be withdrawn", "needs ",
     "pull request #",
 )  # fmt: skip
-# Lists that grow with the ledger are cut to these lengths (the HTML may show fewer still, and says so).
 TOP = 3  # tickets in each "most rework" and "slowest" list
 MAX_LESSONS_SHOWN = 8
 MAX_DEFERRED = 6  # tickets with deferred follow-ups
@@ -95,13 +73,11 @@ FOLLOWUPS = "followups"  # a ticket's follow-ups its merged pull request left (a
 STUCK_DEFERRED = "stuck_deferred_followup"  # the gate's decision when deferred follow-ups did not converge
 BENCHED = "agent_benched"  # the gate's decision when it stops using a model for a while
 MAX_BENCHED = 8
-# What fails with nobody watching: the owner reads it under ① and the banner is amber (never the green all-clear).
 HEALTH_WAIT_HOURS = 12  # a ticket waiting for a resource this long
 STALE_CLAIM_HOURS = 2  # another host's claim without a heartbeat this long
 MAX_HEALTH = 20
 MAX_GIVEN = 10  # lesson ids read from one writer round's record
 
-# What the owner reads for the gate's names.
 SEGMENTS = {"write": "写手", "tests": "测试", "review": "审查", "ci": "CI", "waiting": "等待（人/资源）",
             "deliver": "合并到线上验收"}  # fmt: skip
 SENT_BACK = {"review": "审查", "tests": "测试", "ci": "CI", "main_flow": "主流程", "patch_gate": "补丁闸门"}
@@ -112,7 +88,6 @@ STUCK_NAMES = {"failed acceptance": "线上验收失败", "review does not conve
 OUTCOMES = {"closed": "已交付", "released": "已释放（不再处理）", "exhausted": "轮次用尽，等你"}
 OWNER_HEADERS = ("工单/批次", "为什么需要你", "等待时长", "处理命令")
 SIGN_NOTE = f"签名方法：运行处理命令，在你自己的设备上签名它打印的文本（{SIGN_COMMAND}），再运行 {GIVE_COMMAND}"
-# Where a ticket is, by its state, for the per-repository table.
 _STAGES = {
     State.CLAIMED: "writing", State.RUNNING: "writing", State.PUBLISHED: "ci", State.ENQUEUED: "ci",
     State.MERGED: "verify", State.DEPLOYED: "verify", State.VERIFIED: "verify", State.ROLLED_BACK: "verify",
@@ -137,8 +112,6 @@ class Digest:
             return
         notice = Notice(notice.dedupe_key, redact(notice.title), redact(notice.body), notice.urgent,
                         html=redact(notice.html))  # fmt: skip
-        # The scheduler and its ticket workers each have a digest: the check and the record are made under
-        # one lock, against the ledger as it is now, so a notice goes out once whoever sends it.
         with locks.held(self.ledger.lock_path("notice")):
             self._seen = {str(e.payload.get("key")) for e in _notices(self.ledger)}
             if notice.dedupe_key in self._seen:
@@ -155,8 +128,7 @@ class Digest:
 
 @dataclass
 class Fanout:
-    """Several channels as one: every channel gets the notice, and a failing one does not keep it from the rest
-    (its failure is raised after all were tried, so the notice is sent again, never lost)."""
+    """Several channels as one: every channel gets the notice, and a failing one does not keep it from..."""
 
     channels: tuple[Notifier, ...]
     name: str = "fanout"
@@ -182,11 +154,9 @@ class Reports:
     flow: TicketFlow
     channel: Notifier  # the real channel, not the digest
     clock: Callable[[], float] = time.time
-    delivery: Any = None
     pin_days: int = 3
     hour: int = 9  # local hour after which the day's report goes out
     weekday: int = 0  # the patrol runs with the report of this day (0 = Monday)
-    live_option: Callable[[str], Any] | None = None  # live effective host option value for tuning review
 
     def run_once(self) -> None:
         """Send the daily report (and on the patrol day the weekly patrol) once, after ``hour``."""
@@ -198,15 +168,12 @@ class Reports:
         sent = self.ledger.facts(REPORTS)
         if sent.get("daily") != day:
             if sent.get("due_day") != day:
-                # The report's cut is fixed before it is sent: a retry after a crash reports up to the same
-                # point, and whatever comes after goes into the next report, never into neither.
                 self.ledger.record(EventKind.FACT, REPORTS, {"due_day": day, "due_upto": self._last_seq()})
                 sent = self.ledger.facts(REPORTS)
             upto = _int(sent.get("due_upto"))
             page = self.daily_page(upto=upto)
             self.channel.notify(Notice(f"daily:{day}", page.title, render_text(page), False, html=render_html(page)))
             self.ledger.record(EventKind.FACT, REPORTS, {"daily": day, "daily_seq": upto})
-        # Due once a patrol day (at or before today) has passed without a patrol: a missed day is caught up.
         patrol_day = (datetime.date.fromisoformat(day) - datetime.timedelta((local.tm_wday - self.weekday) % 7))
         if str(sent.get("weekly") or "") < patrol_day.isoformat():
             page = self.weekly_page(record=True, period=day)
@@ -319,17 +286,6 @@ class Reports:
             item = f"{ticket} {str(facts.get('title') or '')[:60]}".strip()
             row = (item, f"{need}：{why}", _age(now - moved.ts), command)
             (pinned if now - moved.ts > self.pin_days * DAY else waiting).append(row)
-        for status in self.delivery.status() if self.delivery is not None else []:
-            for reason, entry in (status.get("freezes") or {}).items():
-                since = float(entry.get("since") or now)
-                if reason == "migration":
-                    need, how = "人工执行 Migration", "在每个环境执行迁移；各环境记录该迁移后自动解除"
-                else:
-                    need, how = f"部署冻结（{reason}），需审批放行", approve_command("release", status["repo"],
-                                                                                 status["target"], reason)
-                row = (f"{status['repo']} {status['target']}", f"{need}：{str(entry.get('why', ''))[:300]}",
-                       _age(now - since), how)  # fmt: skip
-                (pinned if now - since > self.pin_days * DAY else waiting).append(row)
         return pinned, waiting
 
     def _brakes(self, now: float) -> list[Row]:
@@ -494,8 +450,7 @@ class Reports:
         return self._ticket_lists(now, FOLLOWUPS)
 
     def _ticket_lists(self, now: float, key: str) -> list[str]:
-        """One line per ticket whose fact ``key`` (a list of strings; anything else reads as none) was last set this
-        week: the latest value wins; cut to ``MAX_DEFERRED`` tickets of ``MAX_DEFERRED_ITEMS`` items each."""
+        """One line per ticket whose fact ``key`` (a list of strings; anything else reads as none) was last..."""
         latest: dict[str, list[str]] = {}
         for event in self.ledger.events(kind=EventKind.FACT):
             if event.ticket_id is None or key not in event.payload:
@@ -527,8 +482,7 @@ class Reports:
         return f"被写手复用次数（近 7 日）：{total} 次{more}"
 
     def _health(self, now: float) -> list[str]:
-        """What fails with nobody watching: a routine that keeps failing, a ticket waiting for a resource for half a
-        day, another host's claim without a heartbeat, and what the doctor found wrong on this host."""
+        """What fails with nobody watching: a routine that keeps failing, a ticket waiting for a resource f..."""
         out: list[str] = []
         names = dict.fromkeys(str(e.ticket_id) for e in self.ledger.events(kind=EventKind.FACT)
                               if str(e.ticket_id or "").startswith(f"{ROUTINE}:"))  # fmt: skip
@@ -544,17 +498,17 @@ class Reports:
         for ticket, seconds, reason in self._resource_waits(now, HEALTH_WAIT_HOURS):
             out.append(f"{ticket} 等资源已 {_age(seconds)}：{reason[:200]}")
         claims = getattr(self.flow, "claims", None)
-        known = getattr(claims, "known", None)
-        for repo, found in sorted((known() if callable(known) else {}).items()):  # this pass's reading only
-            for issue, claim in sorted(found.items()):
-                if claim.host == claims.host or claim.state != CLAIMED:  # type: ignore[union-attr]
-                    continue
-                if claim.host == UNKNOWN:
-                    out.append(f"{repo}#{issue} 的认领无法读取（不知道是哪台主机的）")
-                elif now - claim.heartbeat_at > STALE_CLAIM_HOURS * 3600:
-                    pull = f"（PR #{claim.pull}）" if claim.pull else ""
-                    age = _age(now - claim.heartbeat_at)
-                    out.append(f"{repo}#{issue} 被主机 {claim.host} 认领，心跳已停 {age}{pull}")
+        if claims is not None and callable(getattr(claims, "known", None)):
+            for repo, found in sorted(claims.known().items()):  # this pass's reading only
+                for issue, claim in sorted(found.items()):
+                    if claim.host == claims.host or claim.state != CLAIMED:
+                        continue
+                    if claim.host == UNKNOWN:
+                        out.append(f"{repo}#{issue} 的认领无法读取（不知道是哪台主机的）")
+                    elif now - claim.heartbeat_at > STALE_CLAIM_HOURS * 3600:
+                        pull = f"（PR #{claim.pull}）" if claim.pull else ""
+                        age = _age(now - claim.heartbeat_at)
+                        out.append(f"{repo}#{issue} 被主机 {claim.host} 认领，心跳已停 {age}{pull}")
         host = self.ledger.facts(DOCTOR_HOST).get(DOCTOR)
         problems = host.get("problems") if isinstance(host, dict) else None
         for problem in problems if isinstance(problems, list) else []:
@@ -629,7 +583,6 @@ class Reports:
 
     def _waits_and_faults(self, now: float) -> list[str]:
         waits = self._long_resource_waits(now)
-        # The acceptance records a fixture fault once per round, as the masked reason of the failure.
         faults = sum(1 for e in self.ledger.events(kind=EventKind.FACT)
                      if e.ts >= now - WEEK and e.ticket_id and e.payload.get("acceptance_error"))  # fmt: skip
         return [f"超过 {LONG_WAIT_HOURS} 小时的资源等待：{len(waits)} 单（不需要你审批）", *waits,
@@ -660,7 +613,6 @@ class Reports:
         costs = [payload.get("usd") for payload in recent]
         cost = sum(_number(usd) for usd in costs)
         unpriced = sum(1 for usd in costs if usd is None)
-        # Subscription runs have no bill: their cost is the gate's estimate at the configured public list prices.
         estimated = sum(_number(p.get("usd")) for p in recent if p.get("cost_source") == "list_price")
         lines = [f"近 7 日关闭工单：{len(durations)} 单"]
         if durations:
@@ -676,7 +628,6 @@ class Reports:
             lines.append(f"叫你 {sum(asks.values())} 次：{parts}（系统故障是网关自己要修的，不算审批）")
         else:
             lines.append("叫你 0 次")
-        # A cost that leaves out calls whose price the CLI did not report is a lower bound, and says so.
         partial = f"（至少：{unpriced} 次模型调用未报告花费）" if unpriced else ""
         guess = f"（其中 {estimated:.2f} USD 按公开价估算）" if estimated else ""
         lines.append(f"模型花费：{cost:.2f} USD{guess}{partial}")
@@ -754,9 +705,7 @@ class Reports:
         return out
 
     def _stuck(self, now: float) -> list[str]:
-        """Tickets that went to the owner in the last 7 days because acceptance failed or review did not converge,
-        with the paths their change touched and the gate's reason, masked: the hot spots to turn into hard checks
-        in the target repository. Deterministic; the retrospective's isolation (SPEC §7) is not involved."""
+        """Tickets that went to the owner in the last 7 days because acceptance failed or review did not co..."""
         latest: dict[str, tuple[Event, str]] = {}
         for event in self.ledger.events(kind=EventKind.TICKET):
             if event.ticket_id is None or event.ts < now - WEEK or event.payload.get("to") != "waiting_human":
@@ -851,19 +800,7 @@ class Reports:
                 proposed = [proposal["text"], f"衡量：每单{name}耗时中位数，现为 {_age(proposal['baseline'])}；"
                             f"预期下降 {EXPECTED_GAIN:.0%} 或更多"]  # fmt: skip
         date = time.strftime("%Y-%m-%d", time.localtime(now))
-        tuning_notes: list[str] = []
-        if record and self.live_option is not None:
-            tuning_notes = tuning.review(
-                self.ledger,
-                now=now,
-                live=self.live_option,
-                measure=lambda change: [
-                    t.get(change.segment, 0.0)
-                    for t in self._week_segments(change.applied_at, now).values()
-                ],
-                restore=lambda _key, _old: None,  # ledger rollback recorded by tuning.review removes the tuned layer
-            )
-        rechecked = [*self._recheck(now), *tuning_notes]
+        rechecked = self._recheck(now)
         if whole > 0:
             top = totals.most_common(1)[0]
             banner = f"本周最慢环节：{SEGMENTS.get(top[0], top[0])}（占 {top[1] / whole:.0%}）"
@@ -892,7 +829,6 @@ class Reports:
             )),  # fmt: skip
         )
         if record and proposal is not None:
-            # One proposal per patrol: a patrol sent again (after a failed send) replaces its own proposal.
             proposal["period"] = period or date
             earlier = self.ledger.facts("patrol").get("proposals")
             kept = (
@@ -905,8 +841,7 @@ class Reports:
                     self._metrics(now), modules)  # fmt: skip
 
     def _week_segments(self, start: float, end: float) -> dict[str, dict[str, float]]:
-        """Segment seconds of each ticket finished in the window: the retrospective's numbers, plus the time
-        from merge to production verified (delivery)."""
+        """Segment seconds of each ticket finished in the window: the retrospective's numbers, plus the tim..."""
         out: dict[str, dict[str, float]] = {}
         for event in self.ledger.events(kind=EventKind.TICKET):
             if event.payload.get("to") not in ("closed", "exhausted", "released") or not start <= event.ts <= end:
@@ -944,8 +879,7 @@ class Reports:
     def _propose(
         self, segment: str, tickets: Mapping[str, Mapping[str, float]], now: float, causes: Sequence[str]
     ) -> dict[str, Any] | None:
-        """One improvement for the largest segment, or none: time spent writing or reviewing with no cause that
-        came back is the normal cost of the work (one rework and then approval is how review is meant to go)."""
+        """One improvement for the largest segment, or none: time spent writing or reviewing with no cause..."""
         values = [t.get(segment, 0.0) for t in tickets.values()]
         if segment in ("write", "review") and not causes:
             return None
@@ -993,7 +927,6 @@ class Reports:
             name = SEGMENTS.get(segment, segment)
             adopted = proposal.get("adopted_at")
             if not isinstance(adopted, (int, float)):
-                # Only a change that went live can be judged by what followed it (SPEC §7).
                 out.append(f"{proposal.get('text')}：尚未采纳；采纳它属于规则变更，需要你批准")
                 continue
             after = [t.get(segment, 0.0) for t in self._week_segments(float(adopted), now).values()]
@@ -1028,8 +961,7 @@ def _owner_table(rows: Sequence[Row]) -> Table:
 
 
 def _owner_need(ticket: str, state: State, wake: str, reason: str, facts: Mapping[str, object]) -> tuple[str, str]:
-    """Why a ticket waits for the owner and what moves it, from the gate's own records (the wake it set, the facts
-    it wrote, the start of its reason), never from the ticket's text."""
+    """Why a ticket waits for the owner and what moves it, from the gate's own records (the wake it set..."""
     if state is State.WAITING_HUMAN and isinstance(facts.get("needs_approval"), dict):
         return "审批签名（合并）", approve_command("merge", ticket)
     if wake.startswith("owner-merge:"):
@@ -1049,9 +981,7 @@ def _doctor_blocks(record: object) -> bool:
 
 
 def ask_cause(wake: str, reason: str, to: str) -> str:
-    """Why the owner was called in: a real approval (the gate asked for a signature or a hand merge), a fault of the
-    system's own (a host, a reviewer, a tool, a bug), or work that did not converge. Decided from the wake the
-    gate set and the start of the gate's own reason, never from free text."""
+    """Why the owner was called in: a real approval (the gate asked for a signature or a hand merge), a..."""
     if wake.startswith(("approval:", "owner-merge:")):
         return "approval"
     if to != "exhausted" and (reason.startswith(_FAULT_PREFIXES) or reason.endswith("configure more reviewers")):

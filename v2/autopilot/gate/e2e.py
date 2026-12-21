@@ -1,14 +1,4 @@
-"""End-to-end specs for browser cases (SPEC §4.0, §4.3).
-
-A ticket whose analysis has ``[browser]`` cases is only really accepted when a browser drives the deployed site
-through the full user flow. For a repository that names where its end-to-end specs live
-(``[repos."x".acceptance] e2e_specs``), the writer therefore has to add or extend such a spec for every
-browser case; the gate checks that the candidate holds one before any review round is spent, and the pull
-request body names each spec in a ``Verify-E2E-Spec:`` line, which the owner's acceptance command reads to run
-exactly those specs after the merge.
-
-Everything here is a pure function of the configuration and the candidate's paths.
-"""
+"""End-to-end specs for browser cases."""
 
 from __future__ import annotations
 
@@ -60,8 +50,7 @@ def matching(paths: Sequence[str], globs: Sequence[str]) -> list[str]:
 
 
 def spec_dirs(config: E2eConfig) -> list[str]:
-    """The folders the spec globs fix before their first wildcard (``apps/web/e2e/**/*.spec.ts``: ``apps/web/e2e/``),
-    each once, in order; a glob that starts with a wildcard fixes none."""
+    """The folders the spec globs fix before their first wildcard (``apps/web/e2e/**/*.spec.ts``: ``app..."""
     found: list[str] = []
     for pattern in config.specs:
         fixed = re.split(r"[*?\[]", pattern, maxsplit=1)[0]
@@ -75,20 +64,13 @@ SUITE_FOLDERS = frozenset({"e2e", "playwright", "uat", "cypress"})
 
 
 def _names_suite(folder: str) -> bool:
-    """Whether a folder's path has a segment that names an end-to-end suite: ``e2e``, ``playwright``, ``uat`` or
-    ``cypress`` exactly, or one that starts with ``e2e-`` or ends with ``-e2e``."""
+    """Whether a folder's path has a segment that names an end-to-end suite: ``e2e``, ``playwright``, `..."""
     return any(s in SUITE_FOLDERS or s.startswith("e2e-") or s.endswith("-e2e")
                for s in folder.lower().strip("/").split("/"))  # fmt: skip
 
 
 def suite_files(paths: Sequence[str], globs: Sequence[str], roots: Sequence[str] = ()) -> list[str]:
-    """The paths that belong to the end-to-end suite, in order: the specs (matching ``globs``) and every other file
-    under the folders the globs fix (``spec_dirs``: the suite's fixtures, seed scripts, helpers and notes), which
-    the unit runners never collect either. Only a folder whose path names a test suite (``_names_suite``:
-    ``apps/web/tests/e2e/``) counts whole; ``apps/web/src/**/*.e2e.ts`` fixes ``apps/web/src/``, product code, so
-    there only the specs themselves count; with the project at the top (``.``) that rule alone decides. A folder
-    that is one of ``roots`` or holds one (a test project's own directory) is no suite folder either, so a broad
-    glob never takes a whole project out of its unit run."""
+    """The paths that belong to the end-to-end suite, in order: the specs (matching ``globs``) and ever..."""
     if not globs:
         return []
     homes = [r.rstrip("/") + "/" for r in roots if r and r != "."]
@@ -101,11 +83,7 @@ def suite_files(paths: Sequence[str], globs: Sequence[str], roots: Sequence[str]
 def needs_spec(
     analysis: Analysis | None, config: E2eConfig, *, unanalysed: bool = False, changed: Sequence[str] | None = None
 ) -> bool:
-    """Whether the requirement applies: it is on and the analysis has a browser case. ``unanalysed``: the analysis
-    could not be made for the ticket's text, so nobody can say there is no browser case; the requirement stays
-    instead of being dropped silently, but only for a change that touches the site the specs drive (the files
-    under ``strip_prefix``; ``changed`` unknown or no prefix: it stays). A back-end change is never held for a
-    browser spec it cannot have."""
+    """Whether the requirement applies: it is on and the analysis has a browser case."""
     if not config.on:
         return False
     if analysis is None:

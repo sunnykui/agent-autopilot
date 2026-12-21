@@ -1,9 +1,4 @@
-"""File locks shared by the gate's processes (the scheduler and its ticket workers).
-
-A lock is an ``flock`` on a file beside the ledger: it is released when its holder exits, however it
-exits, so a crashed process never leaves one behind. Locks are per open file, so two holders in the
-same process exclude each other too.
-"""
+"""File locks shared by the gate's processes (the scheduler and its ticket workers)."""
 
 from __future__ import annotations
 
@@ -21,11 +16,7 @@ class Busy(Exception):
 
 @contextlib.contextmanager
 def held(path: Path, *, wait: float | None = None, poll: float = 0.2) -> Iterator[None]:
-    """Hold the lock at ``path`` for the ``with`` block.
-
-    ``wait``: ``None`` waits as long as it takes; ``0`` tries once; otherwise waits up to that many
-    seconds. ``Busy`` when it was not had.
-    """
+    """Hold the lock at ``path`` for the ``with`` block."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
         deadline = None if wait is None else time.monotonic() + wait

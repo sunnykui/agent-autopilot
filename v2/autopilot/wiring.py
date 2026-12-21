@@ -1,37 +1,4 @@
-"""Putting the gate together from the host configuration file.
-
-Plugins are named in the configuration (``module:Class``) and loaded by name,
-so nothing outside the plugins imports a plugin (SPEC §4.4)::
-
-    [gate]
-    ledger = "/var/lib/ap2/gate/ledger.db"
-    mirrors = "/var/lib/ap2/gate/mirrors"
-    author = { name = "autopilot", email = "autopilot@users.noreply.github.com" }
-    forge = { plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "/var/lib/ap2/gate/github-token" }
-    isolation = { plugin = "autopilot.plugins.isolation_launcher:LauncherIsolation",
-                  command = ["sudo", "-n", "/usr/local/libexec/autopilot-launch"] }
-    notifier = { plugin = "autopilot.plugins.notify_log:LogNotifier", path = "/var/lib/ap2/gate/notices.log" }
-    # Optional second channel: a command of the owner's (argument list, the notice on its standard input).
-    notifier_command = { plugin = "autopilot.plugins.notify_command:CommandNotifier",
-                         command = ["/usr/local/bin/tell-owner"] }
-    # Where the launcher keeps the dependency cache (its launcher.json "deps_cache"."dir", /var/cache/PREFIX-deps);
-    # the default is the one for the launcher prefix ap2. The doctor warns when a project keeps a cache and the
-    # folder is missing.
-    deps_cache = "/var/cache/ap2-deps"
-    disk_paths = ["/var/lib/ap2/gate/mirrors", "/var/lib/autopilot/runs"]   # free disk checked before a room starts
-    approvals = { signers = "/etc/autopilot/owner_signers" }   # the owner's public keys (ssh allowed_signers)
-    report = { hour = 9, pin_days = 3, weekday = 0 }           # daily report after 09:00; patrol on Mondays
-
-    [team]
-    writer = "claude"
-    reviewers = ["codex", "cursor"]
-    agents = "/etc/autopilot/agents.toml"   # or [agents.*] tables in this file
-
-    [options]
-    intake.assignee = "someone"
-    [repos."owner/name".options]
-    intake.require_label = true
-"""
+"""Putting the gate together from the host configuration file."""
 
 from __future__ import annotations
 
@@ -56,7 +23,6 @@ from autopilot.gate.autonomy import AutonomyShadow, referee_busy
 from autopilot.gate.brake import Brake, Rules, reverted_tickets
 from autopilot.gate.broker import Broker
 from autopilot.gate.claims import HOST_ID, ClaimBook
-from autopilot.gate.delivery import Delivery, DeliveryConfig, Target
 from autopilot.gate.doctor import Doctor, RepoSpec, read_mounts, renews_itself
 from autopilot.gate.dream import Dreamer
 from autopilot.gate.e2e import E2eConfig
@@ -75,61 +41,354 @@ from autopilot.gate.report import Digest, Fanout, Reports
 from autopilot.gate.retro import LessonSync
 from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
-from autopilot.gate.routines import Routines
+from autopilot.gate.routines import Routine, Routines
 from autopilot.gate.routines import parse as parse_routines
-from autopilot.gate import tuning
 from autopilot.gate.testcheck import LIVE_DEPS_CACHE, RunCache, TestChecker, TestRules
-from autopilot.gate.verify import Environment, RoomVerifier
-from autopilot.gate.workers import ticket_lock
-from autopilot.kernel import locks
-from autopilot.kernel.config import ConfigError, Layer, LayerInput, Value
+from autopilot.kernel.config import ConfigError, Resolved, Value
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     Forge,
     ForgeTemporaryError,
     IsolationBackend,
+    IsolationError,
     Notice,
     Notifier,
     Role,
-)  # fmt: skip
+)
 from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.policy import PolicyDecision, decide
 from autopilot.kernel.redact import RedactingNotifier
+from autopilot.plugins.agent_cli import CliAgent, CliSpec, SpecError, spec_from_mapping
+from autopilot.plugins.forge_github import GitHubForge
+from autopilot.plugins.isolation_launcher import LauncherIsolation
+from autopilot.plugins.notify_command import CommandNotifier
+from autopilot.plugins.notify_log import LogNotifier
+from autopilot.plugins.owner_run import OwnerRunner
 from autopilot.settings import Selection, host_layers, policy_values, read_toml, validate_host, validate_policy
 
-ROOM_TURN_SECONDS = 1800  # how long a worker waits for the test room before waiting as a resource
+ROOM_TURN_SECONDS = 1800
+POLICY_PATH = ".autopilot/policy.toml"
+POLICY_MAX_BYTES = 64_000
+_OWNER_COMMAND_RE = re.compile(r"^[a-z][a-z0-9-]{1,40}$")
 
-_AGENT_PLUGIN = "autopilot.plugins.agent_cli"
-_OWNER_PLUGIN = "autopilot.plugins.owner_run"
-
-
-def load(spec: str, **arguments: Any) -> Any:
-    """Instantiate ``module:Class`` with keyword arguments. Only modules under ``autopilot.plugins``."""
-    module_name, _, class_name = spec.partition(":")
-    if not module_name.startswith("autopilot.plugins.") or not class_name.isidentifier():
-        raise ConfigError(f"plugin must be autopilot.plugins.<module>:<Class>, not {spec!r}")
-    return getattr(importlib.import_module(module_name), class_name)(**arguments)
+_GATE_KEYS = frozenset({
+    "ledger", "mirrors", "author", "forge", "isolation", "notifier", "notifier_command",
+    "deps_cache", "disk_paths", "approvals", "report", "doctor", "host_id", "owner_run", "policies",
+})
+_TEAM_KEYS = frozenset({
+    "writer", "reviewers", "backup_writers", "analysts", "analyst_routers", "analyst_tiers", "triagers", "agents",
+})
+_FORGE_PLUGINS = frozenset({"autopilot.plugins.forge_github:GitHubForge"})
+_ISOLATION_PLUGINS = frozenset({
+    "autopilot.plugins.isolation_launcher:LauncherIsolation",
+    "autopilot.plugins.isolation_local:LocalIsolation",
+    "tests.isolation_local:LocalIsolation",
+})
+_NOTIFIER_PLUGINS = frozenset({
+    "autopilot.plugins.notify_log:LogNotifier",
+    "autopilot.plugins.notify_command:CommandNotifier",
+})
 
 
 def _table(raw: Mapping[str, object], key: str, where: str) -> dict[str, Any]:
     value = raw.get(key, {})
     if not isinstance(value, dict):
-        raise ConfigError(f"{where}.{key}: expected a table")
+        prefix = f"{where}." if where else ""
+        raise ConfigError(f"{prefix}{key}: expected a table")
     return dict(value)
 
 
-def _plugin(raw: Mapping[str, object], key: str, **extra: Any) -> Any:
-    table = _table(raw, key, "gate")
-    spec = table.pop("plugin", None)
-    if not isinstance(spec, str):
-        raise ConfigError(f"gate.{key}.plugin: missing")
-    for name, value in list(table.items()):
-        if name.endswith("_file") or name in ("path",):
-            table[name] = Path(str(value))
-        elif isinstance(value, list):
-            table[name] = tuple(value)
-    return load(spec, **table, **extra)
+def _check_keys(table: Mapping[str, object], allowed: frozenset[str], where: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ConfigError(f"{where}: unknown entries: {', '.join(unknown)}")
+
+
+def _require_nonempty_str(table: Mapping[str, object], key: str, where: str) -> str:
+    val = table.get(key)
+    if not isinstance(val, str) or not val.strip():
+        raise ConfigError(f"{where}.{key}: expected a non-empty string")
+    return val
+
+
+def _require_str_list(val: object, where: str, *, allow_empty: bool = False) -> tuple[str, ...]:
+    if not isinstance(val, list) or (not allow_empty and not val) or not all(isinstance(x, str) and x for x in val):
+        kind = "a list of non-empty strings" if allow_empty else "a non-empty list of non-empty strings"
+        raise ConfigError(f"{where}: expected {kind}")
+    return tuple(val)
+
+
+def _check_owner_cmd(cmd: str, where: str) -> None:
+    if not _OWNER_COMMAND_RE.fullmatch(cmd):
+        raise ConfigError(f"{where}: invalid owner command name {cmd!r} (expected [a-z][a-z0-9-]{{1,40}})")
+
+
+def _load_agent_specs(
+    raw: Mapping[str, object], team: Mapping[str, Any], base_dir: Path | None, label: str
+) -> dict[str, CliSpec]:
+    agents_raw: dict[str, Any] = {}
+    if "agents" in team:
+        ext_val = team["agents"]
+        if not isinstance(ext_val, str) or not ext_val.strip():
+            raise ConfigError(f"{label} [team.agents]: expected path to agents TOML file")
+        ext_path = Path(ext_val)
+        if not ext_path.is_absolute() and base_dir is not None:
+            ext_path = base_dir / ext_path
+        ext_doc = read_toml(ext_path)
+        _check_keys(ext_doc, frozenset({"agents"}), str(ext_path))
+        agents_raw.update(_table(ext_doc, "agents", str(ext_path)))
+    agents_raw.update(_table(raw, "agents", label))
+    specs: dict[str, CliSpec] = {}
+    for name, mapping in agents_raw.items():
+        if not isinstance(mapping, dict):
+            raise ConfigError(f"{label} [agents.{name}]: expected a table")
+        try:
+            specs[name] = spec_from_mapping(name, mapping)
+        except SpecError as error:
+            raise ConfigError(str(error)) from error
+    return specs
+
+
+def _validate_plugin_table(gate: Mapping[str, Any], key: str, allowed_plugins: frozenset[str], where: str) -> None:
+    if key not in gate:
+        raise ConfigError(f"{where}.{key}: missing required plugin table")
+    tbl = _table(gate, key, where)
+    plugin = tbl.get("plugin")
+    if not isinstance(plugin, str) or plugin not in allowed_plugins:
+        raise ConfigError(f"{where}.{key}.plugin: expected one of {sorted(allowed_plugins)}, got {plugin!r}")
+    at = f"{where}.{key}"
+    if plugin == "autopilot.plugins.forge_github:GitHubForge":
+        _check_keys(tbl, frozenset({"plugin", "token_file", "api", "web", "git", "cache_ttl"}), at)
+        _require_nonempty_str(tbl, "token_file", at)
+    elif plugin == "autopilot.plugins.isolation_launcher:LauncherIsolation":
+        _check_keys(tbl, frozenset({"plugin", "command", "max_output_bytes", "exec_lanes"}), at)
+        _require_str_list(tbl.get("command"), f"{at}.command")
+        lanes = tbl.get("exec_lanes", ["exec"])
+        if lanes != "auto":
+            lane_tuple = _require_str_list(lanes, f"{at}.exec_lanes")
+            if lane_tuple[0] != "exec" or len(set(lane_tuple)) != len(lane_tuple):
+                raise ConfigError(f"{at}.exec_lanes: distinct launcher roles, the first one 'exec'")
+    elif plugin in ("autopilot.plugins.isolation_local:LocalIsolation", "tests.isolation_local:LocalIsolation"):
+        _check_keys(tbl, frozenset({"plugin", "root"}), at)
+    elif plugin == "autopilot.plugins.notify_log:LogNotifier":
+        _check_keys(tbl, frozenset({"plugin", "path"}), at)
+        _require_nonempty_str(tbl, "path", at)
+    elif plugin == "autopilot.plugins.notify_command:CommandNotifier":
+        _check_keys(tbl, frozenset({"plugin", "command", "timeout_seconds"}), at)
+        _require_str_list(tbl.get("command"), f"{at}.command")
+        timeout = tbl.get("timeout_seconds", 30)
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= 600:
+            raise ConfigError(f"{at}.timeout_seconds: integer between 1 and 600")
+
+
+def validate_full_host(
+    raw: Mapping[str, object], path: Path | None = None
+) -> tuple[
+    dict[str, tuple[bool, tuple[TestProject, ...]]],
+    set[str],
+    dict[str, AcceptSpec],
+    dict[str, InvestigateSpec],
+    dict[str, LocalReviewSpec],
+    tuple[Routine, ...],
+    dict[str, tuple[str, ...]],
+    dict[str, CliSpec],
+]:
+    """Validate every section of a host TOML file at step 1 before starting anything."""
+    label = str(path or "host config")
+    base_dir = path.parent if path is not None else None
+    validate_host(BUILTIN, raw, label)
+    tests, no_tests = tests_config(raw)
+    accept_raw = acceptance_config(raw)
+    investigate_raw = investigate_config(raw)
+    local_reviews = local_review_config(raw)
+    try:
+        routine_specs = parse_routines(_table(raw, "routines", label))
+    except ValueError as error:
+        raise ConfigError(str(error)) from error
+
+    for repo_name, spec in accept_raw.items():
+        if not spec.handoff:
+            _check_owner_cmd(spec.command, f'repos."{repo_name}".acceptance.command')
+    for repo_name, inv_spec in investigate_raw.items():
+        _check_owner_cmd(inv_spec.command, f'repos."{repo_name}".investigate.command')
+    for repo_name, lr_spec in local_reviews.items():
+        _check_owner_cmd(lr_spec.command, f'repos."{repo_name}".local_review.command')
+    for r_spec in routine_specs:
+        _check_owner_cmd(r_spec.run, f"routines.{r_spec.name}.run")
+        if r_spec.probe:
+            _check_owner_cmd(r_spec.probe, f"routines.{r_spec.name}.probe")
+
+    migrations_raw: dict[str, tuple[str, ...]] = {}
+    repos_table = _table(raw, "repos", label)
+    for name, block in repos_table.items():
+        if not isinstance(block, dict):
+            raise ConfigError(f'{label} [repos."{name}"]: expected a table')
+        dirs = block.get("migration_dirs", [])
+        if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip("/") for d in dirs):
+            raise ConfigError(f'repos."{name}".migration_dirs: expected a list of relative directory names')
+        migrations_raw[name] = tuple(dirs)
+        if "doctor" in block:
+            doc_tbl = _table(block, "doctor", f'repos."{name}"')
+            _check_keys(doc_tbl, frozenset({"reviews", "admin_merge"}), f'repos."{name}".doctor')
+            revs = doc_tbl.get("reviews", 0)
+            if isinstance(revs, bool) or not isinstance(revs, int) or revs < 0:
+                raise ConfigError(f'repos."{name}".doctor.reviews: expected a non-negative integer')
+            if "admin_merge" in doc_tbl and not isinstance(doc_tbl["admin_merge"], bool):
+                raise ConfigError(f'repos."{name}".doctor.admin_merge: expected true or false')
+
+    if "gate" in raw:
+        gate = _table(raw, "gate", label)
+        where_gate = f"{label} [gate]"
+        _check_keys(gate, _GATE_KEYS, where_gate)
+        _require_nonempty_str(gate, "ledger", where_gate)
+        _require_nonempty_str(gate, "mirrors", where_gate)
+        _validate_plugin_table(gate, "forge", _FORGE_PLUGINS, where_gate)
+        _validate_plugin_table(gate, "isolation", _ISOLATION_PLUGINS, where_gate)
+        _validate_plugin_table(gate, "notifier", _NOTIFIER_PLUGINS, where_gate)
+        if "notifier_command" in gate:
+            _validate_plugin_table(gate, "notifier_command", _NOTIFIER_PLUGINS, where_gate)
+        host_id = gate.get("host_id", "")
+        if not isinstance(host_id, str) or (host_id and not HOST_ID.match(host_id)):
+            raise ConfigError(f"gate.host_id: {host_id!r} is not a valid host id ([a-z0-9][a-z0-9._-]{{0,39}})")
+        for name, spec in accept_raw.items():
+            if spec.handoff and not host_id:
+                raise ConfigError(f'repos."{name}".acceptance: handoff = true requires gate.host_id')
+        deps_cache = gate.get("deps_cache", LIVE_DEPS_CACHE)
+        if not isinstance(deps_cache, str) or not deps_cache.startswith("/"):
+            raise ConfigError("gate.deps_cache: expected an absolute path")
+        if "disk_paths" in gate:
+            _require_str_list(gate["disk_paths"], "gate.disk_paths")
+        if "owner_run" in gate:
+            _require_str_list(gate["owner_run"], "gate.owner_run")
+        if "policies" in gate:
+            _require_nonempty_str(gate, "policies", where_gate)
+        if "author" in gate:
+            author = _table(gate, "author", "gate")
+            _check_keys(author, frozenset({"name", "email"}), "gate.author")
+            for k in author:
+                _require_nonempty_str(author, k, "gate.author")
+        if "approvals" in gate:
+            approvals = _table(gate, "approvals", "gate")
+            _check_keys(approvals, frozenset({"signers"}), "gate.approvals")
+            if "signers" in approvals:
+                _require_nonempty_str(approvals, "signers", "gate.approvals")
+        if "report" in gate:
+            rep = _table(gate, "report", "gate")
+            _check_keys(rep, frozenset({"hour", "pin_days", "weekday"}), "gate.report")
+            hour = rep.get("hour", 9)
+            if isinstance(hour, bool) or not isinstance(hour, int) or not 0 <= hour <= 23:
+                raise ConfigError("gate.report.hour: expected integer 0..23")
+            weekday = rep.get("weekday", 0)
+            if isinstance(weekday, bool) or not isinstance(weekday, int) or not 0 <= weekday <= 6:
+                raise ConfigError("gate.report.weekday: expected integer 0..6 (0 = Monday)")
+            pin_days = rep.get("pin_days", 3)
+            if isinstance(pin_days, bool) or not isinstance(pin_days, int) or pin_days < 1:
+                raise ConfigError("gate.report.pin_days: expected integer >= 1")
+        if "doctor" in gate:
+            doc = _table(gate, "doctor", "gate")
+            _check_keys(doc, frozenset({"seeds_dir", "paths", "cli_versions"}), "gate.doctor")
+            if "seeds_dir" in doc:
+                _require_nonempty_str(doc, "seeds_dir", "gate.doctor")
+            if "cli_versions" in doc:
+                _require_nonempty_str(doc, "cli_versions", "gate.doctor")
+            if "paths" in doc:
+                paths_tbl = _table(doc, "paths", "gate.doctor")
+                for k in paths_tbl:
+                    _require_nonempty_str(paths_tbl, k, "gate.doctor.paths")
+        for repo_name in repos_table:
+            repo_res = BUILTIN.resolve(host_layers(raw, repo_name, Selection(), label))
+            if not repo_res.str_of("intake.assignee"):
+                raise ConfigError(f"repos.{repo_name}: intake.assignee is not set")
+            for read_host in repo_res.strs_of("intake.read_hosts"):
+                if not valid_pattern(read_host):
+                    raise ConfigError(
+                        f"repos.{repo_name}: intake.read_hosts: {read_host!r} is not a valid host pattern"
+                    )
+
+    specs: dict[str, CliSpec] = {}
+    if "agents" in raw or "team" in raw:
+        team = _table(raw, "team", label) if "team" in raw else {}
+        if "team" in raw:
+            _check_keys(team, _TEAM_KEYS, f"{label} [team]")
+        specs = _load_agent_specs(raw, team, base_dir, label)
+        if "team" in raw:
+            writer_name = team.get("writer")
+            if not isinstance(writer_name, str) or writer_name not in specs:
+                raise ConfigError(f"team.writer: unknown agent {writer_name!r}; configured: {sorted(specs)}")
+            for list_key in ("reviewers", "backup_writers", "analysts", "analyst_routers", "triagers"):
+                names = team.get(list_key, [])
+                if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+                    raise ConfigError(f"team.{list_key}: expected a list of agent names")
+                for n in names:
+                    if n not in specs:
+                        raise ConfigError(f"team.{list_key}: unknown agent {n!r}; configured: {sorted(specs)}")
+            raw_tiers = team.get("analyst_tiers", {})
+            if not isinstance(raw_tiers, dict):
+                raise ConfigError("team.analyst_tiers: expected a table of tier -> list of agent names")
+            for tier_name, tier_list in raw_tiers.items():
+                if tier_name not in ("simple", "medium", "complex") or not isinstance(tier_list, list):
+                    raise ConfigError(f"team.analyst_tiers.{tier_name}: expected list under simple|medium|complex")
+                for n in tier_list:
+                    if not isinstance(n, str) or n not in specs:
+                        raise ConfigError(f"team.analyst_tiers.{tier_name}: unknown agent {n!r}")
+            rev_names = [str(n) for n in team.get("reviewers", [])]
+            host_res = BUILTIN.resolve(host_layers(raw, None, Selection(), label))
+            if (
+                rev_names
+                and not host_res.bool_of("review.allow_same_family_on_quota")
+                and host_res.int_of("review.families") >= 1
+            ):
+                writer_fam = specs[writer_name].family
+                indep_fams = {specs[n].family for n in rev_names if specs[n].family != writer_fam}
+                if not indep_fams:
+                    raise ConfigError(
+                        f"team.reviewers: {rev_names} all share writer {writer_name!r}'s family ({writer_fam!r}), "
+                        "leaving zero independent review families while review.allow_same_family_on_quota is false"
+                    )
+
+    return tests, no_tests, accept_raw, investigate_raw, local_reviews, routine_specs, migrations_raw, specs
+
+
+def _build_forge(table: Mapping[str, Any], mirrors: Callable[[str], Path]) -> Forge:
+    kwargs: dict[str, Any] = {"token_file": Path(str(table["token_file"])), "mirrors": mirrors}
+    for opt_key in ("api", "web", "git"):
+        if opt_key in table:
+            kwargs[opt_key] = str(table[opt_key])
+    if "cache_ttl" in table:
+        kwargs["cache_ttl"] = float(table["cache_ttl"])
+    return GitHubForge(**kwargs)
+
+
+def _build_isolation(table: Mapping[str, Any]) -> IsolationBackend:
+    plugin = str(table["plugin"])
+    if plugin == "autopilot.plugins.isolation_launcher:LauncherIsolation":
+        lanes_raw = table.get("exec_lanes", ("exec",))
+        lanes: tuple[str, ...] | str = "auto" if lanes_raw == "auto" else tuple(str(x) for x in lanes_raw)
+        max_out = int(table.get("max_output_bytes", 64 * 1024 * 1024))
+        try:
+            return LauncherIsolation(
+                command=tuple(str(x) for x in table["command"]),
+                max_output_bytes=max_out,
+                exec_lanes=lanes,
+            )
+        except IsolationError as error:
+            raise ConfigError(f"gate.isolation: {error}") from error
+    local_mod = importlib.import_module("tests.isolation_local")
+    local_cls = local_mod.LocalIsolation
+    root = Path(str(table["root"])) if "root" in table else None
+    backend: IsolationBackend = local_cls(root=root) if root is not None else local_cls()
+    return backend
+
+
+def _build_notifier(table: Mapping[str, Any]) -> Notifier:
+    plugin = str(table["plugin"])
+    if plugin == "autopilot.plugins.notify_log:LogNotifier":
+        return LogNotifier(path=Path(str(table["path"])))
+    return CommandNotifier(
+        command=tuple(str(x) for x in table["command"]),
+        timeout_seconds=int(table.get("timeout_seconds", 30)),
+    )
 
 
 @dataclass
@@ -137,67 +396,43 @@ class Gate:
     flow: TicketFlow
     ledger: Ledger
     rooms: IsolationBackend
-    refresh: Callable[..., None] = lambda: None  # re-read what may change between passes (repository policies)
-    reviewers: tuple[AgentAdapter, ...] = ()  # the configured reviewers, for the review exam
-    delivery: Delivery | None = None  # repositories with a [repos."x".delivery] table
-    approvals: Approvals | None = None  # the owner's signed approvals (SPEC §3)
-    reports: Reports | None = None  # the daily report and the weekly patrol
-    routines: Routines | None = None  # the owner's recurring jobs ([routines.NAME])
-    acceptance: Acceptance | None = None  # acceptance after merge ([repos."x".acceptance])
-    brake: Brake | None = None  # the quality brake: merging pauses when what was merged turns out bad (SPEC §6.5)
-    doctor: Doctor | None = None  # host and repository checks; a blocking finding holds merges (SPEC §6.5)
-    lesson_sync: LessonSync | None = None  # shares sanitized lessons across peer hosts via git refs
-    dreamer: Dreamer | None = None  # offline memory consolidation when the host is idle
-    autonomy: AutonomyShadow | None = None  # what the gate would decide at the owner's stops (shadow only)
+    refresh: Callable[..., None] = lambda: None
+    reviewers: tuple[AgentAdapter, ...] = ()
+    approvals: Approvals | None = None
+    reports: Reports | None = None
+    routines: Routines | None = None
+    acceptance: Acceptance | None = None
+    brake: Brake | None = None
+    doctor: Doctor | None = None
+    lesson_sync: LessonSync | None = None
+    dreamer: Dreamer | None = None
+    autonomy: AutonomyShadow | None = None
 
 
 def build(path: Path) -> Gate:
-    with path.open("rb") as handle:
-        raw = tomllib.load(handle)
-    validate_host(BUILTIN, raw, str(path))
+    raw = read_toml(path)
+    if "gate" not in raw or "team" not in raw:
+        raise ConfigError(f"{path}: host configuration must contain [gate] and [team] sections")
+    tests, no_tests, accept_raw, investigate_raw, local_reviews, routine_specs, migrations_raw, specs = (
+        validate_full_host(raw, path)
+    )
     gate, team = _table(raw, "gate", ""), _table(raw, "team", "")
     ledger = Ledger(Path(str(gate["ledger"])))
-    tuned = tuning.effective(ledger)
-    tuning_prefix = (LayerInput(Layer.HOST, "tuning", tuned),) if tuned else ()
-    host = BUILTIN.resolve([*tuning_prefix, *host_layers(raw, None, Selection(), str(path))]).values
+    host_res = BUILTIN.resolve(host_layers(raw, None, Selection(), str(path)))
 
-    agents_raw: dict[str, Any] = _table(raw, "agents", "")
-    if isinstance(team.get("agents"), str):
-        with Path(team["agents"]).open("rb") as handle:
-            agents_raw = {**tomllib.load(handle).get("agents", {}), **agents_raw}
-    cli = importlib.import_module(_AGENT_PLUGIN)
+    def agent(name: str) -> CliAgent:
+        return CliAgent(specs[name])
 
-    def agent(name: str) -> AgentAdapter:
-        if name not in agents_raw:
-            raise ConfigError(f"team: no agent named {name!r}")
-        return cli.CliAgent(cli.spec_from_mapping(name, agents_raw[name]))  # type: ignore[no-any-return]
-
-    writer = agent(str(team.get("writer", "")))
+    writer = agent(str(team["writer"]))
     reviewers = [agent(str(name)) for name in team.get("reviewers", [])]
-    backups = team.get("backup_writers", [])
-    if not isinstance(backups, list):
-        raise ConfigError("team.backup_writers: a list of agent names")
-    backup_writers = [agent(str(name)) for name in backups]
-    named_analysts = team.get("analysts", [])  # analysis before work, strongest first (none: off)
-    if not isinstance(named_analysts, list):
-        raise ConfigError("team.analysts: a list of agent names")
-    analysts = [agent(str(name)) for name in named_analysts]
-    raw_routers = team.get("analyst_routers", [])
-    if not isinstance(raw_routers, list):
-        raise ConfigError("team.analyst_routers: a list of agent names")
-    analyst_routers = [agent(str(name)) for name in raw_routers]
-    raw_tiers = team.get("analyst_tiers", {})
-    if not isinstance(raw_tiers, dict):
-        raise ConfigError("team.analyst_tiers: a table of tier -> list of agent names")
-    analyst_tiers: dict[str, list[AgentAdapter]] = {}
-    for tier_name, tier_list in raw_tiers.items():
-        if tier_name not in ("simple", "medium", "complex") or not isinstance(tier_list, list):
-            raise ConfigError(f"team.analyst_tiers.{tier_name}: expected list under simple|medium|complex")
-        analyst_tiers[str(tier_name)] = [agent(str(name)) for name in tier_list]
-    named_triagers = team.get("triagers", [])  # independent models for stuck triage and dispute adjudication
-    if not isinstance(named_triagers, list):
-        raise ConfigError("team.triagers: a list of agent names")
-    triagers = [agent(str(name)) for name in named_triagers]
+    backup_writers = [agent(str(name)) for name in team.get("backup_writers", [])]
+    analysts = [agent(str(name)) for name in team.get("analysts", [])]
+    analyst_routers = [agent(str(name)) for name in team.get("analyst_routers", [])]
+    analyst_tiers: dict[str, list[AgentAdapter]] = {
+        str(tier_name): [agent(str(name)) for name in tier_list]
+        for tier_name, tier_list in _table(team, "analyst_tiers", "team").items()
+    }
+    triagers = [agent(str(name)) for name in team.get("triagers", [])]
 
     mirrors_dir = Path(str(gate["mirrors"]))
     mirror_cache: dict[str, Mirror] = {}
@@ -208,101 +443,106 @@ def build(path: Path) -> Gate:
             mirror_cache[repo] = Mirror(target) if (target / "HEAD").exists() else Mirror.init(target)
         return mirror_cache[repo]
 
-    forge: Forge = _plugin(gate, "forge", mirrors=lambda repo: mirror(repo).git_dir)
-    # Ticket workers run side by side: they take the exclusive test room in turn (SPEC §4.1).
+    forge = _build_forge(_table(gate, "forge", "gate"), mirrors=lambda repo: mirror(repo).git_dir)
     rooms: IsolationBackend = QueuedRooms(
-        _plugin(gate, "isolation"), lambda role: ledger.lock_path(f"room-{role.value}"), {Role.EXEC}, ROOM_TURN_SECONDS
+        _build_isolation(_table(gate, "isolation", "gate")),
+        lambda role: ledger.lock_path(f"room-{role.value}"),
+        {Role.EXEC},
+        ROOM_TURN_SECONDS,
     )
-    channels = [_plugin(gate, "notifier")]
+    channels: list[Notifier] = [_build_notifier(_table(gate, "notifier", "gate"))]
     if "notifier_command" in gate:
-        channels.append(_plugin(gate, "notifier_command"))
-    # Whatever reaches a person or a chat tool has credentials masked first (kernel/redact.py).
+        channels.append(_build_notifier(_table(gate, "notifier_command", "gate")))
     channel: Notifier = RedactingNotifier(Fanout(tuple(channels)))
-    notifier: Notifier = Digest(ledger, channel)  # urgent notices at once, the rest in the daily report
+    notifier: Notifier = Digest(ledger, channel)
     author = _table(gate, "author", "gate")
     identity = Identity(str(author.get("name", "autopilot")), str(author.get("email", "autopilot@example.invalid")))
 
     repos: dict[str, RepoConfig] = {}
-    per_repo: dict[str, Mapping[str, Value]] = {}
+    per_repo: dict[str, Resolved] = {}
     base_layers = {
-        name: [*tuning_prefix, *host_layers(raw, name, Selection(), str(path))]
+        name: host_layers(raw, name, Selection(), str(path))
         for name in _table(raw, "repos", "")
     }
 
-    def number(values: Mapping[str, Value], key: str) -> int:
-        value = values[key]
-        assert isinstance(value, int)
-        return value
-
-    def limits_of(values: Mapping[str, Value]) -> Limits:
+    def limits_of(res: Resolved) -> Limits:
         return Limits(
-            slots=number(host, "slots.max"),
-            ramp=bool(host["slots.ramp"]),
-            max_published_open=number(values, "repo.max_published_open"),
-            review_families=number(values, "review.families"),
-            review_families_high_risk=number(values, "review.families_high_risk"),
-            review_parallel=bool(host["review.parallel"]),
-            allow_same_family_on_quota=bool(host["review.allow_same_family_on_quota"]),
-            max_rounds=number(values, "review.max_rounds"),
-            max_writer_runs=number(values, "work.max_writer_runs"),
-            max_resumes=number(host, "work.max_resumes"),
-            rounds_on_resume=number(values, "review.rounds_on_resume"),
-            max_base_syncs=number(values, "review.max_refreshes"),
-            work_timeout=number(values, "work.timeout_seconds"),
-            ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
-            base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
-            bench_after_faults=number(host, "review.bench_after_faults"),
-            ticket_cost_stop_usd=float(host["work.ticket_cost_stop_usd"]),  # type: ignore[arg-type]
+            slots=host_res.int_of("slots.max"),
+            ramp=host_res.bool_of("slots.ramp"),
+            max_published_open=res.int_of("repo.max_published_open"),
+            review_families=res.int_of("review.families"),
+            review_families_high_risk=res.int_of("review.families_high_risk"),
+            review_parallel=res.bool_of("review.parallel"),
+            allow_same_family_on_quota=res.bool_of("review.allow_same_family_on_quota"),
+            max_rounds=res.int_of("review.max_rounds"),
+            max_writer_runs=res.int_of("work.max_writer_runs"),
+            writer_retries=res.int_of("work.retries"),
+            max_resumes=res.int_of("work.max_resumes"),
+            rounds_on_resume=res.int_of("review.rounds_on_resume"),
+            max_base_syncs=res.int_of("review.max_refreshes"),
+            work_timeout=res.int_of("work.timeout_seconds"),
+            ci_pending_notice_seconds=res.int_of("ci.pending_notice_seconds"),
+            base_red_wait_seconds=res.int_of("ci.base_red_wait_seconds"),
+            bench_after_faults=res.int_of("review.bench_after_faults"),
+            ticket_cost_stop_usd=res.float_of("work.ticket_cost_stop_usd"),
         )
 
+    def _as_resolved(values: Mapping[str, Value] | Resolved) -> Resolved:
+        if isinstance(values, Resolved):
+            return values
+        return Resolved(values=values, sources={})
+
     def configure(
-        name: str, values: Mapping[str, Value], *, paused: str = "", hold: str = "",
-        high_risk: Mapping[str, Value] | None = None,
-    ) -> None:  # fmt: skip
-        """Make ``values`` (host layers, plus the repository's policy where it applies) this repo's config."""
-        extra = values["paths.protected_extra"]
-        per_repo[name] = values
+        name: str,
+        values: Mapping[str, Value] | Resolved,
+        *,
+        paused: str = "",
+        hold: str = "",
+        high_risk: Mapping[str, Value] | Resolved | None = None,
+    ) -> None:
+        res = _as_resolved(values)
+        per_repo[name] = res
+        extra = res.strs_of("paths.protected_extra")
         repos[name] = RepoConfig(
             repo=name,
-            assignee=str(values["intake.assignee"]),
-            base_branch=str(values["repo.base_branch"]),
-            require_label=str(values["intake.label"]) if values["intake.require_label"] else "",
-            protected=BUILT_IN_PROTECTED + (tuple(extra) if isinstance(extra, tuple) else ()),
-            high_risk_dirs=_strings(values["paths.high_risk_dirs"]),
-            hold_labels=_strings(values["intake.hold_labels"]),
+            assignee=res.str_of("intake.assignee"),
+            base_branch=res.str_of("repo.base_branch"),
+            require_label=res.str_of("intake.label") if res.bool_of("intake.require_label") else "",
+            protected=BUILT_IN_PROTECTED + extra,
+            high_risk_dirs=res.strs_of("paths.high_risk_dirs"),
+            hold_labels=res.strs_of("intake.hold_labels"),
             prerequisite_patterns=(
-                _strings(values["intake.prerequisite_patterns"])
-                + _strings(values["intake.prerequisite_patterns_extra"])
-                if values["intake.prerequisites"] else ()
+                res.strs_of("intake.prerequisite_patterns") + res.strs_of("intake.prerequisite_patterns_extra")
+                if res.bool_of("intake.prerequisites")
+                else ()
             ),
-            prerequisite_notify_after=number(values, "intake.prerequisite_notify_after"),
-            read_hosts=_strings(values["intake.read_hosts"]),
-            read_repos=_strings(values["intake.read_repos"]),
+            prerequisite_notify_after=res.int_of("intake.prerequisite_notify_after"),
+            read_hosts=res.strs_of("intake.read_hosts"),
+            read_repos=res.strs_of("intake.read_repos"),
             test_hint=_test_hint(*tests.get(name, (True, ()))),
-            snapshot_bytes=number(values, "snapshot.max_bytes"),
-            owner_merges=bool(values["merge.by_owner"]),
-            owner_comments=bool(values["notify.issue_comments"]),
-            trigger_comments=_strings(values["checks.trigger_comments"]),
-            trigger_immediately=bool(values["checks.trigger_immediately"]),
-            pr_only_checks=_strings(values["checks.pr_only"]),
-            context_rules=_strings(values["context.rules"]),
-            context_rubrics=_strings(values["context.rubrics"]),
-            decide_ambiguities=bool(values["autonomy.decide_ambiguities"]),
-            release_outside_repo=bool(values["autonomy.release_outside_repo"]),
-            rules_auto=str(values["autonomy.rules_auto"]),
-            owner_waits=str(values["autonomy.owner_waits"]),
-            shadow_daily_limit=number(values, "autonomy.shadow_daily_limit"),
-            auto_apply_checklist=bool(values["retro.auto_apply_checklist"]),
-            writer_lessons=number(values, "retro.writer_lessons"),
-            limits=limits_of(values),
-            limits_high_risk=limits_of(high_risk) if high_risk is not None else None,
+            snapshot_bytes=res.int_of("snapshot.max_bytes"),
+            owner_merges=res.bool_of("merge.by_owner"),
+            owner_comments=res.bool_of("notify.issue_comments"),
+            trigger_comments=res.strs_of("checks.trigger_comments"),
+            trigger_immediately=res.bool_of("checks.trigger_immediately"),
+            pr_only_checks=res.strs_of("checks.pr_only"),
+            context_rules=res.strs_of("context.rules"),
+            context_rubrics=res.strs_of("context.rubrics"),
+            decide_ambiguities=res.bool_of("autonomy.decide_ambiguities"),
+            release_outside_repo=res.bool_of("autonomy.release_outside_repo"),
+            rules_auto=res.str_of("autonomy.rules_auto"),
+            owner_waits=res.str_of("autonomy.owner_waits"),
+            shadow_daily_limit=res.int_of("autonomy.shadow_daily_limit"),
+            auto_apply_checklist=res.bool_of("retro.auto_apply_checklist"),
+            writer_lessons=res.int_of("retro.writer_lessons"),
+            limits=limits_of(res),
+            limits_high_risk=limits_of(_as_resolved(high_risk)) if high_risk is not None else None,
             paused=paused,
             hold=hold,
-            delivers=name in delivery_raw or (name in accept_raw and not accept_raw[name].handoff),
+            delivers=name in accept_raw and not accept_raw[name].handoff,
             handoff=name in accept_raw and accept_raw[name].handoff,
             e2e_rules=_e2e_of(accept_raw.get(name)),
-            migration_dirs=_strings(tuple(delivery_raw.get(name, {}).get("migration_dirs", ())))
-            + migrations_raw.get(name, ()),
+            migration_dirs=migrations_raw.get(name, ()),
         )
         if not repos[name].assignee:
             raise ConfigError(f"repos.{name}: intake.assignee is not set")
@@ -311,196 +551,153 @@ def build(path: Path) -> Gate:
                 re.compile(pattern)
             except re.error as error:
                 raise ConfigError(f"repos.{name}: intake.prerequisite_patterns: {pattern!r}: {error}") from error
-        for host in repos[name].read_hosts:
-            if not valid_pattern(host):
-                raise ConfigError(f"repos.{name}: intake.read_hosts: {host!r} is not a host name (or *.name)")
+        for read_host in repos[name].read_hosts:
+            if not valid_pattern(read_host):
+                raise ConfigError(f"repos.{name}: intake.read_hosts: {read_host!r} is not a host name (or *.name)")
 
-    try:
-        accept_raw = acceptance_config(raw)
-        investigate_raw = investigate_config(raw)
-        local_reviews = local_review_config(raw)
-        routine_specs = parse_routines(_table(raw, "routines", ""))
-    except ValueError as error:
-        raise ConfigError(str(error)) from error
-    delivery_raw = {
-        name: _table(block, "delivery", f'repos."{name}"')
-        for name, block in _table(raw, "repos", "").items()
-        if "delivery" in block
-    }
-    # A repository delivered by its own pipeline still names its migration directories (the owner merges those).
-    migrations_raw: dict[str, tuple[str, ...]] = {}
-    for name, block in _table(raw, "repos", "").items():
-        dirs = block.get("migration_dirs", [])
-        if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip("/") for d in dirs):
-            raise ConfigError(f'repos."{name}".migration_dirs: a list of directories')
-        migrations_raw[name] = tuple(dirs)
-    tests, no_tests = tests_config(raw)
     host_id = str(gate.get("host_id", ""))
-    if host_id and not HOST_ID.match(host_id):
-        raise ConfigError(f"gate.host_id: {host_id!r} is not a host name (lower case, digits, . _ -; 40 at most)")
-    for name, spec in accept_raw.items():
-        if spec.handoff and not host_id:
-            raise ConfigError(f'repos."{name}".acceptance: handoff = true needs gate.host_id (the hosts share claims)')
     deps_cache = str(gate.get("deps_cache", LIVE_DEPS_CACHE))
-    if not deps_cache.startswith("/"):
-        raise ConfigError("gate.deps_cache: an absolute path (the folder the launcher keeps the dependency cache in)")
 
-    # Until its policy has been read once, a repository is held: nothing moves on guessed values.
     for name, layers in base_layers.items():
-        configure(name, BUILTIN.resolve(layers).values, hold="its policy has not been read yet")
+        configure(name, BUILTIN.resolve(layers), hold="its policy has not been read yet")
 
     def executor(repo: str) -> WriteExecutor:
-        values = per_repo[repo]
+        res = per_repo[repo]
         rules = PatchRules(
             protected=repos[repo].protected,
-            max_patch_bytes=number(values, "patch.max_bytes"),
-            max_files=number(values, "patch.max_files"),
-            max_file_bytes=number(values, "patch.max_file_bytes"),
+            max_patch_bytes=res.int_of("patch.max_bytes"),
+            max_files=res.int_of("patch.max_files"),
+            max_file_bytes=res.int_of("patch.max_file_bytes"),
         )
         return WriteExecutor(mirror(repo), ledger, rules, identity, clock=_now)
 
-    # One cache of base-side test results for every checker built here (a checker is built per use).
     test_results = RunCache()
 
     def checker(repo: str) -> TestChecker:
         python, projects = tests.get(repo, (True, ()))
         live = accept_raw.get(repo)
-        rules = TestRules(timeout_seconds=number(per_repo[repo], "exec.timeout_seconds"), python=python,
-                          projects=projects, required=repo not in no_tests, deps_cache=deps_cache,
-                          live_specs=live.e2e_specs if live else ())  # fmt: skip
-        size = number(per_repo[repo], "snapshot.max_bytes")
-        return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=size, results=test_results)
+        res = per_repo[repo]
+        rules = TestRules(
+            timeout_seconds=res.int_of("exec.timeout_seconds"),
+            python=python,
+            projects=projects,
+            required=repo not in no_tests,
+            deps_cache=deps_cache,
+            live_specs=live.e2e_specs if live else (),
+        )
+        return TestChecker(mirror(repo), ledger, rooms, rules, snapshot_bytes=res.int_of("snapshot.max_bytes"),
+                           results=test_results)  # fmt: skip
 
     def reviewer(repo: str) -> Reviewer:
+        res = per_repo[repo]
         return Reviewer(
-            mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo], "review.timeout_seconds"),
-            # The review diff carries more context than the patch; any accepted patch must fit.
-            max_diff_bytes=2 * number(per_repo[repo], "patch.max_bytes"),
-            snapshot_bytes=number(per_repo[repo], "snapshot.max_bytes"),
-            rubrics=_strings(per_repo[repo]["context.rubrics"]),
-        )  # fmt: skip
+            mirror(repo),
+            ledger,
+            rooms,
+            timeout_seconds=res.int_of("review.timeout_seconds"),
+            max_diff_bytes=2 * res.int_of("patch.max_bytes"),
+            snapshot_bytes=res.int_of("snapshot.max_bytes"),
+            rubrics=res.strs_of("context.rubrics"),
+        )
 
-    limits = Limits(
-        slots=number(host, "slots.max"),
-        ramp=bool(host["slots.ramp"]),
-        max_published_open=number(host, "repo.max_published_open"),
-        review_families=number(host, "review.families"),
-        review_families_high_risk=number(host, "review.families_high_risk"),
-        allow_same_family_on_quota=bool(host["review.allow_same_family_on_quota"]),
-        max_rounds=number(host, "review.max_rounds"),
-        rounds_on_resume=number(host, "review.rounds_on_resume"),
-        work_timeout=number(host, "work.timeout_seconds"),
-        ci_pending_notice_seconds=number(host, "ci.pending_notice_seconds"),
-        base_red_wait_seconds=number(host, "ci.base_red_wait_seconds"),
-        bench_after_faults=number(host, "review.bench_after_faults"),
-        ticket_cost_stop_usd=float(host["work.ticket_cost_stop_usd"]),  # type: ignore[arg-type]
-    )
+    limits = limits_of(host_res)
     disks = gate.get("disk_paths", [str(mirrors_dir)])
-    if not isinstance(disks, list) or not all(isinstance(d, str) and d for d in disks):
-        raise ConfigError("gate.disk_paths: a list of directories")
     pressure = HostPressure(
         PressureLimits(
-            max_load_per_cpu=float(host["host.max_load_per_cpu"]),  # type: ignore[arg-type]
-            max_steal_percent=float(host["host.max_cpu_steal_percent"]),  # type: ignore[arg-type]
-            min_free_gb=float(host["host.min_free_disk_gb"]),  # type: ignore[arg-type]
+            max_load_per_cpu=host_res.float_of("host.max_load_per_cpu"),
+            max_steal_percent=host_res.float_of("host.max_cpu_steal_percent"),
+            min_free_gb=host_res.float_of("host.min_free_disk_gb"),
         ),
-        disk_paths=tuple(Path(d) for d in disks),
+        disk_paths=tuple(Path(str(d)) for d in disks),
         drain=Path(str(gate["ledger"])).parent / DRAIN_FILE,
     )
     broker = Broker(
-        forge, ledger,
-        max_reconcile_tries=number(host, "reconcile.max_tries"),
-        settle_seconds=number(host, "reconcile.settle_seconds"),
-    )  # fmt: skip
+        forge,
+        ledger,
+        max_reconcile_tries=host_res.int_of("reconcile.max_tries"),
+        settle_seconds=host_res.int_of("reconcile.settle_seconds"),
+    )
     owner_command = gate.get("owner_run", ["sudo", "-n", "/usr/local/libexec/autopilot-owner-run"])
-    if not isinstance(owner_command, list) or not owner_command or not all(isinstance(a, str) for a in owner_command):
-        raise ConfigError("gate.owner_run: the helper's command line, as a list")
-    owner = importlib.import_module(_OWNER_PLUGIN).OwnerRunner(tuple(owner_command))
+    owner = OwnerRunner(tuple(str(x) for x in owner_command))
     flow = TicketFlow(
-        ledger=ledger, forge=forge, broker=broker, rooms=rooms, mirrors=mirror, executors=executor,
-        checkers=checker, reviewers=reviewer, writer=writer, backup_writers=backup_writers, review_agents=reviewers,
+        ledger=ledger,
+        forge=forge,
+        broker=broker,
+        rooms=rooms,
+        mirrors=mirror,
+        executors=executor,
+        checkers=checker,
+        reviewers=reviewer,
+        writer=writer,
+        backup_writers=backup_writers,
+        review_agents=reviewers,
         repos=repos,
-        notifier=notifier, clock=_now, limits=limits,
-        retro_agent=reviewers[0] if reviewers else None, retro_seconds=60 * number(host, "retro.max_minutes"),
-        code_version=code_version(), analysts=analysts,
-        analyst_routers=analyst_routers, analyst_tiers=analyst_tiers, triagers=triagers,
+        notifier=notifier,
+        clock=_now,
+        limits=limits,
+        retro_agent=reviewers[0] if reviewers else None,
+        retro_seconds=60 * host_res.int_of("retro.max_minutes"),
+        code_version=code_version(),
+        analysts=analysts,
+        analyst_routers=analyst_routers,
+        analyst_tiers=analyst_tiers,
+        triagers=triagers,
         ticket_files=Path(f"{ledger.path}.ticket-files"),
-        pressure=pressure.busy, light_pressure=pressure.light, pressure_wait_seconds=number(host, "host.wait_seconds"),
-        analyst=lambda repo: Analyst(mirror(repo), ledger, rooms, timeout_seconds=number(per_repo[repo],
-                                     "analysis.timeout_seconds"), snapshot_bytes=number(per_repo[repo],
-                                     "snapshot.max_bytes"),
-                                     investigate=investigate_raw.get(repo), owner=owner,
-                                     rules=_strings(per_repo[repo]["context.rules"]),
-                                     rubrics=_strings(per_repo[repo]["context.rubrics"])),
+        pressure=pressure.busy,
+        light_pressure=pressure.light,
+        pressure_wait_seconds=host_res.int_of("host.wait_seconds"),
+        analyst=lambda repo: Analyst(
+            mirror(repo),
+            ledger,
+            rooms,
+            timeout_seconds=per_repo[repo].int_of("analysis.timeout_seconds"),
+            snapshot_bytes=per_repo[repo].int_of("snapshot.max_bytes"),
+            investigate=investigate_raw.get(repo),
+            owner=owner,
+            rules=per_repo[repo].strs_of("context.rules"),
+            rubrics=per_repo[repo].strs_of("context.rubrics"),
+        ),
         claims=ClaimBook(forge, host_id, _now) if host_id else None,
-        owner=owner, local_reviews=local_reviews,
-    )  # fmt: skip
+        owner=owner,
+        local_reviews=local_reviews,
+    )
     confirmed_dir = Path(str(gate["policies"])) if "policies" in gate else None
-    delivery = None
-    if delivery_raw:
-        delivery = Delivery(
-            ledger=ledger,
-            forge=forge,
-            broker=broker,
-            mirrors=mirror,
-            verifiers=lambda repo: RoomVerifier(
-                mirror(repo), rooms, snapshot_bytes=number(per_repo[repo], "snapshot.max_bytes")
-            ),
-            repos={
-                name: _delivery_config(name, repos[name].base_branch, spec, mirror)
-                for name, spec in delivery_raw.items()
-            },
-            notifier=notifier,
-            identity=identity,
-            clock=_now,
-            slots=number(host, "slots.max"),
-            held=lambda repo: repos[repo].hold if repo in repos else "unknown repository",
-        )
 
-    extra_checks = {
-        name: tuple(str(c) for c in per_repo[name]["checks.required"] if str(c))  # type: ignore[union-attr]
-        for name in repos
-    }
-    if hasattr(forge, "extra_required_checks"):
-        forge.extra_required_checks = extra_checks
-    pr_only_checks = {
-        name: tuple(str(c) for c in per_repo[name]["checks.pr_only"] if str(c))  # type: ignore[union-attr]
-        for name in repos
-    }
-    if hasattr(forge, "pr_only_checks"):
-        forge.pr_only_checks = pr_only_checks
-    immediate_pr_checks = {name: bool(per_repo[name]["checks.trigger_immediately"]) for name in repos}
-    if hasattr(forge, "immediate_pr_checks"):
-        forge.immediate_pr_checks = immediate_pr_checks
-    runs_here = {name: spec for name, spec in accept_raw.items() if not spec.handoff}  # the rest: another host's
-    both_close = sorted(set(runs_here) & set(delivery_raw))
-    if both_close:
-        raise ConfigError(
-            f"{', '.join(both_close)}: cannot configure both [delivery] and local [acceptance] on the same repository"
-        )
+    def _sync_forge_checks() -> None:
+        if isinstance(forge, GitHubForge):
+            forge.extra_required_checks = {
+                name: tuple(c for c in per_repo[name].strs_of("checks.required") if c) for name in repos
+            }
+            forge.pr_only_checks = {
+                name: tuple(c for c in per_repo[name].strs_of("checks.pr_only") if c) for name in repos
+            }
+            forge.immediate_pr_checks = {
+                name: per_repo[name].bool_of("checks.trigger_immediately") for name in repos
+            }
+
+    _sync_forge_checks()
+    runs_here = {name: spec for name, spec in accept_raw.items() if not spec.handoff}
     brake = Brake(
         ledger,
         rules=lambda repo: _brake_rules(per_repo[repo]),
         reverts=lambda repo, since: _count_reverts(mirror(repo), forge, ledger, repo, repos[repo].base_branch, since),
-        notifier=notifier, repos=lambda: list(repos), clock=_now,
-    )  # fmt: skip
+        notifier=notifier,
+        repos=lambda: list(repos),
+        clock=_now,
+    )
     keeps_deps = any(p.cache_inputs for projects in tests.values() for p in projects[1])
-    doctor = _doctor(raw, gate, agents_raw, team, forge, mirror, ledger, notifier, repos, per_repo,
-                     Path(deps_cache) if keeps_deps else None)
-    delivery_hold = delivery.merge_hold if delivery is not None else (lambda repo: "")
+    doctor = _doctor(
+        raw, gate, specs, team, forge, mirror, ledger, notifier, repos, per_repo,
+        Path(deps_cache) if keeps_deps else None,
+    )
 
     def merge_stop(repo: str) -> str:
-        """Why merging in ``repo`` waits: the quality brake, or a blocking finding of the doctor."""
         return brake.stopped(repo) or doctor.blocked(repo)
 
-    broker.merge_stop = merge_stop  # read again right before each merge is sent
-    flow.merge_hold = lambda repo: delivery_hold(repo) or merge_stop(repo)
+    broker.merge_stop = merge_stop
+    flow.merge_hold = merge_stop
 
     def refresh(only: str = "") -> None:
-        """Read each repository's policy from the tip of its base branch (SPEC §4.3): tightening applies at
-        once, loosening waits for the owner's confirmed copy, an unconfirmed policy pauses intake, and a
-        policy that cannot be read holds the repository (nothing moves) until it can. One repository's
-        trouble never stops the others. ``only``: refresh just one ticket worker's repository."""
         targets = [only] if only and only in base_layers else list(base_layers)
         for name in targets:
             try:
@@ -510,55 +707,59 @@ def build(path: Path) -> Gate:
                 configure(name, per_repo[name], hold=why)
                 with contextlib.suppress(Exception):
                     notifier.notify(Notice(f"{name}:policy:hold:{type(error).__name__}", f"{name}: on hold", why, True))
+        _sync_forge_checks()
 
     def refresh_one(name: str) -> None:
         try:
             tip = mirror(name).fetch(forge, name, repos[name].base_branch)
         except ForgeTemporaryError:
-            return  # keep the last known configuration (held if there is none yet)
-        decisions = {
-            risk: _policy_decision(
-                mirror(name), tip, raw, name, risk, str(path), confirmed_dir, tuning_values=tuning.effective(ledger)
-            )
-            for risk in (None, "high")
-        }
-        normal, risky = decisions[None], decisions["high"]
-        configure(name, normal.effective, high_risk=risky.effective,
-                  paused="; ".join(normal.reasons) if normal.paused else "")  # fmt: skip
-        if normal.needs_owner:
+            return
+        normal = _policy_decision(mirror(name), tip, raw, name, None, str(path), confirmed_dir)
+        risky = _policy_decision(mirror(name), tip, raw, name, "high", str(path), confirmed_dir)
+        paused = normal.paused or risky.paused
+        reasons = tuple(dict.fromkeys((*normal.reasons, *risky.reasons)))
+        pending = tuple(dict.fromkeys((*normal.pending, *risky.pending)))
+        needs_owner = normal.needs_owner or risky.needs_owner
+        digest = normal.proposed_digest or risky.proposed_digest
+        configure(name, normal.effective, high_risk=risky.effective, paused="; ".join(reasons) if paused else "")
+        if needs_owner:
             where = confirmed_dir / _policy_file(name) if confirmed_dir else "(no [gate] policies directory)"
             body = (
-                f"{'; '.join(normal.reasons) or 'looser values wait: ' + ', '.join(normal.pending)}. "
+                f"{'; '.join(reasons) or 'looser values wait: ' + ', '.join(pending)}. "
                 f"To confirm, save {POLICY_PATH} as it is on {repos[name].base_branch} (version "
-                f"{normal.proposed_digest[:12]}) to {where}."
+                f"{digest[:12]}) to {where}."
             )
-            notifier.notify(Notice(f"{name}:policy:{normal.proposed_digest}", f"{name}: policy needs the owner",
-                                   body, normal.paused))  # fmt: skip
+            notifier.notify(Notice(f"{name}:policy:{digest}", f"{name}: policy needs the owner", body, paused))
 
     approval = _table(gate, "approvals", "gate")
     signers = Path(str(approval["signers"])) if "signers" in approval else None
     report = _table(gate, "report", "gate")
-    def live_host_option(key: str) -> Value:
-        cur_tuned = tuning.effective(ledger)
-        prefix = (LayerInput(Layer.HOST, "tuning", cur_tuned),) if cur_tuned else ()
-        return BUILTIN.resolve([*prefix, *host_layers(raw, None, Selection(), str(path))]).values[key]
-
     reports = Reports(
-        ledger, flow, channel, clock=_now, delivery=delivery,
-        pin_days=int(report.get("pin_days", 3)), hour=int(report.get("hour", 9)),
+        ledger,
+        flow,
+        channel,
+        clock=_now,
+        pin_days=int(report.get("pin_days", 3)),
+        hour=int(report.get("hour", 9)),
         weekday=int(report.get("weekday", 0)),
-        live_option=live_host_option,
-    )  # fmt: skip
+    )
     lesson_sync = LessonSync(ledger, forge, host_id, lambda: sorted(repos), _now) if host_id else None
     return Gate(
-        flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
+        flow,
+        ledger,
+        rooms,
+        refresh,
+        tuple(reviewers),
+        Approvals(ledger, signers),
+        reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
-        acceptance=Acceptance(ledger, owner, runs_here, notifier, _now, forge, number(host, "slots.max"),
-                              **({"landed": delivery.landed} if delivery is not None else {}),
-                              broker=broker)  # fmt: skip
-        if runs_here
-        else None,
-        brake=brake, doctor=doctor,
+        acceptance=(
+            Acceptance(ledger, owner, runs_here, notifier, _now, forge, host_res.int_of("slots.max"), broker=broker)
+            if runs_here
+            else None
+        ),
+        brake=brake,
+        doctor=doctor,
         lesson_sync=lesson_sync,
         dreamer=Dreamer(
             ledger=ledger,
@@ -567,40 +768,35 @@ def build(path: Path) -> Gate:
             agents=tuple({a.name: a for a in (*analysts, *reviewers)}.values()),
             repos=lambda: sorted(repos),
             base_branch=lambda r: repos[r].base_branch,
-            snapshot_bytes=lambda r: number(per_repo[r], "snapshot.max_bytes"),
+            snapshot_bytes=lambda r: per_repo[r].int_of("snapshot.max_bytes"),
             busy=lambda: referee_busy(pressure.busy, ledger),
             host_id=host_id or "local",
-            min_new_lessons=number(host, "retro.dream_min_lessons"),
-            timeout_seconds=60 * number(host, "retro.dream_max_minutes"),
+            min_new_lessons=host_res.int_of("retro.dream_min_lessons"),
+            timeout_seconds=60 * host_res.int_of("retro.dream_max_minutes"),
             clock=_now,
             sync_peer=(lambda: lesson_sync.run_once(force=True)) if lesson_sync is not None else None,
         ),
         autonomy=AutonomyShadow(flow, ledger, _now, busy=lambda: referee_busy(pressure.busy, ledger)),
-    )  # fmt: skip
+    )
 
 
 def _e2e_of(spec: AcceptSpec | None) -> E2eConfig:
-    """The end-to-end requirement a repository's acceptance table carries (off without it)."""
     if spec is None:
         return E2eConfig()
     return E2eConfig(spec.e2e_specs, spec.e2e_examples, spec.e2e_note, spec.e2e_strip_prefix)
 
 
-def _brake_rules(values: Mapping[str, Value]) -> Rules:
-    def number(key: str) -> int:
-        value = values[key]
-        assert isinstance(value, int)
-        return value
-
+def _brake_rules(res: Resolved) -> Rules:
     return Rules(
-        window_days=number("brake.window_days"), max_reverts=number("brake.max_reverts"),
-        max_acceptance_failures=number("brake.max_acceptance_failures"),
-        max_no_result_percent=number("brake.max_no_result_percent"), min_runs=number("brake.min_runs"),
-    )  # fmt: skip
+        window_days=res.int_of("brake.window_days"),
+        max_reverts=res.int_of("brake.max_reverts"),
+        max_acceptance_failures=res.int_of("brake.max_acceptance_failures"),
+        max_no_result_percent=res.int_of("brake.max_no_result_percent"),
+        min_runs=res.int_of("brake.min_runs"),
+    )
 
 
 def _count_reverts(mirror: Mirror, forge: Forge, ledger: Ledger, repo: str, base: str, since: float) -> int | None:
-    """Merges of the gate reverted on the base branch since ``since``; ``None`` when the history cannot be read."""
     try:
         tip = mirror.fetch(forge, repo, base)
         return len(reverted_tickets(mirror, ledger, repo, tip, since))
@@ -609,14 +805,19 @@ def _count_reverts(mirror: Mirror, forge: Forge, ledger: Ledger, repo: str, base
 
 
 def _doctor(
-    raw: Mapping[str, object], gate: Mapping[str, Any], agents_raw: Mapping[str, Any], team: Mapping[str, Any],
-    forge: Forge, mirror: Callable[[str], Mirror], ledger: Ledger, notifier: Notifier,
-    repos: Mapping[str, RepoConfig], per_repo: Mapping[str, Mapping[str, Value]], deps_cache: Path | None = None,
-) -> Doctor:  # fmt: skip
-    """The doctor, from ``[gate.doctor]`` (``seeds_dir``: where the logins are kept; ``paths``: more folders the
-    gate and its rooms keep files in, each a name = "path") and ``[repos."x".doctor] reviews = N``."""
+    raw: Mapping[str, object],
+    gate: Mapping[str, Any],
+    all_specs: Mapping[str, CliSpec],
+    team: Mapping[str, Any],
+    forge: Forge,
+    mirror: Callable[[str], Mirror],
+    ledger: Ledger,
+    notifier: Notifier,
+    repos: Mapping[str, RepoConfig],
+    per_repo: Mapping[str, Resolved],
+    deps_cache: Path | None = None,
+) -> Doctor:
     settings = _table(gate, "doctor", "gate")
-    cli = importlib.import_module(_AGENT_PLUGIN)
     tier_names = [
         str(n)
         for v in (team.get("analyst_tiers") or {}).values()
@@ -630,9 +831,9 @@ def _doctor(
             for n in team.get(key, [])
         ),
         *tier_names,
+        str(team.get("writer", "")),
     }
-    named.add(str(team.get("writer", "")))
-    specs = [cli.spec_from_mapping(n, agents_raw[n]) for n in sorted(named) if n in agents_raw]
+    used_specs = [all_specs[n] for n in sorted(named) if n in all_specs]
     seeds = Path(str(settings["seeds_dir"])) if "seeds_dir" in settings else None
     default_cli_versions = Path("/opt/ap2/cli-versions.json")
     cli_versions = (
@@ -642,7 +843,8 @@ def _doctor(
     )
 
     def login_problem(login: str) -> str:
-        assert seeds is not None
+        if seeds is None:
+            return "seeds_dir is not configured"
         try:
             seed = json.loads((seeds / f"{login}.json").read_text(encoding="utf-8"))
             expires = float(seed["expires_at"])
@@ -655,16 +857,16 @@ def _doctor(
         return "" if expires > time.time() else "the login has expired"
 
     def login_expires(login: str) -> float | None:
-        """When the copied login runs out, from its seed (no agent is run); None when that cannot be read."""
-        assert seeds is not None
+        if seeds is None:
+            return None
         try:
             return float(json.loads((seeds / f"{login}.json").read_text(encoding="utf-8"))["expires_at"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
     def login_renews(login: str) -> bool:
-        """Whether the copied login is renewed by the sync (``renews_itself``); False when it cannot be read."""
-        assert seeds is not None
+        if seeds is None:
+            return False
         try:
             return renews_itself(json.loads((seeds / f"{login}.json").read_text(encoding="utf-8"))["login"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -692,92 +894,91 @@ def _doctor(
         out = []
         for name, cfg in repos.items():
             block = _table(_table(raw, "repos", "").get(name, {}), "doctor", f'repos."{name}"')
-            checks_req = tuple(
-                str(c) for c in per_repo[name]["checks.required"] if str(c)  # type: ignore[union-attr]
-            )
+            res = per_repo[name]
+            checks_req = tuple(c for c in res.strs_of("checks.required") if c)
             out.append(RepoSpec(
-                name, cfg.base_branch, int(block.get("reviews", 0)),
-                bool(per_repo[name]["doctor.gate_merges"]),
-                bool(per_repo[name]["merge.by_owner"]),
+                name,
+                cfg.base_branch,
+                int(block.get("reviews", 0)),
+                res.bool_of("doctor.gate_merges"),
+                res.bool_of("merge.by_owner"),
                 block.get("admin_merge") is True,
                 checks_req,
             ))
         return out
 
     return Doctor(
-        ledger, specs_of, notifier,
-        programs=tuple(s.write[0] for s in specs),
-        logins=_by_login(specs) if seeds is not None else {},
-        which=shutil.which, login_problem=login_problem, login_expires=login_expires,
+        ledger,
+        specs_of,
+        notifier,
+        programs=tuple(s.write[0] for s in used_specs),
+        logins=_by_login(used_specs) if seeds is not None else {},
+        which=shutil.which,
+        login_problem=login_problem,
+        login_expires=login_expires,
         login_renews=login_renews,
-        token_file=Path(str(token)) if token else None, paths=keep, deps_cache=deps_cache,
-        cli_versions=cli_versions, mounts=read_mounts,
+        token_file=Path(str(token)) if token else None,
+        paths=keep,
+        deps_cache=deps_cache,
+        cli_versions=cli_versions,
+        mounts=read_mounts,
         protection=getattr(forge, "branch_protection", None),
         environment_protected=getattr(forge, "environment_protected", None),
-        workflows=workflows, clock=_now,
-    )  # fmt: skip
+        workflows=workflows,
+        clock=_now,
+    )
 
 
 def direct_workflows(entries: Mapping[str, str]) -> dict[str, str]:
-    """Only the files GitHub runs: ``.yml``/``.yaml`` directly in ``.github/workflows`` (a deeper folder is not
-    read, and a same-named file there must not take the place of a real one)."""
     prefix = ".github/workflows/"
-    return {p: b for p, b in entries.items()
-            if p.startswith(prefix) and "/" not in p[len(prefix):] and p.endswith((".yml", ".yaml"))}  # fmt: skip
+    return {
+        p: b for p, b in entries.items()
+        if p.startswith(prefix) and "/" not in p[len(prefix):] and p.endswith((".yml", ".yaml"))
+    }
 
 
-def _by_login(specs: list[Any]) -> dict[str, str]:
+def _by_login(specs: list[CliSpec]) -> dict[str, str]:
     return {s.name: s.login for s in specs if s.login}
 
 
-POLICY_PATH = ".autopilot/policy.toml"
-POLICY_MAX_BYTES = 64_000
-
-
 def acceptance_config(raw: Mapping[str, object]) -> dict[str, AcceptSpec]:
-    """Each repository's ``acceptance`` table, validated (also what ``config check`` runs)."""
     try:
         return {
             name: parse_acceptance(_table(block, "acceptance", f'repos."{name}"'), f'repos."{name}".acceptance')
             for name, block in _table(raw, "repos", "").items()
-            if "acceptance" in block
+            if isinstance(block, dict) and "acceptance" in block
         }
     except ValueError as error:
         raise ConfigError(str(error)) from error
 
 
 def investigate_config(raw: Mapping[str, object]) -> dict[str, InvestigateSpec]:
-    """Each repository's ``investigate`` table, validated (also what ``config check`` runs)."""
     try:
         return {
             name: parse_investigate(_table(block, "investigate", f'repos."{name}"'), f'repos."{name}".investigate')
             for name, block in _table(raw, "repos", "").items()
-            if "investigate" in block
+            if isinstance(block, dict) and "investigate" in block
         }
     except ValueError as error:
         raise ConfigError(str(error)) from error
 
 
 def local_review_config(raw: Mapping[str, object]) -> dict[str, LocalReviewSpec]:
-    """Each repository's ``local_review`` table, validated (also what ``config check`` runs)."""
     try:
         return {
-            name: parse_local_review(_table(block, "local_review", f'repos."{name}"'),
-                                     f'repos."{name}".local_review')  # fmt: skip
+            name: parse_local_review(_table(block, "local_review", f'repos."{name}"'), f'repos."{name}".local_review')
             for name, block in _table(raw, "repos", "").items()
-            if "local_review" in block
+            if isinstance(block, dict) and "local_review" in block
         }
     except ValueError as error:
         raise ConfigError(str(error)) from error
 
 
 def tests_config(raw: Mapping[str, object]) -> tuple[dict[str, tuple[bool, tuple[TestProject, ...]]], set[str]]:
-    """Each repository's ``tests`` table: (python, projects) per repository, and those without tests
-    (``tests.required = false``). Also what ``config check`` validates, so a bad table never waits for a restart."""
     tests: dict[str, tuple[bool, tuple[TestProject, ...]]] = {}
     no_tests: set[str] = set()
     for name, block in _table(raw, "repos", "").items():
-        if "tests" in block:
+        if isinstance(block, dict) and "tests" in block:
             table = dict(_table(block, "tests", f'repos."{name}"'))
             required = table.pop("required", True)
             try:
@@ -786,8 +987,10 @@ def tests_config(raw: Mapping[str, object]) -> tuple[dict[str, tuple[bool, tuple
                 raise ConfigError(str(error)) from error
             python, projects = tests[name]
             if not isinstance(required, bool) or (not required and (python or any(p.tool != "none" for p in projects))):
-                raise ConfigError(f'repos."{name}".tests.required: false only with python = false and no projects '
-                                  'other than verify-only ones (tool = "none")')
+                raise ConfigError(
+                    f'repos."{name}".tests.required: false only with python = false and no projects '
+                    'other than verify-only ones (tool = "none")'
+                )
             if not required:
                 no_tests.add(name)
     return tests, no_tests
@@ -798,107 +1001,37 @@ def _policy_file(repo: str) -> str:
 
 
 def _policy_decision(
-    mirror: Mirror, tip: str, host_raw: Mapping[str, object], repo: str, risk: str | None, label: str,
-    confirmed_dir: Path | None, *, tuning_values: Mapping[str, Value] | None = None,
-) -> PolicyDecision:  # fmt: skip
-    """What the repository runs with, for one risk class.
-
-    No policy file and no confirmed copy: the host values. A missing file with a confirmed copy is an
-    empty proposal, so whatever the confirmed copy tightened stays until the owner confirms otherwise.
-    """
-    if _has_priority_overrides(host_raw, repo):
-        raise ConfigError("priority overrides are not supported yet; remove them or wait for that version")
+    mirror: Mirror,
+    tip: str,
+    host_raw: Mapping[str, object],
+    repo: str,
+    risk: str | None,
+    label: str,
+    confirmed_dir: Path | None,
+) -> PolicyDecision:
     selection = Selection(risk=risk)
-    prefix = (LayerInput(Layer.HOST, "tuning", tuning_values),) if tuning_values else ()
-    layers = [*prefix, *host_layers(host_raw, repo, selection, label)]
+    layers = host_layers(host_raw, repo, selection, label)
     confirmed_path = confirmed_dir / _policy_file(repo) if confirmed_dir is not None else None
     confirmed_raw = read_toml(confirmed_path) if confirmed_path is not None and confirmed_path.is_file() else None
     blob = mirror.file_blob(tip, POLICY_PATH)
     proposed: dict[str, object] = {}
     if blob is not None:
-        proposed = tomllib.loads(mirror.blob(blob, max_bytes=POLICY_MAX_BYTES).decode("utf-8"))
+        try:
+            proposed = tomllib.loads(mirror.blob(blob, max_bytes=POLICY_MAX_BYTES).decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+            raise ConfigError(f"{POLICY_PATH}: invalid policy syntax: {error}") from error
         validate_policy(BUILTIN, proposed, "repo policy")
     elif confirmed_raw is None:
         values = BUILTIN.resolve(layers).values
         return PolicyDecision(effective=values, pending=(), paused=False, reasons=(), proposed_digest="")
-    for raw in (proposed, confirmed_raw or {}):
-        overrides = raw.get("overrides")
-        if isinstance(overrides, dict) and overrides.get("priority"):
-            raise ConfigError("priority overrides are not supported yet")
+    if confirmed_raw is not None:
+        validate_policy(BUILTIN, confirmed_raw, "repo policy (confirmed)")
     confirmed = None if confirmed_raw is None else policy_values(confirmed_raw, selection, "repo policy (confirmed)")
     return decide(BUILTIN, layers, confirmed, policy_values(proposed, selection, "repo policy"))
 
 
-def _delivery_config(
-    repo: str, base_branch: str, spec: Mapping[str, Any], mirror: Callable[[str], Mirror]
-) -> DeliveryConfig:
-    """``[repos."x".delivery]``: builder and driver plugins, and the targets in promotion order."""
-    where = f'repos."{repo}".delivery'
-    known = {
-        "builder",
-        "driver",
-        "targets",
-        "migration_dirs",
-        "inconclusive_retry_seconds",
-        "inconclusive_limit_seconds",
-        "max_rollbacks_per_day",
-    }
-    if set(spec) - known:
-        raise ConfigError(f"{where}: unknown keys {sorted(set(spec) - known)}")
-    builder = _plugin(spec, "builder", mirrors=lambda name: mirror(name).git_dir)
-    driver = _plugin(spec, "driver")
-    targets: list[Target] = []
-    for item in spec.get("targets", []):
-        if not isinstance(item, dict) or item.get("kind") not in ("dev", "prod"):
-            raise ConfigError(f"{where}.targets: each needs a name, kind = dev|prod and url")
-        if item["kind"] == "prod" and not item.get("version_header"):
-            raise ConfigError(f"{where}.targets.{item.get('name')}: production needs version_header (SPEC §6.1)")
-        env = Environment(
-            name=str(item["name"]),
-            kind=str(item["kind"]),
-            url=str(item["url"]),
-            path_prefixes=tuple(str(p) for p in item.get("path_prefixes", ["/"])),
-            version_header=str(item.get("version_header", "")),
-            timeout_seconds=int(item.get("timeout_seconds", 300)),
-        )
-        if any(t.name == env.name for t in targets):
-            raise ConfigError(f"{where}.targets: duplicate target name {env.name!r}")
-        targets.append(Target(env.name, env, converge_seconds=int(item.get("converge_seconds", 300))))
-    if not targets or targets[0].environment.kind != "dev":
-        raise ConfigError(f"{where}.targets: the first target must be a dev environment")
-    return DeliveryConfig(
-        repo=repo,
-        base_branch=base_branch,
-        targets=tuple(targets),
-        builder=builder,
-        driver=driver,
-        migration_dirs=tuple(str(d) for d in spec.get("migration_dirs", [])),
-        inconclusive_retry_seconds=int(spec.get("inconclusive_retry_seconds", 300)),
-        inconclusive_limit_seconds=int(spec.get("inconclusive_limit_seconds", 1800)),
-        max_rollbacks_per_day=int(spec.get("max_rollbacks_per_day", 2)),
-    )
-
-
 def _now() -> float:
-    import time
-
     return time.time()
-
-
-def _strings(value: object) -> tuple[str, ...]:
-    return tuple(str(v) for v in value) if isinstance(value, tuple) else ()
-
-
-def _has_priority_overrides(host_raw: Mapping[str, object], repo: str) -> bool:
-    blocks: list[object] = [host_raw]
-    repos = host_raw.get("repos")
-    if isinstance(repos, dict):
-        blocks.append(repos.get(repo, {}))
-    for block in blocks:
-        overrides = block.get("overrides") if isinstance(block, dict) else None
-        if isinstance(overrides, dict) and overrides.get("priority"):
-            return True
-    return False
 
 
 NO_TESTS = (
@@ -908,7 +1041,6 @@ NO_TESTS = (
 
 
 def _test_hint(python: bool, projects: tuple[TestProject, ...]) -> str:
-    """How tests are written in a repository, for the writer's instructions."""
     parts = [PYTHON_TESTS] if python else []
     root = TestRules().node_root
     parts += [
@@ -920,7 +1052,6 @@ def _test_hint(python: bool, projects: tuple[TestProject, ...]) -> str:
 
 
 def code_version() -> str:
-    """A digest of the gate's own code as installed (every module of the package)."""
     root = Path(__file__).parent
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*.py")):

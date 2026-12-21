@@ -15,8 +15,8 @@ from autopilot.gate.testcheck import TestChecker, TestRules
 from autopilot.kernel.interfaces import Issue
 from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeAgent, FakeForge, FakeNotifier
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests.fakes import FakeAgent, FakeForge, FakeNotifier
+from tests.isolation_local import LocalIsolation
 from tests.test_flow import CALC, PASS, TESTS, ScriptedReviewer, git
 
 REPO = "o/r"

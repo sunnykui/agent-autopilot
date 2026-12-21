@@ -21,7 +21,7 @@ from autopilot.kernel.interfaces import (
     TaskPackage,
 )
 from autopilot.plugins.agent_cli import CliAgent, SpecError, prompt_of, spec_from_mapping
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests.isolation_local import LocalIsolation
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "install" / "agents.example.toml"
 

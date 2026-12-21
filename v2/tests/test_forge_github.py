@@ -12,8 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from autopilot.kernel.interfaces import (
-    ChangedFile,
-    CheckState,
+        CheckState,
     ClaimRef,
     Forge,
     ForgeNotMergeable,
@@ -224,35 +223,18 @@ class GitHubTest(unittest.TestCase):
         with self.assertRaises(ForgeRejected):
             forge.pull_requests("o/r", "agent/t1")
 
-    def test_the_files_of_a_pull_request(self) -> None:
-        forge, _ = self.forge({
-            ("GET", "/repos/o/r/pulls/5/files#page1"): Response(200, [{"filename": f"f{n}", "patch": "+x"} for n in range(100)], {}),
-            ("GET", "/repos/o/r/pulls/5/files#page2"): Response(200, [{"filename": "new", "previous_filename": "old"}], {}),
-            ("GET", "/repos/o/r/pulls/6/files#page1"): Response(200, [{"filename": f"f{n}"} for n in range(100)], {}),
-            ("GET", "/repos/o/r/pulls/6/files#page2"): Response(404, {"message": "Not Found"}, {}),
-            ("GET", "/repos/o/r/pulls/8/files"): Response(200, [{"filename": "a"}, {"x": 1}], {}),
-        })  # fmt: skip
-        files = forge.pull_files("o/r", 5)
-        self.assertEqual((len(files), files[0].patch, files[-1]), (101, "+x", ChangedFile("new", "old", None)))
-        with self.assertRaises(ForgeRejected):
-            forge.pull_files("o/r", 7)  # not visible
-        with self.assertRaises(ForgeTemporaryError):
-            forge.pull_files("o/r", 6)  # a later page went missing: never a cut list
-        with self.assertRaises(ForgeTemporaryError):
-            forge.pull_files("o/r", 8)  # an entry without a name
-
     def test_a_list_of_exactly_twenty_full_pages_is_whole_when_github_says_there_is_no_next(self) -> None:
-        page = [{"filename": "f"}] * 100
+        page = [{"body": "hi"}] * 100
         last = {"Link": '<https://api.github.com/x?page=19>; rel="prev"'}
-        routes = {("GET", f"/repos/o/r/pulls/5/files#page{n}"): Response(200, page, {"Link": '<x>; rel="next"'})
+        routes = {("GET", f"/repos/o/r/issues/5/comments#page{n}"): Response(200, page, {"Link": '<x>; rel="next"'})
                   for n in range(1, 20)}  # fmt: skip
-        routes[("GET", "/repos/o/r/pulls/5/files#page20")] = Response(200, page, last)
+        routes[("GET", "/repos/o/r/issues/5/comments#page20")] = Response(200, page, last)
         forge, _ = self.forge(routes)
-        self.assertEqual(len(forge.pull_files("o/r", 5)), 2000)
-        routes[("GET", "/repos/o/r/pulls/5/files#page20")] = Response(200, page, {"Link": '<x>; rel="next"'})
+        self.assertEqual(len(forge.comments("o/r", 5)), 2000)
+        routes[("GET", "/repos/o/r/issues/5/comments#page20")] = Response(200, page, {"Link": '<x>; rel="next"'})
         forge, _ = self.forge(routes)
         with self.assertRaises(ForgeTemporaryError):
-            forge.pull_files("o/r", 5)
+            forge.comments("o/r", 5)
 
     def test_bad_names_never_reach_the_network(self) -> None:
         forge, stub = self.forge({})

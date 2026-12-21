@@ -12,7 +12,7 @@ from autopilot.gate.flow import NO_CHANGE_NOTE, REVIEW_NOTE, STUCK_ROUNDS, Step,
 from autopilot.gate.review import Finding, parse_triage
 from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeNotifier
+from tests.fakes import FakeNotifier
 from tests.test_flow import FIX, PASS, REPO, ScriptedReviewer
 from tests.test_review_rounds import TICKET, Rounds, verdict
 

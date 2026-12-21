@@ -8,15 +8,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of, revert_branch_of
+from autopilot.gate.broker import Broker, OutcomeUnknown, Refused, ReviewPolicy, branch_of
 from autopilot.gate.executor import Candidate, PatchRejected, PatchRules, Reason, WriteExecutor, is_protected
 from autopilot.gate.mirror import GitError, Identity, Mirror
 from autopilot.gate.rooms import collect_patch, stage_snapshot, stage_workspace
 from autopilot.gate.text import closing_keyword
 from autopilot.kernel.interfaces import ForgeRejected, IsolationError, PullRequest, Role
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, Verdict
-from autopilot.plugins.fakes import FakeForge
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests.fakes import FakeForge
+from tests.isolation_local import LocalIsolation
 
 RULES = PatchRules(protected=(".github/**", ".autopilot/**", "*.pem"))
 
@@ -588,13 +588,6 @@ class BrokerTest(GateCase):
         self.assertFalse(self.forge.issue_closed(REPO, 7))
         with self.assertRaises(Refused):  # only the ticket's own repository
             self.broker.reopen_issue("other/repo", 7, ticket_id="t1", generation=1)
-
-    def test_a_revert_is_pushed_only_with_the_pure_revert_check_on_that_commit(self) -> None:
-        with self.assertRaises(Refused):
-            self.broker.push_revert(REPO, "t1", "abc123", generation=1)
-        self.ledger.record_evidence("t1", "pure_revert", "abc123", Verdict.PASS)
-        self.broker.push_revert(REPO, "t1", "abc123", generation=1)
-        self.assertEqual(self.forge.branch_head(REPO, revert_branch_of("t1")), "abc123")
 
     def test_one_intent_that_cannot_be_checked_does_not_block_the_others(self) -> None:
         candidate, number = self.published()

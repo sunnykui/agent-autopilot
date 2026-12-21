@@ -64,7 +64,10 @@ def main():
         check("the kept tree is root's", tool.st_uid == 0 and os.lstat(entry).st_uid == 0)
         check("no write, set-user or set-group bit for anyone but root",
               stat.S_IMODE(tool.st_mode) == 0o555, oct(tool.st_mode))
-        check("plain files readable by all", stat.S_IMODE(os.lstat(os.path.join(entry, "pkg", "index.js")).st_mode) == 0o444)
+        check(
+            "plain files readable by all",
+            stat.S_IMODE(os.lstat(os.path.join(entry, "pkg", "index.js")).st_mode) == 0o444,
+        )
         check("links stay links", os.readlink(os.path.join(entry, ".bin", "link")) == "../pkg/index.js")
         check("keeping the same key again is a no-op", launch("keep", role, run, good)[0] == 0)
 
@@ -86,8 +89,12 @@ def main():
 
         writes = sh(role, run, f"echo x > {entry}/pkg/index.js || touch {entry}/new || rm -rf {entry}/pkg; "
                                f"test -f {entry}/pkg/index.js && test ! -e {entry}/new")
-        copies = sh(role, run, f"cp -R --preserve=mode,timestamps,links {entry} copy && chmod -R u+w copy && ./copy/.bin/tool && "
-                               "echo more >> copy/pkg/index.js")
+        copies = sh(
+            role,
+            run,
+            f"cp -R --preserve=mode,timestamps,links {entry} copy && chmod -R u+w copy "
+            "&& ./copy/.bin/tool && echo more >> copy/pkg/index.js",
+        )
         check("a run cannot change the cache", writes[0] == 0, writes[1] + writes[2])
         check("a run copies the cache and owns its copy", copies[0] == 0 and "hi" in copies[1], copies[2])
     finally:

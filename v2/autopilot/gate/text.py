@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import re
 
-# Keywords that make the forge close an issue when the text lands on the default branch.
-# Tickets are closed by the gate after production verification, never by a merge (SPEC §4.2).
 _CLOSING = re.compile(
     r"\b(close[sd]?|fix(e[sd])?|resolve[sd]?)\b\s*:?\s*"
     r"(#\d+|GH-\d+|[\w.-]+/[\w.-]+#\d+|https?://\S+/(issues|pull)/\d+)",
@@ -19,12 +17,7 @@ def closing_keyword(text: str) -> bool:
 
 
 def with_marker(body: str, op_id: str) -> str:
-    """Tag a comment with its operation id.
-
-    The tag lets reconciliation find out whether the comment was posted, and
-    lets the gate skip its own comments when it parses instructions (SPEC §3).
-    """
-    # Quoted text may carry an older tag; only the one added here may read as a tag.
+    """Tag a comment with its operation id."""
     return f"{body.replace('<!-- op:', '<!-- op :').rstrip()}\n\n<!-- op:{op_id} -->"
 
 

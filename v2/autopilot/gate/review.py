@@ -1,11 +1,4 @@
-"""Independent review in the review room (SPEC §5.1 condition 2, §5.3).
-
-The reviewer sees a snapshot of the candidate (read-only task) and the change
-as text. The issue's own text is passed as reference data, never as
-instructions. The verdict is the reviewer's last JSON object; anything else is
-a reviewer fault, which is recorded apart from code defects and does not use
-up a review round.
-"""
+"""Independent review in the review room."""
 
 from __future__ import annotations
 
@@ -161,9 +154,6 @@ the change blocked because they are missing from it, and do not raise again code
 
 """
 
-# Added to the fix-forward note when the candidate changes acceptance assets (the end-to-end specs or files under their
-# folders): a failing live acceptance can be made to "pass" by loosening its test (2026-12-08: timeouts widened from
-# 2,400,000 to 3,000,000 ms and a wait window from 25 to 35 minutes).
 SPEC_LOOSENING_NOTE = """GATE NOTE: this fix forward changes acceptance assets (the end-to-end specs, or files under
 their folders): {specs}. Compare each of them before and after this change. An assertion removed or weakened, a
 timeout or a wait widened, a case skipped, marked as expected to fail or deleted is a HIGH blocking finding of category
@@ -176,14 +166,10 @@ finding's message, or in one sentence before the final JSON when nothing is loos
 
 @dataclass(frozen=True)
 class FixForward:
-    """The ticket's change was merged and failed live acceptance; the candidate fixes that failure on top of it
-    (``Acceptance._fix_forward``). Its own text comes from the facts the gate wrote: ``merged`` is the merge commit
-    (``fixed_merge_sha``) and ``error`` what the acceptance run reported (``acceptance_error``), text of the live site
-    and its tests, so it is masked again and fenced wherever it is shown."""
+    """The ticket's change was merged and failed live acceptance; the candidate fixes that failure on t..."""
 
     merged: str
     error: str
-    # The acceptance assets the candidate changes (``e2e.suite_files``): repository paths, shown inert.
     specs: tuple[str, ...] = ()
 
     def reported(self) -> str:
@@ -238,8 +224,7 @@ class Prior:
 
 @dataclass(frozen=True)
 class Adjudication:
-    """What the adjudicator decided about the numbered findings (1-based): the ones it withdrew, and its reason
-    for each finding it answered. A finding it did not answer, or an answer that is not readable, is upheld."""
+    """What the adjudicator decided about the numbered findings (1-based): the ones it withdrew, and it..."""
 
     withdrawn: frozenset[int] = frozenset()
     reasons: Mapping[int, str] = field(default_factory=dict)
@@ -250,8 +235,7 @@ _ANSWER = re.compile(r"^\W*F(\d+)\W{0,3}[ \t]*(UPHELD|WITHDRAWN)\b[ \t:.\u2014\u
 
 
 def parse_adjudication(text: str, count: int) -> Adjudication:
-    """The ``F<n>: UPHELD|WITHDRAWN - why`` lines at the end of the answer (a later line for the same finding
-    wins); numbers outside ``1..count`` are ignored; anything unreadable leaves the finding upheld."""
+    """The ``F<n>: UPHELD|WITHDRAWN - why`` lines at the end of the answer (a later line for the same f..."""
     withdrawn: set[int] = set()
     reasons: dict[int, str] = {}
     for row in text.strip().splitlines()[-40:]:
@@ -327,9 +311,7 @@ class Triage:
 
 
 def parse_triage(text: str, count: int) -> Triage | None:
-    """The triage from the JSON object the answer ends with, if it follows the schema exactly; otherwise ``None``.
-    A DEFER_FOLLOWUP must name every one of the ``count`` numbered findings, an ARCHITECTURAL_RESET must give 3 to
-    5 plan lines and a NEEDS_OWNER its question: an answer that does not is no answer."""
+    """The triage from the JSON object the answer ends with, if it follows the schema exactly; otherwis..."""
     value = extract_final_json(text)
     if not isinstance(value, dict) or not set(value) <= _TRIAGE_KEYS:
         return None
@@ -361,8 +343,7 @@ DELTA_MARGIN = 3  # lines of context around a change that still count as "the co
 
 @dataclass(frozen=True)
 class Delta:
-    """Where the code changed between the last reviewed head and the new one: path -> new-side line numbers
-    (added lines, and the place of removed ones). A path with no lines (deleted, binary) counts as changed whole."""
+    """Where the code changed between the last reviewed head and the new one: path -> new-side line num..."""
 
     lines: Mapping[str, frozenset[int]]
 
@@ -488,18 +469,19 @@ def _unquote(text: str) -> str:
 
 def locate(path: str) -> tuple[str, int | None]:
     """A finding's path as (file, first line): ``a/b.py:12-15`` -> (``a/b.py``, 12)."""
+    cleaned = _unquote(path.strip().strip("`"))
     m = re.match(
-        r"^(?:\./)?(?P<file>.*?)(?:[:#]L?(?P<line>\d+)(?::\d+|[-,]L?\d+)?)?\s*$", _unquote(path.strip().strip("`")),
-        re.S,  # a path a model wrote over two lines matches too (2026-12-09 review: it raised)
+        r"^(?:\./)?(?P<file>.*?)(?:[:#]L?(?P<line>\d+)(?::\d+|[-,]L?\d+)?)?\s*$",
+        cleaned,
+        re.S,
     )
-    assert m is not None  # every text matches
+    if m is None:
+        return cleaned, None
     return m.group("file"), int(m.group("line")) if m.group("line") else None
 
 
 FOLLOW_UP = "[follow-up: first raised in a late review round] "  # a lowered late finding; listed in the PR body
 LATE_ROUND = 2  # from this review round on, only high findings (and checklist categories) block
-# Categories never lowered or withdrawn for where they are or how late they come (SPEC §3: a security finding is the
-# owner's to let go, not the round counter's). The flow does not apply the late rule to a high-risk change at all.
 NEVER_LOWERED = frozenset({"security"})
 
 
@@ -507,18 +489,7 @@ def limit_to_delta(
     findings: Sequence[Finding], delta: Delta | None, previous: Sequence[Prior], keep: frozenset[str] = frozenset(),
     *, late: bool = False, raised: Sequence[Prior] = (),
 ) -> tuple[tuple[Finding, ...], int]:  # fmt: skip
-    """After the first round: a new medium finding about code the delta did not change is low (SPEC §5.3: the
-    reviewer does not move the goalposts). Kept as they are: high findings, correctness findings (a wrong result
-    stays wrong wherever the delta is: 2026-12-07), a finding that repeats an earlier one (same file and category),
-    and the categories in ``keep`` (a checklist answer needs its blocking finding).
-
-    ``late`` (round ``LATE_ROUND`` or later): only high findings and the categories in ``keep`` still block. Every
-    medium finding is low, whatever its category, file or whether an earlier round raised it, and becomes a
-    follow-up listed on the pull request. The owner, 2026-12-08: rounds that each found a medium on the same
-    file or called wording and test details "correctness" ran 5-6 rounds with nothing lowered (#304, #307, #308).
-    ``delta`` None (a late round with no reviewed head before it): nothing is lowered for where it is.
-    A finding of a category in ``NEVER_LOWERED`` (security) is never lowered, late or not (2026-12-09 review).
-    Returns the findings and how many were lowered."""
+    """After the first round: a new medium finding about code the delta did not change is low."""
     earlier = {(locate(p.finding.path)[0], p.finding.category) for p in previous}
     out: list[Finding] = []
     lowered = 0
@@ -543,11 +514,7 @@ def limit_to_delta(
 def new_outside_round(
     findings: Sequence[Finding], delta: Delta, earlier: Sequence[Prior], keep: frozenset[str] = frozenset()
 ) -> list[int]:
-    """The positions in ``findings`` of the high findings a late rework round raises for the first time about a place
-    this round did not change: a named file, outside ``delta``, not the file and category of an ``earlier`` finding
-    (one still open is reported again on purpose), and not a category in ``keep`` (a checklist answer needs its
-    blocking finding). These are judged once by an adjudicator before they may block (``Reviewer.review``). A
-    category in ``NEVER_LOWERED`` is never picked: an adjudicator may not withdraw it."""
+    """The positions in ``findings`` of the high findings a late rework round raises for the first time..."""
     known = {(locate(p.finding.path)[0], p.finding.category) for p in earlier}
     out = []
     for n, f in enumerate(findings):
@@ -567,7 +534,6 @@ OUTSIDE_ROUND = (
     "defect, or if it is about code this ticket's change did not introduce or break and breaks no written acceptance "
     "criterion."
 )
-# Added when the gate itself sees that the finding's place is in the ticket's whole change (``Delta.covers``).
 INSIDE_CHANGE = (
     " The gate checked: the place F{n} names is inside this ticket's whole change ({base} -> {head}), so this "
     "ticket wrote that code in an earlier round; WITHDRAW it only if it is not a real defect."
@@ -576,7 +542,6 @@ WITHDRAWN_LATE = "[high, withdrawn by an adjudicator as outside this round: {why
 
 CROSS_CUTTING = frozenset({"tests", "scope"})  # about the change as a whole, not a place in it
 SEVERITIES = frozenset({"high", "medium", "low"})
-# What a finding is about. The retrospective learns from these, never from the reviewer's own words.
 CATEGORIES = ("correctness", "tests", "scope", "edge_cases", "complexity", "security", "other")
 
 
@@ -587,11 +552,7 @@ def fence_for(text: str) -> str:
 
 
 def parse_verdict(text: str) -> tuple[str, tuple[Finding, ...]] | None:
-    """The JSON object that ends the answer, if it follows the schema exactly; otherwise ``None``.
-
-    Only the very end counts: an example verdict quoted earlier, or a verdict followed by more text,
-    is not a verdict. A malformed object is a reviewer fault, never a pass.
-    """
+    """The JSON object that ends the answer, if it follows the schema exactly; otherwise ``None``."""
     parsed = parse_answer(text, {})
     return None if parsed is None else parsed[:2]
 
@@ -609,16 +570,13 @@ def extract_final_json(text: str) -> object | None:
             value, end = json.JSONDecoder().raw_decode(tail, start)
         except json.JSONDecodeError:
             continue
-        if end == len(tail):
-            return value  # type: ignore[no-any-return]
+        if end == len(tail) and isinstance(value, dict):
+            return dict(value)
     return None
 
 
 def parse_answer(text: str, required: Mapping[str, str]) -> tuple[str, tuple[Finding, ...], Answers] | None:
-    """As ``parse_verdict``; when checklist questions were asked (``required``: id -> category), the verdict
-    must answer every one of them under "checklist", and nothing else, and an answer that reports a problem
-    needs a high or medium finding of that category (so the review fails): otherwise it is a reviewer fault,
-    never a pass."""
+    """As ``parse_verdict``; when checklist questions were asked (``required``: id -> category), the ve..."""
     value = extract_final_json(text)
     if value is not None:
         if not isinstance(value, dict):
@@ -691,7 +649,8 @@ Diff under review:
 {fence}
 
 End your answer with ONE JSON object and nothing after it:
-{{"checklist": {{{schema}}}, "extra_findings": [{{"severity": "high" | "medium", "category": {categories}, "path": "...", "message": "..."}}]}}
+{{"checklist": {{{schema}}}, "extra_findings": [{{"severity": "high" | "medium",
+"category": {categories}, "path": "...", "message": "..."}}]}}
 Leave "extra_findings" empty unless one of the checklist answers has `"problem": true` (every `"problem": true`
 answer must include a matching high or medium finding of that category).
 """
@@ -769,29 +728,7 @@ class Reviewer:
         raised: Sequence[Prior] = (), adjudicator: AgentAdapter | None = None,
         fix_forward: FixForward | None = None,
     ) -> ReviewResult:  # fmt: skip
-        """``delta`` (two tree-ish ids): an incremental review of just what changed between them (SPEC §5.1,
-        keeping up with the base); the evidence is marked so that it does not count as a review round.
-
-        ``previous``, ``since``: a later round: the blocking findings of the round before, and the head that
-        round reviewed. The reviewer then also gets the change since that head, and a new medium finding about
-        code outside it is lowered (``limit_to_delta``). Not used with ``delta``: that is no round.
-
-        ``rework_only``: the reviewer already reviewed ``since`` on this base: the prompt shows just the change
-        since then (and the open findings), not the whole change again. Needs the delta to be readable; else the
-        whole change is shown.
-
-        ``late``: this is review round ``LATE_ROUND`` or later of the ticket (``limit_to_delta``), with ``raised``
-        the blocking findings of all its earlier rounds. It applies without a readable delta too (a family that
-        missed the earlier rounds, a delta too large to show): the late rule does not look at the delta.
-
-        ``adjudicator``: in a late round shown just the rework (``rework_only`` with a readable delta), a new high
-        finding about code the round did not change (``new_outside_round``) neither blocks at once nor passes
-        silently: this agent judges them all in one ``adjudicate`` run. Upheld (or not answered) it stays high;
-        withdrawn it is a low follow-up for the pull request, and the evidence and a gate decision say so.
-
-        ``fix_forward``: the ticket's change is merged and this candidate fixes its failed live acceptance; the prompt
-        opens with the gate's note saying so (``FixForward.note``), so the reviewer judges the fix, not the parts of
-        the ticket the base already holds."""
+        """``delta`` (two tree-ish ids): an incremental review of just what changed between them; the evide..."""
         family = agent.capabilities().family
         since_text, since_delta = "", None
         if since and since != head and delta is None:
@@ -840,7 +777,8 @@ class Reviewer:
                 f'"{e.id}": {{"problem": true | false, "note": "..."}}' for e in checklist
             )
             target_tail = '"path": "...", "message": "..."}]}'
-            assert target_tail in rendered_prompt, "closing schema tail missing in PROMPT"
+            if target_tail not in rendered_prompt:
+                raise RuntimeError("closing schema tail missing in PROMPT")
             rendered_prompt = rendered_prompt.replace(
                 target_tail,
                 f'"path": "...", "message": "..."}}], "checklist": {{{checklist_schema}}}}}',
@@ -867,11 +805,9 @@ class Reviewer:
             {"stage": REVIEW, "agent": agent.name, **cost_fields(result.usage)},
         )
         if result.end_reason is EndReason.NOT_LOGGED_IN:
-            # The login ran out during the review: a wait for the renewed login, not a fault of the reviewer.
             raise LoginUnavailable(f"{agent.name}: the login ran out during the review")
         said = quota.words(result)
         if quota.hit(result):
-            # Out of quota: the family waits for its reset, which is neither a defect nor a fault of the reviewer.
             self.ledger.record(EventKind.GATE_DECISION, ticket_id, {"gate": REVIEW, "decision": "out_of_quota",
                                                                     "family": family, "note": said[:500]})  # fmt: skip
             return ReviewResult(Outcome.OUT_OF_QUOTA, family, note=said)
@@ -909,7 +845,6 @@ class Reviewer:
             head,
             Verdict.PASS if passed else Verdict.FAIL,
             family=family,
-            # Blocking findings first, so the ones kept are the ones that count (checklist blocks, hits).
             detail={"findings": [f.__dict__ for f in sorted(findings, key=lambda f: f.severity not in BLOCKING)][:50],
                     "agent": agent.name,
                     **({"incremental": True} if delta else {}),
@@ -934,8 +869,7 @@ class Reviewer:
         files: Mapping[str, bytes] | None,
         final_text: str,
     ) -> tuple[str, tuple[Finding, ...], Answers] | None:
-        """Self-heal a completed review that produced a valid verdict + findings JSON object but omitted or left
-        incomplete the ``checklist`` map, avoiding a wasted 5-minute ``reviewer_fault`` rerun."""
+        """Self-heal a completed review that produced a valid verdict + findings JSON object but omitted or..."""
         recovered = _extract_partial_verdict(final_text)
         if recovered is None:
             return None
@@ -945,8 +879,6 @@ class Reviewer:
             if f.severity in BLOCKING and f.category not in blocking_by_cat:
                 blocking_by_cat[f.category] = f
 
-        # 1. If the reviewer already rejected the change with blocking findings, synthesize missing checklist slots
-        #    directly from the blocking findings so the real defects go back to the writer immediately (0 extra calls).
         if verdict == "fail" and blocking_by_cat:
             answers: Answers = {}
             for cid, cat in asked.items():
@@ -958,9 +890,11 @@ class Reviewer:
                     answers[cid] = {"problem": False, "note": "no blocking finding reported in this category"}
             return verdict, findings, answers
 
-        # 2. For a passing review with missing checklist answers, run one lightweight 90s follow-up asking ONLY the
-        #    unanswered checklist entries so every signed blocking question is explicitly answered by the model.
-        missing_entries = [e for e in checklist_entries if e.id not in partial or (partial[e.id]["problem"] and e.category not in blocking_by_cat)]
+        missing_entries = [
+            e
+            for e in checklist_entries
+            if e.id not in partial or (partial[e.id]["problem"] and e.category not in blocking_by_cat)
+        ]
         if not missing_entries:
             return verdict, findings, partial
         schema = ", ".join(f'"{e.id}": {{"problem": true | false, "note": "..."}}' for e in missing_entries)
@@ -1046,9 +980,7 @@ class Reviewer:
         findings: Sequence[Finding], picked: Sequence[int], since: str, family: str,
         files: Mapping[str, bytes] | None,
     ) -> tuple[tuple[Finding, ...], dict[str, object]]:  # fmt: skip
-        """One ``adjudicate`` run over the findings at ``picked`` (see ``review``'s ``adjudicator``): the findings
-        with the withdrawn ones lowered, and what was decided (for the evidence). An adjudicator that cannot run or
-        does not answer leaves every one of them high, as the reviewer said; that too is recorded."""
+        """One ``adjudicate`` run over the findings at ``picked`` (see ``review``'s ``adjudicator``): the f..."""
         texts = [f"[{findings[i].severity}] {findings[i].path}: {findings[i].message}" for i in picked]
         try:  # where the ticket's whole change is, all its rounds: a finding there is the ticket's own code
             whole: Delta | None = parse_delta(self.mirror.diff(base, head, max_bytes=self.max_diff_bytes))
@@ -1086,10 +1018,7 @@ class Reviewer:
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
         findings: Sequence[str], disputes: Sequence[str], files: Mapping[str, bytes] | None = None,
     ) -> Adjudication:  # fmt: skip
-        """One read-only run that decides which of the numbered ``findings`` the writer's ``disputes`` rightly
-        object to. Not a review round and no evidence of a review; its cost is recorded as stage ``adjudicate``.
-        An answer that cannot be read, or a run that does not end well, leaves every finding upheld (``ran``
-        tells whether the adjudicator answered at all)."""
+        """One read-only run that decides which of the numbered ``findings`` the writer's ``disputes`` righ..."""
         diff = _prompt_diff(self.mirror.diff(base, head, max_bytes=self.max_diff_bytes))
         listing = "\n".join(f"F{n}: {text}" for n, text in enumerate(findings, 1))
         said = "\n".join(f"- {d}" for d in disputes)
@@ -1132,12 +1061,7 @@ class Reviewer:
         self, agent: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,
         analysis: str, earlier: Sequence[str], findings: Sequence[str], files: Mapping[str, bytes] | None = None,
     ) -> Triage | None:  # fmt: skip
-        """One read-only run in which an independent architect decides how a review that does not converge goes on
-        (``TRIAGE``): the numbered ``findings`` are the current candidate's blocking ones, ``earlier`` what the
-        stuck rounds before it blocked on. Everything that came from a person or a model (the ticket, the analysis,
-        the findings) is masked and fenced as data. Not a review round and no evidence of a review; its cost is
-        recorded as stage ``triage``. ``None``: no usable answer (out of quota, a run that did not end well, or an
-        answer that does not follow the schema)."""
+        """One read-only run in which an independent architect decides how a review that does not converge..."""
         diff = _prompt_diff(self.mirror.diff(base, head, max_bytes=self.max_diff_bytes))
         shown_analysis = redact(analysis) or "(no analysis was made before work)"
         shown_earlier = redact("\n".join(earlier)) or "(none)"
@@ -1175,10 +1099,7 @@ class Reviewer:
     def ask_read_only(
         self, agent: AgentAdapter, ticket_id: str, head: str, prompt: str, hint: str, stage: str
     ) -> AgentResult:  # fmt: skip
-        """One read-only run of ``agent`` on a snapshot of ``head`` with ``prompt``. Not a review round and no
-        evidence of a review: the caller reads ``final_text`` itself (the autonomy shadow's rules referee,
-        gate/autonomy.py). Its cost is recorded as ``stage`` under no ticket (``for`` names it): it is not the
-        ticket's spending, so the ticket's cost stop and resume allowance never count it."""
+        """One read-only run of ``agent`` on a snapshot of ``head`` with ``prompt``."""
         room = self.rooms.open(Role.REVIEW)
         try:
             stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
@@ -1191,9 +1112,7 @@ class Reviewer:
         return result
 
     def _base_moved(self, base: str, since: str) -> bool:
-        """The earlier round's head was not built on ``base``: the base moved since and the gate merged it into
-        the change. Then "the change since the last round" would hold every commit of the base in between (other
-        people's work, shown as this ticket's), so the round is a full review of the change on its new base."""
+        """The earlier round's head was not built on ``base``: the base moved since and the gate merged it..."""
         return not self.mirror.is_ancestor(base, since)  # a commit it cannot read counts as moved: a full review
 
     @staticmethod

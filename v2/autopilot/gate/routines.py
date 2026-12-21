@@ -1,21 +1,4 @@
-"""Routines (SPEC §5 scheduler, routine plugin): the owner's recurring jobs, run as the owner on a schedule.
-
-Each routine names allow-listed owner commands (plugins/owner_run.py): an optional ``probe`` and the
-``run``. Every ``interval`` seconds the probe runs; exit 0 means there is work and the run starts, anything
-else means not now. Without a probe the run starts every interval. One run of a routine at a time, at most
-``max_per_day`` runs a day (UTC), a failed run is tried again after ``retry_seconds``. A failed run does not count
-toward ``max_per_day`` (a routine that fails every few minutes would otherwise use up its day and stop until UTC
-midnight); instead, from the ``BACKOFF_AFTER``-th failure in a row the wait doubles each time, up to
-``MAX_RETRY_SECONDS``, and a success resets it. Everything is kept in
-the ledger (pseudo ticket ``routine:<name>``), so a restart picks up a run that is still going.
-
-A probe answers with its exit code: 0 there is work, 1 (or 75: account busy) not now, anything else (or no
-answer) the probe itself failed, which counts as a failed run. A run is written to the ledger before it is
-started, so a crash or a slow helper never starts a second copy; a run whose state cannot be read is asked
-again on the next look and dropped after ``STALE_SECONDS``.
-
-Unlike before, a failure is news for the owner: once when a routine starts failing, once when it recovers.
-"""
+"""Routines: the owner's recurring jobs, run as the owner on a schedule."""
 
 from __future__ import annotations
 
@@ -54,11 +37,13 @@ def parse(raw: Mapping[str, Any], where: str = "routines") -> tuple[Routine, ...
         interval, per_day, retry = spec.get("interval"), spec.get("max_per_day", 0), spec.get("retry_seconds", 180)
         if not isinstance(run, str) or not run or not isinstance(probe, str):
             raise ValueError(f"{at}.run / probe: owner command names")
-        limits = (("interval", interval, 60), ("max_per_day", per_day, 0), ("retry_seconds", retry, 60))
-        for key, value, least in limits:
-            if isinstance(value, bool) or not isinstance(value, int) or value < least:
-                raise ValueError(f"{at}.{key}: whole seconds (or runs), at least {least}")
-        out.append(Routine(str(name), run, int(interval), probe, int(per_day), int(retry)))  # type: ignore[arg-type]
+        if isinstance(interval, bool) or not isinstance(interval, int) or interval < 60:
+            raise ValueError(f"{at}.interval: whole seconds (or runs), at least 60")
+        if isinstance(per_day, bool) or not isinstance(per_day, int) or per_day < 0:
+            raise ValueError(f"{at}.max_per_day: whole seconds (or runs), at least 0")
+        if isinstance(retry, bool) or not isinstance(retry, int) or retry < 60:
+            raise ValueError(f"{at}.retry_seconds: whole seconds (or runs), at least 60")
+        out.append(Routine(str(name), run, interval, probe, per_day, retry))
     return tuple(out)
 
 
@@ -117,9 +102,6 @@ class Routines:
                 self._probes.pop(routine.name, None)
             ok = seen.state == "done" and seen.exit == 0
             if phase == "probe" and (ok or (seen.state == "done" and seen.exit in (1, EX_TEMPFAIL))):
-                # A clean probe clears a failure it answers for: "nothing to do" any failure (nothing is left that
-                # failed), "there is work" one of the probe itself (a failed run stays failing, and keeps its longer
-                # wait, until a run passes). "Account busy" (75) says nothing either way.
                 clean = seen.exit == 1 or (ok and state.get("failed_phase") == "probe")
                 due = self._next_at.get(routine.name, now + routine.interval)
                 if clean and (state.get("failing") or state.get("failures")):
@@ -147,7 +129,6 @@ class Routines:
         return self._start(routine, state, "run", next_at=next_at)
 
     def _start_probe(self, routine: Routine, next_at: float) -> str:
-        # Read-only probes stay in memory while healthy so idle intervals do not append empty facts to the ledger.
         run_id, started = new_run_id(), self.clock()
         self._next_at[routine.name] = next_at
         self._probes[routine.name] = (run_id, started)
@@ -206,8 +187,7 @@ class Routines:
 
 
 def retry_after(routine: Routine, failures: int) -> int:
-    """Seconds before the next try after ``failures`` failures in a row: ``retry_seconds``, doubled for each failure
-    from the ``BACKOFF_AFTER``-th on, never more than an hour (unless ``retry_seconds`` itself is longer)."""
+    """Seconds before the next try after ``failures`` failures in a row: ``retry_seconds``, doubled for..."""
     doubled = routine.retry_seconds << min(max(0, failures - BACKOFF_AFTER + 1), 16)
     return max(routine.retry_seconds, min(MAX_RETRY_SECONDS, doubled))
 

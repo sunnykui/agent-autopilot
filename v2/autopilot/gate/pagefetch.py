@@ -1,18 +1,4 @@
-"""Reading a public web page that a ticket links to (SPEC §5.4 rule 13).
-
-Only the gate does this, and only for hosts the owner listed for the repository (``intake.read_hosts``). The
-page is untrusted text. The rules that keep it from being a way into the gate's network:
-
-* http and https only, the default ports only, no user name in the address;
-* the host name is resolved here, every address it resolves to must be a public one (no loopback, private,
-  link-local, metadata-service, multicast or reserved address), and the connection goes to the address that
-  was checked, so a name that answers differently a second time gains nothing;
-* a redirect is followed only within the same host (and never from https to http), at most 3 times; a redirect
-  to another host is usually a login page and is refused;
-* 15 seconds in all, at most 200 000 bytes, text-like content only; HTML is reduced to its text.
-
-Pages that need a login are not read: the answer says so.
-"""
+"""Reading a public web page that a ticket links to."""
 
 from __future__ import annotations
 
@@ -53,12 +39,10 @@ class Reply:
 
 
 Resolver = Callable[[str, int], Sequence[str]]
-#: (scheme, host, port, address checked, path with query, byte limit, seconds left) -> reply
 Sender = Callable[[str, str, int, str, str, int, float], Reply]
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
-# Local-use NAT64, Teredo and the discard prefix: tunnels and translators that can reach private hosts.
 _NOT_PUBLIC_V6 = tuple(ipaddress.ip_network(n) for n in ("64:ff9b:1::/48", "2001::/32", "100::/64"))
 MAX_ADDRESSES = 4  # addresses of one host that are tried in turn
 
@@ -99,8 +83,7 @@ def host_listed(host: str, patterns: Sequence[str]) -> bool:
 
 
 def valid_pattern(pattern: str) -> bool:
-    """A host name as written in the configuration: letters, digits, dots and dashes, optionally ``*.`` first.
-    An address, a port or a path is not a host name here."""
+    """A host name as written in the configuration: letters, digits, dots and dashes, optionally ``*.`` fir"""
     name = pattern[2:] if pattern.startswith("*.") else pattern
     labels = name.split(".")
     if len(labels) < 2 or not all(re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?", label) for label in labels):
@@ -109,8 +92,7 @@ def valid_pattern(pattern: str) -> bool:
 
 
 def _within(seconds: float, call: Callable[[], Sequence[str]]) -> Sequence[str]:
-    """``call()``, abandoned (its thread left to finish alone) when it takes longer than ``seconds``: a name
-    lookup cannot be interrupted any other way."""
+    """``call()``, abandoned (its thread left to finish alone) when it takes longer than ``seconds``: a..."""
     box: list[Sequence[str] | BaseException] = []
 
     def run() -> None:
@@ -163,8 +145,6 @@ class _Pinned(http.client.HTTPConnection):
 def _send(scheme: str, host: str, port: int, address: str, path: str, limit: int, seconds: float) -> Reply:
     deadline = time.monotonic() + seconds
     conn = _Pinned(host, port, address, max(0.1, seconds), scheme == "https")
-    # The socket timeout restarts at every byte, so a host that trickles headers or body would hold the gate for
-    # ever: an absolute timer shuts the socket at the deadline, whatever the read is blocked in.
     timer = threading.Timer(max(0.05, seconds), conn.abort)
     timer.daemon = True
     timer.start()
@@ -230,8 +210,7 @@ class PageFetcher:
 
 
     def _first_that_answers(self, url: _Url, addresses: Sequence[str], deadline: float) -> Reply:
-        """The page from the first checked address that connects (a dual-stack name may list an address this host
-        cannot reach first); only addresses of the checked list are ever tried."""
+        """The page from the first checked address that connects (a dual-stack name may list an address thi..."""
         failure = PageRefused("the page could not be read")
         for address in addresses[:MAX_ADDRESSES]:
             left = deadline - time.monotonic()

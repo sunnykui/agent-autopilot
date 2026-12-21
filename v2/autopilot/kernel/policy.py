@@ -1,15 +1,4 @@
-"""Repo policy handling: pure data in, a decision out.
-
-The repo policy file is untrusted input written by whoever can merge to the
-repo. Rules (SPEC §4.3):
-
-* It is data only. Unknown fields and host-only options (anything that would be
-  executed) are errors.
-* When it changes, pure tightenings take effect at once; loosenings keep the
-  previously confirmed, stricter value until the owner confirms.
-* If a change cannot be classified, or there is no confirmed version yet, the
-  repo stops taking tickets and the owner is asked.
-"""
+"""Repo policy handling: pure data in, a decision out."""
 
 from __future__ import annotations
 
@@ -21,12 +10,7 @@ from .config import Change, Layer, LayerInput, Resolved, Schema, Value, digest_o
 
 @dataclass(frozen=True)
 class PolicyDecision:
-    """What to run with while a repo policy change awaits confirmation.
-
-    ``effective`` holds the values to run with. ``pending`` lists options whose
-    proposed (looser) value is held back. ``paused`` means the repo must not
-    take new tickets; ``reasons`` says why in plain words.
-    """
+    """What to run with while a repo policy change awaits confirmation."""
 
     effective: Mapping[str, Value]
     pending: tuple[str, ...]
@@ -51,15 +35,10 @@ def decide(
     *,
     label: str = "repo policy",
 ) -> PolicyDecision:
-    """Compare the proposed repo policy with the owner-confirmed one.
-
-    ``base_layers`` are the layers below the repo policy (host config). Raises
-    ``ConfigError`` when the proposed policy is not valid data.
-    """
+    """Compare the proposed repo policy with the owner-confirmed one."""
     new = _resolve(schema, base_layers, proposed, label)
     digest = policy_digest(proposed)
     if confirmed is None:
-        # Nothing from an unconfirmed policy takes effect: run on the lower layers only.
         return PolicyDecision(
             effective=schema.resolve(list(base_layers)).values,
             pending=(),

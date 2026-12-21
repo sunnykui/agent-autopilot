@@ -67,25 +67,129 @@ def user_systemctl(cfg, *args):
                           capture_output=True, text=True, timeout=30, check=False)
 
 
-def build_script(run, lock_path=None, wait=LOCK_WAIT, timeout=None):
-    """The shell text a run executes. The exit code is written on any way out (renamed in place, never half
-    written); a run killed outright at its time limit leaves none and reads as lost. With ``lock_path``, the
-    command starts only once it holds that lock (held until it and everything it started has ended); a wait
-    that runs out is exit 75, a lock that cannot be opened is exit 74 (the command never runs unlocked). With
-    ``timeout``, the command (not the wait) gets that many seconds, then its whole process group is ended
-    before the lock is let go."""
-    take = ""
+_RUNNER_PY = """
+import errno, fcntl, os, signal, subprocess, sys, time
+
+cmd, lock_path, wait_s, timeout_s, grace_s, ex_unusable, ex_tempfail = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7])
+)
+run_dir = os.environ["AP_RUN_DIR"]
+cwd = os.environ["AP_CWD"]
+
+def write_exit(code: int) -> None:
+    tmp = os.path.join(run_dir, "exit.tmp")
+    dst = os.path.join(run_dir, "exit")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(f"{code}\\n")
+    os.replace(tmp, dst)
+
+child = None
+
+class _Terminated(BaseException):
+    def __init__(self, sig: int) -> None:
+        super().__init__(sig)
+        self.sig = sig
+
+def kill_child_group() -> None:
+    if child is None or child.poll() is not None:
+        return
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if child.poll() is not None:
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+def on_signal(sig: int, _frame: object) -> None:
+    raise _Terminated(sig)
+
+lock_fd = None
+SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+for _sig in SIGNALS:
+    signal.signal(_sig, on_signal)
+
+code = 1
+try:
+    try:
+        os.chdir(cwd)
+    except OSError:
+        code = 97
+        sys.exit(97)
+
     if lock_path:
-        take = (f"exec 9>{shlex.quote(lock_path)} || exit {EX_LOCK_UNUSABLE}; "
-                f"flock -w {int(wait)} 9 || exit {EX_TEMPFAIL}; ")
-    body = f"({run})"
-    if timeout:
-        body = f"timeout -k {KILL_GRACE} {int(timeout)} bash -c {shlex.quote(run)}"
-    # A TERM (the unit's time limit or "stop") ends the run as 143: the trap would otherwise read the stale status
-    # of the last finished step, and a run cut short would read as a success.
-    return ('trap \'exit 143\' TERM HUP INT; '
-            'trap \'echo $? >"$AP_RUN_DIR/exit.tmp" && mv -f "$AP_RUN_DIR/exit.tmp" "$AP_RUN_DIR/exit"\' EXIT; '
-            f'cd "$AP_CWD" || exit 97; {take}{body} >"$AP_RUN_DIR/output.log" 2>&1')
+        try:
+            lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        except OSError:
+            code = ex_unusable
+            sys.exit(ex_unusable)
+        deadline = time.monotonic() + max(0, wait_s)
+        acquired = False
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except OSError as err:
+                if err.errno not in (errno.EACCES, errno.EAGAIN):
+                    code = ex_unusable
+                    sys.exit(ex_unusable)
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+        if not acquired:
+            code = ex_tempfail
+            sys.exit(ex_tempfail)
+
+    log_path = os.path.join(run_dir, "output.log")
+    with open(log_path, "wb") as log_fh:
+        child = subprocess.Popen(["/bin/bash", "-c", cmd], stdout=log_fh, stderr=subprocess.STDOUT, process_group=0)
+        try:
+            code = child.wait(timeout=timeout_s if timeout_s > 0 else None)
+        except subprocess.TimeoutExpired:
+            kill_child_group()
+            code = 124
+        if code < 0:
+            code = 128 + (-code)
+except _Terminated as term:
+    for _sig in SIGNALS:
+        signal.signal(_sig, signal.SIG_IGN)
+    code = 128 + term.sig
+    kill_child_group()
+finally:
+    write_exit(code)
+    if lock_fd is not None:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            os.close(lock_fd)
+sys.exit(code)
+"""
+
+
+def build_script(run, lock_path=None, wait=LOCK_WAIT, timeout=None):
+    """Pure Python 3.12 stdlib supervisor command (fcntl.flock + process-group timeout, zero flock/timeout CLI
+    or login-shell profile pollution). Atomically writes ``$AP_RUN_DIR/exit`` on every exit path."""
+    args = [
+        "python3", "-I", "-c", _RUNNER_PY,
+        str(run),
+        str(lock_path or ""),
+        str(int(wait)),
+        str(int(timeout) if timeout else 0),
+        str(int(KILL_GRACE)),
+        str(int(EX_LOCK_UNUSABLE)),
+        str(int(EX_TEMPFAIL)),
+    ]
+    return "exec " + " ".join(shlex.quote(a) for a in args)
 
 
 def lock_file(cfg, command):
@@ -125,7 +229,7 @@ def start(cfg, name, run_id, pairs):
             "-p", "KillMode=control-group", "--setenv", f"AP_CWD={command['cwd']}"]
     for key, value in env.items():
         argv += ["--setenv", f"{key}={value}"]
-    argv += ["/bin/bash", "-lc", script]
+    argv += ["/bin/bash", "-c", script]
     done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
     if done.returncode != 0:
         os.rmdir(run_dir)

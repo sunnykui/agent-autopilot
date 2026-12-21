@@ -1,13 +1,4 @@
-"""The owner's approval entry on the host (SPEC §3): the only way past the three kinds of stop.
-
-The owner asks the gate for a request (``autopilot approve ask``). It is a short text naming the
-category, the repository, the target, exactly what is approved (a commit, a digest, a ticket in a given
-state), a random nonce and an expiry. The owner signs that text on another device with their own SSH key
-(``ssh-keygen -Y sign -n autopilot-approval``) and hands the signature back (``autopilot approve give``).
-The host keeps only public keys, in an OpenSSH ``allowed_signers`` file. A request is good for one use,
-before it expires, and only for the subject it names; whoever acts on it checks that the subject still
-holds. GitHub comments and labels can never approve anything.
-"""
+"""The owner's approval entry on the host: the only way past the three kinds of stop."""
 
 from __future__ import annotations
 
@@ -32,22 +23,17 @@ SSH_KEYGEN = "/usr/bin/ssh-keygen"
 
 IRREVERSIBLE, RULES, UNCONVERGED = "irreversible", "rules", "unconverged"
 CATEGORIES = (IRREVERSIBLE, RULES, UNCONVERGED)
-# What each action may approve: merging is for the first two kinds, the rest for work that did not converge.
 ACTIONS = {
-    # Only rule changes: in the first version the owner merges a migration by hand (SPEC §6.4).
     "merge": (RULES,),
     "resume": (UNCONVERGED,),
     "resume-fresh": (UNCONVERGED,),
     "release": (UNCONVERGED,),
     "adopt": (UNCONVERGED,),
-    # The month's checklist batch (SPEC §7): checks that start or stop blocking change the rules.
     "checklist": (RULES,),
-    # The quality brake (SPEC §6.5): hold merging stopped, let it go whatever the signals say, or hand it back.
     "brake-stop": (RULES,),
     "brake-go": (RULES,),
     "brake-auto": (RULES,),
 }
-# A checklist batch is shown in full: at most one entry per category, each with its question and examples.
 WHAT_CHARS = {"checklist": 6000}
 _KEY = "approval:"
 
@@ -132,14 +118,11 @@ def _what(action: str, what: str) -> str:
 
 
 def _unshown(c: str) -> bool:
-    # Not "Cn" (unassigned): which code points are assigned depends on the Unicode version, and the owner's device
-    # (tools/approve_remote.sh) must refuse exactly what this refuses.
     return unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Zl", "Zp")
 
 
 def _clean(value: str, field: str, limit: int = 300) -> str:
-    """Refused, never cut: the owner signs exactly what they read. No control or format character (C0, C1, DEL,
-    bidi overrides, zero-width marks) and no line or paragraph separator: none can make the text read otherwise."""
+    """Refused, never cut: the owner signs exactly what they read."""
     if not value or any(_unshown(c) for c in value) or len(value) > limit:
         raise ApprovalError(f"{field} cannot go into an approval ({len(value)} characters): {value[:60]!r}")
     return value

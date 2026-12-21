@@ -1,7 +1,4 @@
-"""The gate's side of the owner's allow-listed commands (install/owner_run.py runs them as the owner).
-
-The gate names a command and a run id; the command text lives in a root-owned file it cannot change.
-"""
+"""The gate's side of the owner's allow-listed commands (install/owner_run.py runs them as the owner)."""
 
 from __future__ import annotations
 
@@ -19,9 +16,11 @@ class OwnerRunner:
     command: Sequence[str] = ("sudo", "-n", "/usr/local/libexec/autopilot-owner-run")
 
     def _call(self, *args: str) -> dict[str, Any]:
+        if any("\x00" in str(a) for a in (*self.command, *args)):
+            raise OwnerRunError("NUL byte not permitted in owner command arguments")
         try:
             done = subprocess.run([*self.command, *args], capture_output=True, text=True, timeout=90, check=False)
-        except (OSError, subprocess.SubprocessError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
             raise OwnerRunError(f"helper not reachable: {error}") from error
         if done.returncode != 0:
             raise OwnerRunError((done.stderr or done.stdout).strip()[-300:] or f"exit {done.returncode}")

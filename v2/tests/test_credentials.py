@@ -134,7 +134,7 @@ class NoTokenInAnyRoomTest(unittest.TestCase):
                 "[gate]\n"
                 f'ledger = "{root}/ledger.db"\nmirrors = "{root}/mirrors"\n'
                 f'forge = {{ plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "{token_file}" }}\n'
-                'isolation = { plugin = "autopilot.plugins.isolation_local:LocalIsolation" }\n'
+                'isolation = { plugin = "tests.isolation_local:LocalIsolation" }\n'
                 f'notifier = {{ plugin = "autopilot.plugins.notify_log:LogNotifier", path = "{root}/notices.log" }}\n'
                 '[team]\nwriter = "claude"\nreviewers = ["codex"]\n'
                 f'agents = "{V2 / "install" / "agents.example.toml"}"\n'

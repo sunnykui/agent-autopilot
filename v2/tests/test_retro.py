@@ -19,8 +19,8 @@ from autopilot.gate.retro import (
     scope_of,
 )
 from autopilot.kernel.ledger import Ledger, Verdict
-from autopilot.plugins.fakes import FakeAgent
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests.fakes import FakeAgent
+from tests.isolation_local import LocalIsolation
 
 
 class LessonTest(unittest.TestCase):

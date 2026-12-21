@@ -1,19 +1,4 @@
-"""Dependency files that change what runs on every machine that installs the project (SPEC §5 rule 14).
-
-A change to a dependency manifest or lock file is a supply-chain risk when it:
-
-* adds or changes an install-time script (``preinstall``, ``install``, ``postinstall``, ``prepare``; a build
-  script in ``Cargo.toml``; a lock entry that runs code on install),
-* takes a dependency from a git, http, file or link source instead of the registry,
-* adds an override (``overrides``, ``resolutions``, a ``replace`` or ``[patch]`` entry) that swaps what a
-  name means,
-* touches a file that runs code when the project is built or installed (``setup.py``, ``setup.cfg``, a Cargo
-  ``build.rs``, a new Python build backend).
-
-Each sign is returned as one line (``path: what``). The flow asks two review families for such a change and
-tells the reviewers why. The scan fails closed: a dependency file whose change cannot be read, a manifest
-that does not parse, or a link or submodule where a file should be, is itself the signal.
-"""
+"""Dependency files that change what runs on every machine that installs the project."""
 
 from __future__ import annotations
 

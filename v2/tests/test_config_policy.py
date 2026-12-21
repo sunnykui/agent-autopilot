@@ -25,7 +25,6 @@ SCHEMA = Schema(
             minimum=1,
             maximum=12,
             stricter=Stricter.LOWER,
-            tunable=True,
             settable_in=ANY_LAYER,
         ),
         Option(
@@ -51,7 +50,6 @@ SCHEMA = Schema(
             "standard",
             "model tier",
             choices=("standard", "high"),
-            tunable=True,
             settable_in=ANY_LAYER,
         ),
         Option("deploy.command", Kind.STR, "", "deploy command template"),
@@ -72,14 +70,13 @@ class LayeringTest(unittest.TestCase):
         resolved = SCHEMA.resolve(
             [
                 host({"review.max_rounds": 5, "deploy.command": "deploy {digest}"}),
-                repo({"review.max_rounds": 4}),
-                LayerInput(Layer.OVERRIDE, "risk:high", {"model.tier": "high"}),
+                repo({"review.max_rounds": 4, "model.tier": "high"}),
             ]
         )
         self.assertEqual(resolved.values["review.max_rounds"], 4)
         self.assertEqual(resolved.sources["review.max_rounds"].label, "policy.yml")
         self.assertEqual(resolved.sources["intake.require_label"].layer, Layer.DEFAULT)
-        self.assertIn('model.tier = "high"  [override: risk:high]', resolved.explain())
+        self.assertIn('model.tier = "high"  [repo: policy.yml]', resolved.explain())
 
     def test_layers_must_be_ordered(self) -> None:
         with self.assertRaises(ConfigError):
@@ -108,9 +105,8 @@ class LayeringTest(unittest.TestCase):
     def test_options_are_host_only_unless_opened_explicitly(self) -> None:
         schema = Schema((Option("anything", Kind.STR, "", "undeclared scope"),))
         schema.resolve([host({"anything": "x"})])
-        for layer in (Layer.REPO, Layer.OVERRIDE):
-            with self.subTest(layer=layer), self.assertRaises(ConfigError):
-                schema.resolve([LayerInput(layer, "x", {"anything": "x"})])
+        with self.assertRaises(ConfigError):
+            schema.resolve([LayerInput(Layer.REPO, "x", {"anything": "x"})])
 
     def test_default_must_be_valid(self) -> None:
         with self.assertRaises(ConfigError):
@@ -140,8 +136,7 @@ class LayeringTest(unittest.TestCase):
             with self.subTest(key=key, old=old, new=new):
                 self.assertIs(SCHEMA.classify(key, old, new), expected)  # type: ignore[arg-type]
 
-    def test_tunable_keys_and_reference(self) -> None:
-        self.assertEqual(SCHEMA.tunable_keys(), {"review.max_rounds", "model.tier"})
+    def test_reference_describes_every_option(self) -> None:
         self.assertEqual(len(SCHEMA.describe()), len(SCHEMA.options))
 
 

@@ -1,13 +1,4 @@
-"""The built-in option registry: every configurable item, declared once (SPEC §4.4).
-
-Each entry states its type, default, range, which layers may set it, which
-direction is "stricter" and what changing it affects. Adding an option means
-adding one entry here; nothing else needs to know the key exists.
-
-Options a repository's own policy may set are marked ``ANY_LAYER``. Everything
-that names a location on the host or bounds the host's resources stays
-host-only. Nothing in this file is ever executed.
-"""
+"""The built-in option registry: every configurable item, declared once."""
 
 from __future__ import annotations
 
@@ -17,11 +8,9 @@ RISK_CLASSES = ("normal", "high")
 
 HIGH_RISK_DIRS = ("auth", "authn", "authz", "oauth", "login", "session", "sessions", "permissions", "acl", "billing",
                   "payment", "payments", "invoice", "invoices", "security", "crypto", "secrets", "migrations",
-                  # v1's money / access-control / privacy directories (the shadow run found v2 missing them)
                   "credits", "credit", "wallet", "pricing", "stripe", "subscriptions", "admin-access", "rbac",
                   "throttle", "guards", "cors", "consent", "privacy", "gdpr", "pii")
 
-# The phrases a ticket names its prerequisites with, by default (option intake.prerequisite_patterns).
 PREREQUISITE_PATTERNS = (r"\bdepends\s+on", r"\bblocked\s+by", r"^[\s*>-]*after")
 
 BUILTIN = Schema(
@@ -154,8 +143,6 @@ BUILTIN = Schema(
             settable_in=ANY_LAYER,
         ),
         # -- autonomy ---------------------------------------------------------
-        # Host-only: each one lets the gate decide where it would otherwise stop for the owner, so a repository's
-        # own policy (anyone who can push to it) cannot turn it on. The stops of SPEC §3 stay as they are.
         Option(
             "autonomy.decide_ambiguities",
             Kind.BOOL,
@@ -174,8 +161,6 @@ BUILTIN = Schema(
             " instead of waiting for the owner. Removing the label lets it be picked up again.",
             stricter=Stricter.FALSE,
         ),
-        # The autonomy shadow (gate/autonomy.py): what the gate WOULD decide at a stop for the owner, recorded next
-        # to what the owner did. This version acts on nothing: "on" is read as "shadow" (on is not enabled yet).
         Option(
             "autonomy.rules_auto",
             Kind.STR,
@@ -412,7 +397,6 @@ BUILTIN = Schema(
             minimum=60,
             maximum=14400,
             stricter=Stricter.LOWER,
-            tunable=True,
             settable_in=ANY_LAYER,
         ),
         Option(
@@ -423,7 +407,6 @@ BUILTIN = Schema(
             minimum=60,
             maximum=7200,
             stricter=Stricter.LOWER,
-            tunable=True,
             settable_in=ANY_LAYER,
         ),
         Option(
@@ -434,7 +417,6 @@ BUILTIN = Schema(
             minimum=30,
             maximum=14400,
             stricter=Stricter.LOWER,
-            tunable=True,
             settable_in=ANY_LAYER,
         ),
         Option(
@@ -445,7 +427,6 @@ BUILTIN = Schema(
             minimum=0,
             maximum=5,
             stricter=Stricter.LOWER,
-            tunable=True,
             settable_in=ANY_LAYER,
         ),
         # -- quality brake and doctor (SPEC §6.5) ---------------------------------
@@ -524,7 +505,6 @@ BUILTIN = Schema(
             minimum=60,
             maximum=7200,
             stricter=Stricter.LOWER,
-            tunable=True,
             settable_in=ANY_LAYER,
         ),
         Option(
@@ -562,22 +542,6 @@ BUILTIN = Schema(
             stricter=Stricter.TRUE,
         ),
         # -- talking to the owner ---------------------------------------------
-        Option(
-            "notify.digest_hour",
-            Kind.INT,
-            9,
-            "Local hour at which the daily digest is sent.",
-            minimum=0,
-            maximum=23,
-        ),
-        Option(
-            "notify.owner_idle_days",
-            Kind.INT,
-            3,
-            "Days without an owner reaction after which the digest pins a reminder (nothing is released).",
-            minimum=1,
-            maximum=30,
-        ),
         Option(
             "notify.issue_comments",
             Kind.BOOL,
@@ -624,16 +588,6 @@ BUILTIN = Schema(
             minimum=30,
             maximum=3600,
         ),
-        # -- verification -----------------------------------------------------
-        Option(
-            "verify.undetermined_minutes",
-            Kind.INT,
-            30,
-            "Total time production verification may stay 'cannot tell' before it is treated as unverified.",
-            minimum=5,
-            maximum=240,
-            stricter=Stricter.LOWER,
-        ),
         # -- retrospective ----------------------------------------------------
         Option(
             "retro.max_minutes",
@@ -642,16 +596,6 @@ BUILTIN = Schema(
             "Longest per-ticket retrospective.",
             minimum=1,
             maximum=30,
-            stricter=Stricter.LOWER,
-            tunable=True,
-        ),
-        Option(
-            "retro.max_cost_share",
-            Kind.FLOAT,
-            0.05,
-            "Largest share of a ticket's cost its retrospective may spend.",
-            minimum=0.0,
-            maximum=0.25,
             stricter=Stricter.LOWER,
         ),
         Option(
@@ -662,7 +606,6 @@ BUILTIN = Schema(
             minimum=1,
             maximum=12,
             stricter=Stricter.LOWER,
-            tunable=True,
         ),
         Option(
             "retro.auto_apply_checklist",
@@ -680,7 +623,6 @@ BUILTIN = Schema(
             minimum=1,
             maximum=50,
             stricter=Stricter.LOWER,
-            tunable=True,
         ),
         Option(
             "retro.dream_max_minutes",
@@ -690,7 +632,6 @@ BUILTIN = Schema(
             minimum=1,
             maximum=30,
             stricter=Stricter.LOWER,
-            tunable=True,
         ),
     )
 )

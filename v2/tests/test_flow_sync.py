@@ -9,8 +9,8 @@ from autopilot.gate.flow import MAX_BASE_RED_WAITS, MAX_BASE_SYNCS, Step, Ticket
 from autopilot.kernel.interfaces import AgentResult, Budget, CheckState, EndReason, Sandbox, TaskPackage
 from autopilot.kernel.ledger import EventKind, Verdict
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeAgent
 from tests import test_flow
+from tests.fakes import FakeAgent
 from tests.test_flow import CALC, PASS, REPO, ScriptedReviewer, git
 
 # Two functions far enough apart that two tickets changing one each merge without a conflict.

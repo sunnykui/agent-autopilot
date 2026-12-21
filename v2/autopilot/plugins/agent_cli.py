@@ -1,27 +1,4 @@
-"""Coding-agent adapter described by configuration (SPEC §4.4: adding a CLI is a config file).
-
-A spec says how to start the CLI in a room, how the prompt goes in (always on
-stdin), and where in its machine-readable output the final text, the usage and
-the error signal are. Output is either one JSON document or JSON lines; both
-are read as a list of events, and each field is taken from the last event that
-matches a filter::
-
-    [agents.claude]
-    family = "anthropic"
-    login = "claude"
-    write = ["claude", "-p", "--output-format", "json", "--permission-mode", "bypassPermissions"]
-    read_only = ["claude", "-p", "--output-format", "json", "--permission-mode", "plan"]
-    output = "json"
-    final_text = { path = "result" }
-    failed = { path = "is_error" }
-    usage = { input = "usage.input_tokens", output = "usage.output_tokens", cost = "total_cost_usd" }
-    [[agents.claude.errors]]
-    pattern = "(?i)rate limit|usage limit"
-    reason = "quota"
-
-Nothing in a spec is shell text: ``write`` and ``read_only`` are argument lists.
-The spec is host configuration (it is executed), never repository policy.
-"""
+"""Coding-agent adapter described by configuration."""
 
 from __future__ import annotations
 
@@ -34,6 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from autopilot.kernel.config import ConfigError
 from autopilot.kernel.interfaces import (
     AgentCapabilities,
     AgentResult,
@@ -63,7 +41,7 @@ def _strip_startup_noise(text: str) -> str:
     return "\n".join(kept).strip()
 
 
-class SpecError(ValueError):
+class SpecError(ConfigError, ValueError):
     """The adapter configuration is invalid."""
 
 
@@ -100,15 +78,10 @@ class CliSpec:
     login: str = ""
     failed: Pick | None = None
     usage: Mapping[str, Pick] = field(default_factory=dict)  # input, output, total, cost, cache_read, cache_write
-    # USD per million tokens (input, output, cache_read, cache_write): public list prices, kept current by the
-    # operator. Used only when the CLI reports no cost; the result is marked as an estimate.
     price: Mapping[str, float] = field(default_factory=dict)
     input_includes_cache: bool = False  # the CLI's input count already contains the cache reads (Codex does)
     errors: tuple[ErrorRule, ...] = ()
     login_margin_seconds: int = 300
-    # How long the shared login must still be valid to start: one typical run, not the longest one allowed. The
-    # owner's login renews only when it is nearly spent, so asking for the whole budget turned rooms away for
-    # most of every hour; a run that outlives the login ends "not logged in" and waits for the renewed one.
     login_min_seconds: int = 1200
 
 
@@ -286,30 +259,18 @@ class CliAgent:
             detail = "the CLI printed a truncated JSONL event stream"
         elif outcome.exit_code == 0 and not events:
             detail = "the CLI printed no machine-readable result"
-        # Classified from what the CLI said, in the order the rules are written; otherwise it crashed.
         said = f"{clean_stderr}\n{failure_words}\n{final_text}\n{_tail(outcome.stdout)}"
-        # A quota rule reads the CLI's own words only: its error output, the failure it reported, and (when it
-        # reported one) its final text. What a tool printed or the model quoted is in the rest of stdout.
         reported = failure_words or (final_text if said_failed else "")
         own = f"{clean_stderr}\n{reported}"
         if not events:
             own += f"\n{_tail(outcome.stdout)}"  # no event stream: stdout is the CLI's plain text
-        # So does a denial rule: a command the model ran prints its output into the event stream (a killed tsc,
-        # a source file, a git status), and words like "permission denied" or "approval" there are the work's own
-        # failure for the writer to handle, not a tool the CLI refused (meme-sticker#1861, 2026-12-10).
         for rule in spec.errors:
             words = own if rule.reason in (EndReason.QUOTA, EndReason.TOOL_DENIED) else said
             if rule.pattern.search(words):
                 if rule.reason in (EndReason.QUOTA, EndReason.TOOL_DENIED):
-                    # The CLI's own words: they say when the quota is back, or which tool was denied.
                     detail = words.strip()[-_TAIL:]
                 return AgentResult(rule.reason, usage, final_text, detail or rule.pattern.pattern)
-        # A CLI that reports its failure in its result and prints nothing on stderr (claude -p: is_error with
-        # "You've hit your Fable limit · resets 11am", app #307 2026-12-09) gave "exit 1" alone: no reason for the
-        # owner, and the built-in quota words (``quota.hit``) never saw what it said. Its own words are the reason.
         detail = detail.strip() or own.strip()[-_TAIL:]
-        # The CLI's own reported failure (``turn.failed``) leads: stderr is often only a start-up warning that
-        # would otherwise hide the real cause (meme-sticker#2060, 2026-12-12).
         if failure_words.strip() and failure_words.strip() not in detail:
             detail = f"{failure_words.strip()[:600]}\n{detail}"[:_TAIL * 2]
         return AgentResult(EndReason.CRASHED, usage, final_text, detail or f"exit {outcome.exit_code}")
@@ -317,27 +278,60 @@ class CliAgent:
     def _usage(self, events: Sequence[object]) -> Usage:
         if not self.spec.usage:
             return Usage(known=False, source=self.spec.name)
-        found = {key: pick.take(events) for key, pick in self.spec.usage.items()}
+        token_keys = ("input", "output", "total", "cache_read", "cache_write")
+        coherent_event: object | None = None
+        for event in reversed(events):
+            for k in token_keys:
+                pick = self.spec.usage.get(k)
+                if (
+                    pick is not None
+                    and all(_at(event, wk) == wv for wk, wv in pick.where.items())
+                    and _at(event, pick.path) is not None
+                ):
+                    coherent_event = event
+                    break
+            if coherent_event is not None:
+                break
+        found: dict[str, object] = {}
+        for key, pick in self.spec.usage.items():
+            if (
+                key in token_keys
+                and coherent_event is not None
+                and all(_at(coherent_event, wk) == wv for wk, wv in pick.where.items())
+            ):
+                found[key] = _at(coherent_event, pick.path)
+            else:
+                found[key] = pick.take(events)
 
         def count(key: str) -> int:
             value = found.get(key)
-            return value if isinstance(value, int) and not isinstance(value, bool) else 0
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
         cost = found.get("cost")
-        reported = float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+        reported = (
+            float(cost)
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost) and cost >= 0
+            else None
+        )
+        inp, out = count("input"), count("output")
+        read, write = count("cache_read"), count("cache_write")
+        if self.spec.input_includes_cache:
+            total_tokens = count("total") or (inp + out + write)
+        else:
+            total_tokens = count("total") or (inp + out + read + write)
         known = any(value is not None for value in found.values())
         source = "reported" if reported is not None else ""
-        if reported is None and known and self.spec.price:
+        if (reported is None or (reported == 0.0 and total_tokens > 0)) and known and self.spec.price:
             reported, source = self._list_price(count), "list_price"
         return Usage(
             known=known,
-            input_tokens=count("input"),
-            output_tokens=count("output"),
-            total_tokens=count("total") or count("input") + count("output"),
+            input_tokens=inp,
+            output_tokens=out,
+            total_tokens=total_tokens,
             cost_usd=reported,
             source=self.spec.name,
-            cache_read_tokens=count("cache_read"),
-            cache_write_tokens=count("cache_write"),
+            cache_read_tokens=read,
+            cache_write_tokens=write,
             cost_source=source,
         )
 
@@ -368,13 +362,12 @@ def _parse_events(stdout: bytes, kind: str) -> tuple[list[object], bool]:
     events: list[object] = []
     non_empty = [line.strip() for line in text.splitlines() if line.strip()]
     truncated = False
-    for idx, line in enumerate(non_empty):
+    for line in non_empty:
         if line.startswith("{"):
             try:
                 events.append(json.loads(line))
             except json.JSONDecodeError:
-                if idx == len(non_empty) - 1:
-                    truncated = True
+                truncated = True
     return events, truncated
 
 

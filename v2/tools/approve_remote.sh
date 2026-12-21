@@ -54,10 +54,18 @@ if [[ ! -s "$work/request" || ! "$id" =~ ^[0-9a-f]{8,64}$ ]]; then
 fi
 
 # What is shown is what is signed: a control or format character (carriage return, escape, C1, bidi override,
-# zero-width mark) could make the terminal show other text, so such a request is refused unread (perl: on macOS too;
-# the same classes as approvals._clean, never "unassigned", which differs between Unicode versions).
-if ! perl -e 'local $/; my $t = <STDIN>; utf8::decode($t) or exit 1;
-              exit($t =~ /(?!\n)[\p{Cc}\p{Cf}\p{Cs}\p{Co}\x{2028}\x{2029}]/ ? 1 : 0)' < "$work/request"; then
+# zero-width mark) could make the terminal show other text, so such a request is refused unread (pure Python 3
+# stdlib unicodedata; exact same classes as approvals._clean, zero perl dependency).
+if ! python3 -I -c '
+import sys, unicodedata
+raw = sys.stdin.buffer.read()
+try:
+    text = raw.decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(1)
+bad = {"Cc", "Cf", "Cs", "Co", "Zl", "Zp"}
+sys.exit(1 if any(c != "\n" and (unicodedata.category(c) in bad or c in ("\u2028", "\u2029")) for c in text) else 0)
+' < "$work/request"; then
     echo "the request holds control characters or is not UTF-8: not shown, not signed" >&2
     exit 65
 fi

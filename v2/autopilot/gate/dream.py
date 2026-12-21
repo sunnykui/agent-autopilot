@@ -1,17 +1,4 @@
-"""Offline memory consolidation ("Dreaming"): turns flat ticket lessons into a layered repository wiki.
-
-Four layers keep long-term memory sharp without bloating top-level prompts:
-
-1. Transcripts: raw immutable ledger events and the repository's live git mirror.
-2. Memory notes: per-ticket lessons recorded after rework (``gate/retro.py``).
-3. Memory representations: topic-scoped Markdown guides staged read-only at ``.autopilot-memory/<topic>.md``.
-4. Injected context: a compact formula card (``index.md``, strictly capped) shown upfront to analysts and writers,
-   pointing them to the topic guides they need for the modules they touch.
-
-Offline Dreaming runs outside the ticket critical path inside a read-only review room with the live base tree
-staged. Before calling a model, the gate runs a deterministic anchor audit against the base tree to flag lessons
-naming deleted files or removed symbols so stale architecture facts and wrong over-generalizations get retired.
-"""
+"""Offline memory consolidation (\"Dreaming\"): turns flat ticket lessons into a layered repository wiki."""
 
 from __future__ import annotations
 
@@ -533,11 +520,10 @@ class Dreamer:
     _ready_since: dict[str, float] = field(default_factory=dict, repr=False)
 
     def _peer_jitter_seconds(self, repo: str) -> float:
-        """Deterministic per-host stagger (0..180s) when peer sync is enabled so two idle hosts do not launch
-        duplicate expensive Dreaming runs in the exact same scheduler tick."""
+        """Deterministic per-host stagger (0..180s) when peer sync is enabled so two idle hosts do not laun..."""
         if self.sync_peer is None or not self.host_id or self.host_id == "local":
             return 0.0
-        digest = hashlib.sha256(f"{self.host_id}\0{repo}".encode("utf-8")).digest()
+        digest = hashlib.sha256(f"{self.host_id}\0{repo}".encode()).digest()
         return float(int.from_bytes(digest[:2], "big") % 180)
 
     def _resolve_base(self, repo: str) -> str | None:

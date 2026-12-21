@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import subprocess
 import tempfile
-import time
 import unittest
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from autopilot import wiring
-from autopilot.gate import checklist, tuning
-from autopilot.gate.flow_types import Step
+from autopilot.gate import checklist
 from autopilot.gate.mirror import Mirror
 from autopilot.gate.review import Outcome, Reviewer
 from autopilot.kernel.interfaces import (
@@ -26,11 +26,10 @@ from autopilot.kernel.interfaces import (
     Usage,
 )
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
-from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.states import State
 from autopilot.plugins.agent_cli import CliAgent, spec_from_mapping
-from autopilot.plugins.isolation_local import LocalIsolation
 from tests import test_flow
+from tests.isolation_local import LocalIsolation
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -50,7 +49,14 @@ class _FakeSandbox(Sandbox):
     def get(self, path: str, *, max_bytes: int) -> bytes:
         return b""
 
-    def run(self, argv: list[str], *, timeout_seconds: int, stdin: bytes = b"") -> RunOutcome:
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+        stdin: bytes = b"",
+    ) -> RunOutcome:
         return self._outcome
 
     def login(self, name: str, *, min_valid_seconds: int) -> None:
@@ -80,7 +86,9 @@ class _ScriptedAgent:
     def run(self, sandbox: Sandbox, task: TaskPackage, budget: Budget) -> AgentResult:
         text = self._replies[min(self.calls, len(self._replies) - 1)]
         self.calls += 1
-        return AgentResult(EndReason.COMPLETED, Usage(known=True, input_tokens=10, output_tokens=10, cost_usd=0.01), text)
+        return AgentResult(
+            EndReason.COMPLETED, Usage(known=True, input_tokens=10, output_tokens=10, cost_usd=0.01), text
+        )
 
 
 class WiringAndTuningRsiTest(unittest.TestCase):
@@ -93,7 +101,7 @@ class WiringAndTuningRsiTest(unittest.TestCase):
             f'mirrors = "{root}/mirrors"\n'
             'host_id = "vps2"\n'
             f'forge = {{ plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "{root}/t" }}\n'
-            'isolation = { plugin = "autopilot.plugins.isolation_local:LocalIsolation" }\n'
+            'isolation = { plugin = "tests.isolation_local:LocalIsolation" }\n'
             f'notifier = {{ plugin = "autopilot.plugins.notify_log:LogNotifier", path = "{root}/notices.log" }}\n'
             "[options]\n"
             '"host.max_load_per_cpu" = 100.0\n'
@@ -115,7 +123,7 @@ class WiringAndTuningRsiTest(unittest.TestCase):
             self.assertIsNotNone(gate.dreamer.sync_peer)
 
     def test_peer_sync_before_dream_prevents_duplicate_two_host_dream_cost(self) -> None:
-        """When peer host already consolidated and published MemoryBook, sync_peer imports it and skips 2nd model call."""
+        """Peer host consolidated MemoryBook -> sync_peer imports it and skips 2nd model call."""
         from autopilot.gate.dream import Dreamer, MemoryBook, record_memory
 
         with tempfile.TemporaryDirectory() as td:
@@ -167,44 +175,6 @@ class WiringAndTuningRsiTest(unittest.TestCase):
             self.assertEqual(dream_agent.calls, 0)
             self.assertIn("memory o/r: imported v1 from peer-vps", notes)
 
-    def test_tuning_layer_wires_into_build_and_rolls_back_on_weekly_patrol(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            host_path = self._write_host_toml(root)
-            ledger = Ledger(root / "ledger.db")
-            applied_at = time.time() - 8 * 86400
-            tuning.apply(
-                ledger, BUILTIN, "retro.dream_min_lessons", 3, old=6, segment="write", baseline=100.0, now=applied_at
-            )
-            gate = wiring.build(host_path)
-            assert gate.dreamer is not None
-            self.assertEqual(gate.dreamer.min_new_lessons, 3)
-
-            # Explicit host.toml option still overrides tuning.
-            host_explicit = self._write_host_toml(root, '"retro.dream_min_lessons" = 9\n')
-            gate_override = wiring.build(host_explicit)
-            assert gate_override.dreamer is not None
-            self.assertEqual(gate_override.dreamer.min_new_lessons, 9)
-
-            # Restore un-overridden host.toml, record 3 slower tickets in window -> weekly patrol rolls back.
-            self._write_host_toml(root)
-            gate2 = wiring.build(host_path)
-            assert gate2.reports is not None
-            for idx in range(1, 4):
-                tid = f"o/r#{idx}"
-                gate2.ledger.create_ticket(tid, "o/r")
-                gate2.ledger.move_ticket(tid, State.CLAIMED, slot_limit=3, reason="test")
-                gate2.ledger.move_ticket(tid, State.RELEASED, reason="done")
-                gate2.ledger.record(EventKind.FACT, tid, {"retro": {"seconds": {"write": 120.0}}})
-            gate2.reports.clock = lambda: time.time() + 60.0
-            page = gate2.reports.weekly_page(record=True, period="2026-12-29")
-            self.assertIsNone(tuning.current(gate2.ledger, "retro.dream_min_lessons"))
-            self.assertEqual(tuning.history(gate2.ledger, "retro.dream_min_lessons")[-1].status, tuning.ROLLED_BACK)
-            gate3 = wiring.build(host_path)
-            assert gate3.dreamer is not None
-            self.assertEqual(gate3.dreamer.min_new_lessons, 6)
-            self.assertTrue(page.title)
-
 
 class ZombieTicketAndTakeoverLearningTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -216,7 +186,7 @@ class ZombieTicketAndTakeoverLearningTest(unittest.TestCase):
         """Regression for meme-sticker#2682 stuck forever in waiting_resource when closed while carrying hold label."""
         flow = self.h.flow()
         tid = f"{test_flow.REPO}#1"
-        self.h.issue(1, "t", labels=("autopilot-hold",))
+        self.h.issue(1, "t", labels=frozenset({"autopilot-hold"}))
         flow.ledger.create_ticket(tid, test_flow.REPO)
         flow.ledger.move_ticket(tid, State.CLAIMED, slot_limit=2, reason="claim",
                                 along=[(EventKind.FACT, {"issue": 1, "title": "t", "body": "b"})])
@@ -245,7 +215,10 @@ class ZombieTicketAndTakeoverLearningTest(unittest.TestCase):
         retro_reply = json.dumps({
             "lessons": [{
                 "category": "correctness",
-                "text": "When updating account summary routes, keep learning.ts and OpenAPI learning.json synchronized.",
+                "text": (
+                    "When updating account summary routes, keep learning.ts "
+                    "and OpenAPI learning.json synchronized."
+                ),
             }]
         })
         retro_agent = _ScriptedAgent("codex", "openai", [retro_reply])
@@ -270,10 +243,10 @@ class ZombieTicketAndTakeoverLearningTest(unittest.TestCase):
 
         flow.run_once()
         self.assertEqual(retro_agent.calls, 1)
-        learned = [
-            e.payload["lesson"]
+        learned: list[dict[str, Any]] = [
+            lesson
             for e in flow.ledger.events(kind=EventKind.FACT)
-            if isinstance(e.payload.get("lesson"), dict)
+            if isinstance(lesson := e.payload.get("lesson"), dict)
         ]
         self.assertEqual(len(learned), 1)
         self.assertEqual(learned[0]["scope"], "apps/knowledge")
@@ -285,7 +258,9 @@ class ChecklistAndCliSelfHealingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ledger = Ledger(Path(td) / "l.db")
             unscoped = checklist.Entry("gen1", "o/r", "correctness", "", ("Keep routes synced.",), ("o/r#1", "o/r#2"))
-            scoped = checklist.Entry("scp1", "o/r", "correctness", "apps/api", ("Keep routes synced.",), ("o/r#1", "o/r#2"))
+            scoped = checklist.Entry(
+                "scp1", "o/r", "correctness", "apps/api", ("Keep routes synced.",), ("o/r#1", "o/r#2")
+            )
             ledger.record(EventKind.FACT, checklist.PREFIX + unscoped.id, {"entry": asdict(unscoped)})
             ledger.record(EventKind.FACT, checklist.PREFIX + scoped.id, {"entry": asdict(scoped)})
             for n in range(3, 6):
@@ -293,7 +268,13 @@ class ChecklistAndCliSelfHealingTest(unittest.TestCase):
                 ledger.create_ticket(tid, "o/r")
                 ledger.record_evidence(
                     tid, "review", "h1", Verdict.FAIL if n == 3 else Verdict.PASS, family="openai",
-                    detail={"findings": [{"severity": "high", "path": "apps/api/a.ts", "message": "m", "category": "correctness"}] if n == 3 else []},
+                    detail={
+                        "findings": (
+                            [{"severity": "high", "path": "apps/api/a.ts", "message": "m", "category": "correctness"}]
+                            if n == 3
+                            else []
+                        )
+                    },
                 )
                 checklist.observe(ledger, tid, "o/r", ["apps/api/a.ts"], "h1")
             changes = checklist.batch(ledger, "o/r", auto_only=True)
@@ -324,12 +305,30 @@ class ChecklistAndCliSelfHealingTest(unittest.TestCase):
             ledger.create_ticket("o/r#10", "o/r")
             rooms = LocalIsolation()
             reviewer = Reviewer(mirror, ledger, rooms)
-            entry = checklist.Entry("c1", "o/r", "correctness", "api", ("Ex.",), ("o/r#1", "o/r#2"), checklist.BLOCK, "Right?")
+            entry = checklist.Entry(
+                "c1", "o/r", "correctness", "api", ("Ex.",), ("o/r#1", "o/r#2"), checklist.BLOCK, "Right?"
+            )
 
             # Case 1: Fail verdict omitting checklist -> salvaged in 1 call with 0 reviewer_fault.
-            fail_agent = _ScriptedAgent("codex", "openai", [
-                json.dumps({"verdict": "fail", "findings": [{"severity": "high", "category": "correctness", "path": "api/a.py:1", "message": "broken"}]})
-            ])
+            fail_agent = _ScriptedAgent(
+                "codex",
+                "openai",
+                [
+                    json.dumps(
+                        {
+                            "verdict": "fail",
+                            "findings": [
+                                {
+                                    "severity": "high",
+                                    "category": "correctness",
+                                    "path": "api/a.py:1",
+                                    "message": "broken",
+                                }
+                            ],
+                        }
+                    )
+                ],
+            )
             res_fail = reviewer.review(fail_agent, "o/r#9", base, head, "t", "body", checklist=[entry])
             self.assertEqual(res_fail.outcome, Outcome.DEFECTS)
             self.assertEqual(fail_agent.calls, 1)
@@ -355,19 +354,30 @@ class ChecklistAndCliSelfHealingTest(unittest.TestCase):
         })
         agent = CliAgent(spec)
         # Non-zero exit where is_error is True, quota banner is in result, and stderr has dbus noise.
-        stdout = json.dumps({"result": "You've hit your 5-hour limit · resets 10:10am (America/Los_Angeles)", "is_error": True}).encode()
+        stdout = json.dumps(
+            {"result": "You've hit your 5-hour limit · resets 10:10am (America/Los_Angeles)", "is_error": True}
+        ).encode()
         stderr = (
             b"dbus-daemon[2]: [session uid=994 pid=2 pidfd=5] Activating service name='org.freedesktop.secrets'\n"
-            b"dbus-daemon[2]: [session uid=994 pid=2 pidfd=5] Successfully activated service 'org.freedesktop.secrets'\n"
+            b"dbus-daemon[2]: [session uid=994 pid=2 pidfd=5] "
+            b"Successfully activated service 'org.freedesktop.secrets'\n"
         )
-        res = agent.run(_FakeSandbox(RunOutcome(1, False, stdout, stderr)), TaskPackage("o/r#1", "hi", read_only=True), Budget(60))
+        res = agent.run(
+            _FakeSandbox(RunOutcome(1, False, stdout, stderr)),
+            TaskPackage("o/r#1", "hi", read_only=True),
+            Budget(60),
+        )
         self.assertEqual(res.end_reason, EndReason.QUOTA)
         self.assertIn("5-hour limit", res.detail)
         self.assertNotIn("dbus-daemon", res.detail)
 
         # Real crash with dbus noise shows real crash line instead of dbus-daemon header.
         crash_err = stderr + b"Error: print timeout after 4m0s\n"
-        res_crash = agent.run(_FakeSandbox(RunOutcome(1, False, b"", crash_err)), TaskPackage("o/r#1", "hi", read_only=True), Budget(60))
+        res_crash = agent.run(
+            _FakeSandbox(RunOutcome(1, False, b"", crash_err)),
+            TaskPackage("o/r#1", "hi", read_only=True),
+            Budget(60),
+        )
         self.assertEqual(res_crash.end_reason, EndReason.CRASHED)
         self.assertEqual(res_crash.detail, "Error: print timeout after 4m0s")
 

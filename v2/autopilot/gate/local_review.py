@@ -1,32 +1,4 @@
-"""A repository's own review, run by the owner's command, that releases a pull-request-only check (SPEC §5.1).
-
-Some repositories require a check that their own review tool decides (an AI review with a small daily cloud budget,
-say) and let a writer of the repository release it after a local run of the same tool passed on the exact head.
-The repository names how in ``[repos."x".local_review]``; nothing here knows any repository::
-
-    command = "repo-local-review"     # an allow-listed owner command (plugins/owner_run.py)
-    release_comment = "iamconfident"  # posted, exactly as written, once the command passed on the head
-    providers = {openai = "codex", anthropic = "claude"}  # model family -> name handed in, in order of preference
-    other_family = false              # prefer a family that wrote none of the change (default true)
-    timeout_seconds = 3600            # how long a run may take
-    max_failures = 2                  # runs on one head that gave no verdict before the cloud check is asked for
-    max_reworks = 0                   # fails sent back to the writer on one ticket; the next waits for a person
-    max_running = 2                   # runs at once on this host
-    release_wait_seconds = 1200       # after the release, how long the check may stay unstarted before asking again
-
-The command is started with ``AP_PR`` (the pull request number), ``AP_HEAD`` (the head commit) and ``AP_PROVIDER``
-(the chosen name), so the owner's config lists ``"env": ["AP_PR", "AP_HEAD", "AP_PROVIDER"]``. It reviews the pull
-request with the repository's tool, run from the base branch (never from the change under review), publishes what
-the repository wants published, and writes ``$AP_RUN_DIR/result.json``::
-
-    {"head": "<the commit it reviewed>", "verdict": "pass" | "fail", "report": "the findings, as text"}
-
-A pass on the current head is released with ``release_comment``; a fail goes back to the writer with the report (with
-``max_reworks``, only that many times on one ticket: the fail after them waits for a person, who releases the check
-or says what to fix, since a tool that finds something new on every head never ends by itself); no
-readable result is a failure of the tool, never of the change. When the tool keeps failing, or a release starts
-nothing, the repository's ``checks.trigger_comments`` (its cloud check) are asked for instead.
-"""
+"""A repository's own review, run by the owner's command, that releases a pull-request-only check."""
 
 from __future__ import annotations
 
@@ -86,8 +58,7 @@ def parse(raw: Mapping[str, Any], where: str) -> LocalReviewSpec:
 
 
 def result_of(text: str | None, head: str) -> tuple[str, str] | None:
-    """(verdict, report) of a run's ``result.json`` about ``head``; None when it is missing, unreadable or about
-    another commit."""
+    """(verdict, report) of a run's ``result.json`` about ``head``; None when it is missing, unreadable..."""
     try:
         value = json.loads(text or "")
     except ValueError:

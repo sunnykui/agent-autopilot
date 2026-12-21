@@ -1,4 +1,4 @@
-"""Fake implementations of every plugin interface, for testing modules in isolation."""
+"""In-memory test doubles for AgentAdapter, IsolationBackend, Notifier, and Forge."""
 
 from __future__ import annotations
 
@@ -12,45 +12,30 @@ from autopilot.kernel.interfaces import (
     AgentCapabilities,
     AgentResult,
     Budget,
-    ChangeSet,
-    CheckResult,
     CheckState,
     ClaimRef,
     Comment,
-    DeliveryCapabilities,
-    DeliveryUnavailable,
     Download,
     EndReason,
     FailedCheck,
-    Finding,
     ForgeNotMergeable,
     ForgeRejected,
     ForgeTemporaryError,
     Issue,
     IssueView,
-    Mode,
     Notice,
-    Outcome,
-    PreconditionFailed,
     PullRequest,
     ReviewNote,
     Role,
     RunOutcome,
     Sandbox,
-    Severity,
-    TargetObservation,
-    TargetVersion,
     TaskPackage,
     Usage,
-    VerifyRequest,
-    VerifyResult,
 )
 
 
 @dataclass
 class FakeAgent:
-    """Runs ``script`` (a shell snippet) in the task's directory, the way a writer would edit files."""
-
     name: str = "fake-agent"
     family: str = "fake-family"
     login: str = ""
@@ -74,87 +59,6 @@ class FakeAgent:
         usage = Usage(known=True, input_tokens=1, output_tokens=1, cost_usd=0.0, source="fake")
         reason = self.end_reason if outcome.exit_code == 0 else EndReason.CRASHED
         return AgentResult(reason, usage, self.final_text, self.detail)
-
-
-@dataclass
-class FakePathCheck:
-    """Flags changes touching any path under ``prefix``."""
-
-    prefix: str
-    name: str = "fake-path-check"
-    severity: Severity = Severity.REDLINE
-    mode: Mode = Mode.BLOCK
-
-    def applies(self, change: ChangeSet) -> bool:
-        return bool(change.paths)
-
-    def run(self, change: ChangeSet) -> CheckResult:
-        hits = tuple(Finding(p, f"touches {self.prefix}") for p in change.paths if p.startswith(self.prefix))
-        return CheckResult(Outcome.FAIL if hits else Outcome.PASS, hits)
-
-
-@dataclass
-class FakeDelivery:
-    """In-memory deploy targets with conditional writes.
-
-    Instances follow a write at once unless ``stuck`` names the target (they keep serving the old
-    version) or ``down`` names it (they stop answering). ``migrations`` is each target's record."""
-
-    name: str = "fake-delivery"
-    conditional: bool = True
-    targets: dict[str, TargetVersion] = field(default_factory=dict)
-    serving: dict[str, str | None] = field(default_factory=dict)
-    stuck: set[str] = field(default_factory=set)
-    down: set[str] = field(default_factory=set)
-    migrations: dict[str, frozenset[str] | None] = field(default_factory=dict)
-    writes: list[tuple[str, str]] = field(default_factory=list)
-    crash_after_write: bool = False  # the write lands, then the caller never hears back
-
-    def capabilities(self) -> DeliveryCapabilities:
-        return DeliveryCapabilities(conditional_write=self.conditional)
-
-    def observe(self, target: str) -> TargetObservation:
-        declared = self.targets.get(target)
-        if target in self.down:
-            return TargetObservation(declared, {f"{target}/1": None})
-        if declared is not None and target not in self.stuck:
-            self.serving[target] = declared.digest
-        return TargetObservation(declared, {f"{target}/1": self.serving.get(target)})
-
-    def write(self, target: str, new: TargetVersion, *, expected: TargetVersion | None) -> None:
-        if self.conditional and self.targets.get(target) != expected:
-            raise PreconditionFailed(target)
-        self.targets[target] = new
-        self.writes.append((target, new.digest))
-        if self.crash_after_write:
-            self.crash_after_write = False
-            raise DeliveryUnavailable("connection lost after sending")
-
-    def applied_migrations(self, target: str) -> frozenset[str] | None:
-        return self.migrations.get(target, frozenset())
-
-
-@dataclass
-class FakeBuilder:
-    """Digest = "d-" + the commit id."""
-
-    name: str = "fake-builder"
-    built: list[str] = field(default_factory=list)
-
-    def build(self, repo: str, sha: str) -> str:
-        self.built.append(sha)
-        return f"d-{sha}"
-
-
-@dataclass
-class FakeVerifier:
-    name: str = "fake-verifier"
-    outcome: Outcome = Outcome.PASS
-    seen: list[VerifyRequest] = field(default_factory=list)
-
-    def verify(self, request: VerifyRequest) -> VerifyResult:
-        self.seen.append(request)
-        return VerifyResult(self.outcome, served_digest=request.expected_digest)
 
 
 @dataclass
@@ -198,8 +102,6 @@ class FakeIsolation:
 
 @dataclass
 class FakeNotifier:
-    """Delivers each cause once, like a real channel must."""
-
     name: str = "fake-notifier"
     sent: list[Notice] = field(default_factory=list)
 
@@ -209,54 +111,34 @@ class FakeNotifier:
 
 
 @dataclass
-class FakeRoutine:
-    name: str = "fake-routine"
-    every_seconds: float = 60.0
-    last_run: float | None = None
-
-    def due(self, now: float) -> bool:
-        return self.last_run is None or now - self.last_run >= self.every_seconds
-
-    def run(self, now: float) -> None:
-        self.last_run = now
-
-
-@dataclass
 class FakeForge:
-    """In-memory code host with conditional writes.
-
-    ``fail_next`` makes the next write raise a temporary error; with
-    ``after_effect=True`` the write is applied first — the "remote succeeded,
-    the caller never heard back" case.
-    """
-
     name: str = "fake-forge"
     branches: dict[tuple[str, str], str] = field(default_factory=dict)
     pulls: dict[tuple[str, int], PullRequest] = field(default_factory=dict)
     bodies: dict[tuple[str, int], str] = field(default_factory=dict)
     notes: dict[tuple[str, int], list[str]] = field(default_factory=dict)
     open_issues: dict[str, list[Issue]] = field(default_factory=dict)
-    label_error: Exception | None = None  # what reading issues and labels raises, when set
-    labelled_by: dict[int, str] = field(default_factory=dict)  # issue number -> who added its labels
-    readers: set[str] = field(default_factory=set)  # accounts without write access
+    label_error: Exception | None = None
+    labelled_by: dict[int, str] = field(default_factory=dict)
+    readers: set[str] = field(default_factory=set)
     checks: dict[tuple[str, str], CheckState] = field(default_factory=dict)
-    failures: dict[tuple[str, str], list[FailedCheck]] = field(default_factory=dict)  # (repo, sha) -> failed checks
-    unstarted: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)  # (repo, sha) -> PR-only checks
-    sources: dict[str, Path] = field(default_factory=dict)  # repo -> a local git dir standing in for the remote
+    failures: dict[tuple[str, str], list[FailedCheck]] = field(default_factory=dict)
+    unstarted: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
+    sources: dict[str, Path] = field(default_factory=dict)
     closed_issues: set[tuple[str, int]] = field(default_factory=set)
-    talk: dict[tuple[str, int], list[Comment]] = field(default_factory=dict)  # comments people wrote
-    reviews: dict[tuple[str, int], list[ReviewNote]] = field(default_factory=dict)  # reviews and inline comments
-    threads: dict[tuple[str, int], IssueView] = field(default_factory=dict)  # issues and pull requests read by number
-    files: dict[tuple[str, str, str], str] = field(default_factory=dict)  # (repo, path, ref) -> text
-    blobs: dict[tuple[str, str, str], Download] = field(default_factory=dict)  # (repo, path, ref) -> any file
-    uploads: dict[str, Download] = field(default_factory=dict)  # attachment url -> file
-    read_error: Exception | None = None  # what reading comments, issues, files and uploads raises, when set
-    behind: set[tuple[str, int]] = field(default_factory=set)  # pull requests the host will not merge (out of date)
+    talk: dict[tuple[str, int], list[Comment]] = field(default_factory=dict)
+    reviews: dict[tuple[str, int], list[ReviewNote]] = field(default_factory=dict)
+    threads: dict[tuple[str, int], IssueView] = field(default_factory=dict)
+    files: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    blobs: dict[tuple[str, str, str], Download] = field(default_factory=dict)
+    uploads: dict[str, Download] = field(default_factory=dict)
+    read_error: Exception | None = None
+    behind: set[tuple[str, int]] = field(default_factory=set)
     writes: list[str] = field(default_factory=list)
-    claims: dict[tuple[str, int], ClaimRef] = field(default_factory=dict)  # refs/autopilot/claims/<issue>
-    claim_error: Exception | None = None  # what reading the claims raises, when set
-    lesson_refs_store: dict[tuple[str, str], ClaimRef] = field(default_factory=dict)  # refs/autopilot/lessons/<host>
-    memory_refs_store: dict[str, ClaimRef] = field(default_factory=dict)  # refs/autopilot/memory/v2
+    claims: dict[tuple[str, int], ClaimRef] = field(default_factory=dict)
+    claim_error: Exception | None = None
+    lesson_refs_store: dict[tuple[str, str], ClaimRef] = field(default_factory=dict)
+    memory_refs_store: dict[str, ClaimRef] = field(default_factory=dict)
     blocking_reviews: dict[tuple[str, int, str], list[ReviewNote]] = field(default_factory=dict)
     unresolved_threads: dict[tuple[str, int], list[dict[str, object]]] = field(default_factory=dict)
     resolved_thread_ids: list[str] = field(default_factory=list)
@@ -325,7 +207,7 @@ class FakeForge:
             for key, pull in list(self.pulls.items()):
                 if key[0] == repo and pull.head_branch == branch and not pull.merged:
                     self.pulls[key] = PullRequest(pull.number, branch, sha, False, pull.base_branch)
-                    self.behind.discard(key)  # a new head is up to date by construction in these tests
+                    self.behind.discard(key)
 
         self._write(f"push {repo} {branch} {sha}", effect)
 
@@ -367,7 +249,7 @@ class FakeForge:
     def issue_comments(self, repo: str, number: int) -> Sequence[Comment]:
         if self.read_error is not None:
             raise self.read_error
-        own = [Comment("owner", body) for body in self.notes.get((repo, number), ())]  # the gate writes as the owner
+        own = [Comment("owner", body) for body in self.notes.get((repo, number), ())]
         return (*self.talk.get((repo, number), ()), *own)
 
     def review_notes(self, repo: str, number: int) -> Sequence[ReviewNote]:
@@ -518,6 +400,6 @@ class FakeForge:
             for i, issue in enumerate(issues):
                 if issue.number == number:
                     issues[i] = dataclasses.replace(issue, labels=issue.labels | {label})
-                    self.labelled_by[number] = "gate"  # the gate's own account has write access
+                    self.labelled_by[number] = "gate"
 
         self._write(f"label {repo} #{number} {label}", effect)

@@ -1,11 +1,4 @@
-"""What each kind of signed approval binds, and what using it does (SPEC §3).
-
-``ask`` reads the current state and writes a request that names exactly what will be approved.
-``give`` checks the signature and that this still holds, then uses the approval up — one ledger
-transaction, nothing else. The scheduler applies used approvals (``apply``): it is the one writer of
-ticket and delivery state, it checks the subject again, and applying twice does nothing more (so a
-crash between using the approval and applying it never wastes the owner's signature).
-"""
+"""What each kind of signed approval binds, and what using it does."""
 
 from __future__ import annotations
 
@@ -24,8 +17,6 @@ BRAKE_ACTIONS = ("brake-stop", "brake-go", "brake-auto")
 STUCK_SECONDS = 3600  # an approval still not applied this long after its request expired is reported once
 
 
-# What the thing approved is (gone, moved on, not allowed): the approval is closed and the owner told. Anything
-# else (a busy database, the code host or a mirror failing for a while, no free slot) is tried again.
 def _final(error: Exception) -> bool:
     if isinstance(error, (SlotsFull, StaleGeneration)):
         return False
@@ -51,6 +42,9 @@ def ask(gate: Any, args: argparse.Namespace) -> Request:
             what=f"send {args.ticket} back to work ({subject.split(':')[0]}) and {again}",
         )  # fmt: skip
     if what == "checklist":
+        known_repos = getattr(gate.flow, "repos", None)
+        if known_repos is not None and args.repo not in known_repos:
+            raise ApprovalError(f"unknown repository {args.repo!r}; configured: {', '.join(sorted(known_repos))}")
         changes = checklist.batch(gate.ledger, args.repo)
         if not changes:
             raise ApprovalError(f"no checklist change of {args.repo} waits for a signature")
@@ -59,22 +53,16 @@ def ask(gate: Any, args: argparse.Namespace) -> Request:
             what=f"checklist of {args.repo}: {checklist.describe(changes)}",
         )  # fmt: skip
     if what in BRAKE_ACTIONS:
+        known_repos = getattr(gate.flow, "repos", None)
+        if known_repos is not None and args.repo not in known_repos:
+            raise ApprovalError(f"unknown repository {args.repo!r}; configured: {', '.join(sorted(known_repos))}")
         brake = _brake(gate)
         words = {"brake-stop": "hold merging stopped", "brake-go": "let merging go whatever the quality signals say",
                  "brake-auto": "hand the quality brake back to its signals"}  # fmt: skip
         return approvals.ask(
             RULES, what, args.repo, "-", brake.hold_subject(args.repo), what=f"{words[what]} in {args.repo}"
         )  # fmt: skip
-    delivery = _delivery(gate)
-    reason = "outside" if what == "adopt" else args.reason
-    subject = delivery.release_subject(args.repo, args.target, reason, adopt=what == "adopt")
-    text = (
-        f"accept what {args.target} declares now ({subject.split(' ')[-1][:19]}) as the gate's record and lift"
-        f" its {reason} freeze"
-        if what == "adopt"
-        else f"lift the {reason} freeze of {args.target}; main is at {subject.split(' ')[1][:12]}"
-    )
-    return approvals.ask(UNCONVERGED, what, args.repo, args.target, f"{reason} {subject}", what=text)
+    raise ApprovalError(f"unknown approval action: {what!r}")
 
 
 def give(gate: Any, request_id: str, signature: bytes, *, automated: bool = False) -> str:
@@ -102,7 +90,6 @@ def apply(gate: Any) -> list[str]:
                     _tell(gate, f"approval:{request.id}:stuck", request.repo, "approval not applied yet", why)
                 continue
             note = f"approval {request.id} was used but could not be applied: {error}; ask again"
-        # Told first (stored once under the approval's key), then marked: a crash in between only tells twice.
         if not _tell(gate, f"approval:{request.id}:applied", request.repo, "approval applied", note):
             continue
         try:
@@ -134,9 +121,7 @@ def _current(gate: Any, request: Request) -> str:
         return checklist.subject(checklist.batch(gate.ledger, request.repo))
     if request.action in BRAKE_ACTIONS:
         return str(_brake(gate).hold_subject(request.repo))
-    reason = request.subject.split(" ", 1)[0]
-    subject = _delivery(gate).release_subject(request.repo, request.target, reason, adopt=request.action == "adopt")
-    return f"{reason} {subject}"
+    raise ApprovalError(f"unsupported approval action: {request.action!r}")
 
 
 def _apply(gate: Any, request: Request) -> str:
@@ -174,9 +159,6 @@ def _apply(gate: Any, request: Request) -> str:
     if request.action in BRAKE_ACTIONS:
         mode = {"brake-stop": "stop", "brake-go": "go", "brake-auto": ""}[request.action]
         brake = _brake(gate)
-        # Signed for the state it was asked in: another hold applied since (two approvals asked in one state both
-        # pass their checks before either is applied) makes this one stale. The same approval found applied
-        # again after a crash only goes on to be marked.
         applied = brake.hold_approval(request.repo) == request.id
         if not applied and brake.hold_subject(request.repo) != request.subject:
             raise ApprovalError("the quality brake changed since this was asked for; ask again")
@@ -185,28 +167,10 @@ def _apply(gate: Any, request: Request) -> str:
         held = {"stop": "held stopped", "go": "let go whatever the signals say",
                 "": "left to the quality signals again"}  # fmt: skip
         return f"approved: merging in {request.repo} is {held[mode]}"
-    delivery = _delivery(gate)
-    if any(
-        e.payload.get("action") == "delivery_release" and e.payload.get("approval") == request.id
-        for e in ledger.events(kind=EventKind.HUMAN_ACTION)
-    ):
-        return f"approved: {request.repo} {request.target} released"
-    reason, _, subject = request.subject.partition(" ")
-    return str(
-        delivery.release(
-            request.repo, request.target, reason, adopt=request.action == "adopt", subject=subject,
-            approval=request.id,
-        )
-    )  # fmt: skip
+    raise ApprovalError(f"unsupported approval action: {request.action!r}")
 
 
 def _brake(gate: Any) -> Any:
     if gate.brake is None:
         raise ApprovalError("the quality brake is not set up on this host")
     return gate.brake
-
-
-def _delivery(gate: Any) -> Any:
-    if gate.delivery is None:
-        raise ApprovalError("no repository on this host delivers")
-    return gate.delivery

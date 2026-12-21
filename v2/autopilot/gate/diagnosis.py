@@ -1,18 +1,4 @@
-"""Telling a failure of the room from a failure of the writer (v1 lesson: diagnose before retrying).
-
-A run that fails leaves text: an exception from the room, the end of a tool's output. This module reads that
-text without any model and says two things about it:
-
-* its class: a room that could not be set up, a full disk, the network, a rate limit, a login, a git hiccup,
-  a tool that crashed, or unknown. Every class but ``UNKNOWN`` is the *environment's* trouble: it passes by
-  itself, so the ticket waits for it (growing waits, its own budget) and the writer is never blamed;
-* its signature: the last meaningful line with the parts that change between runs (numbers, hashes, paths,
-  temporary names) taken out, so the same error recognises itself the next time.
-
-It also reads the lines a writer may end its final message with (``NEEDS_HUMAN_DECISION: ...``,
-``ENVIRONMENT: ...``, and ``DISPUTE: ...`` once per point of its feedback it says is wrong).
-Nothing here acts on anything; the flow decides what to do with the answer.
-"""
+"""Telling a failure of the room from a failure of the writer (v1 lesson: diagnose before retrying)."""
 
 from __future__ import annotations
 
@@ -27,8 +13,6 @@ SIGNAL_CHARS = 500  # the longest question or note taken from a signal line
 DISPUTE_LINES = 12  # a writer's DISPUTE lines must be among the last this many non-empty lines of its message
 DISPUTE_CHARS = 500  # the longest dispute taken from one line
 MAX_DISPUTES = 5  # disputes taken from one message
-# How long a ticket waits for the environment, by how many times it has waited for the same class already;
-# after the last entry every wait is the last one. Seconds.
 ENVIRONMENT_WAITS = (300, 600, 1200, 2400, 3600)
 ENVIRONMENT_MAX_WAITS = 12  # waits per class (about nine hours in all) before the owner is asked
 
@@ -49,7 +33,6 @@ class FailureClass(enum.Enum):
         return self is not FailureClass.UNKNOWN
 
 
-# First match wins, tried on the last lines of the failure only (never on a long log that merely mentions a word).
 _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
     (FailureClass.DISK, re.compile(
         r"no space left on device|\bENOSPC\b|disk quota exceeded|disk (?:is )?full|write error: .*space", re.I)),
@@ -69,7 +52,6 @@ _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
         r"\bECONN(?:RESET|REFUSED|ABORTED)\b|\bETIMEDOUT\b|\bENOTFOUND\b|\bEAI_AGAIN\b|connection (?:reset|refused|"
         r"timed out|aborted)|network is unreachable|no route to host|tls handshake timeout|"
         r"\b50[234]\W{1,3}(?:bad gateway|service unavailable|gateway time-?out)|socket hang up|read timed out|"
-        # A stream cut mid-answer (meme-sticker#1960: codex over HTTP/2): the next run gets a fresh connection.
         r"\bh2 protocol error|error reading a body from connection|\bbroken ?pipe\b|\bEPIPE\b|"
         r"stream (?:closed|disconnected|reset)\b|connection closed before message completed|"
         r"unexpected eof while reading", re.I)),
@@ -89,9 +71,6 @@ _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
 _DISPUTE = re.compile(r"^DISPUTE:[ \t]*(\S.*)$")
 _FRAME = re.compile(r'^\s*(?:File ".*", line \d+|Traceback \(most recent call last\)|\^+\s*$|~+\^*~*\s*$)')
 _SIGNAL = re.compile(r"^(NEEDS_HUMAN_DECISION|ENVIRONMENT):[ \t]*(\S.*)$")
-# A signal line whose text says there is none (a writer that fills in the form anyway).
-# "There is nothing to ask", however it is put: "none.", "None needed", "No human decision needed", "Not applicable",
-# "N/A — ...", "无需". Followed by an end, a punctuation mark or a dash; a real question is never only these words.
 _NEED = r"(needed|required|necessary|applicable|to\s+ask|to\s+report|here)"
 _NO_SIGNAL = re.compile(
     r"(?i)^[`*_\s]*("
@@ -117,8 +96,6 @@ def tail_lines(text: str, limit: int = 6) -> list[str]:
     return picked[::-1]
 
 
-# A request the model refuses for what it is (too long, malformed): it fails the same way every time, even when the
-# CLI words it as a cut stream ("stream disconnected before completion: ... exceeds the context window").
 _REFUSED_REQUEST = re.compile(
     r"context.?window|context.?length|maximum context|exceeds|invalid_request|input_too_large|"
     r"too long|too many tokens",
@@ -126,11 +103,6 @@ _REFUSED_REQUEST = re.compile(
 )
 
 
-# The model an agent is configured with cannot be used: withdrawn, renamed, or not open to this account. Not the
-# environment's (it fails the same way every time) and not the work's: the agent's configuration (2026-12-11: the
-# codex family went down at once when gpt-6.2-sol was withdrawn for ChatGPT accounts). "Model metadata for X not
-# found" is no such line: codex warns so and then completes the run with fallback metadata. Only words that say it is
-# for good: "not available" or "unknown ... for now" pass by themselves.
 _MODEL_UNAVAILABLE = re.compile(
     r"\bmodel\b[^\n]{0,80}?(?:\bnot supported|\bdoes not exist|\bhas been (?:deprecated|removed|retired))"
     r"|\b(?:no|not have|lacks?) access to (?:the )?model\b|\bmodel_not_found\b|\bunsupported model\b",
@@ -141,12 +113,9 @@ _MODEL_WORD = re.compile(r"\bmodel\b\W{1,3}([\w.:/-]*\d[\w.:/-]*)", re.I)
 
 
 def model_unavailable(text: str) -> str | None:
-    """The model a CLI says it cannot use (``""`` when it names none), or ``None`` for any other failure. Read from
-    the end of the text only, like ``classify``."""
+    """The model a CLI says it cannot use (``\"\"`` when it names none), or ``None`` for any other failure."""
     for line in reversed(tail_lines(text)):
         if _MODEL_UNAVAILABLE.search(line):
-            # A quoted name with a digit in it (model names carry versions; JSON keys do not), else the word after
-            # "model".
             quoted = [m.group(1) for m in _QUOTED.finditer(line) if any(c.isdigit() for c in m.group(1))]
             named = _MODEL_WORD.search(line)
             return quoted[0] if quoted else named.group(1) if named else ""
@@ -197,8 +166,7 @@ class Signal:
 
 
 def writer_signal(final_text: str) -> Signal | None:
-    """The writer's signal: only a line of its own, among the last few lines of its message, exactly spelled;
-    the last such line counts; the text is cut to ``SIGNAL_CHARS``. A word in the middle of a sentence is none."""
+    """The writer's signal: only a line of its own, among the last few lines of its message, exactly sp..."""
     lines = [line.strip() for line in str(final_text or "").splitlines() if line.strip()]
     for line in reversed(lines[-SIGNAL_LINES:]):
         found = _SIGNAL.match(line)
@@ -223,17 +191,14 @@ _ASSUMPTION = re.compile(r"^ASSUMPTION:[ \t]*(\S.*)$")
 
 
 def writer_assumptions(final_text: str) -> list[str]:
-    """The choices the writer says it made itself (``ASSUMPTION: <choice> - <why>``, option
-    autonomy.decide_ambiguities): lines of their own among the last ``ASSUMPTION_LINES``, at most
-    ``MAX_ASSUMPTIONS``, each cut to ``SIGNAL_CHARS``. Never a reason to stop; the gate makes them safe to show."""
+    """The choices the writer says it made itself (``ASSUMPTION: <choice> - <why>``, option autonomy.de..."""
     lines = [line.strip() for line in str(final_text or "").splitlines() if line.strip()]
     found = [m.group(1).strip()[:SIGNAL_CHARS] for m in map(_ASSUMPTION.match, lines[-ASSUMPTION_LINES:]) if m]
     return found[:MAX_ASSUMPTIONS]
 
 
 def writer_disputes(final_text: str) -> list[str]:
-    """The points of its feedback the writer says are wrong: each a line of its own (``DISPUTE: <point> - <why>``)
-    among the last ``DISPUTE_LINES`` lines of its message, in the order written; at most ``MAX_DISPUTES``."""
+    """The points of its feedback the writer says are wrong: each a line of its own (``DISPUTE: <point>..."""
     lines = [line.strip() for line in str(final_text or "").splitlines() if line.strip()]
     found = [m.group(1).strip()[:DISPUTE_CHARS] for m in map(_DISPUTE.match, lines[-DISPUTE_LINES:]) if m]
     return found[:MAX_DISPUTES]

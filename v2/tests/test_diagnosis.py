@@ -21,8 +21,8 @@ from autopilot.kernel.interfaces import (
 )
 from autopilot.kernel.ledger import EventKind
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeAgent, FakeForge
 from tests import test_flow
+from tests.fakes import FakeAgent, FakeForge
 
 TICKET = "o/r#1"
 

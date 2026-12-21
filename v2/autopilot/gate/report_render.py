@@ -1,13 +1,4 @@
-"""How the owner's reports look: one structured page, written out as plain Chinese text and as an e-mail HTML page.
-
-The text is what every channel can show (``Notice.body``); the HTML is the same page for the mail (``Notice.html``).
-Every string that came from the ledger (titles, reasons, paths, lessons, model output) is masked first and escaped
-after: ``html.escape`` with quotes, and ``:`` and ``=`` as character references too, so the notifier's later masking
-pass finds nothing in the page it would change and can never cut through a tag. The page has inline styles only:
-no script, no external resource, no class name, and no attribute or style word a masking pattern reads as a
-credential. A page too long for one mail shows fewer rows per table (and says how many were left out); the text
-keeps every row.
-"""
+"""How the owner's reports look: one structured page, written out as plain Chinese text and as an e..."""
 
 from __future__ import annotations
 

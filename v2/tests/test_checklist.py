@@ -126,10 +126,10 @@ class LadderTest(unittest.TestCase):
         self.hit("o/r#8", "api/c.py", finding("api/c.py", severity="low"))  # not blocking
         self.review("o/r#9")
         checklist.observe(self.ledger, "o/r#9", REPO, [], "h1")  # no change at all
-        self.review("o/r#10", finding("api/d.py"), head="old")  # fixed before the final head
+        self.review("o/r#10", finding("api/d.py"), head="old")  # caught on old head and fixed before merge
         self.review("o/r#10", head="final")
-        checklist.observe(self.ledger, "o/r#10", REPO, ["api/d.py"], "final")  # a hit, not a relevant one
-        expected = checklist.Stats(hits=5, relevant=1, blocks=0, overturned=0)
+        checklist.observe(self.ledger, "o/r#10", REPO, ["api/d.py"], "final")  # relevant: caught real defect pre-merge
+        expected = checklist.Stats(hits=5, relevant=2, blocks=0, overturned=0)
         self.assertEqual(checklist.stats(self.ledger, entry), expected)
 
     def test_a_wider_folder_starts_counting_again(self) -> None:

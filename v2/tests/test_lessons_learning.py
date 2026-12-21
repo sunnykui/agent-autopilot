@@ -7,18 +7,15 @@ import json
 import tempfile
 import textwrap
 import unittest
-from dataclasses import asdict
 from pathlib import Path
 
-from autopilot.gate import checklist, seeds, tuning
+from autopilot.gate import checklist, seeds
 from autopilot.gate.flow import is_high_risk
 from autopilot.gate.retro import LESSON, LESSON_DAYS, Numbers, learn, lessons_for, lessons_in, parse_lessons
-from autopilot.kernel.config import ConfigError
 from autopilot.kernel.interfaces import EndReason
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
-from autopilot.kernel.options import BUILTIN
-from autopilot.plugins.fakes import FakeAgent
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests.fakes import FakeAgent
+from tests.isolation_local import LocalIsolation
 
 DAY = 86400.0
 REPO = "o/r"
@@ -283,97 +280,6 @@ class SeedTest(LedgerCase):
         loaded = seeds.load_file(shipped)
         self.assertGreaterEqual(len(loaded), 2)
         self.assertEqual({s.category in checklist.QUESTIONS for s in loaded}, {True})
-
-
-class TuningTest(LedgerCase):
-    KEY = "work.timeout_seconds"
-
-    def apply(self, new: int = 1800) -> tuning.Tuning:
-        return tuning.apply(self.ledger, BUILTIN, self.KEY, new, old=3600, segment="write", baseline=1000.0,
-                            now=self.now[0])  # fmt: skip
-
-    def review(self, *, live: int, after: list[float], restore: list[tuple[str, object]] | None = None,
-               fail: bool = False) -> list[str]:  # fmt: skip
-        done = [] if restore is None else restore
-
-        def put_back(key: str, value: object) -> None:
-            if fail:
-                raise OSError("config file is locked")
-            done.append((key, value))
-
-        return tuning.review(self.ledger, now=self.now[0], live=lambda key: live, measure=lambda change: after,
-                             restore=put_back)  # fmt: skip
-
-    def test_only_tunable_options_inside_their_range_can_be_changed(self) -> None:
-        with self.assertRaises(ConfigError):
-            tuning.apply(self.ledger, BUILTIN, "review.families_high_risk", 1, old=2, segment="review", baseline=1,
-                         now=0.0)  # fmt: skip
-        with self.assertRaises(ConfigError):
-            self.apply(5)  # below the option's minimum of 60
-        self.apply(1800)
-        with self.assertRaises(ConfigError):
-            self.apply(900)  # the first change is still being judged
-        self.assertEqual(tuning.effective(self.ledger), {self.KEY: 1800})
-
-    def test_a_change_that_did_not_help_is_taken_back_automatically(self) -> None:
-        self.apply()
-        self.now[0] += 8 * DAY
-        restored: list[tuple[str, object]] = []
-        lines = self.review(live=1800, after=[950.0, 900.0, 1000.0], restore=restored)
-        self.assertEqual(restored, [(self.KEY, 3600)])
-        self.assertIn("did not help", lines[0])
-        self.assertEqual(tuning.effective(self.ledger), {})
-        self.assertEqual(self.review(live=3600, after=[1.0, 1.0, 1.0], restore=restored), [])  # judged once
-        self.assertEqual(len(restored), 1)
-
-    def test_a_change_that_helped_is_kept(self) -> None:
-        self.apply()
-        self.now[0] += 8 * DAY
-        restored: list[tuple[str, object]] = []
-        self.assertIn("kept", self.review(live=1800, after=[600.0, 700.0, 650.0], restore=restored)[0])
-        self.assertEqual((restored, tuning.effective(self.ledger)), ([], {self.KEY: 1800}))
-
-    def test_a_kept_change_does_not_block_the_next_step(self) -> None:
-        self.apply()
-        self.now[0] += 8 * DAY
-        self.review(live=1800, after=[600.0, 700.0, 650.0])
-        self.assertEqual(tuning.history(self.ledger, self.KEY)[-1].status, tuning.KEPT)
-        self.apply(900)
-        self.assertEqual(tuning.effective(self.ledger), {self.KEY: 900})
-        with self.assertRaises(ConfigError):  # the new step is itself still being judged
-            self.apply(600)
-
-    def test_too_early_or_too_few_tickets_is_no_conclusion(self) -> None:
-        self.apply()
-        restored: list[tuple[str, object]] = []
-        self.now[0] += 3 * DAY
-        self.assertEqual(self.review(live=1800, after=[2000.0] * 5, restore=restored), [])
-        self.now[0] += 5 * DAY
-        self.assertEqual(self.review(live=1800, after=[2000.0, 2000.0], restore=restored), [])
-        self.assertEqual(restored, [])
-        self.assertEqual(tuning.effective(self.ledger), {self.KEY: 1800})
-
-    def test_a_value_the_owner_set_by_hand_is_never_overwritten(self) -> None:
-        self.apply()
-        self.now[0] += 8 * DAY
-        restored: list[tuple[str, object]] = []
-        lines = self.review(live=2400, after=[2000.0] * 4, restore=restored)  # the owner chose 2400 meanwhile
-        self.assertEqual(restored, [])
-        self.assertIn("changed by hand", lines[0])
-        self.assertEqual(tuning.effective(self.ledger), {})  # no longer ours: not offered as a layer either
-        self.assertEqual(tuning.history(self.ledger, self.KEY)[-1].status, tuning.SUPERSEDED)
-
-    def test_a_failed_rollback_stays_applied_and_is_tried_again(self) -> None:
-        self.apply()
-        self.now[0] += 8 * DAY
-        lines = self.review(live=1800, after=[2000.0] * 4, fail=True)
-        self.assertIn("could not be taken back", lines[0])
-        self.assertEqual(tuning.history(self.ledger, self.KEY)[-1].status, tuning.APPLIED)
-        self.assertEqual(tuning.effective(self.ledger), {self.KEY: 1800})
-        restored: list[tuple[str, object]] = []
-        self.review(live=1800, after=[2000.0] * 4, restore=restored)  # the file is writable again
-        self.assertEqual(restored, [(self.KEY, 3600)])
-        self.assertEqual(asdict(tuning.history(self.ledger, self.KEY)[-1])["status"], tuning.ROLLED_BACK)
 
 
 if __name__ == "__main__":

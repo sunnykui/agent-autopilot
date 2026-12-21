@@ -1,20 +1,14 @@
-"""The gate's own bare mirror of a repository.
-
-Candidate changes arrive as patch text and are applied here, to the index of a
-bare repository — never to a working tree, and never by reading the
-workspace's files. Git is run with hooks, system and user configuration
-switched off, so nothing from the repository's content gets executed.
-"""
+"""The gate's own bare mirror of a repository."""
 
 from __future__ import annotations
 
 import io
 import os
 import re
-import resource
 import subprocess
 import tarfile
 import tempfile
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,13 +24,6 @@ _TAR_BLOCK = 512
 
 
 GIT_TIMEOUT_SECONDS = 300
-GIT_MEMORY_BYTES = 4 << 30
-
-
-def _limit_git() -> None:
-    """Runs in the git child before it starts: cap its memory and CPU time."""
-    resource.setrlimit(resource.RLIMIT_AS, (GIT_MEMORY_BYTES, GIT_MEMORY_BYTES))
-    resource.setrlimit(resource.RLIMIT_CPU, (GIT_TIMEOUT_SECONDS, GIT_TIMEOUT_SECONDS))
 
 
 class GitError(RuntimeError):
@@ -71,6 +58,7 @@ class Mirror:
     def __init__(self, git_dir: Path) -> None:
         self.git_dir = git_dir
         self._snap_cache: dict[tuple[str, int], bytes] = {}
+        self._cache_lock = threading.Lock()
 
     @classmethod
     def init(cls, git_dir: Path) -> Mirror:
@@ -85,9 +73,7 @@ class Mirror:
         return self.git_dir.with_name(self.git_dir.name + ".refs.lock")
 
     def fetch(self, forge: Forge, repo: str, branch: str) -> str:
-        """Fetch ``branch`` into the mirror and return its commit. The only way to fetch: the gate's
-        processes share the mirror, and another fetch between the update and the read of the branch would
-        hand back someone else's commit."""
+        """Fetch ``branch`` into the mirror and return its commit."""
         try:
             with locks.held(self._refs_lock(), wait=FETCH_TURN_SECONDS):
                 return forge.fetch(repo, branch, self.git_dir)
@@ -117,7 +103,6 @@ class Mirror:
                 env={**base_env, **(env or {})},
                 check=False,
                 timeout=GIT_TIMEOUT_SECONDS,
-                preexec_fn=_limit_git,  # noqa: PLW1509 - single-threaded here; bounds what hostile input can use
             )
         except subprocess.TimeoutExpired as error:
             raise GitError(f"git {args[0]} took longer than {GIT_TIMEOUT_SECONDS}s") from error
@@ -146,10 +131,7 @@ class Mirror:
             return self._git("write-tree", env=env).decode().strip()
 
     def merge_trees(self, merge_base: str, ours: str, theirs: str) -> tuple[str, list[str]]:
-        """Three-way merge of two commits in the mirror, nothing written but objects: ``(tree, conflicts)``.
-
-        ``conflicts`` names the files git could not combine (then ``tree`` holds conflict markers and is
-        never to be used as work)."""
+        """Three-way merge of two commits in the mirror, nothing written but objects: ``(tree, conflicts)``."""
         out = self._git("merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
                         f"--merge-base={merge_base}", ours, theirs, ok=(0, 1))  # fmt: skip
         fields = out.split(b"\0")
@@ -306,9 +288,19 @@ class Mirror:
             "GIT_COMMITTER_DATE": stamp,
         }
         sha = self._git("commit-tree", tree, "-p", parent, stdin=message.encode(), env=env).decode().strip()
-        # Keep it reachable so it is not garbage-collected before it is pushed.
-        self._git("update-ref", f"refs/candidates/{sha}", sha)
+        with locks.held(self._refs_lock(), wait=FETCH_TURN_SECONDS):
+            self._git("update-ref", f"refs/candidates/{sha}", sha)
+            self._prune_candidate_refs(keep=32)
         return sha
+
+    def _prune_candidate_refs(self, *, keep: int = 32) -> None:
+        raw = self._git(
+            "for-each-ref", "--sort=-creatordate", "--format=%(refname)", "refs/candidates/"
+        ).decode("utf-8", "replace")
+        stale = [r.strip() for r in raw.splitlines() if r.strip()][keep:]
+        if stale:
+            payload = "".join(f"delete {ref}\0\0" for ref in stale).encode("utf-8")
+            self._git("update-ref", "--stdin", "-z", stdin=payload, ok=(0, 1, 128))
 
     # -- history (delivery) ------------------------------------------------
 
@@ -328,9 +320,7 @@ class Mirror:
     def log(
         self, rev: str, *, since: float, limit: int = 3000, complete: bool = False
     ) -> list[tuple[str, float, str]]:
-        """Commits reachable from ``rev`` made at or after ``since`` (unix time): (commit, time, whole message),
-        newest first. Reads the mirror only. With ``complete``, a history longer than ``limit`` that is still
-        inside the window raises ``GitError`` instead of returning only its newest part."""
+        """Commits reachable from ``rev`` made at or after ``since`` (unix time): (commit, time, whole mess..."""
         out = self._git("log", f"-{limit}", "--format=%H%x00%ct%x00%B%x01", rev, "--")
         found = []
         entries = [e for e in out.decode("utf-8", "replace").split("\x01") if e.strip("\n")]
@@ -379,11 +369,7 @@ class Mirror:
         self, tip: str, issue_number: int, *, exclude_shas: Sequence[str] = (), max_commits: int = 80,
         max_diff_chars: int = 3500,
     ) -> tuple[str, list[str], str] | None:
-        """Locate the most recent commit reachable from ``tip`` (within ``max_commits``) whose message references
-        ``#<issue_number>`` as a standalone issue token and is not in ``exclude_shas``.
-
-        Returns ``(commit_sha, changed_paths, diff_excerpt)`` so retrospectives on released/exhausted tickets can
-        learn from how a human operator actually resolved and landed the fix on the base branch."""
+        """Locate the most recent commit reachable from ``tip`` (within ``max_commits``) whose message refe..."""
         if issue_number <= 0:
             return None
         excluded = {s.strip() for s in exclude_shas if s and s.strip()}
@@ -418,28 +404,20 @@ class Mirror:
         return chosen_sha, paths, excerpt
 
     def revert_tree(self, onto: str, commit: str) -> str:
-        """The tree of ``onto`` with ``commit``'s change (against its first parent) taken back out.
-
-        Raises ``PatchDoesNotApply`` when later work changed the same lines."""
+        """The tree of ``onto`` with ``commit``'s change (against its first parent) taken back out."""
         patch = self._git("diff-tree", "-p", "--binary", "--no-renames", "--full-index", commit, f"{commit}^1")
         if not patch.strip():
             return self.tree_of(onto)
         return self.apply_patch(onto, patch)
 
     def snapshot(self, commit: str, *, max_bytes: int, max_entries: int = 50_000) -> bytes:
-        """A tar of the commit's files for a judging room.
-
-        Built entry by entry from the object store: symlinks stay symlinks (never
-        followed), submodules are skipped, and in-tree attributes cannot hide a
-        file from the snapshot the way ``git archive`` would let them. The size
-        of the archive is worked out from the listing first; nothing is read
-        when it would exceed ``max_bytes``.
-        """
+        """A tar of the commit's files for a judging room."""
         is_sha = len(commit) >= 40 and all(c in "0123456789abcdef" for c in commit)
         cache_key = (commit, max_entries) if is_sha else None
-        if cache_key is not None and cache_key in self._snap_cache:
-            cached = self._snap_cache[cache_key]
-            if len(cached) <= max_bytes:
+        if cache_key is not None:
+            with self._cache_lock:
+                cached = self._snap_cache.get(cache_key)
+            if cached is not None and len(cached) <= max_bytes:
                 return cached
         entries: list[tuple[str, str, str]] = []
         budget = tarfile.RECORDSIZE  # end-of-archive marker and padding to a whole record
@@ -453,7 +431,6 @@ class Mirror:
             if kind != "blob":
                 continue
             entries.append((mode, blob, raw_path.decode("utf-8", "surrogateescape")))
-            # Header, content rounded up to whole blocks, and room for a long-name record.
             budget += 4 * _TAR_BLOCK + len(raw_path) + -(-int(size) // _TAR_BLOCK) * _TAR_BLOCK
             if len(entries) > max_entries or budget > max_bytes:
                 raise TooLarge(f"snapshot is larger than {max_bytes} bytes or {max_entries} files")
@@ -476,7 +453,8 @@ class Mirror:
             raise TooLarge(f"snapshot is larger than {max_bytes} bytes")
         raw = buffer.getvalue()
         if cache_key is not None and len(raw) <= (64 << 20):
-            if len(self._snap_cache) >= 2:
-                self._snap_cache.pop(next(iter(self._snap_cache)))
-            self._snap_cache[cache_key] = raw
+            with self._cache_lock:
+                if len(self._snap_cache) >= 2 and cache_key not in self._snap_cache:
+                    self._snap_cache.pop(next(iter(self._snap_cache)))
+                self._snap_cache[cache_key] = raw
         return raw

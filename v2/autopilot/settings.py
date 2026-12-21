@@ -1,62 +1,48 @@
-"""Reading configuration files (the edge the kernel leaves to others, SPEC §4.4).
-
-Two kinds of file, both TOML and both pure data:
-
-* the host file, owned by the host's administrator::
-
-      [options]                       # for every repository
-      slots.max = 2
-      [overrides.risk.high]           # only for tickets of that risk class
-      review.timeout_seconds = 2400
-      [repos."owner/name".options]    # only for that repository
-      paths.protected_extra = ["deploy/**"]
-      [repos."owner/name".overrides.priority.urgent]
-
-* a repository's policy file, which may only set what the registry opens to
-  repositories::
-
-      [options]
-      [overrides.risk.high]
-
-Precedence, lowest first: built-in default, host, host for the selected
-ticket class, host for the repository, repository policy, repository policy
-for the selected ticket class. Unknown tables or keys are errors.
-"""
+"""Reading configuration files (the edge the kernel leaves to others, SPEC §4.4)."""
 
 from __future__ import annotations
 
+import re
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from autopilot.kernel.config import ConfigError, Layer, LayerInput, Schema
+from autopilot.kernel.options import RISK_CLASSES
 from autopilot.kernel.policy import PolicyDecision, decide
 
-SELECTORS = ("risk", "priority")
-# Sections of the host file besides the options. They describe how the gate is put together
-# (plugins, paths, agents) and are read by ``autopilot.wiring``; they are never repository policy.
+SELECTORS = ("risk",)
+REPO_SLUG = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 WIRING_SECTIONS = ("gate", "team", "agents", "routines")
 HOST_SECTIONS = ("options", "overrides", "repos", *WIRING_SECTIONS)
 
 
 @dataclass(frozen=True)
 class Selection:
-    """The ticket class a configuration is resolved for."""
+    """The ticket risk class a configuration is resolved for (``None`` resolves as ``"normal"``)."""
 
     risk: str | None = None
-    priority: str | None = None
 
-    def value(self, selector: str) -> str | None:
-        return self.risk if selector == "risk" else self.priority
+    def __post_init__(self) -> None:
+        if self.risk is not None and self.risk not in RISK_CLASSES:
+            raise ConfigError(f"unknown risk class {self.risk!r}; expected one of {list(RISK_CLASSES)}")
+
+    @property
+    def effective_risk(self) -> str:
+        return self.risk or "normal"
 
 
 def read_toml(path: Path) -> dict[str, object]:
     try:
         with path.open("rb") as handle:
             return tomllib.load(handle)
+    except FileNotFoundError as error:
+        raise ConfigError(f"{path}: configuration file not found") from error
+    except OSError as error:
+        raise ConfigError(f"{path}: cannot read configuration file: {error}") from error
     except tomllib.TOMLDecodeError as error:
-        raise ConfigError(f"{path}: {error}") from error
+        raise ConfigError(f"{path}: invalid TOML syntax: {error}") from error
 
 
 def _flatten(table: object, where: str, prefix: str = "") -> dict[str, object]:
@@ -93,14 +79,17 @@ def _sections(block: object, where: str, selection: Selection) -> list[tuple[str
         if not isinstance(classes, dict):
             raise ConfigError(f"{where} [overrides.{selector}]: expected a table")
         for name, values in classes.items():
+            if name not in RISK_CLASSES:
+                raise ConfigError(
+                    f"{where} [overrides.{selector}.{name}]: unknown risk class {name!r}; expected {list(RISK_CLASSES)}"
+                )
             flat = _flatten(values, f"{where} [overrides.{selector}.{name}]")  # validated even when not selected
-            if selection.value(selector) == name:
+            if selection.effective_risk == name:
                 out.append((f" {selector}={name}", flat))
     return out
 
 
-# per-repository wiring: read by wiring.py, not an option layer
-REPO_WIRING = ("delivery", "tests", "migration_dirs", "acceptance", "investigate", "local_review", "doctor")
+REPO_WIRING = ("tests", "migration_dirs", "acceptance", "investigate", "local_review", "doctor")
 
 
 def _options_of(block: object) -> object:
@@ -119,6 +108,8 @@ def host_layers(raw: Mapping[str, object], repo: str | None, selection: Selectio
     if not isinstance(repos, dict):
         raise ConfigError(f"{label} [repos]: expected a table")
     for name, block in repos.items():
+        if not REPO_SLUG.fullmatch(name):
+            raise ConfigError(f"{label} [repos.{name!r}]: repository name must be 'owner/name'")
         where = f'{label} [repos."{name}"]'
         sections = _sections(_options_of(block), where, selection)  # every repository's block is validated
         if name == repo:
@@ -141,27 +132,61 @@ def validate_host(schema: Schema, raw: Mapping[str, object], label: str) -> None
     repos = raw.get("repos", {})
     if not isinstance(repos, dict):
         raise ConfigError(f"{label} [repos]: expected a table")
+    for name in repos:
+        if not REPO_SLUG.fullmatch(name):
+            raise ConfigError(f"{label} [repos.{name!r}]: repository name must be 'owner/name'")
     blocks += [(f'{label} [repos."{name}"]', _options_of(block)) for name, block in repos.items()]
     for where, block in blocks:
         if not isinstance(block, dict):
             raise ConfigError(f"{where}: expected a table")
         for values in _all_sections(block, where):
-            schema.validate_layer(LayerInput(Layer.HOST, where, values))
+            coerced = schema.validate_layer(LayerInput(Layer.HOST, where, values))
+            _validate_regex_and_slug_options(coerced, where)
 
 
 def validate_policy(schema: Schema, raw: Mapping[str, object], label: str) -> None:
     for values in _all_sections(dict(raw), label):
-        schema.validate_layer(LayerInput(Layer.REPO, label, values))
+        coerced = schema.validate_layer(LayerInput(Layer.REPO, label, values))
+        _validate_regex_and_slug_options(coerced, label)
 
 
 def _all_sections(block: dict[str, object], where: str) -> list[dict[str, object]]:
     out = [values for _, values in _sections(block, where, Selection())]
     overrides = block.get("overrides", {})
-    assert isinstance(overrides, dict)
+    if not isinstance(overrides, dict):
+        raise ConfigError(f"{where} [overrides]: expected a table")
     for selector in SELECTORS:
-        for name, values in overrides.get(selector, {}).items():
+        classes = overrides.get(selector, {})
+        if not isinstance(classes, dict):
+            raise ConfigError(f"{where} [overrides.{selector}]: expected a table")
+        for name, values in classes.items():
+            if name not in RISK_CLASSES:
+                raise ConfigError(
+                    f"{where} [overrides.{selector}.{name}]: unknown risk class {name!r}; expected {list(RISK_CLASSES)}"
+                )
             out.append(_flatten(values, f"{where} [overrides.{selector}.{name}]"))
     return out
+
+
+def _validate_regex_and_slug_options(values: Mapping[str, object], where: str) -> None:
+    """Fail at step 1 on malformed regexes, invalid repository slugs, or bad branch names in any option layer."""
+    for rkey in ("intake.prerequisite_patterns", "intake.prerequisite_patterns_extra"):
+        patterns = values.get(rkey)
+        if isinstance(patterns, (list, tuple)):
+            for pat in patterns:
+                if isinstance(pat, str):
+                    try:
+                        re.compile(pat)
+                    except re.error as err:
+                        raise ConfigError(f"{where} {rkey}: invalid regular expression {pat!r}: {err}") from err
+    read_repos = values.get("intake.read_repos")
+    if isinstance(read_repos, (list, tuple)):
+        for slug in read_repos:
+            if isinstance(slug, str) and not REPO_SLUG.fullmatch(slug):
+                raise ConfigError(f"{where} intake.read_repos: {slug!r} must be 'owner/name'")
+    branch = values.get("repo.base_branch")
+    if isinstance(branch, str) and (not branch.strip() or ".." in branch or " " in branch or branch.startswith("-")):
+        raise ConfigError(f"{where} repo.base_branch: invalid branch name {branch!r}")
 
 
 def effective(
@@ -179,22 +204,24 @@ def effective(
     base = host_layers(host, repo, selection, host_label)
     resolved = schema.resolve(base)
     if proposed is None:
+        if confirmed is not None:
+            raise ConfigError("--confirmed requires --policy")
         return resolved.explain(), None
     validate_policy(schema, proposed, "repo policy")
-    decision = decide(
-        schema,
-        base,
-        None if confirmed is None else policy_values(confirmed, selection, "repo policy (confirmed)"),
-        policy_values(proposed, selection, "repo policy"),
-    )
+    if confirmed is not None:
+        validate_policy(schema, confirmed, "repo policy (confirmed)")
+    proposed_flat = policy_values(proposed, selection, "repo policy")
+    confirmed_flat = None if confirmed is None else policy_values(confirmed, selection, "repo policy (confirmed)")
+    decision = decide(schema, base, confirmed_flat, proposed_flat)
     lines = []
     for key in sorted(decision.effective):
         value = decision.effective[key]
-        if value == resolved.values[key]:
+        in_policy = key in proposed_flat and key not in decision.pending
+        if in_policy or value != resolved.values[key]:
+            origin = "repo: policy"
+        else:
             source = resolved.sources[key]
             origin = f"{source.layer.name.lower()}: {source.label}"
-        else:
-            origin = "repo: policy"
         held = "  (a looser value waits for the owner)" if key in decision.pending else ""
         shown = list(value) if isinstance(value, tuple) else value
         lines.append(f"{key} = {shown!r}  [{origin}]{held}")

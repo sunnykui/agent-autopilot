@@ -14,8 +14,8 @@ from autopilot.gate.mirror import GitError, Mirror
 from autopilot.gate.ramp import WORKER_CRASH
 from autopilot.kernel.interfaces import CheckState, Notice
 from autopilot.kernel.ledger import EventKind, Ledger
-from autopilot.plugins.fakes import FakeNotifier
 from tests import test_flow
+from tests.fakes import FakeNotifier
 from tests.test_flow import REPO, SIGNATURE, git
 
 NOW = 10_000_000.0

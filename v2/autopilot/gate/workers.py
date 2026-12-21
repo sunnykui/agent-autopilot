@@ -1,16 +1,4 @@
-"""Ticket workers: the scheduler hands each ticket that holds a slot to a process of its own.
-
-The scheduler keeps everything short (reconciling, waking, merging, delivery, intake); the long part of a
-ticket (writer, tests, reviews, publishing) runs in a worker, ``autopilot work-ticket``, with its own
-ledger connection. A worker takes the ticket's lock first and does nothing without it, so a ticket is
-worked by one process at a time whoever started it; the scheduler takes the same lock for its own steps
-on a ticket.
-
-A worker that exits with a failure, or outlives its deadline (then it is stopped), is a crash: recorded
-on the ticket (the throughput ramp counts it as an incident), and after ``MAX_CRASHES`` in a row the
-ticket goes to the owner. A clean exit resets the count. Rooms a crashed worker may have left are
-cleaned once no worker is alive.
-"""
+"""Ticket workers: the scheduler hands each ticket that holds a slot to a process of its own."""
 
 from __future__ import annotations
 
@@ -35,8 +23,7 @@ def ticket_lock(ledger: Ledger, ticket: str) -> Path:
 
 
 def holding_lock(ledger: Ledger, ticket: str) -> Path:
-    """Held while ``autopilot ticket hold`` stops a worker and takes the ticket's lock: keeps the scheduler from
-    counting the stop as a crash or starting another worker before ``hold_and_release`` runs."""
+    """Held while ``autopilot ticket hold`` stops a worker and takes the ticket's lock: keeps the sched..."""
     return ledger.lock_path("holding-" + hashlib.sha256(ticket.encode()).hexdigest()[:16])
 
 
@@ -54,7 +41,6 @@ class Workers:
     deadline_seconds: float
     on_too_many: Callable[[str, str], None]  # (ticket, why): the ticket goes to the owner
     clean_rooms: Callable[[], None]  # remove rooms left behind (only called with no worker alive)
-    # Its own process group: a hung worker is stopped with everything it started (the launcher stops its rooms).
     spawn: Callable[[Sequence[str]], subprocess.Popen[bytes]] = lambda argv: subprocess.Popen(  # noqa: S603
         argv, start_new_session=True
     )
@@ -90,6 +76,8 @@ class Workers:
         """Start a worker for ``ticket`` unless one is at it already (here or in another process)."""
         if self.busy(ticket):
             return False
+        if self.ledger.facts(ticket).get("held_by_cli"):
+            self.ledger.record(EventKind.FACT, ticket, {"held_by_cli": None})
         self._live[ticket] = _Running(self.spawn(list(self.command(ticket))), self.clock())
         return True
 
@@ -109,7 +97,9 @@ class Workers:
                 if self.ledger.facts(ticket).get("worker_crashes"):
                     self.ledger.record(EventKind.FACT, ticket, {"worker_crashes": 0})
                 out.append((ticket, "done"))
-            elif locks.is_held(holding_lock(self.ledger, ticket)):
+            elif locks.is_held(holding_lock(self.ledger, ticket)) or self.ledger.facts(ticket).get("held_by_cli"):
+                if self.ledger.facts(ticket).get("held_by_cli"):
+                    self.ledger.record(EventKind.FACT, ticket, {"held_by_cli": None})
                 self._dirty = True
                 out.append((ticket, "held"))
             else:
@@ -124,7 +114,6 @@ class Workers:
         crashes = int(str(self.ledger.facts(ticket).get("worker_crashes") or 0)) + 1
         self.ledger.record(EventKind.FACT, ticket, {"worker_crashes": crashes, WORKER_CRASH: how})
         if crashes >= MAX_CRASHES:
-            # The owner gets it with a fresh count: after a resume it has MAX_CRASHES tries again.
             self.ledger.record(EventKind.FACT, ticket, {"worker_crashes": 0})
             self.on_too_many(ticket, f"its worker failed {crashes} times in a row; the last {how}")
         return f"crashed: {how}"

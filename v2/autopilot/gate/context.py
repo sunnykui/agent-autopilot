@@ -1,10 +1,4 @@
-"""A repository's own context: the files that hold its working rules and the rubrics its CI review applies.
-
-Which files these are is a fact of each repository (options ``context.rules`` and ``context.rubrics``), never
-written into the gate's code. This module only resolves the declared paths and globs at a commit; what is done
-with them (the analyst reads them in full, the writer self-checks against them, the reviewers judge with them)
-belongs to the steps that use them.
-"""
+"""A repository's own context: the files that hold its working rules and the rubrics its CI review appl"""
 
 from __future__ import annotations
 
@@ -18,9 +12,7 @@ MAX_FILES = 40  # more declared files than this is a declaration error, not a co
 
 
 def resolve(mirror: Mirror, commit: str, patterns: Sequence[str]) -> list[str]:
-    """The regular files at ``commit`` that ``patterns`` name, in declaration order, each once. A pattern is a path,
-    or a glob whose wildcards stay inside one directory (``docs/rules/*.md``). Absent files are skipped: a
-    repository may declare a convention file it does not have (the default ``CLAUDE.md``)."""
+    """The regular files at ``commit`` that ``patterns`` name, in declaration order, each once."""
     found: list[str] = []
     for pattern in patterns:
         pattern = pattern.strip().strip("/")

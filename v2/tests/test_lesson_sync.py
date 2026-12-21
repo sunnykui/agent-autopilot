@@ -10,7 +10,7 @@ from pathlib import Path
 from autopilot.gate.retro import LESSON, LessonSync, lessons_in
 from autopilot.kernel.interfaces import ClaimRef
 from autopilot.kernel.ledger import EventKind, Ledger
-from autopilot.plugins.fakes import FakeForge
+from tests.fakes import FakeForge
 
 REPO = "o/r"
 

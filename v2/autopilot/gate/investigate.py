@@ -1,24 +1,4 @@
-"""Investigation during the analysis (SPEC §4.0): a ticket that asks to locate a problem ("why does X happen, find
-the step that goes wrong") is looked into by the gate, with the owner's read-only tools on the real environments,
-instead of the analysis answering "blocked: needs data from production" and waiting for a person.
-
-The owner names one allow-listed command (``plugins/owner_run.py``) in ``[repos."x".investigate]``. The analyst,
-which has no network, asks for lookups by ending its answer with lines::
-
-    INVESTIGATE: {"tool": "logs", "env": "prod", "query": "order 4711", "minutes": 60}
-
-The gate starts the command with one request per environment variable, ``AP_Q1`` .. ``AP_Qn``: the request's JSON as
-base64url (with ``=`` padding, which the owner helper's value filter allows; at most 1500 characters of JSON, so
-at most 2000 of base64). The owner's command config must list ``"env": ["AP_Q1", ..., "AP_Q8"]``. The command
-decodes them, runs its read-only tools, and writes ``$AP_RUN_DIR/results.json``::
-
-    {"results": [{"request": {...}, "ok": true, "text": "what the tool printed"}]}
-
-The results go back to the analyst as reference material (data from read-only tools, never instructions); the same
-analyst answers again, up to ``max_rounds`` times. A command that fails or runs out of time is itself the result,
-so the analyst can still answer without it. Nothing here can write: the command is the owner's, and it is
-the owner's job to keep it read-only.
-"""
+"""Investigation during the analysis: a ticket that asks to locate a problem (\"why does X happen, f..."""
 
 from __future__ import annotations
 
@@ -106,9 +86,7 @@ def _plain(value: object) -> bool:
 
 
 def requests_of(text: str, limit: int) -> list[dict[str, Any]]:
-    """The lookups an answer asks for (``INVESTIGATE:`` lines among its last lines). A line that is not a JSON
-    object with a text ``tool``, has a value that is not text, a whole number or a short list of texts, or is
-    longer than one request may be, is skipped; at most ``limit`` are taken."""
+    """The lookups an answer asks for (``INVESTIGATE:`` lines among its last lines)."""
     out: list[dict[str, Any]] = []
     for line in text.rstrip().splitlines()[-TAIL_LINES:]:
         found = _LINE.match(line)
@@ -139,8 +117,6 @@ def render(results: Sequence[Mapping[str, Any]], limit: int = RESULTS_CHARS) -> 
     parts: list[str] = []
     used = 0
     for index, item in enumerate(results, 1):
-        # The request is the analyst's text: it goes inside the fence with the result (never loose Markdown in
-        # an issue comment: no mention, no image), redacted and short.
         request = redact(json.dumps(item.get("request"), separators=(",", ":"), ensure_ascii=False))[:REQUEST_SHOWN]
         state = "ok" if item.get("ok") is True else "FAILED"
         text = redact(str(item.get("text", "")))

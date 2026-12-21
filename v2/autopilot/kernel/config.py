@@ -1,13 +1,4 @@
-"""Layered, schema-validated configuration.
-
-The kernel only handles already-parsed data (plain mappings). Reading files
-(TOML, YAML, ...) happens at the edges, so the kernel has no format dependency.
-
-Layers, lowest precedence first: built-in defaults < host config < repo policy
-< overrides (by priority or risk class). Every option is declared once with its
-type, default, range, the layers allowed to set it and which direction counts
-as "tightening".
-"""
+"""Layered, schema-validated configuration."""
 
 from __future__ import annotations
 
@@ -29,7 +20,6 @@ class Layer(enum.IntEnum):
     DEFAULT = 0
     HOST = 1
     REPO = 2
-    OVERRIDE = 3
 
 
 class Kind(enum.Enum):
@@ -58,26 +48,13 @@ class Change(enum.Enum):
     UNKNOWN = "unknown"
 
 
-#: Default scope of an option: built-in default and host config only.
 HOST_ONLY = frozenset({Layer.DEFAULT, Layer.HOST})
-#: Explicit opt-in for options a repo policy or an override may set. Never use it for
-#: anything that ends up executed (commands, templates, paths of programs).
 ANY_LAYER = frozenset(Layer)
 
 
 @dataclass(frozen=True)
 class Option:
-    """One configurable item.
-
-    ``doc`` states what changing the option affects. ``stricter`` is ``None``
-    for options where neither direction is a tightening; a change to such an
-    option in an unconfirmed repo policy cannot be classified. ``tunable``
-    marks options self-learning may propose to adjust (within range).
-    ``settable_in`` limits which layers may set the option. The default is
-    host-only, so an option nobody thought about cannot be set by a repo;
-    opening it up takes an explicit ``settable_in=ANY_LAYER``. Anything that ends
-    up executed (commands, templates) must be host-only.
-    """
+    """One configurable item."""
 
     key: str
     kind: Kind
@@ -87,7 +64,6 @@ class Option:
     maximum: float | None = None
     choices: tuple[str, ...] | None = None
     stricter: Stricter | None = None
-    tunable: bool = False
     settable_in: frozenset[Layer] = HOST_ONLY
 
 
@@ -122,6 +98,36 @@ class Resolved:
     def digest(self) -> str:
         return digest_of(self.values)
 
+    def int_of(self, key: str) -> int:
+        val = self.values[key]
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ConfigError(f"{key}: expected int, got {type(val).__name__}")
+        return val
+
+    def float_of(self, key: str) -> float:
+        val = self.values[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ConfigError(f"{key}: expected float, got {type(val).__name__}")
+        return float(val)
+
+    def bool_of(self, key: str) -> bool:
+        val = self.values[key]
+        if not isinstance(val, bool):
+            raise ConfigError(f"{key}: expected bool, got {type(val).__name__}")
+        return val
+
+    def str_of(self, key: str) -> str:
+        val = self.values[key]
+        if not isinstance(val, str):
+            raise ConfigError(f"{key}: expected str, got {type(val).__name__}")
+        return val
+
+    def strs_of(self, key: str) -> tuple[str, ...]:
+        val = self.values[key]
+        if not isinstance(val, tuple):
+            raise ConfigError(f"{key}: expected str_list, got {type(val).__name__}")
+        return val
+
 
 @dataclass(frozen=True)
 class Schema:
@@ -136,7 +142,6 @@ class Schema:
             if Layer.DEFAULT not in opt.settable_in:
                 raise ConfigError(f"{opt.key}: every option needs a built-in default")
             by_key[opt.key] = opt
-            # Defaults go through the same validation as any other layer.
             _coerce(opt, opt.default, "built-in default")
         object.__setattr__(self, "_by_key", by_key)
 
@@ -207,9 +212,6 @@ class Schema:
         lower = new < old
         return Change.TIGHTER if lower is (direction is Stricter.LOWER) else Change.LOOSER
 
-    def tunable_keys(self) -> frozenset[str]:
-        return frozenset(o.key for o in self.options if o.tunable)
-
     def describe(self) -> list[str]:
         """Human-readable reference of every option (for docs and ``--help``)."""
         lines = []
@@ -219,10 +221,7 @@ class Schema:
                 bounds = f" range=[{_num(opt.minimum)}, {_num(opt.maximum)}]"
             if opt.choices is not None:
                 bounds += f" choices={list(opt.choices)}"
-            lines.append(
-                f"{opt.key} ({opt.kind.value}) default={_render(opt.default)}{bounds}"
-                f" tunable={'yes' if opt.tunable else 'no'} — {opt.doc}"
-            )
+            lines.append(f"{opt.key} ({opt.kind.value}) default={_render(opt.default)}{bounds} — {opt.doc}")
         return lines
 
 

@@ -1,16 +1,4 @@
-"""The doctor (SPEC §6.5): what must be true on this host and in each repository before the gate may merge by itself.
-
-Zero model tokens. Every finding is one line: pass or fail, what it is about, and the exact fix. Host checks
-(the agents' programs and logins, the code host token, where the gate's folders are) and per-repository checks
-(the base branch requires checks, and reviews when the policy asks for them; the host's merge queue; workflows
-that deploy production when the base branch is pushed, with nothing between the push and production).
-
-A repository with a *blocking* failure has its merges wait for the owner until it is fixed. The verdict is kept
-in the ledger, read again once a day and when the gate starts. A look that cannot be completed (the code host
-did not answer) keeps the previous verdict; a repository never looked at is looked at on the next pass, and
-until it has a verdict its merges wait ("not checked yet"): no verdict is not a clean one. A repository that stays
-unchecked for several passes is told to the owner once.
-"""
+"""The doctor: what must be true on this host and in each repository before the gate may merge by itsel"""
 
 from __future__ import annotations
 
@@ -180,9 +168,7 @@ def _prod_environment(text: str) -> str:
 
 
 def prod_deploys(files: Mapping[str, str], branch: str) -> list[ProdDeploy]:
-    """Workflows that deploy production when ``branch`` is pushed (a name, a command or an environment says so).
-    GitHub applies an environment's approval to the job that names it, so when a file has such a job, every other
-    job of the file that deploys production is judged on its own."""
+    """Workflows that deploy production when ``branch`` is pushed (a name, a command or an environment says"""
     found = []
     for name, text in sorted(files.items()):
         if not pushes_to(text, branch):
@@ -210,10 +196,7 @@ def prod_deploys(files: Mapping[str, str], branch: str) -> list[ProdDeploy]:
 
 
 def renews_itself(login: object) -> bool:
-    """Whether a seed's login is a copy of a login that renews itself: it holds a refresh token entry (blanked or
-    dropped from what runs get, see install/sync_logins.py), so the sync copies a fresh access token every few minutes
-    and its short expiry says nothing about the login running out. A long-lived token the owner made once has no
-    such entry: it runs out when its expiry says."""
+    """Whether a seed's login is a copy of a login that renews itself: it holds a refresh token entry (..."""
     if isinstance(login, dict):
         return any(("refresh" in str(k).lower() and "token" in str(k).lower()) or renews_itself(v)
                    for k, v in login.items())  # fmt: skip
@@ -277,12 +260,9 @@ class Doctor:
     which: Callable[[str], str | None] = lambda name: None
     login_problem: Callable[[str], str] = lambda name: ""  # "" good; else what is wrong (empty: cannot tell)
     login_expires: Callable[[str], float | None] = lambda name: None  # when a login's copy runs out (None: unknown)
-    # whether a login's copy is renewed by the sync from the owner's own login (``renews_itself``); one that is not
-    # (a long-lived token) is warned about two weeks ahead, one that is only once it has run out
     login_renews: Callable[[str], bool] = lambda name: False
     token_file: Path | None = None
     paths: Mapping[str, Path] = field(default_factory=dict)  # what the gate keeps where: label -> folder or file
-    # where the gate looks for the launcher's dependency cache (None: no project keeps one)
     deps_cache: Path | None = None
     cli_versions: Path | None = None  # JSON written by install/model_clis.sh refresh
     mounts: Callable[[], list[tuple[str, str]]] = read_mounts
@@ -327,7 +307,8 @@ class Doctor:
         return out
 
     def _cli_versions(self) -> list[Finding]:
-        assert self.cli_versions is not None
+        if self.cli_versions is None:
+            return []
         fix_refresh = "run: sudo /usr/local/libexec/autopilot-refresh-clis refresh"
         try:
             data = json.loads(self.cli_versions.read_text(encoding="utf-8"))
@@ -370,8 +351,8 @@ class Doctor:
         return out
 
     def _token(self) -> Finding:
-        assert self.token_file is not None
-        # In the gate's own process (never a room): readable and holding more than blanks.
+        if self.token_file is None:
+            return Finding(False, "code host token file is not configured", "set gate.forge.token_file")
         try:
             ok = bool(self.token_file.read_text(encoding="utf-8").strip())
         except OSError:
@@ -498,11 +479,7 @@ class Doctor:
         return "doctor: " + "; ".join(str(p) for p in problems[:3])[:300] + " (autopilot doctor shows the fix)"
 
     def host_once(self, *, force: bool = False) -> None:
-        """Once a day (and with ``force``), what is wrong on this host, kept for the daily report only: the host
-        findings that do not pass, and logins that run out: one that cannot renew itself (a long-lived token) within
-        ``LOGIN_WARN_DAYS``, one that renews itself only once its copy has run out (a failing host finding: its access
-        token lasts an hour or a few days and is renewed by the sync, so its expiry is no warning). Reads files and the
-        mount table; runs no agent and holds nothing."""
+        """Once a day (and with ``force``), what is wrong on this host, kept for the daily report only: the..."""
         stored = self.ledger.facts(HOST).get(KEY)
         at = stored.get("at") if isinstance(stored, dict) else None
         now = self.clock()
@@ -516,9 +493,7 @@ class Doctor:
         self.ledger.record(EventKind.FACT, HOST, {KEY: {"at": now, "problems": problems[:MAX_HOST_PROBLEMS]}})
 
     def _runs_anyway(self, what: str, now: float) -> bool:
-        """Whether the finding ``what`` says a program is missing from this user's PATH although an agent of that
-        program ran in the last week. Agents may be started by the launcher as another user, so the gate user's
-        PATH proves nothing then; a warning that is there every day teaches the owner to skip the report."""
+        """Whether the finding ``what`` says a program is missing from this user's PATH although an agent o..."""
         for program in set(self.programs):
             if what != f"agent program {program!r} is on this host's PATH":
                 continue

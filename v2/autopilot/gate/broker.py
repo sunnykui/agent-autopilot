@@ -1,16 +1,4 @@
-"""The broker: every write to the code host goes through here (SPEC §4.1, §4.3, §5.1).
-
-* Only a ticket's own ``agent/`` branch in the ticket's own repository is
-  pushed, and only commits that passed the patch gate, the local test check
-  and the required independent reviews.
-* Merging is decided by the gate from evidence bound to the head commit; a
-  merge request coming from the workspace is refused and logged.
-* Every write is an intent first, handed to the sender exactly once, and a
-  result afterwards. If the outcome is unknown, nothing is sent again until
-  reconciliation against the code host has settled it. "Not there" is only
-  believed once the code host had time to show the write (its reads can lag
-  behind its writes).
-"""
+"""The broker: every write to the code host goes through here."""
 
 from __future__ import annotations
 
@@ -27,14 +15,12 @@ from autopilot.gate.executor import APPROVAL, PATCH_GATE, Candidate
 from autopilot.gate.text import closing_keyword, marker_of, with_marker
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Forge, ForgeNotMergeable, ForgeRejected, ForgeTemporaryError, PullRequest
-from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, Verdict
+from autopilot.kernel.ledger import EventKind, Intent, IntentStatus, Ledger, LedgerError, Verdict
 from autopilot.kernel.redact import redact
 
 BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity", "run_record"
-PURE_REVERT = "pure_revert"  # the gate checked mechanically that a commit only takes a merged change back out
 ABSENT = "absent"
-# The intent kinds this broker writes and reconciles; other kinds belong to other writers (delivery).
 KINDS = frozenset({"push", "open_pr", "comment", "command", "merge", "close_issue", "reopen_issue", "add_label"})
 _SLUG_LENGTH = 60
 
@@ -44,15 +30,15 @@ def branch_of(ticket_id: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9]+", "-", ticket_id).strip("-")
     if slug == ticket_id and len(slug) <= _SLUG_LENGTH:
         return f"agent/{slug}"
-    # The readable part lost something (characters or length): a digest of the whole id keeps
-    # two different tickets from ever sharing a branch.
     digest = hashlib.sha256(ticket_id.encode("utf-8", "surrogatepass")).hexdigest()[:10]
     return f"agent/{slug[:_SLUG_LENGTH].rstrip('-') or 't'}-{digest}"
 
 
-def revert_branch_of(ticket_id: str) -> str:
-    """The one branch that takes a ticket's merged change back out (SPEC §6.3)."""
-    return branch_of(f"revert:{ticket_id}")
+def _int_field(detail: dict[str, object], key: str) -> int:
+    val = detail.get(key)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise LedgerError(f"corrupted intent detail: expected integer {key!r}, got {val!r}")
+    return val
 
 
 class Refused(Exception):
@@ -60,13 +46,11 @@ class Refused(Exception):
 
 
 class NotMergeable(Refused):
-    """The code host would not merge: the branch is out of date or conflicts with its base. The gate brings
-    the branch up to date itself (flow ``_sync_base``); this is not a reason to call the owner."""
+    """The code host would not merge: the branch is out of date or conflicts with its base."""
 
 
 class MergeHeld(Exception):
-    """Merging is stopped in this repository for now (the quality brake, a blocking doctor finding). Nothing was
-    sent and nothing is wrong with the change: the caller waits and tries again."""
+    """Merging is stopped in this repository for now (the quality brake, a blocking doctor finding)."""
 
 
 class OutcomeUnknown(Exception):
@@ -84,30 +68,24 @@ class ReviewPolicy:
     required_families: int
     writer_family: str
     questions: frozenset[str]  # owner-approved checklist questions every counted review answered (may be empty)
-    # Other families whose edits are part of the head (a backup writer took over, a rework by another family):
-    # the independent review must come from a family that wrote none of it.
     also_wrote: frozenset[str] = frozenset()
     allow_same_family: bool = False
 
     def satisfied_by(self, passed: frozenset[str]) -> bool:
-        """The one rule for enough reviews: ``required_families`` families passed, one that wrote none of the head
-        (or ``required_families`` fresh review(s) when same-family fallback is active for a 1-family ticket)."""
+        """The one rule for enough reviews: ``required_families`` families passed, one that wrote none of t..."""
         if self.allow_same_family:
             return len(passed) >= self.required_families
         return len(passed) >= self.required_families and bool(passed - {self.writer_family} - self.also_wrote)
 
 
 def _one_writer[**P, T](method: Callable[P, T]) -> Callable[P, T]:
-    """Hold the broker lock from the remote read before a write until its intent is settled.
-
-    The scheduler and its ticket workers each have a broker; reconciliation (which takes the same lock,
-    without waiting) then never settles an intent that a live process is still sending.
-    """
+    """Hold the broker lock from the remote read before a write until its intent is settled."""
 
     @functools.wraps(method)
     def locked(*args: P.args, **kwargs: P.kwargs) -> T:
         broker = args[0]
-        assert isinstance(broker, Broker)
+        if not isinstance(broker, Broker):
+            raise TypeError(f"expected Broker receiver, got {type(broker).__name__}")
         with broker._writing():
             return method(*args, **kwargs)
 
@@ -120,7 +98,6 @@ class Broker:
         merge_stop: Callable[[str], str] = lambda repo: "",
     ) -> None:  # fmt: skip
         self._forge, self._ledger, self._max_tries = forge, ledger, max_reconcile_tries
-        # Why merging in a repository is stopped ("" = free); read again right before each merge is sent.
         self.merge_stop = merge_stop
         self._settle = settle_seconds
         self._depth = 0  # writes nested in this broker already hold the lock
@@ -169,9 +146,7 @@ class Broker:
     def _require_approved(
         self, ticket_id: str, head_sha: str, categories: tuple[str, ...] | None = None, *, into: str | None = None
     ) -> None:
-        """A head marked as needing the owner's approval (of ``categories``; ``None``: any) goes nowhere until
-        the owner's signed approval of exactly that head is recorded (SPEC §3); merging ``into`` a branch also
-        needs the approval to have named that branch."""
+        """A head marked as needing the owner's approval (of ``categories``; ``None``: any) goes nowhere un..."""
         latest: dict[str, dict[str, object]] = {}
         for event in self._ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket_id):
             payload = event.payload
@@ -192,10 +167,9 @@ class Broker:
         if self._ledger.ticket_repo(ticket_id) != repo:
             raise Refused(f"ticket {ticket_id} does not belong to {repo}")
 
-    def _require_target(self, ticket_id: str, repo: str, branch: str, *, revert: bool = False) -> None:
-        """Evidence belongs to a ticket; a ticket has exactly one repository, one work branch and one
-        revert branch."""
-        own = revert_branch_of(ticket_id) if revert else branch_of(ticket_id)
+    def _require_target(self, ticket_id: str, repo: str, branch: str) -> None:
+        """Evidence belongs to a ticket; a ticket has exactly one repository and one work branch."""
+        own = branch_of(ticket_id)
         if not BRANCH.fullmatch(branch) or branch != own:
             raise Refused(f"ticket {ticket_id} is only written to {own}, not {branch!r}")
         self._require_repo(ticket_id, repo)
@@ -214,7 +188,6 @@ class Broker:
         self._require_target(candidate.ticket_id, repo, branch)
         self._require_reviews(candidate.ticket_id, candidate.head_sha, policy)
         self._require_passed(candidate.ticket_id, candidate.head_sha, (TEST_VALIDITY,))
-        # A rule change is not even pushed unapproved: CI on the branch would already run changed workflows.
         self._require_approved(candidate.ticket_id, candidate.head_sha, (RULES,))
         target = f"{repo}:{branch}"
         current = self._forge.branch_head(repo, branch)
@@ -246,59 +219,18 @@ class Broker:
         self._ledger.complete_intent(op_id, {"head": candidate.head_sha})
 
     @_one_writer
-    def push_revert(self, repo: str, ticket_id: str, sha: str, *, generation: int) -> None:
-        """Push a commit the gate checked to be a pure revert of the ticket's merge (SPEC §6.3: light gate)."""
-        branch = revert_branch_of(ticket_id)
-        self._require_repo(ticket_id, repo)
-        self._require_passed(ticket_id, sha, (PURE_REVERT,))
-        current = self._forge.branch_head(repo, branch)
-        if current == sha:
-            return
-        op_id = self._ledger.prepare_intent(
-            "push", f"{repo}:{branch}", generation=generation, precondition=current or ABSENT, ticket_id=ticket_id,
-            detail={"repo": repo, "branch": branch, "sha": sha},
-        )  # fmt: skip
-        self._send(op_id, lambda: self._forge.push(repo, branch, sha, expected_head=current))
-        self._ledger.complete_intent(op_id, {"head": sha})
-
-    @_one_writer
-    def merge_revert(self, repo: str, number: int, base_branch: str, *, ticket_id: str, generation: int) -> str:
-        """Merge a revert: required checks green and the pure-revert check, both on the head shown now."""
-        pull = self._forge.pull_request(repo, number)
-        if pull is None or pull.merged:
-            raise Refused(f"{repo}#{number} is not an open pull request")
-        self._require_target(ticket_id, repo, pull.head_branch, revert=True)
-        if pull.base_branch != base_branch:
-            raise Refused(f"{repo}#{number} goes into {pull.base_branch!r}, not {base_branch!r}")
-        head = pull.head_sha
-        self._require_passed(ticket_id, head, (PURE_REVERT, CHECKS))
-        op_id = self._ledger.prepare_intent(
-            "merge", f"{repo}#{number}", generation=generation, precondition=head, ticket_id=ticket_id,
-            detail={"repo": repo, "number": number, "branch": pull.head_branch},
-        )  # fmt: skip
-        merge_sha = self._send(
-            op_id, lambda: self._forge.merge(repo, number, expected_head=head, expected_base=base_branch)
-        )
-        self._ledger.complete_intent(op_id, {"merge_sha": merge_sha})
-        return merge_sha
-
-    @_one_writer
     def open_pull_request(
         self, repo: str, branch: str, base_branch: str, *, ticket_id: str, issue: int, title: str, summary: str,
-        generation: int, revert: bool = False, refresh_body: bool = False,
+        generation: int, refresh_body: bool = False,
     ) -> PullRequest:  # fmt: skip
         title, body = redact(title), f"{redact(summary).rstrip()}\n\nRefs #{issue}"
         if closing_keyword(title) or closing_keyword(body):
             raise Refused("pull request text must not contain an issue-closing keyword")
-        self._require_target(ticket_id, repo, branch, revert=revert)
+        self._require_target(ticket_id, repo, branch)
         existing = self._forge.find_pull_request(repo, branch)
         if existing is not None:
             if existing.base_branch != base_branch:
                 raise Refused(f"{branch} already has a pull request into {existing.base_branch!r}")
-            # The open request keeps the text of an earlier candidate: an idempotent overwrite. An edit starts another
-            # round of the repository's workflows on the same head, which cancels the round of the push and can
-            # leave a failed summary check behind, so the text the request already has is not written again (only
-            # the body is ever rewritten; the title stays the one it was opened with).
             if refresh_body and existing.body != body:
                 try:
                     self._forge.update_pull_request(repo, existing.number, body)
@@ -310,7 +242,6 @@ class Broker:
             f"{repo}:{branch}",
             generation=generation,
             ticket_id=ticket_id,
-            # Pull requests this branch already had: reconciliation looks for one that is not among them.
             detail={
                 "repo": repo,
                 "branch": branch,
@@ -340,9 +271,7 @@ class Broker:
 
     @_one_writer
     def command(self, repo: str, number: int, text: str, *, ticket_id: str, generation: int) -> None:
-        """A comment the code host reads as a command (a workflow that matches its whole text, such as a release
-        word): sent exactly as given, without the gate's marker. Reconciliation counts the comments with exactly
-        this text: more than before the send means it was sent."""
+        """A comment the code host reads as a command (a workflow that matches its whole text, such as a re..."""
         text = text.strip()
         if not text or redact(text) != text or closing_keyword(text):
             raise Refused("a command comment is plain text with no secret and no issue-closing keyword")
@@ -362,11 +291,7 @@ class Broker:
     def merge(
         self, repo: str, number: int, base_branch: str, policy: ReviewPolicy, *, ticket_id: str, generation: int
     ) -> str:
-        """Merge when all four conditions hold on exactly the head the code host shows (SPEC §5.1).
-
-        The pull request is looked up by number; what a caller believes about
-        its head or branches is not used.
-        """
+        """Merge when all four conditions hold on exactly the head the code host shows."""
         pull = self._forge.pull_request(repo, number)
         if pull is None or pull.merged:
             raise Refused(f"{repo}#{number} is not an open pull request")
@@ -409,14 +334,7 @@ class Broker:
     # -- reconciliation ---------------------------------------------------
 
     def reconcile(self) -> dict[str, IntentStatus]:
-        """Settle every open intent against the code host. Call first after a restart.
-
-        An intent that was never handed to the sender is closed as not executed.
-        For the others the code host is asked; if it cannot answer, the intent
-        stays open and, after too many attempts, goes to the owner. An answer
-        of "not there" shortly after sending is not believed yet: the intent is
-        left as it is, without using up an attempt.
-        """
+        """Settle every open intent against the code host. Call first after a restart."""
         try:
             with self._writing(wait=0):  # a write in flight elsewhere: settle on a later pass
                 return self._reconcile()
@@ -456,8 +374,7 @@ class Broker:
         if intent.kind != "merge":
             return {}
         detail = self._ledger.intent_detail(intent.op_id)
-        number = detail["number"]
-        assert isinstance(number, int)
+        number = _int_field(detail, "number")
         pull = self._forge.pull_request(str(detail["repo"]), number)
         return {"merge_sha": pull.merge_sha} if pull is not None and pull.merge_sha else {}
 
@@ -474,9 +391,7 @@ class Broker:
 
     @_one_writer
     def reopen_issue(self, repo: str, number: int, *, ticket_id: str, generation: int) -> None:
-        """Open the ticket's issue again: its merged change failed the live acceptance after the issue was closed, and
-        a closed issue reads as accepted to anyone outside the gate (gate/acceptance.py). Only ever toward more
-        visibility: it starts no work by itself (the ticket waits for the owner)."""
+        """Open the ticket's issue again: its merged change failed the live acceptance after the issue was..."""
         self._require_repo(ticket_id, repo)
         op_id = self._ledger.prepare_intent(
             "reopen_issue", f"{repo}#{number}", generation=generation, ticket_id=ticket_id,
@@ -487,8 +402,7 @@ class Broker:
 
     @_one_writer
     def add_label(self, repo: str, number: int, label: str, *, ticket_id: str, generation: int) -> None:
-        """Put a hold label on the ticket's issue: a label only ever tightens (SPEC §3), and this one keeps the
-        intake from claiming the issue again (option autonomy.release_outside_repo)."""
+        """Put a hold label on the ticket's issue: a label only ever tightens, and this one keeps the intak..."""
         self._require_repo(ticket_id, repo)
         op_id = self._ledger.prepare_intent(
             "add_label", f"{repo}#{number}", generation=generation, ticket_id=ticket_id,
@@ -505,43 +419,36 @@ class Broker:
             if head == detail["sha"]:
                 return True
             before = None if intent.precondition == ABSENT else intent.precondition
-            # Still at the state seen before the write: it did not happen. Anything else: cannot tell.
             return False if head == before else None
         if intent.kind == "open_pr":
-            known = detail["known"]
-            assert isinstance(known, list)
-            # Any state counts: it may have been merged or closed since.
+            known = detail.get("known")
+            if not isinstance(known, list):
+                raise LedgerError(f"corrupted intent detail: expected list 'known', got {known!r}")
             fresh = [p for p in self._forge.pull_requests(repo, str(detail["branch"])) if p.number not in known]
             if not fresh:
                 return False
             return True if all(p.base_branch == detail["base"] for p in fresh) else None
         if intent.kind == "comment":
-            number = detail["number"]
-            assert isinstance(number, int)
+            number = _int_field(detail, "number")
             return any(marker_of(body) == intent.op_id for body in self._forge.comments(repo, number))
         if intent.kind == "command":
-            number, earlier = detail["number"], detail["before"]
-            assert isinstance(number, int) and isinstance(earlier, int)
+            number, earlier = _int_field(detail, "number"), _int_field(detail, "before")
             said = str(detail["text"])
             return sum(1 for body in self._forge.comments(repo, number) if body.strip() == said) > earlier
         if intent.kind == "merge":
-            number = detail["number"]
-            assert isinstance(number, int)
+            number = _int_field(detail, "number")
             pull = self._forge.pull_request(repo, number)
             if pull is None or pull.head_sha != intent.precondition:
                 return None  # the head moved, or the pull request is gone: someone has to look
             return pull.merged
         if intent.kind == "close_issue":
-            number = detail["number"]
-            assert isinstance(number, int)
+            number = _int_field(detail, "number")
             return self._forge.issue_closed(repo, number)
         if intent.kind == "reopen_issue":
-            number = detail["number"]
-            assert isinstance(number, int)
+            number = _int_field(detail, "number")
             return not self._forge.issue_closed(repo, number)
         if intent.kind == "add_label":
-            number = detail["number"]
-            assert isinstance(number, int)
+            number = _int_field(detail, "number")
             view = self._forge.issue_view(repo, number)
             if view is None:
                 return None

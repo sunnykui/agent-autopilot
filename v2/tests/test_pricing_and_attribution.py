@@ -21,11 +21,11 @@ from autopilot.kernel.interfaces import Budget, Issue, Role, TaskPackage
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.states import State
 from autopilot.plugins.agent_cli import CliAgent, spec_from_mapping
-from autopilot.plugins.fakes import FakeNotifier
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests import test_flow
+from tests.fakes import FakeNotifier
+from tests.isolation_local import LocalIsolation
 from tests.test_approvals import keypair, sign
 from tests.test_approve_remote import SCRIPT as APPROVE_SCRIPT
-from tests.test_flow import FlowTest
 
 
 class RouterAndPricingTest(unittest.TestCase):
@@ -211,30 +211,35 @@ class AutomatedAttributionAndCapTest(unittest.TestCase):
             )
 
 
-class MaxResumesFlowTest(FlowTest):
+class MaxResumesFlowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = test_flow.FlowTest("test_issue_to_merge")
+        self.h.setUp()
+        self.addCleanup(self.h.doCleanups)
+
     def test_max_resumes_blocks_unedited_exhausted_loop_until_edited_or_fresh(self) -> None:
-        flow = self.flow(max_rounds=1, max_writer_runs=1, rounds_on_resume=1, max_resumes=1)
-        self.forge.open_issues["o/r"] = [Issue(1, "Fix add", "body v1", frozenset(), frozenset({"me"}))]
+        flow = self.h.flow(max_rounds=1, max_writer_runs=1, rounds_on_resume=1, max_resumes=1)
+        self.h.forge.open_issues["o/r"] = [Issue(1, "Fix add", "body v1", frozenset(), frozenset({"me"}))]
         ticket = flow.intake(flow.repos["o/r"])
         assert ticket == "o/r#1"
-        self.ledger.move_ticket(ticket, State.RUNNING, reason="start")
-        self.ledger.move_ticket(ticket, State.EXHAUSTED, reason="used up")
+        self.h.ledger.move_ticket(ticket, State.RUNNING, reason="start")
+        self.h.ledger.move_ticket(ticket, State.EXHAUSTED, reason="used up")
 
         # 1st unedited resume is allowed (max_resumes=1)
         self.assertIs(flow.resume(ticket, automated=True), State.RUNNING)
-        nums1 = numbers(self.ledger, ticket)
+        nums1 = numbers(self.h.ledger, ticket)
         self.assertEqual(nums1.owner_actions, 0)
         self.assertEqual(nums1.automated_actions, 1)
 
         # Exhaust again without editing the issue -> 2nd plain resume is blocked!
-        self.ledger.move_ticket(ticket, State.EXHAUSTED, reason="used up again")
+        self.h.ledger.move_ticket(ticket, State.EXHAUSTED, reason="used up again")
         with self.assertRaisesRegex(ResumeError, "without any issue edit"):
             flow.resume(ticket)
 
         # Editing the issue text unlocks resume even past max_resumes
-        self.forge.open_issues["o/r"] = [Issue(1, "Fix add", "body v2 narrowed", frozenset(), frozenset({"me"}))]
+        self.h.forge.open_issues["o/r"] = [Issue(1, "Fix add", "body v2 narrowed", frozenset(), frozenset({"me"}))]
         self.assertIs(flow.resume(ticket), State.RUNNING)
 
         # Or passing fresh=True unlocks resume without editing
-        self.ledger.move_ticket(ticket, State.EXHAUSTED, reason="used up third time")
+        self.h.ledger.move_ticket(ticket, State.EXHAUSTED, reason="used up third time")
         self.assertIs(flow.resume(ticket, fresh=True), State.RUNNING)

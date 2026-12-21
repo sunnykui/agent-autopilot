@@ -1,28 +1,10 @@
-"""The quality brake (SPEC §6.5): merging pauses by itself when what the gate merged turns out bad.
-
-Per repository, over a window of days (counted from the moment the brake first looked, so history from before
-it existed trips nothing), three signals are read without any model:
-
-* reverts of the gate's merges on the base branch, found in the mirror's history (a ``This reverts commit
-  <sha>`` that names a merge the ledger knows, or a ``Revert "<pull request title>"`` that a GitHub revert
-  button wrote without a commit id); a merge counts once however often it was reverted;
-* acceptance failures (rounds after merge that failed);
-* claimed tickets whose worker died or hung without a result, as a share of the claimed tickets (only once a
-  minimum number were claimed).
-
-Over a limit: merging stops, the owner hears once, and tickets are still worked and published (they wait
-at the merge). Back under every limit, with every signal readable: it opens by itself. A signal that cannot be
-read (git failed) never trips the brake and never opens it. A limit of 0 turns its signal off.
-
-The owner may hold the brake stopped or let merging go whatever the signals say; that is a signed approval
-(SPEC §3), recorded under its own key, so an evaluation that was slow can never overwrite it. A state that
-cannot be read means merging is stopped.
-"""
+"""The quality brake: merging pauses by itself when what the gate merged turns out bad."""
 
 from __future__ import annotations
 
 import contextlib
 import re
+import sqlite3
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -30,7 +12,7 @@ from dataclasses import dataclass, field
 from autopilot.gate.mirror import GitError, Mirror
 from autopilot.gate.ramp import WORKER_CRASH
 from autopilot.kernel.interfaces import Notice, Notifier
-from autopilot.kernel.ledger import EventKind, Ledger
+from autopilot.kernel.ledger import EventKind, Ledger, LedgerError
 
 KEY = "brake"
 DAY = 86400
@@ -75,8 +57,7 @@ def pull_title(issue_title: str) -> str:
 
 
 def reverted_tickets(mirror: Mirror, ledger: Ledger, repo: str, rev: str, since: float) -> set[str]:
-    """Tickets of ``repo`` whose merge (any merge the ticket ever had, a fix-forward included) was reverted on
-    ``rev`` at or after ``since``. Raises ``GitError`` (also when the window holds more commits than are read)."""
+    """Tickets of ``repo`` whose merge (any merge the ticket ever had, a fix-forward included) was reve..."""
     merged: dict[str, set[str]] = {}  # ticket -> every merge commit it ever had (a fix-forward replaces the field)
     titles: dict[str, str] = {}  # pull request title -> ticket
     mine = {t for t in ledger.tickets() if ledger.ticket_repo(t) == repo}
@@ -159,15 +140,12 @@ class Brake:
     # -- the owner's hold ---------------------------------------------------
 
     def hold(self, repo: str, mode: str, approval: str) -> None:
-        """Record the owner's hold (``stop``, ``go``, or ``""``). Written under its own field, never by the
-        automatic evaluation."""
+        """Record the owner's hold (``stop``, ``go``, or ``\"\"``)."""
         if mode not in HOLDS:
             raise ValueError(f"unknown hold {mode!r}")
         now = self.clock()
         payload: dict[str, object] = {"hold": {"mode": mode, "approval": approval, "at": now}}
         if mode == "":
-            # Handed back to the signals: the owner has judged what came before (that is why they held it), so the
-            # window counts from now; what happens after the hand-back trips it as before.
             with contextlib.suppress(Unreadable):
                 auto, _ = self._read(repo)
                 if auto:  # the pause itself stays until the next look reads the new window (at once: checked is 0)
@@ -256,8 +234,7 @@ class Brake:
         return ""
 
     def _tell_paused(self, repo: str, since: float, reason: str, rules: Rules) -> None:
-        """The notice has a stable id (the notifier delivers each once); ``notified`` is set only after it went
-        out, so a crash or a failing channel between the pause and the notice is retried on the next look."""
+        """The notice has a stable id (the notifier delivers each once); ``notified`` is set only after it..."""
         self.notifier.notify(Notice(
             f"brake:{repo}:{int(since)}", f"{repo}: merging paused",
             f"Quality brake: {reason}. Tickets are still worked and published, but nothing is merged until the "
@@ -266,7 +243,6 @@ class Brake:
         self.ledger.record(EventKind.FACT, f"{KEY}:{repo}", {"auto": {**self._read(repo)[0], "notified": True}})
 
     def _write(self, repo: str, auto: Mapping[str, object], **changes: object) -> None:
-        # Only the ``auto`` field: the owner's ``hold`` is a different field and is never touched here.
         self.ledger.record(EventKind.FACT, f"{KEY}:{repo}", {"auto": {**auto, **changes}})
 
     def evidence(self, repo: str, rules: Rules, since: float) -> Evidence:
@@ -274,20 +250,28 @@ class Brake:
             reverts = self.reverts(repo, since) if rules.max_reverts > 0 else 0
         except (GitError, OSError):
             reverts = None
-        runs = no_result = acceptance = None
-        with contextlib.suppress(Exception):  # unreadable ledger evidence is unknown, not clean
+        runs: int | None
+        no_result: int | None
+        acceptance: int | None
+        try:
             runs, no_result, acceptance = self._ledger_counts(repo, since)
+        except (LedgerError, sqlite3.Error, OSError, ValueError):
+            runs = no_result = acceptance = None
         return Evidence(reverts, acceptance, runs, no_result)
 
     def _ledger_counts(self, repo: str, since: float) -> tuple[int, int, int]:
         mine = {t for t in self.ledger.tickets() if self.ledger.ticket_repo(t) == repo}
-        runs = no_result = acceptance = 0
-        # One failed round is one failure, however many facts carry it, and it counts when it first failed: a fix
-        # forward waiting for a slot writes the round again on every try (2026-12-09 review: after a hand-back to
-        # the signals, those retries counted the old failures again).
+        runs = acceptance = 0
+        crashed_claims: set[tuple[str, int]] = set()
         first_failed: dict[tuple[str, str], float] = {}
         for ticket_id in sorted(mine):
+            claim_gen = 0
             for event in self.ledger.events(ticket_id=ticket_id):
+                if event.kind is EventKind.TICKET and event.payload.get("to") == "claimed":
+                    claim_gen += 1
+                    if event.ts >= since:
+                        runs += 1
+                    continue
                 if event.kind is EventKind.FACT:
                     round_id = event.payload.get("acceptance_failed")
                     if isinstance(round_id, str) and round_id:
@@ -295,13 +279,12 @@ class Brake:
                         continue
                 if event.ts < since:
                     continue
-                if event.kind is EventKind.TICKET and event.payload.get("to") == "claimed":
-                    runs += 1
-                elif event.kind is EventKind.FACT:
-                    no_result += 1 if event.payload.get(WORKER_CRASH) else 0
-                    if event.payload.get("acceptance_failures"):  # counted before rounds were named
+                if event.kind is EventKind.FACT:
+                    if event.payload.get(WORKER_CRASH):
+                        crashed_claims.add((ticket_id, claim_gen))
+                    if event.payload.get("acceptance_failures"):
                         acceptance += 1
-        return runs, no_result, acceptance + sum(1 for ts in first_failed.values() if ts >= since)
+        return runs, len(crashed_claims), acceptance + sum(1 for ts in first_failed.values() if ts >= since)
 
     @staticmethod
     def trips(rules: Rules, e: Evidence) -> list[str]:

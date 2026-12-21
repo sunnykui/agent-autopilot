@@ -1,43 +1,4 @@
-"""Autonomy: what the gate decides by itself where it used to stop for the owner.
-
-Two stops, each with its own option (host-only, per repository, default ``off``; ``shadow`` records what it would
-do; ``on`` does it):
-
-* ``autonomy.rules_auto``: a change to protected paths waiting for the owner's signature (wake ``approval:``).
-  Hard machine checks first (credentials and environment files, sensitive workflow lines, the secret scan, the
-  reviews, the supply chain, the gate's own repository); the softer signals (lines removed from a check file,
-  loosening words, size, paths the ticket does not name) go to a rules referee: one read-only run of a model
-  family that wrote none of the head. Recorded as gate decision ``autoapprove``. On: an approval is recorded as
-  the owner's signed one is and the flow carries on; a refusal lets the ticket go with the reason on its issue.
-* ``autonomy.owner_waits``: a ticket waiting for the owner (wake ``owner:``), and on, one that used up its rounds.
-  Classified without a model: wait for an open prerequisite (looked at again later), resume by itself, let go
-  with a comment or a question, wait for a resource. On: done, never left for the owner (the owner, 2026-12-18:
-  "agent-autopilot takes over entirely; no mail").
-
-Left as it is, on purpose: a referee run takes a review room and the referee family's quota like any review
-(bounded by ``autonomy.shadow_daily_limit``, one at a time, none while the host is under pressure or any ticket
-is being worked: :func:`referee_busy`). Review rooms are not exclusive (launcher ``exclusive_roles``), so a ticket
-that starts while a referee runs is not refused a room. Its cost is
-recorded under no ticket, so no ticket's cost stop or resume allowance counts it.
-
-In shadow, the only writes are gate decisions and the referee's cost. Every fault is swallowed and recorded.
-
-Counterexamples this module is built against (each has a test in tests/test_autonomy_shadow.py):
-
-1. The gate (or the referee's thread) dies in the middle of a verdict and starts again: a ``started`` record
-   without a verdict is retried at most :data:`MAX_STARTS` times in all, then recorded as a denial, never looped.
-2. The same head is judged twice (two passes, a slow referee): one verdict per (ticket, head), read from the
-   ledger, and one referee in flight per process (only the scheduler runs the shadow, and only one scheduler runs
-   per ledger: ``_hold_lock``).
-3. The head changes after (or while) it is judged: the verdict names its head and records ``stale`` when the
-   ticket has moved on; a new head is a new judgment (within the daily limit).
-4. The referee times out, crashes, or answers with no or invalid JSON: a denial with ``referee_fault``; the main
-   flow never sees it. A referee that could not run at all (its login ran out, it is out of quota) has judged
-   nothing: a ``referee_retry`` and another try after :data:`RETRY_SECONDS`, a denial after :data:`MAX_RETRIES`.
-5. The only referee left is of the writer's family: no referee runs; a denial ("no independent family").
-6. The option is missing (off) or has a value that is not off/shadow/on: config validation refuses the file
-   (``autopilot config check``); a value that still arrives here unknown is read as off.
-"""
+"""Autonomy: what the gate decides by itself where it used to stop for the owner."""
 
 from __future__ import annotations
 
@@ -49,11 +10,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from autopilot.gate import quota, supplychain
+from autopilot.gate import checklist, quota, supplychain
 from autopilot.gate.approvals import RULES
 from autopilot.gate.executor import APPROVAL, BUILT_IN_PROTECTED, PATCH_GATE, is_protected
-from autopilot.gate.flow_types import _BEFORE_MERGE, ResumeError, prerequisites
-from autopilot.gate.review import REVIEW, extract_final_json, fence_for
+from autopilot.gate.flow_types import _BEFORE_MERGE, ResumeError, is_high_risk, prerequisites
+from autopilot.gate.review import extract_final_json, fence_for
 from autopilot.gate.workers import ticket_lock
 from autopilot.kernel import locks
 from autopilot.kernel.interfaces import AgentAdapter, EndReason, LoginUnavailable
@@ -72,9 +33,6 @@ RULES_GATE, DISPOSE_GATE = "autoapprove", "dispose"
 STARTED, ALLOW, DENY = "started", "shadow_allow", "shadow_deny"
 FINAL = frozenset({ALLOW, DENY})
 MAX_STARTS = 2  # referee runs begun for one head (a crash in the middle counts): then a denial, never a loop
-# A referee that could not run (its login ran out, its quota is used up) has said nothing about the change: the
-# run is recorded as a retry, not a denial, and the head is judged again after a wait, at most MAX_RETRIES times
-# (2026-12-20: a login 4 s short of the room's minimum let two finished tickets go as "not approved").
 RETRY = "referee_retry"
 RETRY_SECONDS = 300
 MAX_RETRIES = 6
@@ -87,8 +45,6 @@ UNREAD_RETRY_SECONDS = 300  # a prerequisite that could not be read is read agai
 PARK_RECHECK_SECONDS = 1800  # on: a ticket parked for an open prerequisite is looked at again after this long
 APPLIED, LET_GO, RESUMED = "applied", "let_go", "resumed"  # on: what was done with a verdict or a disposition
 
-# Never judged as auto-approvable, whatever the referee says: credentials, environment files, the gate's own files,
-# what runs at install time, what decides who must look at a change. The credential part is the built-in list's.
 _CREDENTIALS = BUILT_IN_PROTECTED[BUILT_IN_PROTECTED.index("**/.netrc"):]
 NEVER_AUTO: tuple[str, ...] = (
     ".autopilot/**", ".autopilot-memory/**", "**/CODEOWNERS", "**/.gitattributes", ".gitmodules", "**/.mcp.json",
@@ -96,20 +52,16 @@ NEVER_AUTO: tuple[str, ...] = (
     "**/.devcontainer/**", "**/.vscode/**", *_CREDENTIALS,
 )  # fmt: skip
 WORKFLOWS = (".github/workflows/**", ".github/actions/**")
-# A workflow change touching any of these is never auto-approvable (permissions, secrets, triggers, actions, deploys).
 WORKFLOW_SENSITIVE = re.compile(
     r"permissions\s*:|secrets\.|^\W*on\s*:|pull_request_target|workflow_run|\buses\s*:|deploy|release|"
     r"environment\s*:|id-token|GITHUB_TOKEN",
     re.IGNORECASE,
 )
-# Words in an added line of a protected file that loosen a gate: decided by the machine, without a referee.
 WEAKENING = re.compile(
     r"allow-?list|white-?list|\bskip|\bignore|exempt|bypass|\bdisable|continue-on-error|\|\|\s*true|--no-verify|"
     r"noqa|type:\s*ignore|\bwarn(ing)?\b|optional",
     re.IGNORECASE,
 )
-# Protected files where removing a line removes a check.
-# A repository's own review rubrics (option context.rubrics) count as check files too: they are its declaration.
 CHECK_FILES = (".github/scripts/**", "**/check_*", "**/check-*", ".github/workflows/**")
 SELF_REPOS = ("agent-autopilot",)  # the gate's own repository: nothing in it is ever auto-approvable
 
@@ -153,12 +105,8 @@ removed lines in a check file, loosening words, size, paths the ticket text does
 {flags}
 
 """
-# The machine checks that refuse a change whatever the referee says; the others are signals the referee weighs
-# (2026-12-17: five of five shadow denials were strengthened checks the owner approved, refused only because a
-# check file lost lines or the change was over a line count).
 HARD_CHECKS = ("own_repository", "never_auto_paths", "workflow_sensitive", "secret_scan", "reviews", "supply_chain")
 
-# The owner waits, by the words the flow pauses with (gate/flow.py, gate/flow_review.py, gate/flow_claims.py).
 _BLOCKED = "the analysis before work found"
 _UNCONVERGED = ("the review does not converge", "the writer changed nothing", "the writer found nothing")
 _QUESTION = ("a decision only you can make", "需要你拍板")
@@ -177,8 +125,7 @@ def effective_mode(configured: str) -> tuple[str, str]:
 
 
 def referee_busy(pressure_why: Callable[[], str], ledger: Ledger) -> bool:
-    """No referee starts while the host is under pressure (``HostPressure.busy`` says why, "" when it is not) or a
-    real ticket is being worked (any ticket's lock is held): the shadow never competes with the flow for a room."""
+    """No referee starts while the host is under pressure (``HostPressure.busy`` says why, \"\" when it i..."""
     return bool(pressure_why()) or any(locks.is_held(ticket_lock(ledger, t)) for t in ledger.tickets())
 
 
@@ -234,10 +181,13 @@ class AutonomyShadow:
     _inflight: set[tuple[str, str]] = field(default_factory=set, init=False)
     _told: set[tuple[str, str, str]] = field(default_factory=set, init=False)
     _guard: threading.Lock = field(default_factory=threading.Lock, init=False)
-    # (ticket, head) -> the machine checks: a head held back by the daily limit or a busy host is not scanned again
     _machined: dict[tuple[str, str], tuple[dict[str, object], list[str], str]] = field(default_factory=dict, init=False)
     _faults: set[tuple[str, str]] = field(default_factory=set, init=False)  # shadow errors recorded once per process
     _unread: dict[str, float] = field(default_factory=dict, init=False)  # ticket -> next read of its prerequisites
+
+    def has_inflight(self) -> bool:
+        with self._guard:
+            return bool(self._inflight)
 
     # -- the pass ---------------------------------------------------------------------------------------------
 
@@ -350,7 +300,6 @@ class AutonomyShadow:
                          failed=["independent_family"], referee_fault="no independent family is available", **mode)
             return
         family = agent.capabilities().family
-        # Before the start is marked: a fault here starts nothing.
         prompt, hint = self._prompt(facts, base, head, diff, checks)
         self._record(ticket, RULES_GATE, STARTED, head=head, repo=cfg.repo, agent=agent.name, family=family, **mode)
         with self._guard:
@@ -368,9 +317,7 @@ class AutonomyShadow:
             raise
 
     def _act_rules(self, ticket: str, cfg: RepoConfig) -> None:
-        """On: carry out the verdict on the head that waits. An approval is recorded exactly as the owner's signed
-        one is (``TicketFlow.grant``), so the flow carries the ticket on in the same way; a refusal lets the ticket
-        go with the reason on its issue: nothing waits for the owner."""
+        """On: carry out the verdict on the head that waits."""
         facts = self.ledger.facts(ticket)
         wanted = facts.get("needs_approval")
         if not isinstance(wanted, dict) or wanted.get("category") != RULES:
@@ -399,14 +346,14 @@ class AutonomyShadow:
         self._record(ticket, RULES_GATE, LET_GO, head=head, repo=cfg.repo, of=verdict.seq, mode=ON)
 
     def _exhausted(self, ticket: str, cfg: RepoConfig) -> None:
-        """On: a ticket that used up its rounds is resumed while it has resumes left and is under its cost stop,
-        else let go with its state on the issue. Nothing waits for the owner."""
+        """On: a ticket that used up its rounds is resumed while it has resumes left and is under its cost..."""
         pause = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[-1]
         if any(e.payload.get("pause") == pause.seq for e in self._decisions(ticket, DISPOSE_GATE)):
             return
         facts = self.ledger.facts(ticket)
-        limit = self.flow._lim(cfg).max_resumes
-        left = not facts.get("cost_stop") and (limit <= 0 or _int(facts.get("owner_resumes")) < limit)
+        configured_max = self.flow._lim(cfg).max_resumes
+        effective_max = configured_max if configured_max > 0 else 1
+        left = not facts.get("cost_stop") and _int(facts.get("owner_resumes")) < effective_max
         self._carry_out(ticket, cfg, pause.seq, RESUME if left else RELEASE,
                         "rounds used up; resumed within the resume and cost limits" if left
                         else "rounds, resumes or cost used up: the state on the issue, let go",
@@ -430,10 +377,7 @@ class AutonomyShadow:
                      reason=redact(reason)[:300], checks=detail, configured=cfg.owner_waits, mode=ON)  # fmt: skip
 
     def _let_go(self, ticket: str, why: str) -> None:
-        """Let the ticket go with the hold label on its issue: the pull request only refers to the issue, so after a
-        person merges (or closes) it the issue is still open and assigned, and without the label this host or
-        another one would take it again as fresh work. After the merge nothing is let go (and nothing labelled: the
-        label would stop the gate from finishing the ticket)."""
+        """Let the ticket go with the hold label on its issue: the pull request only refers to the issue, s..."""
         if self.ledger.ticket(ticket).position in _BEFORE_MERGE | {State.EXHAUSTED}:
             self.flow.hold_and_release(ticket, why)
         else:
@@ -461,9 +405,10 @@ class AutonomyShadow:
     def _machine(
         self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object], base: str, head: str
     ) -> tuple[dict[str, object], list[str], str]:  # fmt: skip
-        """The machine checks (True passes, False fails, anything else is information), the protected paths, and
-        the protected part of the diff."""
+        """The machine checks (True passes, False fails, anything else is information), the protected paths..."""
         mirror = self.flow.mirrors(cfg.repo)
+        all_changes = mirror.changes(base, mirror.tree_of(head))
+        all_paths = [c.path for c in all_changes]
         sections = [(p, s) for p, s in _sections(mirror.diff(base, head, max_bytes=DIFF_BYTES))
                     if not p or is_protected(p, cfg.protected)]  # fmt: skip
         paths = [p or "(unreadable path)" for p, _ in sections]
@@ -485,10 +430,22 @@ class AutonomyShadow:
                                 analysis.plan if analysis else "", " ".join(analysis.files) if analysis else ""))
         outside = [p for p in paths if p not in scope_text and posixpath.basename(p) not in scope_text]
         evidence = self.ledger.latest_evidence(ticket, head)
-        passed = {fam for (kind, fam), verdict in evidence.items() if kind == REVIEW and verdict is Verdict.PASS}
-        required = int(str(facts.get("review_families") or 1))
-        try:  # read here, not through the flow's per-pair cache: the shadow leaves nothing behind for the flow
-            supply = supplychain.scan(mirror, mirror.changes(base, mirror.tree_of(head)))
+        high = is_high_risk(all_paths, cfg.high_risk_dirs)
+        lim = cfg.limits_high_risk if high and cfg.limits_high_risk is not None else self.flow._lim(cfg)
+        computed_req = lim.review_families_high_risk if high else lim.review_families
+        stored_req = _int(facts.get("review_families"))
+        required = max(computed_req, stored_req, 1)
+        asked_q = frozenset(e.id for e in checklist.required(self.ledger, cfg.repo, all_paths))
+        passed = checklist.families_passed(self.ledger, ticket, head, asked_q)
+        failed_fams = checklist.families_failed(self.ledger, ticket, head)
+        wrote_fams = self.flow._wrote_all(facts)
+        reviews_ok = (
+            not failed_fams
+            and len(passed) >= required
+            and (lim.allow_same_family_on_quota or bool(passed - wrote_fams))
+        )
+        try:
+            supply = supplychain.scan(mirror, all_changes)
         except Exception as error:  # noqa: BLE001 - a signal that cannot be read counts as one
             supply = [f"{type(error).__name__}: {error}"[:200]]
         checks: dict[str, object] = {
@@ -499,7 +456,7 @@ class AutonomyShadow:
             "size": True if changed <= MAX_PROTECTED_LINES else f"signal: {changed} changed lines",
             "in_scope": True if not outside else f"signal: the ticket text does not name {outside[:5]}",
             "secret_scan": evidence.get((PATCH_GATE, None)) is Verdict.PASS,
-            "reviews": len(passed) >= required,
+            "reviews": reviews_ok,
             "supply_chain": not supply,
             "ci": "not read here: the merge path reads the required checks again",
             "detail": {"never": never[:10], "workflow": workflow[:10], "weakening": weakening[:10],
@@ -601,7 +558,6 @@ class AutonomyShadow:
         resumes = _int(facts.get("owner_resumes"))
         limit = self.flow._lim(cfg).max_resumes
         if any(q in lowered or q in reason for q in _QUESTION):
-            # 2026-12-17 (#2606): "wait for the prerequisites #2602-#2605?" is a wait, not a product decision.
             number = _int(facts.get("issue"))
             named = prerequisites(reason, (*cfg.prerequisite_patterns, *_PREREQUISITE_WORDS), own=number)
             states = {f"#{n}": self._issue_state(cfg.repo, n) for n in named[:5]}
@@ -626,9 +582,10 @@ class AutonomyShadow:
                 return RESUME, "its prerequisites are closed: analysed again", {"prerequisites": states}
             return RELEASE, "cannot be done as written: the diagnosis on the issue, labelled and let go", {}
         if any(lowered.startswith(u) for u in _UNCONVERGED):
-            detail: dict[str, object] = {"owner_resumes": resumes, "max_resumes": limit,
+            effective_limit = limit if limit > 0 else 1
+            detail: dict[str, object] = {"owner_resumes": resumes, "max_resumes": effective_limit,
                                          "cost_stop": bool(facts.get("cost_stop"))}  # fmt: skip
-            if facts.get("cost_stop") or (limit > 0 and resumes >= limit):
+            if facts.get("cost_stop") or resumes >= effective_limit:
                 return RELEASE, "no resumes left: the state on the issue, labelled and let go", detail
             return RESUME, "resumed as the owner did every time so far, within the resume and cost limits", detail
         return HUMAN, "kept for the owner", {}

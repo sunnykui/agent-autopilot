@@ -1,10 +1,4 @@
-"""Credential masking for every text that leaves the gate: notices, comments, reports.
-
-One function, :func:`redact`. The gate writes its own texts, but they carry error messages, file names and
-agent output that may have picked up a credential on the way; whatever reaches a person, a code host or a
-chat channel goes through here first. Masking is blunt on purpose: a false positive costs a few characters
-of an error message, a miss costs a credential.
-"""
+"""Credential masking for every text that leaves the gate: notices, comments, reports."""
 
 from __future__ import annotations
 
@@ -15,8 +9,6 @@ from autopilot.kernel.interfaces import Notice, Notifier
 
 MASK = "[redacted]"
 
-# Shapes of well-known credentials, for finding them in a patch (the write executor refuses a patch that adds
-# one). Tight enough that ordinary code does not match; a finding never echoes the matched text.
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
     ("cloud access key id", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
@@ -28,7 +20,6 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("url with credentials", re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]*:[^/\s@]{3,}@")),
 )
 
-# What is masked in outgoing text: looser than the shapes above (a truncated token is still a token).
 _MASKED: tuple[re.Pattern[str], ...] = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S),
     re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{12,}\b"),
@@ -43,16 +34,11 @@ _MASKED: tuple[re.Pattern[str], ...] = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}"),  # a signed web token
     re.compile(r"(?<=://)[^/\s:@]*:[^/\s@]+(?=@)"),  # user:password in a URL (the user may be empty)
 )
-# "Authorization: Basic abc", "Authorization: ApiKey abc", {"Authorization": "Bearer abc"}: the header's whole
-# value, whatever the scheme (2026-12-09: a JSON header and a scheme other than bearer/basic/token kept theirs).
 _HEADER = re.compile(
     r"(?i)\b(authorization|proxy-authorization)(\\?[\"']?\s*[:=]\s*)\\?[\"']?(?:[A-Za-z][A-Za-z0-9_-]*\s+)?[^\s'\",;\\]+"
 )
-# "Cookie: sid=abc; other=def", "Set-Cookie: ...": the rest of the header line.
 _COOKIE = re.compile(r"(?i)\b(cookie|set-cookie)(\\?[\"']?\s*:\s*)\\?[\"']?[^\n\"'\\]+")
 _BEARER = re.compile(r"(?i)\b(bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}")
-# "password=hunter2", "api_key: abc", {"password": "abc"} (also JSON inside a JSON string): the name stays, the
-# value goes.
 _ASSIGNED = re.compile(
     r"(?i)\b([A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|master[_-]?key|credential)"
     r"[A-Za-z0-9_.-]*)(\\?[\"']?\s*[=:]\s*)(?:\\?\"[^\"\n]*\"|'[^'\n]*'|[^\s'\",;&]+)"

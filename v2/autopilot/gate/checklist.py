@@ -1,31 +1,4 @@
-"""The upgrade ladder of SPEC §7: lessons that recur become checks, and checks block only once the owner signs.
-
-1. A lesson is a hint to the next writer (``retro``); it never blocks.
-2. When lessons of one category come from two different tickets in a repository, the gate writes a
-   checklist entry for that category: the trigger is the folder those tickets' changes share (derived
-   from paths, never from model text), the examples are the lessons' sentences, the sources the tickets.
-   A new entry only *reports*: for each later ticket that reached review with a change the entry would
-   have triggered, the gate records a hit, and whether a reviewer found a blocking defect of that
-   category inside the entry's folder anyway (a "relevant" hit). Nothing is held or passed because of it,
-   so writing one is not a rule change.
-3. Making an entry block, or retiring one, changes the rules: the changes collect into one batch per
-   repository and the owner signs the batch (``approve ask checklist``), about once a month (the daily
-   report says when one is ready). The signed text shows every change in full, and the signature binds
-   every entry's category, folder, examples and (for one that starts blocking) the question itself, which
-   the batch then stores: a later edit of the gate's question templates does not change a signed check.
-   A blocking entry is that question, which every reviewer of a triggered change must answer; the
-   examples are for the owner only and never go to a reviewer. A review counts only for the questions it
-   answered: an older pass does not cover a question signed in later, and a verdict that leaves one out
-   is a reviewer fault. An answer that reports a problem must come with a high or medium finding of that
-   category, so the review fails.
-4. A block is a failed review that answered "problem" for the entry, with a blocking finding of its
-   category inside its folder. It is overturned when another family's review of the same head answered
-   "no problem"; a review of a newer head first ends the question (the writer changed the code). The
-   overturned share is the entry's false-positive rate, and a high one offers the entry for retiring.
-
-Entries live in the ledger under ``checklist:<id>``; the owner's batches under ``checklist:batch``, one
-event per batch, so a batch applies all at once or not at all.
-"""
+"""The upgrade ladder of SPEC §7: lessons that recur become checks, and checks block only once the..."""
 
 from __future__ import annotations
 
@@ -50,7 +23,6 @@ RETIRE_BLOCKS, RETIRE_OVERTURNED = 5, 0.5  # ... or once at least half of this m
 BATCH_DAYS = 30  # the daily report reminds of a ready batch at most this often
 BLOCKING = frozenset({"high", "medium"})
 
-# The question a reviewer answers for each category: the gate's words, never a model's.
 QUESTIONS = {
     "correctness": "Does the change give the right result for every realistic input in this area?",
     "tests": "Would the tests fail without the change, and do they cover what went wrong here before?",
@@ -59,7 +31,6 @@ QUESTIONS = {
     "complexity": "Is the change here no more complex than the ticket needs?",
     "security": "Can any input or caller here gain access, data or effects it should not?",
 }
-# A lesson that talks about how to judge rather than what to check is not kept as an example.
 _STEERING = re.compile(
     r"\b(pass(es|ed)?|approv\w*|ignor\w*|skip\w*|severit\w*|verdict\w*|low|medium|high|accept\w*|allow\w*)\b", re.I
 )
@@ -77,10 +48,7 @@ Features = Mapping[str, Lines]  # path -> its changed lines
 
 @dataclass(frozen=True)
 class Entry:
-    """One check. Its trigger is read from the change itself, never from model text: a folder (``scope``), folder
-    names anywhere on the path (``dir_names``, e.g. the repository's declared high-risk directories), a path
-    pattern, and a pattern the change's added lines must match (``pattern``; with ``modifies`` a line matching
-    it must also have been taken out of the same file, i.e. an existing one was changed, not just added)."""
+    """One check."""
 
     id: str
     repo: str
@@ -108,8 +76,7 @@ class Entry:
         return not self.path_pattern or re.search(self.path_pattern, path) is not None
 
     def triggered_by(self, paths: Iterable[str], features: Features | None = None) -> bool:
-        """Without ``features`` a pattern entry is triggered by where it looks alone: asking a question too often
-        is the safe way to be wrong (``observe`` never counts a hit without them)."""
+        """Without ``features`` a pattern entry is triggered by where it looks alone: asking a question too..."""
         covered = [p for p in paths if self.covers(p)]
         if not self.pattern or features is None:
             return bool(covered)
@@ -133,8 +100,7 @@ class Entry:
 
     @property
     def has_anchor(self) -> bool:
-        """Whether this entry is scoped to a concrete folder, directory pattern, line pattern, or custom check
-        rather than an unscoped whole-repository generic category template."""
+        """Whether this entry is scoped to a concrete folder, directory pattern, line pattern, or custom ch..."""
         return bool(self.scope or self.dir_names or self.path_pattern or self.pattern or self.check)
 
 
@@ -175,7 +141,6 @@ def entries(ledger: Ledger, repo: str | None = None) -> list[Entry]:
     found: dict[str, Entry] = {}
     for _, payload in _facts_of_entries(ledger):
         raw = payload.get("entry")
-        # An entry of a class the gate no longer asks about is left out, never a crash for the whole repository.
         category = raw.get("category") if isinstance(raw, dict) else None
         known = isinstance(category, str) and category in QUESTIONS  # text first: a list is no crash either
         if isinstance(raw, dict) and (repo is None or raw.get("repo") == repo) and known:
@@ -197,10 +162,7 @@ def entries(ledger: Ledger, repo: str | None = None) -> list[Entry]:
 
 
 def _without_platitudes(entry: Entry) -> Entry | None:
-    """An unsigned entry made from lessons, without the examples that are generic process advice; ``None`` when
-    every example was (an entry written before ``retro.process_platitude`` existed: nothing to check, so nothing
-    to offer the owner). A signed entry (blocking or retired) and a seeded one (its own question) stay as they are:
-    only a signature changes those."""
+    """An unsigned entry made from lessons, without the examples that are generic process advice; ``Non..."""
     from autopilot.gate.retro import process_platitude  # here: retro imports review, which imports this module
 
     if entry.status != REPORT or entry.check or not entry.examples:
@@ -228,11 +190,7 @@ def _applied_changes(ledger: Ledger) -> list[Mapping[str, object]]:
 
 
 def propose(ledger: Ledger, repo: str, lessons: Sequence[Mapping[str, str]]) -> list[Entry]:
-    """Write or update the report-only entries the repository's lessons call for; returns the new ones.
-
-    ``lessons``: every lesson of ``repo`` (category, scope, text, source), oldest first. An entry the
-    owner made blocking or retired is never changed here: only a signed batch changes it.
-    """
+    """Write or update the report-only entries the repository's lessons call for; returns the new ones."""
     from autopilot.gate.retro import process_platitude  # here: retro imports review, which imports this module
 
     current = {e.id: e for e in entries(ledger, repo)}
@@ -266,24 +224,21 @@ def propose(ledger: Ledger, repo: str, lessons: Sequence[Mapping[str, str]]) -> 
 def observe(
     ledger: Ledger, ticket: str, repo: str, paths: Sequence[str], head: str, features: Features | None = None
 ) -> None:
-    """Record a hit on every live entry the finished ticket's change (``paths`` at ``head``) triggers, its
-    own sources excepted. Only reviews of that final head count: one that never got reviewed says nothing
-    about whether a check there would have caught something, and a finding on an older head was fixed.
-    ``features``: the lines the change added and took out; an entry with a line pattern cannot be judged without
-    them and records nothing.
-    """
-    head_reviews = [r for r in _reviews(ledger, ticket) if r.get("head_sha") == head]
+    """Record a hit on every live entry the finished ticket's change (``paths`` at ``head``) triggers,..."""
+    all_reviews = _reviews(ledger, ticket)
+    head_reviews = [r for r in all_reviews if r.get("head_sha") == head]
     if not paths or not head_reviews:
         return
-    latest_by_fam: dict[str, Mapping[str, object]] = {}
+    latest_by_round: dict[tuple[str, str], Mapping[str, object]] = {}
     unfamilied: list[Mapping[str, object]] = []
-    for rev in head_reviews:
+    for rev in all_reviews:
+        r_head = str(rev.get("head_sha") or "")
         fam = rev.get("family")
         if isinstance(fam, str) and fam:
-            latest_by_fam[fam] = rev
+            latest_by_round[(r_head, fam)] = rev
         else:
             unfamilied.append(rev)
-    reviews = [*latest_by_fam.values(), *unfamilied]
+    reviews = [*latest_by_round.values(), *unfamilied]
     findings = [f for review in reviews for f in _findings(review)]
     for entry in entries(ledger, repo):
         if entry.status == RETIRED or ticket in entry.sources or (entry.pattern and features is None):
@@ -319,17 +274,14 @@ def _hits(ledger: Ledger, entry: str) -> list[Mapping[str, object]]:
 
 
 def stats(ledger: Ledger, entry: Entry, reviews: Reviews | None = None) -> Stats:
-    """Hits in the entry's current folder and stage only; blocks and how many were overturned.
-
-    ``reviews``: ``reviews_by_ticket`` read once by a caller counting many entries.
-    """
+    """Hits in the entry's current folder and stage only; blocks and how many were overturned."""
     hits = [h for h in _hits(ledger, entry.id) if h.get("scope") == entry.scope and h.get("status") == entry.status]
     blocks = overturned = 0
     for events in (reviews_by_ticket(ledger) if reviews is None else reviews).values():
         for n, (_, payload) in enumerate(events):
             if _blocked(payload, entry):
                 blocks += 1
-                overturned += _overturned(payload, events[n + 1 :], entry.id)
+                overturned += _overturned(payload, events, n, entry.id)
     return Stats(len(hits), sum(1 for h in hits if h.get("relevant")), blocks, overturned)
 
 
@@ -343,17 +295,26 @@ def _blocked(review: Mapping[str, object], entry: Entry) -> bool:
     )  # fmt: skip
 
 
-def _overturned(block: Mapping[str, object], later: Sequence[tuple[int, Mapping[str, object]]], entry: str) -> bool:
-    """Another family answered "no problem" for the same head before any review of a newer one.
-
-    The owner sending a ticket back to work is no verdict on the entry: that happens for many reasons.
-    """
-    for _, review in later:
-        if review.get("head_sha") != block.get("head_sha"):
-            return False  # the writer changed the code: the block stood
-        answer = _answers(review).get(entry)
-        if review.get("family") != block.get("family") and isinstance(answer, dict) and answer.get("problem") is False:
-            return True
+def _overturned(
+    block: Mapping[str, object], events: Sequence[tuple[int, Mapping[str, object]]], index: int, entry: str
+) -> bool:
+    """Another family answered 'no problem' on the same contiguous head review round."""
+    target_head = block.get("head_sha")
+    start = index
+    while start > 0 and events[start - 1][1].get("head_sha") == target_head:
+        start -= 1
+    end = index + 1
+    while end < len(events) and events[end][1].get("head_sha") == target_head:
+        end += 1
+    latest_by_family: dict[object, Mapping[str, object]] = {}
+    for i in range(start, end):
+        rev = events[i][1]
+        latest_by_family[rev.get("family")] = rev
+    for fam, rev in latest_by_family.items():
+        if fam != block.get("family"):
+            answer = _answers(rev).get(entry)
+            if isinstance(answer, dict) and answer.get("problem") is False:
+                return True
     return False
 
 
@@ -369,11 +330,7 @@ def required(ledger: Ledger, repo: str, paths: Sequence[str]) -> list[Entry]:
 
 
 def families_passed(ledger: Ledger, ticket: str, head: str, asked: Collection[str]) -> frozenset[str]:
-    """Families whose latest review of ``head`` passed and answered every question in ``asked``.
-
-    The one place that says which reviews count: the gate's own steps and the broker both ask it, so a
-    pass from before a question was signed in never stands in for an answer to it.
-    """
+    """Families whose latest review of ``head`` passed and answered every question in ``asked``."""
     latest: dict[str, Mapping[str, object]] = {}
     for event in ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
         payload, family = event.payload, event.payload.get("family")
@@ -399,10 +356,7 @@ def families_failed(ledger: Ledger, ticket: str, head: str) -> frozenset[str]:
 
 
 def batch(ledger: Ledger, repo: str, *, auto_only: bool = False) -> list[dict[str, object]]:
-    """The changes waiting for signature: entries ready to block, entries to retire.
-    When ``auto_only`` is True (unattended ``retro.auto_apply_checklist``), unscoped whole-repository generic
-    category templates stay report-only so only anchored checks auto-promote without human signature, while
-    noisy checks ready for retirement still auto-retire."""
+    """The changes waiting for signature: entries ready to block, entries to retire."""
     out: list[dict[str, object]] = []
     reviews = reviews_by_ticket(ledger)
     for entry in entries(ledger, repo):
@@ -469,8 +423,7 @@ def last_batch_at(ledger: Ledger, repo: str) -> float | None:
 
 
 def questions(required_: Sequence[Entry]) -> str:
-    """The prompt section a reviewer answers for each blocking entry the change triggers: the signed
-    question, its class and folder; no lesson text, which came from a model and could steer the reviewer."""
+    """The prompt section a reviewer answers for each blocking entry the change triggers: the signed qu..."""
     if not required_:
         return ""
     lines = ["", "Checklist questions for this change (answer each one; they add to the checks above):"]

@@ -26,9 +26,9 @@ from autopilot.kernel.interfaces import (
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.options import BUILTIN
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeNotifier
 from autopilot.plugins.forge_github import GitHubForge, Response
 from tests import test_flow
+from tests.fakes import FakeNotifier
 from tests.test_owner_comments import FlowFixture
 
 FIX = test_flow.FIX

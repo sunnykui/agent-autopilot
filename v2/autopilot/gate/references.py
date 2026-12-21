@@ -1,24 +1,4 @@
-"""What a ticket says besides its body: the comments and everything it links to (SPEC §5.4 rule 13).
-
-Only the gate reads these (it holds the code host's token; the rooms have no network and no token). It collects:
-
-* the comments on the issue, with their authors, without the gate's own comments (those carry the gate's
-  tag, ``gate/text.py``), so the gate talking never changes what an analysis is tied to;
-* one level of what the body and the comments link to, each kind with its own limit: issues and pull
-  requests (any repository the token can read, as full links or ``#N`` / ``owner/repo#N``), their title, text and
-  comments; files of a repository (``.../blob/REF/PATH``, with ``#L10-L20``); text attachments;
-* pages of the hosts the owner listed for the repository (``gate/pagefetch.py``).
-
-* image attachments (png, jpeg, gif, webp; size and count capped): saved as files in a directory the gate owns
-  (``image_dir``) and listed in the context by the path they have inside a room (``.ticket-files/NAME``, inside the
-  repository folder but never in a patch); ``rooms.stage_ticket_files`` puts them there, so a model can open them.
-
-Everything else is listed as not read, each with its reason, so that no one assumes it was looked at: other
-images, other pages, anything over a limit, anything that failed.
-
-All of it is data written by other people. It reaches the models as reference material, inside fences they
-cannot close, and the total is capped (``MAX_CHARS``).
-"""
+"""What a ticket says besides its body: the comments and everything it links to."""
 
 from __future__ import annotations
 
@@ -102,8 +82,7 @@ class TicketContext:
     outside: tuple[Comment, ...] = ()  # comments of accounts without write access: shown as data, never a clarification
 
     def discussion(self) -> str:
-        """The comments as one text: what an analysis is tied to besides the title and the body. Only accounts with
-        write access count (SPEC §3): a stranger's comment neither steers the ticket nor makes another analysis."""
+        """The comments as one text: what an analysis is tied to besides the title and the body."""
         return "\n".join(f"{c.author}\0{c.body}" for c in self.comments)
 
     def to_fact(self) -> dict[str, object]:
@@ -140,8 +119,7 @@ class TicketContext:
         )
 
     def render(self, limit: int = MAX_CHARS) -> str:
-        """The reference text for a model: comments (the newest first when not all fit), what was read, and what
-        was not read with the reason. Empty when there is nothing to say."""
+        """The reference text for a model: comments (the newest first when not all fit), what was read, and..."""
         missing = [Missing(m.label[:300], m.why[:300]) for m in self.missing[:60]]
         if self.comments_note:
             missing.insert(0, Missing("the comments on the ticket", self.comments_note[:300]))
@@ -206,7 +184,6 @@ _TRAILING_MARKER = re.compile(r"(?:\A|\n)<!-- op:[0-9a-f]{32} -->\s*\Z")
 
 def own_comment(comment: Comment) -> bool:
     """A comment the gate wrote (it carries the gate's tag)."""
-    # The gate's tag is the last thing it writes; a quote-reply carries it inside a "> " line, in the middle.
     return _TRAILING_MARKER.search(comment.body) is not None
 
 
@@ -252,8 +229,7 @@ def _is_self(link: Link, repo: str, own_number: int) -> bool:
 
 
 def _classify_safely(url: str) -> Link | None:
-    """``_classify``; an address Python cannot parse is a page link, so it is listed as not read (one bad address
-    must never stop the ticket from being taken)."""
+    """``_classify``; an address Python cannot parse is a page link, so it is listed as not read (one b..."""
     try:
         return _classify(url)
     except ValueError:
@@ -272,7 +248,6 @@ def _classify(url: str) -> Link | None:
         if _ASSET_URL.match(parts.path) is not None:
             return Link("upload", url.split("#")[0], rest=url.split("#")[0])
     elif host == "raw.githubusercontent.com" and (m := _RAW_URL.match(parts.path)) is not None:
-        # The same file as .../blob/REF/PATH: read through the code host, with the same repository rules.
         rest = urllib.parse.unquote(m[3])
         return Link("file", f"blob:{m[1]}/{m[2]}:{rest}".lower(), f"{m[1]}/{m[2]}", 0, rest)
     elif host in _UPLOAD_HOSTS:
@@ -290,14 +265,7 @@ def collect(
     previous: TicketContext | None = None, image_dir: Path | None = None, readable: Sequence[str] = (),
     protected: Sequence[str] = (),
 ) -> TicketContext:  # fmt: skip
-    """Read the comments and the links of issue ``repo``#``number`` (whose text is ``body``). Never raises for
-    one thing that cannot be read: it is listed as not read. When the comments cannot be read, the ones read
-    before stay (so the ticket's key does not jump back) and the reason is noted.
-
-    ``readable``: repositories besides ``repo`` whose issues, pull requests and files a link may be followed
-    into (the gate's token may see more than the owner meant to show a ticket's author). Comments of accounts
-    without write access to ``repo`` are kept apart (``outside``): no link in them is followed.
-    ``protected``: the repository's own protected paths, never read beside the built-in ones."""
+    """Read the comments and the links of issue ``repo``#``number`` (whose text is ``body``)."""
     note = ""
     outside: tuple[Comment, ...] = ()
     try:
@@ -365,8 +333,7 @@ def _read(
     forge: Forge, link: Link, pages: PageFetcher | None, image_dir: Path | None = None,
     images: list[ImageRef] | None = None, protected: Sequence[str] = (),
 ) -> Source | str:  # fmt: skip
-    """What the link holds, or (a string) why it is not read. An image is saved (and added to ``images``)
-    when there is a place for it; it then reads as an empty string, which collect() does not list as missing."""
+    """What the link holds, or (a string) why it is not read."""
     if link.kind == "issue":
         return _read_issue(forge, link)
     if link.kind == "file":
@@ -394,9 +361,7 @@ def _read_issue(forge: Forge, link: Link) -> Source | str:
 
 
 def _not_readable(path: str, protected: Sequence[str]) -> bool:
-    """A path the gate does not read for a ticket: a protected one (built in, or the repository's own), or one that
-    is not plain (``./x``, ``a//b``, ``/x``, ``..``): GitHub serves those as the plain path, so they would slip
-    past the protected-path match (2026-12-09)."""
+    """A path the gate does not read for a ticket: a protected one (built in, or the repository's own),..."""
     parts = path.split("/")
     if not path or any(part in ("", ".", "..") for part in parts):
         return True
@@ -410,7 +375,6 @@ def _read_file(forge: Forge, link: Link, image_dir: Path | None = None,
     text, shown = None, ""
     if _IMAGE_PATH.search(segments[-1]):
         return _read_image_file(forge, link, segments, image_dir, images if images is not None else [], protected)
-    # The reference may itself contain slashes (a branch such as feature/x): try the shortest first.
     for cut in range(1, min(4, len(segments))):
         ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])
         if _not_readable(path, protected):  # credentials and agent configuration are not ticket material
@@ -431,8 +395,7 @@ def _read_file(forge: Forge, link: Link, image_dir: Path | None = None,
 
 def _read_image_file(forge: Forge, link: Link, segments: list[str], image_dir: Path | None,
                      images: list[ImageRef], protected: Sequence[str] = ()) -> Source | str:  # fmt: skip
-    """An image of a repository the token can read (``.../blob/REF/shot.png?raw=true``, also ``/raw/``): fetched
-    through the contents API (the raw address needs a login a model's room does not have) and passed on as an image."""
+    """An image of a repository the token can read (``.../blob/REF/shot.png?raw=true``, also ``/raw/``)..."""
     place = link.rest.partition("#")[0]
     for cut in range(1, min(4, len(segments))):
         ref, path = "/".join(segments[:cut]), "/".join(segments[cut:])

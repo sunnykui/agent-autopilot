@@ -22,8 +22,8 @@ from autopilot.kernel.interfaces import Notice
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.redact import MASK, RedactingNotifier, redact
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeNotifier
 from autopilot.plugins.notify_log import LogNotifier
+from tests.fakes import FakeNotifier
 
 REPO = "acme/app"
 os.environ["TZ"] = "UTC"

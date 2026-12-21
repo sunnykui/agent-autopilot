@@ -19,7 +19,7 @@ from autopilot.kernel.interfaces import Notice
 from autopilot.kernel.ledger import Ledger
 from autopilot.kernel.redact import MASK, SECRET_PATTERNS, RedactingNotifier, redact
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeForge, FakeNotifier
+from tests.fakes import FakeForge, FakeNotifier
 
 PACKAGE = Path(wiring.__file__).resolve().parent
 GITHUB = "ghp_" + "a1B2c3D4e5" * 4
@@ -219,8 +219,8 @@ class CallPathsTest(unittest.TestCase):
             self.assertTrue(any(isinstance(n, ast.Name) and n.id == "redact" for n in ast.walk(body)), function)
 
     def test_the_owner_comment_text_is_masked_in_the_flow_too(self) -> None:
-        tree = ast.parse((PACKAGE / "gate/flow_claims.py").read_text(encoding="utf-8"))
-        self.assertTrue(mentions(tree, "FlowClaimsMixin", "_send_comment", "redact"))
+        tree = ast.parse((PACKAGE / "gate/flow.py").read_text(encoding="utf-8"))
+        self.assertTrue(mentions(tree, "TicketFlow", "_send_comment", "redact"))
 
 
 class WiringTest(unittest.TestCase):
@@ -236,7 +236,7 @@ class WiringTest(unittest.TestCase):
 ledger = "{self.root}/ledger.db"
 mirrors = "{self.root}/mirrors"
 forge = {{ plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "{self.root}/token" }}
-isolation = {{ plugin = "autopilot.plugins.isolation_local:LocalIsolation" }}
+isolation = {{ plugin = "tests.isolation_local:LocalIsolation" }}
 notifier = {{ plugin = "autopilot.plugins.notify_log:LogNotifier", path = "{self.root}/notices.log" }}
 {extra_gate}
 

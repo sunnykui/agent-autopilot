@@ -1,16 +1,11 @@
-"""Moving a change between the gate and the rooms — as streams, never by reading their files.
-
-The gate sends a snapshot into a room as a tar on stdin and gets the writer's
-work back as patch text on stdout. Both ends are commands run inside the room
-under the room's own identity (SPEC §4.1).
-"""
+"""Moving a change between the gate and the rooms — as streams, never by reading their files."""
 
 from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
-import shlex
 import tarfile
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -21,15 +16,31 @@ from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Budget, IsolationBackend, IsolationError, Role, RunOutcome, Sandbox, SandboxBusy
 
 REPO_DIR = "repo"
-# Inside the repository directory, where a read-only agent CLI may read (plan mode, read-only sandboxes and agy
-# refuse paths outside the working directory), and kept out of every patch twice: ``.git/info/exclude`` and the
-# patch's own path filter below.
 FILES_DIR = ".ticket-files"
 MEMORY_DIR = ".autopilot-memory"
 _STAGE_SECONDS = 300
 
-# Unpack the snapshot and make it the starting commit the writer's work is compared against.
-_UNPACK = f"mkdir {REPO_DIR} && tar -x -C {REPO_DIR} --no-same-owner -f -"
+_PY_UNTAR = (
+    "import os, sys, tarfile; dest = sys.argv[1]; excl = sys.argv[2] if len(sys.argv) > 2 else ''; "
+    "os.makedirs(dest, exist_ok=True); "
+    "tf = tarfile.open(fileobj=sys.stdin.buffer, mode='r|'); "
+    "tf.extractall(dest, filter='fully_trusted'); tf.close(); "
+    "ig = os.path.join('repo', '.git', 'info'); "
+    "excl and os.path.isdir(ig) and open(os.path.join(ig, 'exclude'), 'a', encoding='utf-8').write(f'/{excl}/\\n')"
+)
+_PY_OVERLAY = (
+    "import io, json, os, sys, tarfile; "
+    "meta = json.loads(sys.argv[1]); top = os.path.realpath(meta['repo']); "
+    "all_paths = [*meta['files'], *meta['removed']]; "
+    "check = lambda p: os.path.realpath(os.path.join(top, p)); "
+    "bad = [p for p in all_paths if not p or os.path.isabs(p) "
+    "or not check(p).startswith(top + os.sep)]; "
+    "bad and (sys.stderr.write(f'outside the repository: {bad[0]}\\n'), sys.exit(9)); "
+    "raw = sys.stdin.buffer.read(); "
+    "raw and tarfile.open(fileobj=io.BytesIO(raw), mode='r:').extractall(top, filter='data'); "
+    "[os.path.lexists(os.path.join(top, p)) and not os.path.isdir(os.path.join(top, p)) "
+    "and os.unlink(os.path.join(top, p)) for p in meta['removed']]"
+)
 _BASELINE = (
     f"cd {REPO_DIR} && git init -q && git add -A -f"
     " && git -c user.name=base -c user.email=base@invalid commit -q --allow-empty -m base"
@@ -41,16 +52,8 @@ _APPLY_BASE_PATCH = (
     " && git -c user.name=base -c user.email=base@invalid commit -q --allow-empty -m start"
     " && git rev-parse HEAD"
 )
-# Everything the writer changed, including new and deleted files, as one binary-safe patch.
-# Compared against the baseline the gate remembers, not against whatever the writer's HEAD is now:
-# commits the writer made on its own are part of the change. Files the repository ignores stay out, and
-# interpreter caches stay out even when committed or not ignored (running the tests leaves them behind).
-# Leaving a file out cannot smuggle anything in: the patch gate still checks everything the patch holds.
 CACHE_PATTERNS = ("**/__pycache__/**", "**/*.py[cod]", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**")
-# Installed dependencies stay out too (the writer's room gets a copy of them: jsprojects.WORK_DEPS).
 DEPS_PATTERNS = ("**/node_modules/**",)
-# ``.ap2-task.md``: where ap2-agy puts a prompt too long for one argument; a run killed at its time limit leaves it
-# behind (2026-12-09 review), and it is never part of a change.
 _EXCLUDE = " ".join(
     f"':(glob,exclude){p}'"
     for p in (*CACHE_PATTERNS, *DEPS_PATTERNS, f"{FILES_DIR}/**", f"{MEMORY_DIR}/**", ".ap2-task.md")
@@ -68,38 +71,37 @@ def _sh(sandbox: Sandbox, script: str, *, stdin: bytes = b"") -> bytes:
     return outcome.stdout
 
 
+def _py(sandbox: Sandbox, code: str, *args: str, stdin: bytes = b"") -> bytes:
+    outcome = sandbox.run(["python3", "-I", "-c", code, *args], timeout_seconds=_STAGE_SECONDS, stdin=stdin)
+    if outcome.exit_code != 0:
+        raise IsolationError(f"room command failed ({outcome.exit_code}): {outcome.stderr[-300:]!r}")
+    return outcome.stdout
+
+
 def stage_snapshot(sandbox: Sandbox, snapshot: bytes) -> None:
     """Unpack a snapshot into ``repo/`` inside the room (for judging rooms: no git state)."""
-    _sh(sandbox, _UNPACK, stdin=snapshot)
+    _py(sandbox, _PY_UNTAR, REPO_DIR, stdin=snapshot)
 
 
 def overlay_files(sandbox: Sandbox, files: Mapping[str, bytes], removed: Sequence[str] = ()) -> None:
-    """Write ``files`` over ``repo/`` in the room (new contents) and remove ``removed``: a small change on top
-    of a staged snapshot, so a second run in the same room does not stage and install everything again."""
-    # Every path must stay inside repo/ once links in the staged tree are followed: a base tree with a linked
-    # directory must not let the candidate's files be written, or removed, somewhere else.
-    names = " ".join(shlex.quote(p) for p in [*files, *removed])
-    if names:
-        _sh(sandbox, (
-            f'top="$(realpath {REPO_DIR})"; for p in {names}; do r="$(realpath -m "{REPO_DIR}/$p")";'
-            ' case "$r" in "$top"/*) ;; *) echo "outside the repository: $p" >&2; exit 9;; esac; done'
-        ))  # fmt: skip
-    data = io.BytesIO()
-    with tarfile.open(fileobj=data, mode="w") as archive:
-        for path, content in sorted(files.items()):
-            info = tarfile.TarInfo(path)
-            info.size, info.mode = len(content), 0o644
-            archive.addfile(info, io.BytesIO(content))
-    _sh(sandbox, f"tar -x -C {REPO_DIR} --no-same-owner -f -", stdin=data.getvalue())
-    if removed:
-        _sh(sandbox, f"cd {REPO_DIR} && rm -f -- " + " ".join(shlex.quote(p) for p in removed))
+    """Write ``files`` over ``repo/`` in the room (new contents) and remove ``removed``: a small change..."""
+    if not files and not removed:
+        return
+    tar_bytes = b""
+    if files:
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as archive:
+            for path, content in sorted(files.items()):
+                info = tarfile.TarInfo(path)
+                info.size, info.mode = len(content), 0o644
+                archive.addfile(info, io.BytesIO(content))
+        tar_bytes = data.getvalue()
+    meta = json.dumps({"repo": REPO_DIR, "files": sorted(files), "removed": list(removed)})
+    _py(sandbox, _PY_OVERLAY, meta, stdin=tar_bytes)
 
 
 def stage_ticket_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
-    """Put the ticket's attachments (images the gate saved) in ``repo/.ticket-files/``, where a read-only model can
-    open them (its working directory is ``repo/``). Never part of a patch: git ignores the folder in the room and
-    the patch collection leaves it out even when it was added by force. File names are the gate's own (a hash and
-    an extension); anything else is refused."""
+    """Put the ticket's attachments (images the gate saved) in ``repo/.ticket-files/``, where a read-on..."""
     if not files:
         return
     for name in files:
@@ -111,21 +113,14 @@ def stage_ticket_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(content), 0o644
             archive.addfile(info, io.BytesIO(content))
-    target = f"{REPO_DIR}/{FILES_DIR}"
-    ignore = f"{REPO_DIR}/.git/info"
-    _sh(sandbox, f"mkdir -p {target} && tar -x -C {target} --no-same-owner -f -"
-                 f' && {{ [ ! -d {ignore} ] || echo "/{FILES_DIR}/" >> {ignore}/exclude; }}', stdin=data.getvalue())
+    _py(sandbox, _PY_UNTAR, f"{REPO_DIR}/{FILES_DIR}", FILES_DIR, stdin=data.getvalue())
 
 
 _MEMORY_FILE = re.compile(r"(?:index|[a-z0-9]+(?:-[a-z0-9]+)*)\.md")
 
 
 def stage_memory_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
-    """Put consolidated repository memory notes in ``repo/.autopilot-memory/`` as read-only files.
-
-    Never part of a patch: git ignores the folder inside the room, ``collect_patch`` excludes it, and the patch
-    gate protects the path as defense in depth. Only ``index.md`` and kebab-case ``<topic>.md`` names are accepted.
-    """
+    """Put consolidated repository memory notes in ``repo/.autopilot-memory/`` as read-only files."""
     if not files:
         return
     for name in files:
@@ -137,24 +132,12 @@ def stage_memory_files(sandbox: Sandbox, files: Mapping[str, bytes]) -> None:
             info = tarfile.TarInfo(name)
             info.size, info.mode = len(content), 0o444
             archive.addfile(info, io.BytesIO(content))
-    target = f"{REPO_DIR}/{MEMORY_DIR}"
-    ignore = f"{REPO_DIR}/.git/info"
-    _sh(
-        sandbox,
-        f"mkdir -p {target} && tar -x -C {target} --no-same-owner -f -"
-        f' && {{ [ ! -d {ignore} ] || echo "/{MEMORY_DIR}/" >> {ignore}/exclude; }}',
-        stdin=data.getvalue(),
-    )
+    _py(sandbox, _PY_UNTAR, f"{REPO_DIR}/{MEMORY_DIR}", MEMORY_DIR, stdin=data.getvalue())
 
 
 def stage_workspace(sandbox: Sandbox, snapshot: bytes, *, base_patch: bytes = b"") -> str:
-    """Unpack a snapshot, commit and tag it ``autopilot-base``, optionally apply ``base_patch`` on top as the
-    rework round's starting commit, and return the starting commit's id.
-
-    The caller keeps the id and passes it to ``collect_patch``, while the writer inside the room can always
-    compare against or restore files from ``autopilot-base``.
-    """
-    _sh(sandbox, _UNPACK, stdin=snapshot)
+    """Unpack a snapshot, commit and tag it ``autopilot-base``, optionally apply ``base_patch`` on top..."""
+    _py(sandbox, _PY_UNTAR, REPO_DIR, stdin=snapshot)
     baseline = _sh(sandbox, _BASELINE).decode("ascii", "replace").strip()
     if base_patch:
         baseline = _sh(sandbox, _APPLY_BASE_PATCH, stdin=base_patch).decode("ascii", "replace").strip()
@@ -164,9 +147,7 @@ def stage_workspace(sandbox: Sandbox, snapshot: bytes, *, base_patch: bytes = b"
 
 
 def apply_seed(sandbox: Sandbox, patch: bytes) -> bool:
-    """Put an earlier, unfinished run's edits (patch text) into the working tree after ``stage_workspace``,
-    so a new writer run goes on from them. Applied on top of the baseline commit, they stay part of the
-    change collected later. ``False``: they did not apply (the run then starts from the plain snapshot)."""
+    """Put an earlier, unfinished run's edits (patch text) into the working tree after ``stage_workspac..."""
     outcome = sandbox.run(
         ["sh", "-c", f"cd {REPO_DIR} && git apply --whitespace=nowarn --binary -"], timeout_seconds=_STAGE_SECONDS,
         stdin=patch,
@@ -185,9 +166,7 @@ def collect_patch(sandbox: Sandbox, baseline: str) -> bytes:
 
 
 def precheck_login(rooms: object, role: Role, agent: object, budget: Budget) -> None:
-    """Ask, before a room is opened and staged, whether the agent's login will be there. The launcher still
-    decides when the room is asked for the login (it may change in between); this only spares the staging of a
-    room that would be turned away. Backends or agents that cannot say are not asked. Raises ``LoginUnavailable``."""
+    """Ask, before a room is opened and staged, whether the agent's login will be there."""
     need = getattr(agent, "login_need", None)
     check = getattr(rooms, "check_login", None)
     wanted = need(budget) if need is not None else None
@@ -196,9 +175,7 @@ def precheck_login(rooms: object, role: Role, agent: object, budget: Budget) -> 
 
 
 class QueuedRooms:
-    """Rooms of an exclusive role (the launcher refuses a second one) are taken in turn by the gate's
-    processes, waiting up to ``wait_seconds`` instead of being refused at once; others pass straight on.
-    The launcher stays the authority: this only spares a worker the long wait after a refusal."""
+    """Rooms of an exclusive role (the launcher refuses a second one) are taken in turn by the gate's p..."""
 
     def __init__(
         self, inner: IsolationBackend, lock_of: Callable[[Role], Path], roles: Collection[Role], wait_seconds: float,
@@ -208,8 +185,7 @@ class QueuedRooms:
         self._lock_of, self._roles, self._wait, self._poll = lock_of, frozenset(roles), wait_seconds, poll
 
     def _turns(self, role: Role) -> list[Path]:
-        """One turn per room the backend allows at once (``capacity``, when it has lanes); the first keeps the
-        old lock name, so a gate updated while an old worker holds it still waits for that worker."""
+        """One turn per room the backend allows at once (``capacity``, when it has lanes); the first keeps..."""
         capacity = getattr(self.inner, "capacity", None)
         lanes = max(1, int(capacity(role))) if capacity is not None else 1
         first = self._lock_of(role)

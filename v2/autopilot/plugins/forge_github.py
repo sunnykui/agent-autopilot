@@ -1,26 +1,15 @@
-"""GitHub as the code host (implements ``Forge``). Only the gate runs this; only it holds the token.
-
-* REST calls use the standard library. The token is read from a file named in
-  host configuration at each call and is never logged or put on a command line.
-* Pushes and fetches use git from the gate's bare mirror. The token reaches git
-  through environment variables (readable only by the gate's own user), the
-  repository's hooks and configuration are switched off, and a push carries the
-  expected current head as a lease, so a race is refused instead of applied.
-* Errors: 5xx, timeouts, network errors and rate limits are temporary; 4xx
-  answers to writes are refusals (nothing was written).
-* Merging: GitHub checks the head as part of the merge (``sha``). It cannot do
-  the same for the target branch, so the target is read immediately before.
-  Only accounts with write access can retarget a pull request; the writer has none.
-"""
+"""GitHub as the code host (implements ``Forge``). Only the gate runs this; only it holds the token."""
 
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import mimetypes
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -30,9 +19,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from autopilot.kernel import locks
 from autopilot.kernel.interfaces import (
     BranchProtection,
-    ChangedFile,
     CheckState,
     ClaimRef,
     Comment,
@@ -60,14 +49,10 @@ _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$")
 _TIMEOUT = 30
 _PAGES = 20
-# Where an issue's uploads live. Only these hosts are ever read for an attachment; the token goes to
-# github.com alone, and the short-lived signed address it answers with is fetched without it.
 _UPLOAD_HOSTS = ("github.com", "private-user-images.githubusercontent.com", "user-images.githubusercontent.com")
 _SIGNED_HOST_SUFFIXES = (".githubusercontent.com", ".amazonaws.com")
 _UPLOAD_PATH = re.compile(r"^/(user-attachments/|[\w.-]+/[\w.-]+/assets/)")
 _FAILED_CHECKS = 5  # failing checks reported to the writer
-# How long a failed required check reads pending while another check run of its commit still runs (a later round
-# of the workflow may replace it). Past this it is a failure, so a run that never completes cannot hold it forever.
 FAILURE_SETTLE_SECONDS = 20 * 60
 _LOG_TAIL = 6000  # what of a failing job is handed on: its error lines with context, then its end (error_excerpt)
 _LOG_BYTES = 300_000  # the most of a CI log that is ever read: the end of it
@@ -82,7 +67,6 @@ class Response:
 
 
 Transport = Callable[[str, str, Mapping[str, str], bytes | None], Response]
-#: (url, headers, most bytes wanted) -> (status, headers, body); redirects are answered, never followed.
 RawTransport = Callable[[str, Mapping[str, str], int], tuple[int, Mapping[str, str], bytes]]
 
 
@@ -158,8 +142,19 @@ class GitHubForge:
     _may_write_cache: dict[tuple[str, str], tuple[float, bool]] = field(default_factory=dict, repr=False)
     _etag_cache: dict[str, tuple[str, Response]] = field(default_factory=dict, repr=False)
     _rate_limit_until: float = field(default=0.0, repr=False)
+    _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     # -- plumbing ---------------------------------------------------------
+
+    def _invalidate_repo_cache(self, path: str) -> None:
+        parts = path.strip("/").split("/")
+        prefix = f"/repos/{parts[1]}/{parts[2]}" if len(parts) >= 3 and parts[0] == "repos" else ""
+        with self._cache_lock:
+            if not prefix:
+                self._etag_cache.clear()
+                return
+            for key in [k for k in self._etag_cache if k.startswith(prefix)]:
+                self._etag_cache.pop(key, None)
 
     def _token(self) -> str:
         token = self.token_file.read_text(encoding="utf-8").strip()
@@ -179,15 +174,22 @@ class GitHubForge:
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "autopilot",
         }
-        if method == "GET" and path in self._etag_cache:
-            headers["If-None-Match"] = self._etag_cache[path][0]
+        if method == "GET":
+            with self._cache_lock:
+                cached_entry = self._etag_cache.get(path)
+            if cached_entry is not None:
+                headers["If-None-Match"] = cached_entry[0]
         data = None
         if payload is not None:
             data = json.dumps(payload).encode()
             headers["Content-Type"] = "application/json"
         reply = self.transport(method, f"{self.api}{path}", headers, data)
-        if method == "GET" and reply.status == 304 and path in self._etag_cache:
-            return self._etag_cache[path][1]
+        if method == "GET" and reply.status == 304:
+            with self._cache_lock:
+                cached_entry = self._etag_cache.get(path)
+            if cached_entry is not None:
+                cached_resp = cached_entry[1]
+                return Response(cached_resp.status, copy.deepcopy(cached_resp.body), dict(cached_resp.headers))
         if reply.status == 429 or _rate_limited(reply):
             hdrs = {k.lower(): v for k, v in reply.headers.items()}
             try:
@@ -202,9 +204,13 @@ class GitHubForge:
         if method == "GET" and reply.status == 200:
             etag = next((v for k, v in reply.headers.items() if k.lower() == "etag"), "")
             if etag:
-                if len(self._etag_cache) >= 512 and path not in self._etag_cache:
-                    self._etag_cache.pop(next(iter(self._etag_cache)))
-                self._etag_cache[path] = (etag, reply)
+                stored = Response(reply.status, copy.deepcopy(reply.body), dict(reply.headers))
+                with self._cache_lock:
+                    if len(self._etag_cache) >= 512 and path not in self._etag_cache:
+                        self._etag_cache.pop(next(iter(self._etag_cache)))
+                    self._etag_cache[path] = (etag, stored)
+        elif method != "GET" and reply.status < 400:
+            self._invalidate_repo_cache(path)
         return reply
 
     def _get(self, path: str) -> object | None:
@@ -218,7 +224,6 @@ class GitHubForge:
         if reply.status in (404, 422):  # 422: GitHub's answer for an unknown commit
             return None, False
         if reply.status in (301, 302, 307, 308, 401, 403):
-            # Moved, or not allowed: waiting will not fix it, the owner has to look.
             raise ForgeRejected(f"GET {path.split('?')[0]}: {reply.status}")
         if reply.status != 200:
             raise ForgeTemporaryError(f"GET {path.split('?')[0]}: {reply.status}")
@@ -231,7 +236,6 @@ class GitHubForge:
         for page in range(1, _PAGES + 1):
             body, more = self._get_page(f"{path}{joiner}per_page=100&page={page}")
             if body is None and page == 1:
-                # GitHub answers 404 for a repository the token cannot see: "nothing there" would be a lie.
                 raise ForgeRejected(f"GET {path.split('?')[0]}: not found or not visible to the token")
             if not isinstance(body, list):
                 raise ForgeTemporaryError(f"GET {path.split('?')[0]}: page {page} is not a list")
@@ -266,7 +270,6 @@ class GitHubForge:
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_TERMINAL_PROMPT": "0",
             "LC_ALL": "C",
-            # Only through the environment: never on a command line others can read.
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"http.{self.web}/.extraheader",
             "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {basic}",
@@ -290,7 +293,6 @@ class GitHubForge:
         if not isinstance(body, dict):
             return None
         sha = body.get("object", {}).get("sha") if isinstance(body.get("object"), dict) else None
-        # A prefix match returns a list instead of the exact ref; that is "absent".
         return sha if isinstance(sha, str) and body.get("ref") == f"refs/heads/{branch}" else None
 
     def fetch(self, repo: str, branch: str, git_dir: Path) -> str:
@@ -320,23 +322,7 @@ class GitHubForge:
         head = urllib.parse.quote(f"{owner}:{_branch(head_branch)}", safe="")
         items = self._get_all(f"/repos/{repo}/pulls?state={state}&head={head}")
         pulls = (_pull(item) for item in items if isinstance(item, dict))
-        # The list endpoint does not say "merged"; ``merged_at`` does.
         return tuple(p for p in pulls if p is not None and p.head_branch == head_branch)
-
-    def pull_files(self, repo: str, number: int) -> tuple[ChangedFile, ...]:
-        """The files a pull request changes, renames with both paths (read only). The whole list or an error:
-        GitHub stops at 3000 files, and a cut list would hide paths."""
-        items = self._get_all(f"/repos/{_repo(repo)}/pulls/{int(number)}/files")
-        if len(items) >= 3000:
-            raise ForgeTemporaryError(f"pull request #{number} lists 3000 files or more; GitHub cuts the list there")
-        out = []
-        for item in items:
-            if not isinstance(item, dict) or not isinstance(item.get("filename"), str):
-                raise ForgeTemporaryError(f"pull request #{number}: a file entry without a name")
-            patch = item.get("patch")
-            previous = str(item.get("previous_filename") or "")
-            out.append(ChangedFile(item["filename"], previous, patch if isinstance(patch, str) else None))
-        return tuple(out)
 
     def comments(self, repo: str, number: int) -> Sequence[str]:
         items = self._get_all(f"/repos/{_repo(repo)}/issues/{int(number)}/comments")
@@ -413,7 +399,6 @@ class GitHubForge:
                 _SIGNED_HOST_SUFFIXES
             ):
                 return None
-            # The signed address carries its own permission; the token stays behind.
             status, reply, data = self.raw(target.geturl(), {"User-Agent": "autopilot", "Accept": "*/*"}, max_bytes)
         if status >= 500 or status == 429:
             raise ForgeTemporaryError(f"GET {host}: {status}")
@@ -449,7 +434,6 @@ class GitHubForge:
         issue = self._get(f"/repos/{repo}/issues/{int(number)}")
         if not isinstance(issue, dict):
             raise ForgeTemporaryError(f"no issue #{number}")
-        # Label names ignore case on GitHub (one repository cannot have both "Hold" and "hold").
         if label.casefold() not in {name.casefold() for name in _names(issue.get("labels"), "name")}:
             return False
         events = self._get_all(f"/repos/{repo}/issues/{int(number)}/events")
@@ -468,9 +452,7 @@ class GitHubForge:
         return self._may_write(repo, actor)  # unknown: held
 
     def _may_write(self, repo: str, actor: str, *, unknown_is_no: bool = False) -> bool:
-        """Whether ``actor`` has write access to ``repo``; raises when GitHub does not say. ``unknown_is_no``: an
-        account GitHub knows nothing about (a deleted user, some bot logins: the lookup answers 404 or 422) is
-        simply not a writer; errors of the host itself still raise."""
+        """Whether ``actor`` has write access to ``repo``; raises when GitHub does not say."""
         now = self.clock()
         key = (repo, actor)
         if self.cache_ttl > 0:
@@ -541,21 +523,44 @@ class GitHubForge:
         return blocking
 
     def unresolved_review_threads(self, repo: str, number: int) -> list[dict[str, object]]:
-        """Unresolved GraphQL review threads started by writers or trusted bots."""
+        """Unresolved GraphQL review threads started by writers or trusted bots (paginated, fail-closed on errors)."""
         owner, name = _repo(repo).split("/", 1)
         query = (
-            "query($owner: String!, $name: String!, $number: Int!) {"
+            "query($owner: String!, $name: String!, $number: Int!, $after: String) {"
             " repository(owner: $owner, name: $name) {"
             " pullRequest(number: $number) {"
-            " reviewThreads(first: 50) { nodes { id isResolved path line"
+            " reviewThreads(first: 50, after: $after) {"
+            " pageInfo { hasNextPage endCursor }"
+            " nodes { id isResolved path line"
             " comments(first: 5) { nodes { databaseId body author { __typename login } } } } } } } }"
         )
-        variables = {"owner": owner, "name": name, "number": int(number)}
-        reply = self._call("POST", "/graphql", {"query": query, "variables": variables})
-        if reply.status >= 400 or not isinstance(reply.body, dict):
-            return []
-        pr = (((reply.body.get("data") or {}).get("repository") or {}).get("pullRequest")) or {}
-        nodes = (pr.get("reviewThreads") or {}).get("nodes") or []
+        nodes: list[object] = []
+        cursor: str | None = None
+        for _ in range(10):
+            variables: dict[str, object] = {"owner": owner, "name": name, "number": int(number), "after": cursor}
+            reply = self._call("POST", "/graphql", {"query": query, "variables": variables})
+            if reply.status in (401, 403):
+                raise ForgeRejected(f"POST /graphql: {reply.status}")
+            if reply.status >= 400 or not isinstance(reply.body, dict):
+                raise ForgeTemporaryError(f"POST /graphql: {reply.status}")
+            if reply.body.get("errors"):
+                raise ForgeTemporaryError(f"GraphQL reviewThreads error: {str(reply.body['errors'])[:240]}")
+            pr = (((reply.body.get("data") or {}).get("repository") or {}).get("pullRequest"))
+            if not isinstance(pr, dict):
+                raise ForgeTemporaryError(f"GraphQL pullRequest #{number} missing in response")
+            threads_obj = pr.get("reviewThreads")
+            if not isinstance(threads_obj, dict):
+                raise ForgeTemporaryError("GraphQL reviewThreads missing in response")
+            page_nodes = threads_obj.get("nodes")
+            if isinstance(page_nodes, list):
+                nodes.extend(page_nodes)
+            raw_pi = threads_obj.get("pageInfo")
+            page_info = raw_pi if isinstance(raw_pi, dict) else {}
+            end_cursor = page_info.get("endCursor")
+            if page_info.get("hasNextPage") is True and isinstance(end_cursor, str):
+                cursor = end_cursor
+            else:
+                break
         out: list[dict[str, object]] = []
         allowed: dict[str, bool] = {}
         for node in nodes:
@@ -617,8 +622,6 @@ class GitHubForge:
             required = required - {c for c in self.pr_only_checks.get(repo, ()) if c}
         if not required:
             return CheckState.NONE_REQUIRED
-        # A check run and a commit status of one name are two things GitHub counts: a required name needs both
-        # to pass when both exist, so they are told apart here.
         runs: dict[str, str] = {}
         failed_at: list[object] = []  # when each failed required check failed, as GitHub wrote it
         latest = _latest_runs(self._get_pages(f"/repos/{repo}/commits/{sha}/check-runs", "check_runs"))
@@ -627,15 +630,10 @@ class GitHubForge:
             if run.get("status") != "completed":
                 state = "pending"
             else:
-                # A skipped required job did not test a PR head, so it is not green. On the base branch itself
-                # (settle=False), PR-only required checks (e.g. ai-review) complete as skipped on push events and
-                # must not falsely mark the base branch red.
                 ok = ("success", "neutral", "skipped") if not settle else ("success", "neutral")
                 state = "passed" if run.get("conclusion") in ok else "failed"
             if state == "failed" and name in required:
                 failed_at.append(run.get("completed_at"))
-            # Two apps may report one name: the worse stands (failed, then pending, then passed), whatever the order
-            # (2026-12-09 review: a passed run hid another app's pending one).
             earlier = runs.get(name, "passed")
             runs[name] = state if _CHECK_RANK[state] >= _CHECK_RANK[earlier] else earlier
         statuses: dict[str, str] = {}
@@ -676,11 +674,7 @@ class GitHubForge:
         return tuple(sorted(asked - reported))
 
     def _held(self, latest: Iterable[Mapping[str, object]], failed_at: Sequence[object]) -> bool:
-        """Whether the required failures of a commit are not judged yet: some check run of the commit, required
-        or not, still runs (a later round of the same workflow may be under way, and its run of the failed name
-        appears only when its jobs before it end), and every failure is younger than ``FAILURE_SETTLE_SECONDS``.
-        A run that never completes (a deployment awaiting approval, a dead runner) holds nothing past that, and a
-        failure whose time cannot be read is never held."""
+        """Whether the required failures of a commit are not judged yet: some check run of the commit, requ..."""
         if not _running(latest):
             return False
         times = [_epoch(when) for when in failed_at]
@@ -691,9 +685,7 @@ class GitHubForge:
         return all(now - when < FAILURE_SETTLE_SECONDS for when in known)
 
     def _required_checks(self, repo: str, base_branch: str) -> set[str]:
-        """The checks ``base_branch`` requires: classic branch protection and the active rulesets that apply to
-        it (both count on GitHub). Raises when either cannot be read, so a check is never taken as not required
-        for want of reading the rule."""
+        """The checks ``base_branch`` requires: classic branch protection and the active rulesets that appl..."""
         now = self.clock()
         key = (repo, base_branch)
         if self.cache_ttl > 0:
@@ -717,8 +709,7 @@ class GitHubForge:
         return required | {c for c in self.extra_required_checks.get(repo, ()) if c}
 
     def branch_protection(self, repo: str, branch: str) -> BranchProtection:
-        """What is enforced on ``branch``: classic protection and the active rulesets that apply to it. Raises
-        ``ForgeRejected`` when the token may not read it (the doctor then says so; it never guesses)."""
+        """What is enforced on ``branch``: classic protection and the active rulesets that apply to it."""
         repo, name = _repo(repo), _quote(_branch(branch))
         checks: set[str] = set()
         reviews, queue, protected = 0, False, False
@@ -751,8 +742,7 @@ class GitHubForge:
         return BranchProtection(tuple(sorted(checks)), reviews, queue, protected)
 
     def environment_protected(self, repo: str, environment: str) -> bool:
-        """Whether a deployment environment makes someone approve each deployment (required reviewers). An
-        environment that does not exist protects nothing."""
+        """Whether a deployment environment makes someone approve each deployment (required reviewers)."""
         body = self._get(f"/repos/{_repo(repo)}/environments/{_quote(environment)}")
         rules = body.get("protection_rules") if isinstance(body, dict) else None
         return any(isinstance(r, dict) and r.get("type") == "required_reviewers" for r in rules or [])
@@ -798,10 +788,6 @@ class GitHubForge:
                     if (slog := (self._job_log(repo, s.get("id")) or _run_output(s)))
                 ]
                 if sib_parts:
-                    # A required check that only sums up other jobs ("quality did not succeed") says nothing the
-                    # writer can act on: the failing jobs it summed up are where the errors are. They go last, so a
-                    # reader that keeps the end of the text keeps them (2026-12-17: 76 reworks got the summing job's
-                    # own script and environment, and not one line of the real error).
                     own_keep = min(len(own_log), _LOG_TAIL // 6)
                     sib_budget = max(0, _LOG_TAIL - own_keep - (2 if own_log else 0))
                     per_sib = max(200, sib_budget // len(sib_parts))
@@ -817,8 +803,7 @@ class GitHubForge:
         return tuple(out)
 
     def _job_log(self, repo: str, job: object) -> str:
-        """The end of a job's log, or empty (no log, expired, not reachable). GitHub answers with a redirect to
-        a signed address; that address is fetched without the token."""
+        """The end of a job's log, or empty (no log, expired, not reachable)."""
         if not isinstance(job, int) or isinstance(job, bool):
             return ""
         try:
@@ -826,7 +811,6 @@ class GitHubForge:
             where = next((v for k, v in reply.headers.items() if k.lower() == "location"), "")
             if reply.status not in (301, 302, 307, 308) or not where.startswith("https://"):
                 return ""
-            # Only the end of the log is wanted: ask for it, and never read more than the cap (a log can be huge).
             status, _, data = self.raw(where, {"User-Agent": "autopilot", "Range": f"bytes=-{_LOG_BYTES}"}, _LOG_BYTES)
         except (ForgeTemporaryError, ForgeRejected):
             return ""
@@ -865,8 +849,7 @@ class GitHubForge:
         self._write("PATCH", f"/repos/{_repo(repo)}/pulls/{int(number)}", {"body": body})
 
     def rerun_failed_checks(self, repo: str, sha: str) -> int:
-        """Re-run failed GitHub Actions workflow runs for ``sha`` (e.g. after updating a PR body,
-        which does not automatically re-trigger ``pull_request`` workflows). Best-effort per run."""
+        """Re-run failed GitHub Actions workflow runs for ``sha`` (e.g."""
         slug = _repo(repo)
         data = self._get(f"/repos/{slug}/actions/runs?head_sha={_quote(sha)}&per_page=30")
         runs = data.get("workflow_runs") if isinstance(data, dict) else None
@@ -904,7 +887,6 @@ class GitHubForge:
             if re.search(r": (405|409)\b", str(error)):  # not mergeable: out of date or conflicting
                 again = self._get(f"/repos/{_repo(repo)}/pulls/{int(number)}")
                 if isinstance(again, dict) and "mergeable" in again and again["mergeable"] is None:
-                    # The host works the answer out in the background: neither a conflict nor out of date yet.
                     raise ForgeTemporaryError(f"#{number}: mergeability is not worked out yet") from error
                 raise ForgeNotMergeable(str(error)) from error
             raise
@@ -921,8 +903,6 @@ class GitHubForge:
     # -- claims (gate/claims.py): refs/autopilot/claims/<issue> -------------------------------------------------
 
     def claim_refs(self, repo: str) -> Mapping[int, ClaimRef]:
-        # Every work-ticket is its own process (an empty cache) on one shared bare mirror. So a read never writes a ref
-        # there: the objects a fetch brings are enough, and a ref update would race the others' (cannot lock ref).
         git_dir = self.mirrors(repo)
         trouble = ""
         for _ in range(2):
@@ -935,8 +915,6 @@ class GitHubForge:
                 missing = [oid for oid in missing if not self._read_claim(git_dir, oid)]
             if not missing:
                 return {n: ClaimRef(oid, self._claim_texts[oid]) for n, oid in refs.items()}
-            # A claim listed and then replaced (a heartbeat) before the fetch is not on the code host any more: list
-            # again, once. Never a guess: a claim that still cannot be read is not someone's old claim (it may be live).
             trouble = trouble or f"commit {missing[0][:12]} could not be read"
         raise ForgeTemporaryError(f"claims of {repo}: {trouble}")
 
@@ -962,8 +940,6 @@ class GitHubForge:
             if self._run_git(git_dir, "cat-file", "-e", oid).returncode != 0:
                 return False  # not here (yet): fetched by id, or listed again
             text = ""  # here, but no commit (a blob, a tree): a claim nobody can read
-        # An empty or unreadable claim is read as "" (an old claim of an unknown host, taken over by compare-and-swap)
-        # rather than not read: one such ref stopped claiming for the whole repository (2026-12-09 review).
         self._claim_texts[oid] = text
         return True
 
@@ -1091,13 +1067,18 @@ class GitHubForge:
         self._claim_ref_push(repo, git_dir, lease, f"{oid}:{_MEMORY_REF}")
         return oid
 
+    def _refs_lock(self, git_dir: Path) -> Path:
+        return git_dir.with_name(git_dir.name + ".refs.lock")
+
     def _claim_ref_push(self, repo: str, git_dir: Path, lease: str, refspec: str) -> None:
-        done = self._run_git(git_dir, "push", "--quiet", "--no-verify", lease, self._url(repo), refspec)
+        try:
+            with locks.held(self._refs_lock(git_dir), wait=60):
+                done = self._run_git(git_dir, "push", "--quiet", "--no-verify", lease, self._url(repo), refspec)
+        except locks.Busy as error:
+            raise ForgeTemporaryError(f"claim {refspec}: mirror refs lock is busy") from error
         if done.returncode == 0:
             return
         said = _tail(done.stderr)
-        # Only a failed compare is a claim lost to another host. A rule or permission that refuses the ref is the
-        # code host's configuration: it is reported as trouble (and told), never taken for a race lost.
         if re.search(r"stale info|already exists|fetch first", said) or (
             "[rejected]" in said and "remote rejected" not in said
         ):
@@ -1149,9 +1130,7 @@ _TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s?")
 
 
 def error_excerpt(log: str, budget: int) -> str:
-    """What of a CI job log a writer can act on, in ``budget`` characters: the end of the log, then the lines that
-    report an error, each with the two lines before it. The errors of a job are rarely its last lines (the runner's
-    clean-up follows them), and a long log cut from its end loses them."""
+    """What of a CI job log a writer can act on, in ``budget`` characters: the end of the log, then the..."""
     if len(log) <= budget:
         return log
     lines = [_TIMESTAMP.sub("", line) for line in log.splitlines()]
@@ -1169,7 +1148,6 @@ def error_excerpt(log: str, budget: int) -> str:
         last = j
     errors = "\n".join(picked)[-(budget * 2 // 3):]
     room = min(budget // 4, budget - len(errors) - 60)
-    # The errors go last: whoever keeps only the end of the text keeps them.
     tail = "\n".join(lines)[-room:] if room > 40 else ""
     text = f"(end of the log)\n{tail}\n(the lines that report errors, in order)\n{errors}" if tail else errors
     return text[-budget:]
@@ -1235,9 +1213,7 @@ _CHECK_RANK = {"passed": 0, "pending": 1, "failed": 2}
 
 
 def _latest_runs(runs: Iterable[dict[str, object]]) -> list[dict[str, object]]:
-    """The newest check run of each (name, app): GitHub lists a run cancelled by a newer one of the same workflow
-    (concurrency) or replaced by a re-run next to it, and only the newest counts (app #304, 2026-12-08: a cancelled
-    `jp-ci-ok` beside its green successor held a green pull request for the owner)."""
+    """The newest check run of each (name, app): GitHub lists a run cancelled by a newer one of the sam..."""
     newest: dict[tuple[str, object], dict[str, object]] = {}
     for run in runs:
         app = run.get("app")

@@ -1,23 +1,4 @@
-"""The checklist entries v1's 102 pitfalls came down to (``docs/v2/V1_LESSONS_TRIAGE.md``), as report-only seeds.
-
-v1 distilled seven rules (the triage's table, each with a trigger readable from the diff) and five candidates.
-They start in v2 the way every new check does: ``report`` only. They never hold or pass a change; each later
-ticket that triggers one records a hit, and only a batch the owner signs (SPEC §7) can make one block.
-
-* Generic seeds are built in here and installed for every repository the first time one of its tickets is
-  looked back on (``install``). Rule 3 (billing, charging, idempotent generation) is triggered by the
-  repository's *declared* high-risk folders, not by keywords: the replay found its source changes in a module
-  whose name says nothing about billing. A repository that declares none gets no rule 3.
-* Rule 7 (regular expressions and prefix checks) is narrowed as the triage says: it fires only when a change
-  *modifies* an existing line of that kind (one taken out and one added in the same file), not for every new
-  regex (it fired on 37% of the replayed pull requests).
-* Repo-specific seeds (the triage's two repository conventions) are not built in. The owner writes them in a
-  seed file (see ``install/checklist.seeds.example.toml``) and installs it for that repository.
-
-A seed's question is the gate's or the owner's own text. A seeded entry is written once; later installs never
-touch it, so an entry the owner signed to block or to retire stays as signed. Only an unsigned entry follows a
-change of the repository's declared folders.
-"""
+"""The checklist entries v1's 102 pitfalls came down to (``docs/v2/V1_LESSONS_TRIAGE.md``), as repo..."""
 
 from __future__ import annotations
 
@@ -109,7 +90,6 @@ GENERIC: tuple[Seed, ...] = (
                 r"|\.endswith\(|\.endsWith\(|=~|/[^/\s]{2,}/[gimsuy]*\.test\(|\.match\(",
         modifies=True, source=f"{SOURCE}:7",
     ),
-    # The triage's five candidates; the two repository conventions are left to a seed file.
     Seed(
         "locale-keys-in-step", "correctness",
         "When a key of a multi-language file is renamed or removed, are all languages changed and the old key"
@@ -149,11 +129,7 @@ def entry_of(seed: Seed, repo: str, dirs: Sequence[str] = ()) -> Entry:
 def install(
     ledger: Ledger, repo: str, *, high_risk_dirs: Sequence[str] = (), extra: Sequence[Seed] = ()
 ) -> list[Entry]:
-    """Write the built-in seeds and ``extra`` (a repository's own) that are not there yet; returns the new ones.
-
-    A seed that needs the repository's declared folders is left out while there are none. An entry already
-    written is never changed, except that one still ``report`` follows the declared folders.
-    """
+    """Write the built-in seeds and ``extra`` (a repository's own) that are not there yet; returns the new"""
     current = {e.id: e for e in checklist.entries(ledger, repo)}
     new = []
     for seed in (*GENERIC, *extra):
@@ -170,11 +146,7 @@ def install(
 
 
 def load_file(path: Path) -> list[Seed]:
-    """The owner's seed file: ``[[seed]]`` tables with slug, category, check and optional triggers.
-
-    Everything is checked here (a category the gate asks about, patterns that compile), so a bad file is
-    refused whole instead of leaving some seeds in.
-    """
+    """The owner's seed file: ``[[seed]]`` tables with slug, category, check and optional triggers."""
     with path.open("rb") as handle:
         raw = tomllib.load(handle).get("seed", [])
     allowed = {"slug", "category", "check", "scope", "path_pattern", "pattern", "modifies"}
@@ -198,8 +170,7 @@ def load_file(path: Path) -> list[Seed]:
 
 
 def diff_features(mirror: Mirror, changes: Sequence[Change]) -> Features:
-    """The lines each changed text file gains and loses, read from the blobs (a line the file had before and still
-    has, once per copy, is neither)."""
+    """The lines each changed text file gains and loses, read from the blobs (a line the file had befor..."""
     present = [c for c in changes if c.new_mode not in SKIP_MODES and c.old_mode not in SKIP_MODES]
     wanted = [c.new_blob for c in present if c.status != "D"] + [c.old_blob for c in present if c.status != "A"]
     blobs = mirror.blobs(wanted, max_total_bytes=MAX_FEATURE_BYTES)

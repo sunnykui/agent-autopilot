@@ -1,13 +1,4 @@
-"""The per-ticket retrospective (SPEC §7): numbers from the ledger, and a few lessons for the next ticket.
-
-The gate computes the numbers itself. A model is asked for lessons only when the ticket needed
-rework, inside a judging room. It sees the numbers (durations, rounds, categories of the defects found,
-waits, the owner's actions) and, so a lesson can name a real mechanism, one-line summaries of the blocking
-review findings and of why the test check failed: cut, masked and fenced as untrusted data. The scope of a
-lesson is derived by the gate from the paths the change touched; the model cannot set it. Lessons are
-stored in the ledger and handed to later writers in the same repository as reference data; generic process
-advice is dropped, whatever the model says.
-"""
+"""The per-ticket retrospective: numbers from the ledger, and a few lessons for the next ticket."""
 
 from __future__ import annotations
 
@@ -79,30 +70,20 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
     categories: Counter[str] = Counter()
     heads: set[object] = set()
     writer_runs = owner_actions = automated_actions = tokens = unpriced = 0
+    human_approvals: set[str] = set()
     auto_approvals: set[str] = set()
     for e in events:
         ap = e.payload.get("approval")
-        if (
-            e.kind is EventKind.HUMAN_ACTION
-            and e.payload.get("action") == "approval"
-            and e.payload.get("automated")
-            and isinstance(ap, dict)
-            and ap.get("id")
-        ):
-            auto_approvals.add(str(ap["id"]))
-    auto_resume_seqs = {
-        e.seq - 1
-        for e in events
-        if e.kind is EventKind.HUMAN_ACTION
-        and e.payload.get("action") == "resume"
-        and (e.payload.get("automated") or str(e.payload.get("approval", "")) in auto_approvals)
-    }
+        if e.kind is EventKind.HUMAN_ACTION and e.payload.get("action") == "approval" and isinstance(ap, dict):
+            ap_id = str(ap.get("id") or "")
+            if ap_id:
+                (auto_approvals if e.payload.get("automated") else human_approvals).add(ap_id)
     cost = 0.0
     outcome, repo = "open", ""
     waiting_since: float | None = None
     published_at: float | None = None
     ci_counted_until: float | None = None
-    previous = events[0].ts if events else 0.0
+    stage_anchor = events[0].ts if events else 0.0
     for event in events:
         payload = event.payload
         if event.kind is EventKind.TICKET:
@@ -111,37 +92,56 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
             if target in ("waiting_human", "waiting_resource") and waiting_since is None:
                 waiting_since = event.ts
             elif waiting_since is not None and target not in ("waiting_human", "waiting_resource"):
-                seconds["waiting"] += event.ts - waiting_since
+                seconds["waiting"] += max(0.0, event.ts - waiting_since)
                 waiting_since = None
             if target == "published":
                 published_at = event.ts
                 ci_counted_until = event.ts
             if target in ("merged", "exhausted", "released", "closed"):
                 outcome = target
-            if payload.get("by_owner") and event.seq not in auto_resume_seqs:
+            if payload.get("by_owner") and target == "merged":
                 owner_actions += 1
+            stage_anchor = event.ts
         elif event.kind is EventKind.COST:
             stage = str(payload.get("stage", ""))
-            seconds["write" if stage == "write" else "review"] += event.ts - previous
+            seconds["write" if stage == "write" else "review"] += max(0.0, event.ts - stage_anchor)
+            stage_anchor = event.ts
             writer_runs += stage == "write"
             usd, used = payload.get("usd"), payload.get("tokens")
-            cost += float(usd) if isinstance(usd, (int, float)) else 0.0
-            unpriced += not isinstance(usd, (int, float))
-            tokens += used if isinstance(used, int) else 0
+            if (
+                isinstance(usd, (int, float))
+                and not isinstance(usd, bool)
+                and float(usd) == float(usd)
+                and float(usd) >= 0
+            ):
+                cost += float(usd)
+            else:
+                unpriced += 1
+            tokens += used if isinstance(used, int) and not isinstance(used, bool) else 0
         elif event.kind is EventKind.EVIDENCE:
-            ci_counted_until = _evidence(
-                event, previous, published_at, ci_counted_until, seconds, rework, categories, heads
+            ci_counted_until, stage_anchor = _evidence(
+                event, stage_anchor, published_at, ci_counted_until, seconds, rework, categories, heads
             )
+        elif event.kind is EventKind.GATE_DECISION:
+            if payload.get("gate") == "patch_gate" and payload.get("decision") == "rejected":
+                rework["patch_gate"] += 1
+            elif payload.get("gate") == "autoapprove" and payload.get("decision") == "applied":
+                automated_actions += 1
         elif event.kind is EventKind.HUMAN_ACTION:
-            is_auto = bool(payload.get("automated")) or (
-                payload.get("action") == "resume" and str(payload.get("approval", "")) in auto_approvals
-            )
+            action = str(payload.get("action") or "")
+            ref_ap = str(payload.get("approval") or "") if not isinstance(payload.get("approval"), dict) else ""
+            if action == "resume" and ref_ap and ref_ap in (human_approvals | auto_approvals):
+                stage_anchor = event.ts
+                continue
+            is_auto = bool(payload.get("automated")) or (ref_ap in auto_approvals)
             if is_auto:
                 automated_actions += 1
             else:
                 owner_actions += 1
-        previous = event.ts
-    total = (events[-1].ts - events[0].ts) if events else 0.0
+            stage_anchor = event.ts
+    if waiting_since is not None and events:
+        seconds["waiting"] += max(0.0, events[-1].ts - waiting_since)
+    total = max(0.0, events[-1].ts - events[0].ts) if events else 0.0
     return Numbers(
         ticket=ticket, repo=repo, outcome=outcome, seconds_total=round(total, 1),
         seconds={k: round(v, 1) for k, v in sorted(seconds.items())}, writer_runs=writer_runs,
@@ -153,13 +153,14 @@ def numbers(ledger: Ledger, ticket: str, paths: Sequence[str] = ()) -> Numbers:
 
 
 def _evidence(
-    event: Event, previous: float, published_at: float | None, ci_counted_until: float | None,
+    event: Event, stage_anchor: float, published_at: float | None, ci_counted_until: float | None,
     seconds: defaultdict[str, float], rework: Counter[str], categories: Counter[str], heads: set[object],
-) -> float | None:  # fmt: skip
+) -> tuple[float | None, float]:  # fmt: skip
     payload = event.payload
     kind, failed = payload.get("kind"), payload.get("verdict") == "fail"
     if kind == "test_validity":
-        seconds["tests"] += event.ts - previous
+        seconds["tests"] += max(0.0, event.ts - stage_anchor)
+        stage_anchor = event.ts
         rework["tests"] += failed
     elif kind == "review":
         if not payload.get("incremental"):  # keeping up with the base is no review round (SPEC §5.1)
@@ -176,12 +177,15 @@ def _evidence(
             if event.ts > start_ci:
                 seconds["ci"] += event.ts - start_ci
                 ci_counted_until = event.ts
+        stage_anchor = event.ts
         rework["ci"] += failed
     elif kind == "run_record":
+        seconds["tests"] += max(0.0, event.ts - stage_anchor)
+        stage_anchor = event.ts
         rework["main_flow"] += failed
     elif kind == "patch_gate":
         rework["patch_gate"] += failed
-    return ci_counted_until
+    return ci_counted_until, stage_anchor
 
 
 def _one_line(text: object, limit: int) -> str:
@@ -189,9 +193,7 @@ def _one_line(text: object, limit: int) -> str:
 
 
 def blocking_findings(ledger: Ledger, ticket: str) -> list[str]:
-    """The blocking findings the gate's reviewers recorded on ``ticket``, one line each ("[category] path:
-    message", the message cut and masked), oldest first, each once, at most ``MAX_FINDINGS``. A family's later
-    verdict on a head replaces its earlier one, so a finding the adjudicator withdrew is not among them."""
+    """The blocking findings the gate's reviewers recorded on ``ticket``, one line each (\"[category] pa..."""
     latest: dict[tuple[object, object], object] = {}
     for event in ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
         payload = event.payload
@@ -226,25 +228,29 @@ def failed_test_checks(ledger: Ledger, ticket: str) -> list[str]:
 
 
 def failed_ci_and_gate_checks(ledger: Ledger, ticket: str) -> list[str]:
-    """Why remote CI (``checks``), local verify (``run_record``) or the patch gate (``patch_gate``) failed on
-    ``ticket``, each distinct summary once (cut and masked), oldest first."""
+    """Why remote CI (``checks``), local verify (``run_record``) or the patch gate (``patch_gate``) fai..."""
     reasons: list[str] = []
-    for event in ledger.events(kind=EventKind.EVIDENCE, ticket_id=ticket):
+    for event in ledger.events(ticket_id=ticket):
         payload = event.payload
-        if payload.get("verdict") != "fail":
-            continue
-        kind = payload.get("kind")
         items: list[object] = []
-        raw_reasons = payload.get("reasons")
-        if kind == "checks" and isinstance(raw_reasons, list):
-            items = list(raw_reasons)
-        elif kind == "run_record" and not payload.get("inherited"):
-            tail = str(payload.get("output_tail") or "").strip()
-            if tail:
-                err_lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
-                items = ["local verify: " + " | ".join(err_lines[-3:])] if err_lines else []
-        elif kind == "patch_gate" and payload.get("reason"):
-            items = [f"patch gate: {payload['reason']}"]
+        if event.kind is EventKind.GATE_DECISION:
+            if payload.get("gate") == "patch_gate" and payload.get("decision") == "rejected":
+                raw_paths = payload.get("paths")
+                path_list = [str(p) for p in raw_paths[:5]] if isinstance(raw_paths, list) else []
+                detail = payload.get("detail") or ", ".join(path_list)
+                items = [f"patch gate ({payload.get('reason', 'rejected')}): {detail}"]
+        elif event.kind is EventKind.EVIDENCE and payload.get("verdict") == "fail":
+            kind = payload.get("kind")
+            raw_reasons = payload.get("reasons")
+            if kind == "checks" and isinstance(raw_reasons, list):
+                items = list(raw_reasons)
+            elif kind == "run_record" and not payload.get("inherited"):
+                tail = str(payload.get("output_tail") or "").strip()
+                if tail:
+                    err_lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+                    items = ["local verify: " + " | ".join(err_lines[-3:])] if err_lines else []
+            elif kind == "patch_gate" and payload.get("reason"):
+                items = [f"patch gate: {payload['reason']}"]
         for raw in items:
             line = _one_line(raw, SUMMARY_CHARS)
             if line and line not in reasons:
@@ -253,18 +259,13 @@ def failed_ci_and_gate_checks(ledger: Ledger, ticket: str) -> list[str]:
 
 
 _SAFE_SCOPE = re.compile(r"[A-Za-z0-9._/-]{1,120}")
-# Lessons are plain sentences: no markup, links or line breaks that could pass for instructions or data.
 _PLAIN = re.compile(r"[^\x00-\x1f`<>{}\[\]\\|]*")
 _LINK = re.compile(r"(?i)https?://|www\.")
-# A tool or environment fault is not something the project learned (v1 stored reviewer rate limits and script stack
-# traces as experience): a sentence that is about one is dropped, whatever category the model gave it.
 _TOOL_FAULT = re.compile(
     r"(?i)rate[- ]?limit|usage limit|traceback|stack ?trace|not logged in|disk (full|quota)|no space left"
     r"|connection (reset|refused)|out of memory|\breviewer (was|is|hit|failed|crashed)\b|\bsandbox\b"
     r"|\bnot (yet )?deployed\b"
 )
-# Generic process advice is no lesson (2026-12-09: every lesson in the ledger was "walk through the changed behavior
-# against the ticket requirements"). A sentence that says one of these and names nothing concrete is dropped.
 PROCESS_PLATITUDES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("check the requirements", re.compile(
         r"(?i)\brequirements?\b|\bacceptance criteria\b|\b(re-?)?read (the )?(ticket|issue|task|spec)\b"
@@ -277,7 +278,6 @@ PROCESS_PLATITUDES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"|\b(all )?tests? (pass|are green)\b")),
     ("double-check", re.compile(r"(?i)\bdouble[- ]check|\bpay (close )?attention\b")),
     ("review your own work", re.compile(r"(?i)\breview (your|the) (own )?(changes?|work|code|diff)\b|\bself-review")),
-    # Found in the live ledger on 2026-12-09: every lesson the first filter kept was still one of these.
     ("check each criterion", re.compile(r"(?i)\bacceptance criteri(on|a)\b")),
     ("before the review", re.compile(
         r"(?i)\b(before|after|prior to) (re-?submitting|hand(ing)? (it |the work )?off"
@@ -290,8 +290,6 @@ PROCESS_PLATITUDES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"(?i)\b(re-?)?run (the )?(relevant|affected|related|repository[’']s|fast|unit)[\w ’']{0,30}(tests?|suite)\b"
         r"|\b(check|verify|ensure|make sure) (that )?(the )?tests (cover|verify|assert|exercise)\b")),
 )
-# What makes a sentence concrete: a number, a code name (dotted, slashed, snake_case or camelCase, a call), an
-# assignment or option, an acronym, or a quoted name.
 _CONCRETE = re.compile(r"\d|\w[._/]\w|[a-z][A-Z]|\w\(|=|--|\b[A-Z]{2,}\b|'[^']+'|\"[^\"]+\"")
 
 
@@ -306,9 +304,7 @@ _DOC_PATH = re.compile(r"(^|/)(docs?|skills)(/|$)|\.(md|mdx|txt)$", re.I)
 
 
 def scope_of(paths: Sequence[str]) -> str:
-    """The deepest directory every changed code path lies in ("" for the repository root, or for a directory
-    name that is not plain: paths come from the writer and end up in later prompts). Auxiliary documentation or
-    skill markdown edits alongside code do not widen a module-scoped lesson to the whole repository."""
+    """The deepest directory every changed code path lies in (\"\" for the repository root, or for a dire..."""
     non_empty = [p for p in paths if p]
     code_paths = [p for p in non_empty if not _DOC_PATH.search(p)]
     chosen = code_paths or non_empty
@@ -323,8 +319,7 @@ MAX_SCOPES = 4
 
 
 def scopes_of(paths: Sequence[str]) -> tuple[str, ...]:
-    """Distinct module directories touched by ``paths`` (up to ``MAX_SCOPES``), avoiding collapse to ``""`` when a
-    monorepo change touches two sibling trees such as an app folder and a shared contract folder."""
+    """Distinct module directories touched by ``paths`` (up to ``MAX_SCOPES``), avoiding collapse to ``..."""
     non_empty = [p for p in paths if p]
     code_paths = [p for p in non_empty if not _DOC_PATH.search(p)]
     chosen = code_paths or non_empty
@@ -334,11 +329,9 @@ def scopes_of(paths: Sequence[str]) -> tuple[str, ...]:
         if not d or not _SAFE_SCOPE.fullmatch(d):
             continue
         parts = d.split("/")
-        # Cluster deep leaf folders under their 3-segment module root when many files change across subtrees.
         mod = "/".join(parts[:3]) if len(parts) > 3 else d
         if _SAFE_SCOPE.fullmatch(mod) and mod not in raw_dirs:
             raw_dirs.append(mod)
-    # Collapse child folders already covered by an ancestor in the list.
     kept: list[str] = []
     for cand in sorted(raw_dirs, key=lambda x: (len(x.split("/")), x)):
         if not any(cand == prev or cand.startswith(prev + "/") for prev in kept):
@@ -428,8 +421,7 @@ def learn(
     mirror: Mirror | None = None, base_sha: str = "", snapshot_bytes: int = 50_000_000,
     takeover_summary: str = "", takeover_paths: Sequence[str] = (),
 ) -> list[Lesson]:  # fmt: skip
-    """Ask a model for lessons (after rework or a human takeover resolution) and store them; numbers are stored
-    either way. ``takeover_summary`` carries what halted the ticket and how a human fix landed on base."""
+    """Ask a model for lessons (after rework or a human takeover resolution) and store them; numbers ar..."""
     if not numbers_.needed_rework and not takeover_summary:
         ledger.record(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})
         return []  # SPEC §7: a ticket without rework or human takeover keeps only its numbers
@@ -468,9 +460,6 @@ def learn(
         lessons = parse_lessons(
             result.final_text, scope_of(effective_paths), numbers_.ticket, scopes=scopes_of(effective_paths)
         )
-    # The lessons and the mark that the ticket has been looked back on are one transaction: a restart between
-    # them would ask the model again and keep every lesson twice. A failure before this point leaves the ticket
-    # to be tried again.
     ledger.record_all(
         [(EventKind.FACT, None, {LESSON: {**asdict(lesson), "repo": numbers_.repo}}) for lesson in lessons]
         + [(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})]
@@ -479,9 +468,7 @@ def learn(
 
 
 def stored_lesson(raw: object, repo: str) -> TypeGuard[dict[str, object]]:
-    """Whether a lesson fact ``raw`` belongs to ``repo`` and is still worth reading back. Lessons stored before
-    :func:`process_platitude` existed may be generic process advice: those are left out wherever lessons are read
-    (the writer's hints, the checklist, the report), so they never reach a model or the owner again."""
+    """Whether a lesson fact ``raw`` belongs to ``repo`` and is still worth reading back."""
     return isinstance(raw, dict) and raw.get("repo") == repo and not process_platitude(str(raw.get("text", "")))
 
 
@@ -498,8 +485,7 @@ def _raw_scopes(raw: Mapping[str, object]) -> tuple[str, ...]:
 
 
 def lessons_in(ledger: Ledger, repo: str) -> list[dict[str, str]]:
-    """Every lesson learned in ``repo``, oldest first (for the checklist, SPEC §7 upgrade ladder, and the report),
-    generic process advice left out (:func:`stored_lesson`)."""
+    """Every lesson learned in ``repo``, oldest first (for the checklist, SPEC §7 upgrade ladder, and t..."""
     out = []
     for event in ledger.events(kind=EventKind.FACT, contains=f'"{LESSON}"'):
         raw = event.payload.get(LESSON)
@@ -531,12 +517,7 @@ def _lessons_with_timestamps(ledger: Ledger, repo: str) -> list[dict[str, object
 
 
 def lessons_for(ledger: Ledger, repo: str, limit: int = MAX_LESSONS, now: float | None = None) -> list[Lesson]:
-    """The newest lessons learned in ``repo``, and only that repository's.
-
-    With ``now``: a lesson whose kind (category and scope) has not come up again for ``LESSON_DAYS`` days is left
-    out, so the list stays short. A new lesson of the same kind is the recurrence that keeps the older ones alive.
-    Generic process advice is neither shown nor counted as a recurrence (:func:`stored_lesson`).
-    """
+    """The newest lessons learned in ``repo``, and only that repository's."""
     found: list[Lesson] = []
     latest: dict[tuple[str, str], float] = {}
     events = ledger.events(kind=EventKind.FACT, contains=f'"{LESSON}"')
@@ -587,10 +568,7 @@ def _matching_depth(lesson: Lesson, paths: Sequence[str]) -> int:
 
 
 def lessons_for_writer(ledger: Ledger, repo: str, paths: Sequence[str], limit: int, now: float) -> list[Lesson]:
-    """The unconsolidated lessons a writer round gets, newest first: those about a folder the round works in
-    (matching ``scope`` or multi-folder ``scopes``), then whole-repository ones whose kind came from at least
-    ``MIN_SOURCES`` tickets. Lessons already consolidated into or retired by a ``MemoryBook`` are excluded so
-    top-level hints only carry fresh sticky notes learned since the last offline Dreaming pass."""
+    """The unconsolidated lessons a writer round gets, newest first: those about a folder the round wor..."""
     from autopilot.gate.dream import current_memory
 
     alive = lessons_for(ledger, repo, limit=10**6, now=now)
@@ -653,9 +631,7 @@ def _ticket_review_defect_paths(ledger: Ledger, ticket: str) -> dict[str, list[s
 
 
 def _ineffective_lessons(ledger: Ledger, repo: str) -> set[str]:
-    """Closed-loop demotion for raw unconsolidated sticky notes: a lesson injected into >=4 finished tickets whose
-    own defect category still recurred within the lesson's folder scope (or the ticket exhausted) on >=75% of them
-    is retired automatically. Unrelated review findings outside the lesson's folder scope do not penalize it."""
+    """Closed-loop demotion for raw unconsolidated sticky notes: a lesson injected into >=4 finished ti..."""
     from autopilot.gate.dream import current_memory
 
     book = current_memory(ledger, repo)
@@ -752,11 +728,7 @@ def _valid_peer_lesson(item: object, repo: str) -> Lesson | None:
 
 @dataclass
 class LessonSync:
-    """Shares sanitized per-repository lessons across peer hosts via ``refs/autopilot/lessons/<host_id>``.
-
-    Each host writes only its own ref (zero write contention) and imports unseen peer lessons into its local
-    ledger, deduplicated by ``lesson_id``. Read-only or unreachable repositories are skipped without failing.
-    """
+    """Shares sanitized per-repository lessons across peer hosts via ``refs/autopilot/lessons/<host_id>``."""
 
     ledger: Ledger
     forge: object
@@ -830,7 +802,6 @@ class LessonSync:
                 local = lessons_in(self.ledger, repo)
                 checklist.propose(self.ledger, repo, local)
                 notes.append(f"lessons {repo}: imported {len(imported)} from peer")
-            # Export newest sanitized lessons under this host's own ref only when the payload changed.
             payload_lessons = _lessons_with_timestamps(self.ledger, repo)[-MAX_SHARED_LESSONS:]
             mine = refs.get(self.host_id)
             remote_lessons: object = None

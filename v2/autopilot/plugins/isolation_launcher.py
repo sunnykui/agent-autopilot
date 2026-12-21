@@ -1,9 +1,4 @@
-"""Isolation backend that talks to the root-side launcher (``install/launch.py``).
-
-The gate's only elevated right is running that launcher. ``command`` is how to
-invoke it, for example ``("sudo", "-n", "/usr/local/libexec/autopilot-launch")``;
-it comes from host configuration.
-"""
+"""Isolation backend that talks to the root-side launcher (``install/launch.py``)."""
 
 from __future__ import annotations
 
@@ -17,19 +12,14 @@ from typing import IO
 
 from autopilot.kernel.interfaces import IsolationError, LoginUnavailable, Role, RunOutcome, SandboxBusy
 
-# Exit statuses of the launcher itself (see install/launch.py). A command that exits with
-# one of these on its own is read the same way, which only ever errs towards "not passed".
 _EX_USAGE, _EX_SOFTWARE, _EX_TEMPFAIL, _EX_TIMEOUT = 64, 70, 75, 124
 _RUN_ID = re.compile(r"^[0-9a-f]{16}$")
-# Slack for the launcher to enforce the timeout itself before the gate gives up on it.
 _GRACE_SECONDS = 30
 
 _ROLE_NAMES: Mapping[Role, str] = {
     Role.WORK: "work",
     Role.EXEC: "exec",
     Role.REVIEW: "review",
-    Role.VERIFY_DEV: "verify-dev",
-    Role.VERIFY_PROD: "verify-prod",
     Role.CUSTODIAN: "custodian",
 }
 
@@ -59,9 +49,9 @@ class LauncherSandbox:
         for name, value in (env or {}).items():
             call += ["--env", f"{name}={value}"]
         call += ["--", *argv]
-        # Always pipes, never the gate's own terminal or files.
         proc = subprocess.Popen(call, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        if proc.stdin is None or proc.stdout is None or proc.stderr is None:
+            raise IsolationError("failed to open pipes to launcher subprocess")
         stop = _StopOnce(proc)
         out = _Collector(proc.stdout, self.max_output_bytes, stop)
         err = _Collector(proc.stderr, self.max_output_bytes, stop)
@@ -80,13 +70,11 @@ class LauncherSandbox:
             raise
         finally:
             if stop.requested:
-                # Give the launcher time to kill the run; ``close`` verifies nothing is left.
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=_GRACE_SECONDS)
             for thread in (out, err):
                 thread.join(timeout=_GRACE_SECONDS)
         if out.overflowed or err.overflowed:
-            # An untrusted run must not be able to exhaust the gate's memory.
             raise IsolationError(f"run produced more than {self.max_output_bytes} bytes of output")
         if code in (_EX_USAGE, _EX_SOFTWARE):
             raise IsolationError(_tail(err.data()))
@@ -100,14 +88,12 @@ class LauncherSandbox:
         if done.returncode == _EX_TEMPFAIL:
             raise LoginUnavailable(_tail(done.stderr) or name)
         if done.returncode == _EX_USAGE:
-            # Not configured, or not meant for this role: no amount of retrying inside this run helps.
             raise LoginUnavailable(_tail(done.stderr) or f"login {name!r} is not available to {self.role_name}")
         if done.returncode != 0:
             raise IsolationError(f"could not hand over login {name!r}: {_tail(done.stderr)}")
 
     def keep(self, key: str) -> None:
-        """Hand ``$HOME/.gate-deps/<key>`` to the host's read-only dependency cache (only after a run that
-        installed reviewed code and nothing else)."""
+        """Hand ``$HOME/.gate-deps/<key>`` to the host's read-only dependency cache (only after a run that..."""
         if self.closed:
             raise IsolationError("sandbox is closed")
         done = subprocess.run([*self.command, "keep", self.role_name, self.run_id, key], capture_output=True,
@@ -179,10 +165,6 @@ class LauncherIsolation:
     command: tuple[str, ...]
     name: str = "launcher"
     max_output_bytes: int = 64 * 1024 * 1024
-    # Test rooms side by side: one launcher role (its own system user, exclusive) per lane, so two
-    # candidates never share a user and cannot reach each other's runs. Each must exist in the launcher.
-    # "auto": every lane the launcher has (exec, exec2, ... up to exec8), so more lanes installed with
-    # EXEC_LANES=N need no change here.
     exec_lanes: tuple[str, ...] | str = ("exec",)
 
     def __post_init__(self) -> None:
@@ -197,17 +179,16 @@ class LauncherIsolation:
             self._list(lane)  # a lane the launcher does not know fails here, at start, not under load
 
     def _names(self, role: Role) -> tuple[str, ...]:
-        lanes = self.exec_lanes
-        assert isinstance(lanes, tuple)  # resolved at start
-        return lanes if role is Role.EXEC else (_ROLE_NAMES[role],)
+        if not isinstance(self.exec_lanes, tuple):
+            raise IsolationError("exec_lanes not initialized")
+        return self.exec_lanes if role is Role.EXEC else (_ROLE_NAMES[role],)
 
     def capacity(self, role: Role) -> int:
         """Rooms of ``role`` that may exist at once (the exclusive test role: one per lane)."""
         return len(self._names(role))
 
     def _knows(self, role_name: str) -> bool:
-        """Whether the launcher has this role. Only its own "not allowed" answer means no: any other failure
-        stops the start, so a passing fault never quietly leaves a lane out."""
+        """Whether the launcher has this role."""
         done = subprocess.run([*self.command, "list", role_name], capture_output=True, check=False)
         if done.returncode == 0:
             return True
@@ -234,8 +215,7 @@ class LauncherIsolation:
         return LauncherSandbox(self.command, owner, run_id, self.max_output_bytes)
 
     def check_login(self, role: Role, name: str, *, min_valid_seconds: int) -> None:
-        """Ask whether ``login`` would succeed, before any room exists (read-only on the host: nothing is placed).
-        Raises ``LoginUnavailable`` exactly when :meth:`LauncherSandbox.login` would."""
+        """Ask whether ``login`` would succeed, before any room exists (read-only on the host: nothing is place"""
         call = [*self.command, "login-check", _ROLE_NAMES[role], name, "--min-valid", str(min_valid_seconds)]
         done = subprocess.run(call, capture_output=True, check=False, stdin=subprocess.DEVNULL)
         if done.returncode in (_EX_TEMPFAIL, _EX_USAGE):

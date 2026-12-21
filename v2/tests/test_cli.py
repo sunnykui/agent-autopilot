@@ -42,24 +42,28 @@ class TicketHoldTest(unittest.TestCase):
             def hold_and_release(ticket: str, why: str) -> None:
                 held.append(locks.is_held(ticket_lock(ledger, ticket)))
 
-            gate = SimpleNamespace(ledger=ledger, flow=SimpleNamespace(hold_and_release=hold_and_release))
+            gate = SimpleNamespace(
+                ledger=ledger, flow=SimpleNamespace(repos={"o/r": object()}, hold_and_release=hold_and_release)
+            )
             with mock.patch("autopilot.wiring.build", return_value=gate):
                 self.assertEqual(_ticket_hold(Path(tmp) / "host.toml", "o/r#1", "taken over"), 0)
             self.assertEqual(held, [True])
             self.assertFalse(locks.is_held(ticket_lock(ledger, "o/r#1")))
 
     def test_hold_stops_the_tickets_running_worker_first(self) -> None:
-        # 2026-12-20: a hold on a ticket with a worker running queued behind the worker's lock for minutes.
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Ledger(Path(tmp) / "ledger.db")
             self.addCleanup(ledger.close)
-            gate = SimpleNamespace(ledger=ledger, flow=SimpleNamespace(hold_and_release=lambda t, w: None))
+            cfg_path = Path(tmp) / "host.toml"
+            gate = SimpleNamespace(
+                ledger=ledger, flow=SimpleNamespace(repos={"o/r": object()}, hold_and_release=lambda t, w: None)
+            )
             with (
                 mock.patch("autopilot.wiring.build", return_value=gate),
                 mock.patch("autopilot.__main__._stop_ticket_workers", return_value=[4242]) as stop,
             ):
-                self.assertEqual(_ticket_hold(Path(tmp) / "host.toml", "o/r#1", "taken over"), 0)
-            stop.assert_called_once_with("o/r#1")
+                self.assertEqual(_ticket_hold(cfg_path, "o/r#1", "taken over"), 0)
+            stop.assert_called_once_with("o/r#1", config=cfg_path)
 
     def test_a_worker_is_found_by_its_last_argument_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -75,7 +79,9 @@ class TicketHoldTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Ledger(Path(tmp) / "ledger.db")
             self.addCleanup(ledger.close)
-            gate = SimpleNamespace(ledger=ledger, flow=SimpleNamespace(hold_and_release=lambda t, w: None))
+            gate = SimpleNamespace(
+                ledger=ledger, flow=SimpleNamespace(repos={"o/r": object()}, hold_and_release=lambda t, w: None)
+            )
             with (
                 mock.patch("autopilot.wiring.build", return_value=gate),
                 mock.patch(

@@ -22,8 +22,8 @@ from autopilot.gate.doctor import (
 )
 from autopilot.kernel.interfaces import BranchProtection, ForgeRejected, ForgeTemporaryError
 from autopilot.kernel.ledger import EventKind, Ledger
-from autopilot.plugins.fakes import FakeNotifier
 from autopilot.plugins.forge_github import GitHubForge, Response
+from tests.fakes import FakeNotifier
 from tests.test_forge_github import TOKEN, Stub
 
 REPO = "o/r"
@@ -548,7 +548,7 @@ class Wiring(unittest.TestCase):
 ledger = "{root}/state/ledger.db"
 mirrors = "{root}/state/mirrors"
 forge = {{ plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "{root}/token" }}
-isolation = {{ plugin = "autopilot.plugins.isolation_local:LocalIsolation" }}
+isolation = {{ plugin = "tests.isolation_local:LocalIsolation" }}
 notifier = {{ plugin = "autopilot.plugins.notify_log:LogNotifier", path = "{root}/state/notices.log" }}
 deps_cache = "{root}/deps"
 [gate.doctor]

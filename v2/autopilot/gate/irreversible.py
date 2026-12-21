@@ -1,17 +1,4 @@
-"""Lines a change adds that do something that cannot be undone (SPEC §2, class one: deleting data, cloud
-resources, history or releases). A change with such a line is merged by the owner, like a migration.
-
-The patterns are v1's (its "destructive" and "irreversible" classes), with two changes found in the
-shadow run and its review:
-
-* ``TRUNCATE`` counts only as an upper-case SQL keyword, or as ``truncate table``: v1 took the style
-  class ``truncate`` in front-end code for an SQL statement.
-* Dropping a column, and ``terraform destroy``, were missing.
-
-Only source files count, and not documentation or tests (an example in a README deletes nothing). The
-lines are read from the files themselves, and a line the previous version already had is not the
-change's doing.
-"""
+"""Lines a change adds that do something that cannot be undone."""
 
 from __future__ import annotations
 
@@ -28,7 +15,6 @@ _DOCS_OR_TESTS = re.compile(
 )
 _SOURCE = re.compile(
     r"\.(sql|ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|sh|bash|zsh|ps1|bat|cmd|pl|php|yml|yaml|tf|mk|toml)$"
-    # Files that run commands without such an extension: build recipes, container files, package scripts.
     r"|(^|/)(Makefile|GNUmakefile|Justfile|Dockerfile[^/]*|Procfile|package\.json|Taskfile[^/]*)$",
     re.I,
 )
@@ -52,8 +38,6 @@ PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 MAX_SCAN_BYTES = 20 * 1024 * 1024
 
 
-# Scripts, build recipes and pipeline files run as they are, wherever they sit (a cleanup script under
-# tests/ runs in CI just the same); the documentation-and-tests exception is for program code only.
 _RUNNABLE = re.compile(
     r"\.(sh|bash|zsh|ps1|bat|cmd|yml|yaml|mk|tf)$"
     r"|(^|/)(Makefile|GNUmakefile|Justfile|Dockerfile[^/]*|Procfile|package\.json|Taskfile[^/]*)$"
@@ -76,12 +60,7 @@ _ROLLBACK_SAFE_LABELS = frozenset({"DROP TABLE/DATABASE/SCHEMA", "DROP COLUMN"})
 
 
 def _strip_migration_down(lines: Sequence[str]) -> list[str]:
-    """Return added lines outside a JS/TS migration's ``down()`` rollback method.
-
-    Forward-only additive migrations (``CREATE TABLE`` / ``ADD COLUMN`` in ``up()``) conventionally
-    include ``DROP TABLE`` / ``DROP COLUMN`` in ``down()``. Only balanced ``down(...) { ... }``
-    blocks are stripped; anything in ``up()`` or outside a balanced ``down()`` is kept verbatim.
-    """
+    """Return added lines outside a JS/TS migration's ``down()`` rollback method."""
     kept: list[str] = []
     in_down = False
     depth = 0
@@ -109,7 +88,6 @@ def scan(added: Mapping[str, Sequence[str]]) -> list[str]:
     for path, lines in sorted(added.items()):
         if not scanned(path):
             continue
-        # Also the added lines read as one text: a command or statement wrapped over several lines.
         joined = " ".join(line.rstrip("\\").strip() for line in lines)
         forward_lines = _strip_migration_down(lines) if _MIGRATION_JS.search(path) else lines
         forward_joined = (
@@ -125,8 +103,7 @@ def scan(added: Mapping[str, Sequence[str]]) -> list[str]:
 
 
 def unreadable(changes: Sequence[Change]) -> list[str]:
-    """Changes whose effect is not in any line: a new symbolic link (it may point at a dangerous file
-    under a name something runs) and a submodule moved to other code nobody here has read."""
+    """Changes whose effect is not in any line: a new symbolic link (it may point at a dangerous file u..."""
     out = []
     for change in changes:
         if change.status == "D":
@@ -140,14 +117,12 @@ def unreadable(changes: Sequence[Change]) -> list[str]:
 
 def added_lines(mirror: Mirror, changes: Sequence[Change]) -> dict[str, list[str]]:
     """The lines each scanned file gains, read from the blobs (not from diff text)."""
-    # A submodule entry names a commit, not a file: there is nothing to read.
     present = [c for c in changes if c.status != "D" and c.new_mode != "160000" and scanned(c.path)]
     wanted = [c.new_blob for c in present] + [c.old_blob for c in present if c.status != "A" and c.old_mode != "160000"]
     blobs = mirror.blobs(wanted, max_total_bytes=MAX_SCAN_BYTES)
     out: dict[str, list[str]] = {}
     for change in present:
         new = _text(blobs[change.new_blob]).split("\n")
-        # A file that becomes executable may now be run as a whole: every line of it counts as new.
         made_runnable = change.new_mode == "100755" and change.old_mode != "100755"
         old = (
             _text(blobs[change.old_blob]).split("\n")

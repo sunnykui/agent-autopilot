@@ -33,9 +33,9 @@ from autopilot.gate.retro import (
 from autopilot.gate.rooms import collect_patch, stage_memory_files, stage_workspace
 from autopilot.kernel.interfaces import CheckState
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
-from autopilot.plugins.fakes import FakeAgent, FakeForge
-from autopilot.plugins.isolation_local import LocalIsolation
 from tests import test_flow
+from tests.fakes import FakeAgent, FakeForge
+from tests.isolation_local import LocalIsolation
 
 REPO = "o/r"
 

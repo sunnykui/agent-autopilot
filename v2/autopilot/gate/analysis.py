@@ -1,24 +1,4 @@
-"""Analysis before work: read the ticket and the repository, decide whether the ticket can be done here, and
-write down how and what will prove it (SPEC §4.0).
-
-The strongest configured model reads the base branch in a read-only review room. Its answer:
-
-- ``ready``: the plan (where the change goes, what to follow in the existing code) and the acceptance cases
-  (each one concrete: the situation, what the user does, what must happen, how it is checked). The writer
-  gets both and must make every case hold; the reviewers judge against the same cases.
-- ``blocked``: the ticket cannot be done as written: part of it belongs to another repository, the acceptance
-  criteria contradict each other or physics (a menu that never scrolls in any window), or a product decision
-  is missing. The owner gets the reasons and a suggested rewrite before any writer time is spent; editing
-  the issue (or resuming as it is) sends the ticket back.
-
-The analysis is tied to the ticket's text: when the issue is edited, it runs again. A broken analysis (no
-answer, a login out) never stops the work: the writer goes on without it, as before.
-
-When the repository has an ``investigate`` table (gate/investigate.py), a ticket that asks to locate a problem is
-looked into during the analysis: the analyst asks for read-only lookups, the gate runs them with the owner's
-tools, and the same analyst answers again with the results. What they showed (``evidence``) goes to the writer
-and, for a "blocked" answer, to the issue.
-"""
+"""Analysis before work: read the ticket and the repository, decide whether the ticket can be done..."""
 
 from __future__ import annotations
 
@@ -148,8 +128,6 @@ End your answer with exactly one JSON object and nothing after it:
   "invariants": ["..."], "rules": ["..."], "rubrics": ["..."], "self_check": ["..."]}}
 """
 
-# The part of PROMPT a repository that declares its own rules (option context.rules) or the rubrics its CI review
-# applies (option context.rubrics) adds. Which files they are is the repository's declaration, never the gate's.
 RULES_SECTION = """
 REPOSITORY RULES. This repository declares these files as its own working rules. Read every one in full before
 you plan (they are in your working directory). Where they point to further documents for the kind of change this
@@ -168,7 +146,6 @@ the ones that apply to this change:
 """
 
 
-# Option autonomy.decide_ambiguities: what the analyst settles itself instead of answering "blocked".
 DECIDE_POLICY = """
 AUTONOMOUS DECISION POLICY (the owner asked for it): do NOT answer "blocked" for a detail the ticket leaves open
 that can be changed back later: UI details, layout or wording, retry and timeout constants, how an edge case is
@@ -183,8 +160,6 @@ repository already does (least surprise), state it in the plan as "Decision: ...
 """
 
 
-# What the instructions add when the ticket was analysed before and its text or comments changed (the earlier
-# analysis itself goes into the reference material as fenced data, see ``_prior_hint``).
 PRIOR_NOTE = """
 EARLIER ANALYSIS. The reference material holds the earlier analysis of this ticket, made before its latest
 comment or edit. Revise that plan and those acceptance cases incrementally according to the new text: keep what
@@ -276,8 +251,7 @@ class Analysis:
 
 
 def text_key(title: str, body: str, discussion: str = "") -> str:
-    """What an analysis is tied to: the ticket's text as it was analysed, and the comments on it (``discussion``,
-    see ``references.TicketContext.discussion``). With no comments the key is the one title and body alone give."""
+    """What an analysis is tied to: the ticket's text as it was analysed, and the comments on it (``dis..."""
     tail = f"\n\0\0{discussion}" if discussion else ""
     return hashlib.sha256(f"{title}\n\0{body}{tail}".encode()).hexdigest()[:16]
 
@@ -403,17 +377,7 @@ class Analyst:
         files: Mapping[str, bytes] | None = None,
         protected: Sequence[str] = (), decide: bool = False, prior: Analysis | None = None,
     ) -> Analysis | None:  # fmt: skip
-        """The first agent that answers; ``None`` when none could (the work goes on without an analysis).
-        Raises ``LoginUnavailable`` when no agent answered and a login was out: the strongest model may be
-        the one missing, so the ticket waits for it rather than going on without an analysis.
-
-        An agent that asks for lookups (``INVESTIGATE:`` lines) gets the results and answers again, up to
-        ``investigate.max_rounds`` times; the same agent, so what it understood stays with it.
-        ``decide``: the prompt carries ``DECIDE_POLICY`` (option autonomy.decide_ambiguities).
-
-        ``prior``: the earlier analysis of the same ticket, when its text or comments changed. It goes to the agent
-        as fenced reference material with the instruction to revise it, not to look into the same things again; its
-        evidence is kept in the answer and what this round finds is appended."""
+        """The first agent that answers; ``None`` when none could (the work goes on without an analysis)."""
         missing: list[str] = []
         spec = self.investigate if self.owner is not None else None
         for agent in agents:
@@ -460,13 +424,10 @@ class Analyst:
                         "ok": sum(1 for r in results if r["ok"]),
                     })  # fmt: skip
                     shown = render(results)
-                    # Each round its own share of what is kept, so the last (deciding) round is never cut away,
-                    # rendered on its own so every fence stays closed.
                     kept = render(results, EVIDENCE_CHARS // spec.max_rounds - 20)
                     evidence.append(f"Round {rounds}:\n{kept}")
                     extra.append(_results_note(rounds, spec.max_rounds, shown))
                     continue
-                # Without a detail (a finished answer that held no verdict), the end of what was said tells why.
                 said = result.detail[-300:] or redact(result.final_text.strip()[-300:])
                 self.ledger.record(EventKind.GATE_DECISION, ticket, {
                     "gate": STAGE, "decision": "no_answer", "agent": agent.name,

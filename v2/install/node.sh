@@ -22,10 +22,30 @@ for major in "${!pinned[@]}"; do
     fi
     work="$(mktemp -d "$root/.new-$major.XXXXXX")"
     trap 'rm -rf "$work"' EXIT
-    curl -fsSL -o "$work/node.tar.xz" "https://nodejs.org/dist/$version/node-$version-linux-x64.tar.xz"
-    echo "$sum  $work/node.tar.xz" | sha256sum -c --quiet -
-    tar -xJf "$work/node.tar.xz" -C "$work" --strip-components=1 --no-same-owner
-    rm -f "$work/node.tar.xz"
+    python3 -I - "https://nodejs.org/dist/$version/node-$version-linux-x64.tar.xz" "$sum" "$work" <<'PY'
+import hashlib, io, os, sys, tarfile, urllib.request
+
+url, expected_sha, dest = sys.argv[1], sys.argv[2], sys.argv[3]
+with urllib.request.urlopen(url, timeout=180) as resp:
+    payload = resp.read()
+actual_sha = hashlib.sha256(payload).hexdigest()
+if actual_sha != expected_sha:
+    raise SystemExit(f"checksum mismatch for {url}: expected {expected_sha}, got {actual_sha}")
+with tarfile.open(fileobj=io.BytesIO(payload), mode="r:xz") as tf:
+    members = []
+    for m in tf.getmembers():
+        parts = m.name.split("/", 1)
+        if len(parts) < 2 or not parts[1]:
+            continue
+        m.name = parts[1]
+        if m.issym() or m.islnk():
+            if m.islnk() and "/" in m.linkname:
+                link_parts = m.linkname.split("/", 1)
+                if len(link_parts) == 2:
+                    m.linkname = link_parts[1]
+        members.append(m)
+    tf.extractall(dest, members=members, filter="data")
+PY
     chown -R root:root "$work"
     chmod -R u=rwX,go=rX "$work"
     rm -rf "$root/$major.old"

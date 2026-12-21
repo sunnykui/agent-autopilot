@@ -1,14 +1,4 @@
-"""The throughput ramp: how many tickets the gate works on at once, earned one level at a time.
-
-The owner's ``slots.max`` is the ceiling, and the authorization: the gate never goes above it. It starts
-at one slot and climbs one level after ``LEVEL_UP`` tickets were claimed and closed at the current level
-with no incident in between. Any incident drops it back to one at once (tightening needs nobody), and
-starts the count again even when it already is at one. Everything is derived from the ledger after the
-last level change, so a restart neither repeats nor loses a step.
-
-Incidents: a fault the flow could not handle, a ticket worker that crashed or hung, a ticket that ran out
-of rounds or writer runs, and a delivery that failed.
-"""
+"""The throughput ramp: how many tickets the gate works on at once, earned one level at a time."""
 
 from __future__ import annotations
 
@@ -46,19 +36,15 @@ def incident(event: Event) -> str | None:
         return f"a fault on {event.ticket_id}: {str(payload.get('note', ''))[:120]}"
     if event.kind is EventKind.FACT and payload.get(WORKER_CRASH):
         return f"the worker of {event.ticket_id} {payload[WORKER_CRASH]}"
+    if event.kind is EventKind.FACT and payload.get("acceptance_failed"):
+        return f"live acceptance failed on {event.ticket_id} (round {payload['acceptance_failed']})"
     if event.kind is EventKind.TICKET and payload.get("to") == State.EXHAUSTED.value:
         return f"{event.ticket_id} ran out of tries"
-    batch = payload.get("batch") if event.kind is EventKind.FACT else None
-    if isinstance(batch, dict) and batch.get("phase") == "failed":
-        return f"a delivery failed ({event.ticket_id})"
     return None
 
 
 def step(ledger: Ledger, ceiling: int) -> str | None:
-    """Move the level as the ledger says it should; returns what changed (for the owner), or None.
-
-    Called by the scheduler once a pass. ``ceiling``: the owner's ``slots.max``.
-    """
+    """Move the level as the ledger says it should; returns what changed (for the owner), or None."""
     ceiling = max(1, ceiling)
     now = current(ledger)
     after = ledger.events(after=now.since)

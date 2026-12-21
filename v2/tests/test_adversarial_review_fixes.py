@@ -15,9 +15,7 @@ from autopilot.gate import checklist, quota
 from autopilot.gate.broker import Refused
 from autopilot.gate.claims import CLAIMED, Claim, decode
 from autopilot.gate.executor import PATCH_GATE, Candidate
-from autopilot.gate.flow import PREREQUISITE_RECHECK_SECONDS, RepoConfig, Step
-from autopilot.gate.flow_review import _disputed_finding_numbers
-from autopilot.gate.mirror import Mirror
+from autopilot.gate.flow import PREREQUISITE_RECHECK_SECONDS, RepoConfig, Step, _disputed_finding_numbers
 from autopilot.gate.retro import (
     GIVEN,
     LESSON,
@@ -30,7 +28,6 @@ from autopilot.gate.retro import (
     lessons_for_writer,
 )
 from autopilot.gate.review import Finding, Prior
-from autopilot.kernel.config import ConfigError
 from autopilot.kernel.interfaces import (
     AgentCapabilities,
     AgentResult,
@@ -50,9 +47,8 @@ from autopilot.kernel.options import PREREQUISITE_PATTERNS
 from autopilot.kernel.states import State
 from autopilot.plugins.agent_cli import CliAgent, spec_from_mapping
 from autopilot.plugins.forge_github import GitHubForge, Response
-from autopilot.plugins.isolation_local import LocalIsolation
-from autopilot.wiring import _delivery_config
 from tests import test_flow, test_gate
+from tests.isolation_local import LocalIsolation
 from tests.test_distributed_claims import TwoHosts
 from tests.test_gate import POLICY
 from tests.test_gate import REPO as GATE_REPO
@@ -382,28 +378,6 @@ class BatchThreeAndFourTest(unittest.TestCase):
             ]
             self.assertEqual(len(hits), 1)
             self.assertFalse(hits[0]["relevant"])
-
-        with tempfile.TemporaryDirectory() as tmp_d, self.assertRaises(ConfigError):
-            _delivery_config(
-                REPO,
-                "main",
-                {
-                    "builder": {
-                        "plugin": "autopilot.plugins.build_archive:GitArchiveBuilder",
-                        "store": f"{tmp_d}/store",
-                    },
-                    "driver": {
-                        "plugin": "autopilot.plugins.deliver_gitops:GitOpsFileDriver",
-                        "repo": f"{tmp_d}/deploy.git",
-                        "targets": {"live": {"file": "live.json"}},
-                    },
-                    "targets": [
-                        {"name": "live", "kind": "dev", "url": "https://dev.example.com"},
-                        {"name": "live", "kind": "prod", "url": "https://example.com", "version_header": "x-ver"},
-                    ],
-                },
-                lambda r: Mirror(Path(r)),
-            )
 
 
 if __name__ == "__main__":

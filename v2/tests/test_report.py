@@ -17,7 +17,7 @@ from autopilot.gate.retro import RETRO
 from autopilot.kernel.interfaces import Notice
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeNotifier
+from tests.fakes import FakeNotifier
 
 REPO = "o/r"
 os.environ["TZ"] = "UTC"
@@ -108,14 +108,12 @@ class ReportTest(unittest.TestCase):
         old = self.ticket(1, State.CLAIMED, State.RUNNING, State.WAITING_HUMAN, reason="writer found nothing")
         self.now[0] += 4 * DAY
         new = self.ticket(2, State.CLAIMED, State.RUNNING, State.WAITING_HUMAN, reason="tests keep failing")
-        self.reports.delivery = Frozen({"outside": {"why": "prod changed by hand", "since": self.now[0] - DAY}})
         report = self.reports.daily()
         pinned, rest = report.split("▌等你处理（")
         self.assertIn(f"- {old} ｜ 争议拍板", pinned)
         self.assertNotIn(new, pinned)
         self.assertIn(f"- {new} ｜ 争议拍板", rest)
         self.assertIn(f"autopilot approve ask --config <host file> resume '{new}'", rest)
-        self.assertIn("approve ask --config <host file> release o/r prod outside", rest)
 
     def test_intake_stopped_by_the_allowance_is_listed_apart(self) -> None:
         self.ticket(1, State.CLAIMED, State.RUNNING, State.PUBLISHED)

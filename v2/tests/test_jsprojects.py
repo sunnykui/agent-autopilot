@@ -20,7 +20,7 @@ from autopilot.gate.mirror import Identity, Mirror
 from autopilot.gate.testcheck import TestChecker, TestRules, module_of, test_paths
 from autopilot.kernel.interfaces import IsolationError, Role
 from autopilot.kernel.ledger import Ledger, Verdict
-from autopilot.plugins.isolation_local import LocalIsolation, LocalSandbox
+from tests.isolation_local import LocalIsolation, LocalSandbox
 from tests.test_testcheck import CountingIsolation
 
 # A test file holds lines "check NAME FILE TEXT": the case passes when FILE contains TEXT. A missing FILE

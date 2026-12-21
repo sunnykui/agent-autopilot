@@ -24,7 +24,7 @@ from autopilot.gate.rooms import collect_patch, stage_workspace
 from autopilot.gate.testcheck import TestChecker, TestRules
 from autopilot.kernel.interfaces import CheckState, Role, Sandbox
 from autopilot.kernel.ledger import EventKind
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests.isolation_local import LocalIsolation
 from tests.test_flow import FAIL, FIX, PASS, REPO
 from tests.test_review_rounds import TICKET, Rounds, verdict
 
@@ -129,9 +129,11 @@ class WriterRoomFormatTest(unittest.TestCase):
     def setUp(self) -> None:
         self.rooms = LocalIsolation()
         # A stand-in formatter: rewrites each file it is given to upper case, so its effect shows in the patch.
-        project = TestProject("web", "none", "", verify="! grep -rln '[a-z]' src",
-                              format='for f in "$@"; do [ -f "$f" ] && tr a-z A-Z < "$f" > "$f.t" && mv "$f.t" "$f"; done',
-                              cache_inputs=("package.json",), install=("npm ci",))  # fmt: skip
+        project = TestProject(
+            "web", "none", "", verify="! grep -rln '[a-z]' src",
+            format='for f in "$@"; do [ -f "$f" ] && tr a-z A-Z < "$f" > "$f.t" && mv "$f.t" "$f"; done',
+            cache_inputs=("package.json",), install=("npm ci",),
+        )  # fmt: skip
         self.checker = TestChecker(None, None, self.rooms, TestRules(python=False, projects=(project,)))  # type: ignore[arg-type]
 
     def room_with(self, edit: str) -> tuple[Sandbox, str, bytes]:

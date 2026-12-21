@@ -43,10 +43,7 @@ class RegistryTest(unittest.TestCase):
                 self.assertIsNotNone(opt.minimum, opt.key)
                 self.assertIsNotNone(opt.maximum, opt.key)
 
-    def test_tunable_options_have_a_range_and_host_resources_stay_host_only(self) -> None:
-        for key in BUILTIN.tunable_keys():
-            opt = BUILTIN.option(key)
-            self.assertIsNotNone(opt.minimum, key)
+    def test_host_resources_stay_host_only(self) -> None:
         for key in ("slots.max", "snapshot.max_bytes", "reconcile.max_tries"):
             self.assertEqual(BUILTIN.option(key).settable_in, HOST_ONLY, key)
 

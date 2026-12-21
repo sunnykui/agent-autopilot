@@ -168,7 +168,7 @@ class VerifyOnlyProjectTest(unittest.TestCase):
         from autopilot.gate.mirror import Mirror
         from autopilot.gate.testcheck import TestChecker, TestRules
         from autopilot.kernel.ledger import Ledger, Verdict
-        from autopilot.plugins.isolation_local import LocalIsolation
+        from tests.isolation_local import LocalIsolation
 
         def git(cwd: Path, *args: str) -> str:
             return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
@@ -227,7 +227,7 @@ class VerifyOnlyProjectTest(unittest.TestCase):
         from autopilot.gate.mirror import Mirror
         from autopilot.gate.testcheck import TestChecker, TestRules
         from autopilot.kernel.ledger import Ledger, Verdict
-        from autopilot.plugins.isolation_local import LocalIsolation
+        from tests.isolation_local import LocalIsolation
 
         def git(cwd: Path, *args: str) -> str:
             return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
@@ -285,7 +285,7 @@ class ReviewSchemaAndFailoverTest(unittest.TestCase):
         from autopilot.gate.mirror import Mirror
         from autopilot.gate.review import Outcome, Reviewer
         from autopilot.kernel.ledger import Ledger
-        from autopilot.plugins.isolation_local import LocalIsolation
+        from tests.isolation_local import LocalIsolation
         from tests.test_flow import ScriptedReviewer
 
         def git(cwd: Path, *args: str) -> str:
@@ -476,7 +476,7 @@ class TwoXSpeedupFeaturesTest(unittest.TestCase):
         from autopilot.gate.testcheck import TestChecker, TestRules
         from autopilot.kernel.interfaces import Role
         from autopilot.kernel.ledger import Ledger
-        from autopilot.plugins.isolation_local import LocalIsolation
+        from tests.isolation_local import LocalIsolation
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -19,7 +19,7 @@ from autopilot.kernel import locks
 from autopilot.kernel.interfaces import Notice, Role, SandboxBusy
 from autopilot.kernel.ledger import EventKind, IntentStatus, Ledger, SlotsFull
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeForge, FakeIsolation, FakeNotifier
+from tests.fakes import FakeForge, FakeIsolation, FakeNotifier
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -199,7 +199,6 @@ class RampTest(Base):
         cases: list[tuple[EventKind, dict[str, object]]] = [
             (EventKind.GATE_DECISION, {"decision": "fault"}),
             (EventKind.FACT, {ramp.WORKER_CRASH: "hung"}),
-            (EventKind.FACT, {"batch": {"phase": "failed"}}),
         ]
         for kind, payload in cases:
             seq = self.ledger.record(kind, "o/r#1", payload)

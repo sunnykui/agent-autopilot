@@ -27,8 +27,8 @@ from autopilot.kernel import locks
 from autopilot.kernel.interfaces import CheckState, ClaimRef, IssueView, PullRequest
 from autopilot.kernel.ledger import EventKind, LedgerError
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeNotifier
 from tests import test_flow
+from tests.fakes import FakeNotifier
 from tests.test_flow import REPO
 from tests.test_routines import FakeOwner
 
@@ -321,7 +321,7 @@ class ConfigTest(unittest.TestCase):
             "[gate]\n"
             f'ledger = "{root}/ledger.db"\nmirrors = "{root}/mirrors"\n{gate_extra}'
             f'forge = {{ plugin = "autopilot.plugins.forge_github:GitHubForge", token_file = "{root}/t" }}\n'
-            'isolation = { plugin = "autopilot.plugins.isolation_local:LocalIsolation" }\n'
+            'isolation = { plugin = "tests.isolation_local:LocalIsolation" }\n'
             f'notifier = {{ plugin = "autopilot.plugins.notify_log:LogNotifier", path = "{root}/notices.log" }}\n'
             '[team]\nwriter = "claude"\nreviewers = ["codex"]\n'
             f'agents = "{v2 / "install" / "agents.example.toml"}"\n'

@@ -1,21 +1,11 @@
-"""The ledger: an append-only audit log plus state tables (SPEC §4.3).
-
-* The gate is the only writer. Nothing else gets write access to the file.
-* Every change to a state table is written in the same transaction as the
-  audit event that explains it. The ``events`` table rejects UPDATE and DELETE.
-* Every outward write (push, PR, comment, merge, deploy, rollback) is recorded
-  as an intent before it is executed and as a result afterwards. After a
-  restart, open intents are reconciled against the remote before anything is
-  re-sent.
-* Intents carry a write generation. After a cut-over the generation advances
-  and intents of an older generation can no longer be sent.
-"""
+"""The ledger: an append-only audit log plus state tables."""
 
 from __future__ import annotations
 
 import contextlib
 import enum
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -148,9 +138,7 @@ CREATE TABLE IF NOT EXISTS intents (
 );
 """
 
-# Outcome unknown, to be reconciled against the remote.
 _OPEN_INTENT = (IntentStatus.PREPARED.value, IntentStatus.SENDING.value, IntentStatus.RECONCILING.value)
-# Not settled yet: blocks a new intent for the same write.
 _UNRESOLVED_INTENT = (*_OPEN_INTENT, IntentStatus.NEEDS_HUMAN.value)
 
 
@@ -208,8 +196,6 @@ class Ledger:
         self._facts_cache: dict[str, tuple[int, dict[str, object]]] = {}
         self._readonly = False
         self._lock = threading.RLock()
-        # Several processes (and parallel review threads) share the file: wait for a busy database instead of
-        # failing at once, and serialize in-process thread access under ``self._lock``.
         raw_conn = sqlite3.connect(str(path), isolation_level=None, timeout=60, check_same_thread=False)
         self._db = _LockedConn(raw_conn, self._lock)
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -220,13 +206,13 @@ class Ledger:
 
     @classmethod
     def open_readonly(cls, path: Path | str, *, clock: Callable[[], float] = time.time) -> Ledger:
-        """Open an existing ledger for reading only (status, comparison): nothing is created (not the file, not its
-        schema) and every write is refused. A missing file is an error, never an empty ledger."""
+        """Open an existing ledger for reading only (status, comparison): nothing is created (not the file,..."""
         found = Path(path)
         if not found.is_file():
             raise LedgerError(f"no ledger at {found}")
         self = cls.__new__(cls)
         self.path, self._clock, self._readonly = found, clock, True
+        self._facts_cache = {}
         self._lock = threading.RLock()
         self._new_id = lambda: uuid.uuid4().hex
         uri = f"{found.resolve().as_uri()}?mode=ro"
@@ -254,6 +240,7 @@ class Ledger:
                 yield
                 self._db.execute("COMMIT")
             except BaseException:
+                self._facts_cache.clear()
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
                 raise
@@ -264,7 +251,8 @@ class Ledger:
             (self._clock(), kind.value, ticket_id, attempt_id, _dump(payload)),
         )
         seq = cur.lastrowid
-        assert seq is not None
+        if seq is None:
+            raise LedgerError("sqlite failed to return lastrowid on events insert")
         return seq
 
     # -- audit log --------------------------------------------------------
@@ -285,8 +273,7 @@ class Ledger:
                 self._append(kind, ticket_id, payload)
 
     def spend_once(self, token: str, ticket_id: str | None, payload: Payload) -> bool:
-        """Use ``token`` up: true (and ``payload`` recorded as the owner's action) the first time only, also
-        when two processes try at once."""
+        """Use ``token`` up: true (and ``payload`` recorded as the owner's action) the first time only, als..."""
         with self._tx():
             cur = self._db.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (f"spent:{token}", str(self._clock()))
@@ -361,10 +348,15 @@ class Ledger:
             return dict(merged)
 
     def spent(self, ticket_id: str) -> float:
-        """What the ticket's model runs have cost so far (USD): the sum of its cost events, every stage, every life;
-        a run whose cost is not known counts 0."""
-        return sum(float(usd) for e in self.events(kind=EventKind.COST, ticket_id=ticket_id)
-                   if not isinstance(usd := e.payload.get("usd"), bool) and isinstance(usd, (int, float)))  # fmt: skip
+        """Sum of valid finite non-negative USD cost events recorded on ``ticket_id``."""
+        total = 0.0
+        for e in self.events(kind=EventKind.COST, ticket_id=ticket_id):
+            usd = e.payload.get("usd")
+            if not isinstance(usd, bool) and isinstance(usd, (int, float)):
+                val = float(usd)
+                if math.isfinite(val) and val >= 0.0:
+                    total += val
+        return total
 
     def tickets(self, *states: State) -> list[str]:
         """Ticket ids, oldest first, optionally only those in ``states``."""
@@ -391,16 +383,7 @@ class Ledger:
         slot_limit: int | None = None,
         along: Sequence[tuple[EventKind, Payload]] = (),
     ) -> TicketState:
-        """Apply one state transition and log it. Raises ``TransitionError`` if not allowed.
-
-        ``along`` are plain events recorded in the same transaction (a move and what it means are then
-        never half written).
-
-        A move that takes an execution slot (claiming, resuming a waiting
-        ticket, rework, an owner-restored round) needs ``slot_limit`` and is
-        refused with ``SlotsFull`` when no slot is free. The check and the move
-        happen in one transaction.
-        """
+        """Apply one state transition and log it. Raises ``TransitionError`` if not allowed."""
         if any(kind in _OWN_METHOD_KINDS for kind, _ in along):
             raise LedgerError("only plain events go along with a move")
         with self._tx():
@@ -443,10 +426,7 @@ class Ledger:
     def reopen_ticket(
         self, ticket_id: str, *, reason: str, along: Sequence[tuple[EventKind, Payload]] = ()
     ) -> TicketState:
-        """Start a finished (closed or released) ticket again as fresh work: its issue was reopened or assigned
-        again. The state machine has no way out of a terminal state, so this is the one explicit way back, only
-        to ``eligible``; the old moves stay in the log and ``along`` (plain events) is written in the same
-        transaction. The ticket counts as not pushed again: its earlier pull request is finished."""
+        """Start a finished (closed or released) ticket again as fresh work: its issue was reopened or assi..."""
         if any(kind in _OWN_METHOD_KINDS for kind, _ in along):
             raise LedgerError("only plain events go along with a move")
         with self._tx():
@@ -472,10 +452,7 @@ class Ledger:
     def adopt_merged(
         self, ticket_id: str, repo: str, *, reason: str, along: Sequence[tuple[EventKind, Payload]] = ()
     ) -> TicketState:
-        """Take over a ticket another host merged, to accept it here (gate/claims.py): new, eligible (seen, not
-        claimed), or finished here before, it starts at ``merged``. Like :meth:`reopen_ticket`, the one explicit
-        way in; the change is on the main branch already, so the ticket counts as pushed, and ``along`` (plain
-        events) goes in the same transaction."""
+        """Take over a ticket another host merged, to accept it here (gate/claims.py): new, eligible (seen,..."""
         if any(kind in _OWN_METHOD_KINDS for kind, _ in along):
             raise LedgerError("only plain events go along with a move")
         after = TicketState(State.MERGED, None, None)
@@ -509,9 +486,9 @@ class Ledger:
         return sum(1 for _, state in self._all_tickets() if occupies_slot(state))
 
     def mark_pushed(self, ticket_id: str) -> None:
-        """Count the ticket as pushed from the moment a push is decided: if the push fails, its outcome is
-        unknown or the process dies, the branch may still be on the remote."""
-        self._db.execute("UPDATE tickets SET pushed = 1 WHERE ticket_id = ?", (ticket_id,))
+        """Count the ticket as pushed from the moment a push is decided: if the push fails, its outcome is..."""
+        with self._tx():
+            self._db.execute("UPDATE tickets SET pushed = 1 WHERE ticket_id = ?", (ticket_id,))
 
     def unmark_pushed(self, ticket_id: str) -> None:
         """Release the pushed reservation when a pre-flight check refused the push before any remote write."""
@@ -590,8 +567,7 @@ class Ledger:
         return int(row[0]) if row else 1 << 30
 
     def set_slot_cap(self, cap: int, payload: Payload, *, seen: int | None = None) -> bool:
-        """Set the cap and record why, in one transaction. ``seen``: the last event the decision read; if
-        anything was recorded since, nothing is set (False) and the caller decides again."""
+        """Set the cap and record why, in one transaction."""
         if cap < 1:
             raise LedgerError("the slot cap is at least 1")
         with self._tx():
@@ -639,12 +615,7 @@ class Ledger:
         ticket_id: str | None = None,
         detail: Payload | None = None,
     ) -> str:
-        """Step 1 of an outward write: record what is about to be done.
-
-        ``precondition`` is the version of the target observed before the write
-        (a head SHA, a release generation). ``generation`` is the write
-        generation the caller started under.
-        """
+        """Step 1 of an outward write: record what is about to be done."""
         op_id = self._new_id()
         with self._tx():
             self._require_generation(generation)
@@ -681,13 +652,7 @@ class Ledger:
         return op_id
 
     def begin_send(self, op_id: str) -> Intent:
-        """Call right before sending; succeeds exactly once per intent.
-
-        Refuses intents of an old write generation. Marks the intent as handed
-        to the sender in the same transaction, so after a crash it cannot be
-        sent a second time: from here on only reconciliation against the remote
-        (``complete_intent`` / ``fail_intent``) settles it.
-        """
+        """Call right before sending; succeeds exactly once per intent."""
         with self._tx():
             intent = self.intent(op_id)
             self._require_generation(intent.generation)
@@ -709,11 +674,7 @@ class Ledger:
         self._close_intent(op_id, IntentStatus.FAILED, result)
 
     def reconcile_undecided(self, op_id: str, *, max_tries: int) -> IntentStatus:
-        """Reconciliation could not tell whether the write happened.
-
-        Keeps the intent open; after ``max_tries`` undecided rounds it is handed
-        to the owner. Nothing is re-sent while the outcome is unknown.
-        """
+        """Reconciliation could not tell whether the write happened."""
         with self._tx():
             intent = self.intent(op_id)
             if intent.status.value not in _OPEN_INTENT:
@@ -753,8 +714,7 @@ class Ledger:
         return _intent(row)
 
     def last_pushed(self, ticket_id: str, target: str) -> str | None:
-        """The head the ticket's latest push to ``target`` (``repo:branch``) that is known to have happened put
-        there, or None: what the gate itself last showed on that branch."""
+        """The head the ticket's latest push to ``target`` (``repo:branch``) that is known to have happened..."""
         row = self._db.execute(
             "SELECT op_id FROM intents WHERE ticket_id = ? AND kind = 'push' AND target = ? AND status = ?"
             " ORDER BY updated_seq DESC LIMIT 1",
@@ -852,8 +812,15 @@ _INTENT_COLS = "op_id, ticket_id, kind, target, precondition, generation, status
 
 def _intent(row: tuple[object, ...]) -> Intent:
     op_id, ticket_id, kind, target, precondition, generation, status, count, result = row
-    assert isinstance(op_id, str) and isinstance(kind, str) and isinstance(target, str)
-    assert isinstance(generation, int) and isinstance(count, int) and isinstance(status, str)
+    if not (isinstance(op_id, str) and isinstance(kind, str) and isinstance(target, str) and isinstance(status, str)):
+        raise LedgerError("corrupted intents row: non-string identifier column")
+    if (
+        isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or isinstance(count, bool)
+        or not isinstance(count, int)
+    ):
+        raise LedgerError("corrupted intents row: non-integer generation or reconcile_count")
     return Intent(
         op_id=op_id,
         ticket_id=ticket_id if isinstance(ticket_id, str) else None,
@@ -877,5 +844,20 @@ def _merge(fixed: dict[str, object], detail: Payload | None) -> dict[str, object
     return fixed
 
 
+def _clean_utf8(value: object) -> object:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+            return value
+        except UnicodeEncodeError:
+            return value.encode("utf-8", "backslashreplace").decode("ascii", "backslashreplace")
+    if isinstance(value, Mapping):
+        return {str(_clean_utf8(k)): _clean_utf8(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean_utf8(item) for item in value]
+    return value
+
+
 def _dump(payload: Payload) -> str:
-    return json.dumps(dict(payload), sort_keys=True, ensure_ascii=False)
+    cleaned = _clean_utf8(dict(payload))
+    return json.dumps(cleaned, sort_keys=True, ensure_ascii=False)

@@ -1,35 +1,4 @@
-"""JavaScript and TypeScript test projects (vitest, jest), declared by the owner in the host file.
-
-A repository that is not plain Python names its test projects under ``[repos."o/r".tests]``::
-
-    python = false            # skip the Python unittest run (default true)
-    [[repos."o/r".tests.projects]]
-    dir = "apps/web"
-    node = "26"               # toolchain under the host's node root: <root>/26/bin
-    install = ["npm ci --ignore-scripts"]
-    tool = "vitest"           # or "jest": decides the flags the gate appends
-    command = "node_modules/.bin/vitest"
-    verify = "npm run typecheck"   # optional: condition 4 when the base has no .autopilot/verify
-    hint = "vitest, a file named *.test.ts or *.test.tsx under src/__tests__"
-    cache_inputs = ["package.json", "package-lock.json", "patches/*"]   # optional, see below
-
-``cache_inputs`` (patterns relative to ``dir``; ``*`` also crosses ``/``) names every file the install reads.
-With it, the installed ``node_modules`` is kept in the host's dependency cache under a hash of those files,
-the install commands and the toolchain, and a later room with the same hash copies it instead of installing
-(seconds instead of minutes). The cache is filled only from the base's tree, in a room where nothing but the
-install ran, and handed to root (the launcher's ``keep``): a candidate can never put anything into it. A file
-the install reads but the list leaves out makes a candidate with a changed copy of it run against the base's
-dependencies, so list generously.
-
-Only the change's own tests run. When the change adds or edits test files of a project, just those files run
-(``vitest run FILES`` / ``jest --runTestsByPath FILES``): they carry the red-to-green proof, and the related tests
-of 20+ changed files took 20-31 minutes over the three runs of SPEC §4.1 while CI runs everything in ~3 minutes
-(the owner, 2026-12-08). The base and mixed runs do the same per project. Only a change with no test file in the
-project (a refactor), or one that deletes a file of the project, runs the tests related to its files
-(``vitest related`` / ``jest --findRelatedTests``).
-The runner below goes into the execution room as text; its report is the tools' own JSON (both write
-the same shape), turned into the per-test results the judgement reads.
-"""
+"""JavaScript and TypeScript test projects (vitest, jest), declared by the owner in the host file."""
 
 from __future__ import annotations
 
@@ -61,21 +30,17 @@ class TestProject:
     verify: str = ""
     hint: str = ""
     cache_inputs: tuple[str, ...] = ()
-    # Run by the gate in the writer's room on the files the writer changed (passed as arguments, relative to
-    # ``dir``), before the patch is checked: formatting is the formatter's job, not a writer round's.
     format: str = ""
 
     def owns(self, path: str) -> bool:
         return self.dir == "." or path.startswith(self.dir.rstrip("/") + "/")  # ".": the repository root
 
     def files(self, paths: Sequence[str]) -> list[str]:
-        """The changed files of this project, relative to its directory (what related tests start from). Any
-        file, not only code: a changed JSON or text file that a test imports has related tests too."""
+        """The changed files of this project, relative to its directory (what related tests start from)."""
         return [posixpath.relpath(p, self.dir) for p in paths if self.owns(p)]
 
     def deps_key(self, files: Mapping[str, str]) -> str:
-        """The cache key of this project's installed dependencies; ``files``: the tree's files under ``dir``
-        (path from the repository root -> blob id). Empty when the project keeps no cache."""
+        """The cache key of this project's installed dependencies; ``files``: the tree's files under ``dir`..."""
         if not self.cache_inputs:
             return ""
         inputs = sorted(
@@ -157,11 +122,7 @@ def spec(
     projects: Sequence[TestProject], paths: Sequence[str], node_root: str, cached: Mapping[str, str] | None = None,
     own_tests: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
-    """What the room runner gets: the touched projects with the files their related tests start from ("related").
-    ``own_tests``: test files the change adds or edits; a project with any of them runs just those ("tests"),
-    in the base, candidate and mixed runs alike. The caller leaves out a project where the change deletes a file:
-    only related tests find the tests that used it. A listed file missing from a tree is not run there.
-    ``cached``: project dir -> a cache tree to copy instead of installing."""
+    """What the room runner gets: the touched projects with the files their related tests start from (\"..."""
     out = []
     for project in projects:
         if project.tool == "none":
@@ -201,12 +162,6 @@ def prepare_spec(projects: Sequence[TestProject], keys: Mapping[str, str], node_
     ]
 
 
-# Shared dependency-cache staging for execution and writer rooms. Rather than physically copying
-# tens of thousands of package files on every round, each node_modules root, @scope folder, .bin shim
-# folder, writable tool scratch folder (.cache, .vite, .tmp, .turbo) and .pnpm/node_modules hoist folder
-# is materialized as a writable directory in the room, relative workspace symlinks are recreated verbatim
-# so cross-package edits resolve against the room's live working tree, and third-party package subtrees
-# point into the read-only cache via directory symlinks.
 _STAGE_HELPERS = r"""
 import hashlib, json, os, shutil, subprocess
 _WRITABLE_DIRS = {".cache", ".vite", ".tmp", ".turbo", ".parcel-cache", ".eslintcache"}
@@ -291,9 +246,6 @@ def stage_tree(src, dst):
                 os.chmod(d, 0o644)
 """
 
-# The install, shared by the scripts below. Once per room: a later run in the same room (the candidate's tests
-# over the base, after the base's own run) reuses it. The marker is outside the repository, where no staged
-# file can put one. A project with a cache tree links/stages that instead; if staging fails, it installs.
 INSTALL = _STAGE_HELPERS + r"""
 def install(project, where, env, run):
     marker = os.path.join(os.environ["HOME"],
@@ -330,8 +282,6 @@ def install(project, where, env, run):
     return None
 """
 
-# Runs inside the execution room with ``python3 -I``: argv = repo dir, JSON spec; stdin = a nonce that frames
-# the report. Everything the tools print is captured, so it cannot be taken for the report.
 RUNNER = INSTALL + r"""
 import json, re, sys
 nonce = sys.stdin.readline().strip()
@@ -405,7 +355,6 @@ if notes:
 os.write(1, ("\n" + nonce + json.dumps(results) + nonce + "\n").encode())
 """
 
-# Condition 4 for declared projects: install and run each touched project's verify command.
 VERIFY = INSTALL + r"""
 import json, sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
@@ -437,7 +386,6 @@ sys.exit(code)
 """
 
 
-# Install only, for the dependency cache: argv = repo dir, JSON prepare_spec. Prints one line per project kept.
 PREPARE = INSTALL + r"""
 import sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
@@ -479,11 +427,6 @@ for project in projects:
     print(f"failed {failed[-300:]}" if failed else f"kept {project['keep']}", flush=True)
 """
 
-# Runs in the writer's room with ``python3 -I``: argv = repo dir, JSON spec (writer_spec). Stages each project's
-# cached dependencies (the base's, from the read-only cache) so the writer can type-check and run related tests
-# before it hands its patch back. Nothing is installed here: a project without a cache tree is left as it is, and
-# one whose node_modules the snapshot already has is not touched. Each ready project's node_modules is added to
-# .git/info/exclude, so the staged tree is never part of the writer's patch. Prints "ready DIR" per project.
 WORK_DEPS = _STAGE_HELPERS + r"""
 import sys
 root, projects = os.path.abspath(sys.argv[1]), json.loads(sys.argv[2])
@@ -527,10 +470,7 @@ for project in projects:
 def writer_spec(
     projects: Sequence[TestProject], node_root: str, cached: Mapping[str, str], scope: Sequence[str] = ()
 ) -> list[dict[str, Any]]:
-    """For WORK_DEPS: every project that has a cache tree for the tree the writer starts from. ``scope``: the files
-    the work is known to be about (what the candidate already changes, what the analysis names): only the projects
-    owning one of them are copied (each copy is hundreds of megabytes); none known, or none of them in a project
-    with a cache, and every project is. The gate's own test runs still cover every project the change touches."""
+    """For WORK_DEPS: every project that has a cache tree for the tree the writer starts from."""
     have = [p for p in projects if cached.get(p.dir)]
     mine = [p for p in have if any(p.owns(f) for f in scope)]
     return [

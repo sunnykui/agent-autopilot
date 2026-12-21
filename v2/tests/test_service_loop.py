@@ -11,7 +11,7 @@ from typing import Any
 
 from autopilot import __main__ as cli
 from autopilot.kernel.interfaces import Interrupted
-from autopilot.plugins.fakes import FakeNotifier
+from tests.fakes import FakeNotifier
 
 
 class Stop(BaseException):

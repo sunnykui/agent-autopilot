@@ -23,7 +23,7 @@ from autopilot.gate.testcheck import (
 )
 from autopilot.kernel.interfaces import Role, RunOutcome, Sandbox
 from autopilot.kernel.ledger import Ledger, Verdict
-from autopilot.plugins.isolation_local import LocalIsolation, LocalSandbox
+from tests.isolation_local import LocalIsolation, LocalSandbox
 
 CALC = "def add(a, b):\n    return a - b\n"
 TESTS = "import unittest\nfrom calc import add\n\nclass T(unittest.TestCase):\n    def test_zero(self):\n        self.assertEqual(add(0, 0), 0)\n"
@@ -266,7 +266,10 @@ class CountingIsolation(LocalIsolation):
         if self.time_out:  # the test runner times out; staging the snapshot still works
             stage = room.run
             room.run = lambda argv, **kw: (  # type: ignore[method-assign]
-                RunOutcome(124, True, b"", b"") if argv[:3] == ["python3", "-I", "-c"] else stage(argv, **kw))
+                RunOutcome(124, True, b"", b"")
+                if argv[:3] == ["python3", "-I", "-c"] and "unittest" in argv[3]
+                else stage(argv, **kw)
+            )
         return room
 
 

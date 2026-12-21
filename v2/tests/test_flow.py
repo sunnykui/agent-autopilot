@@ -52,8 +52,8 @@ from autopilot.kernel.interfaces import (
 )
 from autopilot.kernel.ledger import EventKind, Ledger, Verdict
 from autopilot.kernel.states import State
-from autopilot.plugins.fakes import FakeAgent, FakeForge, FakeNotifier
-from autopilot.plugins.isolation_local import LocalIsolation
+from tests.fakes import FakeAgent, FakeForge, FakeNotifier
+from tests.isolation_local import LocalIsolation
 
 REPO = "o/r"
 CALC = "def add(a, b):\n    return a - b\n"

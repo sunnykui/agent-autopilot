@@ -1,9 +1,4 @@
-"""The write executor: turns a patch from the workspace into a candidate commit (SPEC §4.1, §4.3).
-
-The workspace hands over patch text. The gate applies it in its own mirror,
-checks what actually changed (as git sees it, not as the patch claims), and
-only then creates the commit. The decision is recorded either way.
-"""
+"""The write executor: turns a patch from the workspace into a candidate commit."""
 
 from __future__ import annotations
 
@@ -76,19 +71,13 @@ class Candidate:
     paths: tuple[str, ...]
 
 
-# What a patch may not change without the owner's signed approval, in any repository (SPEC §3). A pattern
-# starting with ``**/`` matches at any depth, the top level included. Matching ignores case.
 BUILT_IN_PROTECTED: tuple[str, ...] = (
-    # What decides how work is checked and who must look at it.
     ".github/**", ".autopilot/**", ".autopilot-memory/**", "**/.gitattributes", "**/CODEOWNERS", ".gitmodules",
-    # Instructions and tools of the agents themselves.
     "**/CLAUDE.md", "**/AGENTS.md", "**/GEMINI.md", "**/.claude/**", "**/.codex/**", "**/.agents/**",
     "**/.agent/**", "**/_agent/**", "**/_agents/**", "**/.gemini/**", "**/.cursor/**", "**/.cursorrules",
     "**/.mcp.json",
-    # Code that runs on a developer's or a build's machine at install time or on opening the project.
     "**/.npmrc", "**/.yarnrc*", "**/.yarn/**", "**/.pnpmfile.cjs", "**/.husky/**", "**/.cargo/**", "**/.envrc",
     "**/.devcontainer/**", "**/.vscode/**",
-    # Credentials and the places they are kept.
     "**/.netrc", "**/.git-credentials", "**/.pypirc", ".ssh/**", ".aws/**", "certs/**", "certificates/**",
     "keys/**", "secrets/**", "**/secrets/**",
     "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.pub", "**/*.p8", "**/*.p12", "**/*.pfx", "**/*.crt",
@@ -104,10 +93,7 @@ _KEY_LINES = 80  # a key block with no end marker is read this far
 
 
 def _suspicious(text: str) -> list[tuple[str, str]]:
-    """Every credential-looking unit as (label, unit), in order of appearance. The unit is the line without its
-    carriage return, once per line (a second secret on a line is the same unit: it changes the line); for a private
-    key it is the block from the header to the end marker (or ``_KEY_LINES`` lines), once per block, so a second key
-    or a real secret next to an old dummy key on one line is still seen."""
+    """Every credential-looking unit as (label, unit), in order of appearance."""
     found: dict[tuple[str, int], tuple[str, str]] = {}
     for label, pattern in SECRET_PATTERNS:
         for match in pattern.finditer(text):
@@ -127,9 +113,7 @@ def _suspicious(text: str) -> list[tuple[str, str]]:
 
 
 def looks_secret(patch: bytes) -> bool:
-    """Whether any line of a patch (added or not) looks like a credential. Stricter than the patch gate's own scan
-    (which lets through what the file had before): used where a patch must not go on at all, such as an
-    unfinished one that is kept or handed to another model."""
+    """Whether any line of a patch (added or not) looks like a credential."""
     return bool(_suspicious(patch.decode("utf-8", "replace")))
 
 
@@ -147,7 +131,6 @@ def is_protected(path: str, patterns: Sequence[str]) -> bool:
     parts = folded.split("/")
     for pattern in patterns:
         rule = pattern.casefold()
-        # "d/**" is the directory itself and everything under it (a trailing "**" may match nothing).
         if _glob(rule.split("/"), parts) or fnmatch.fnmatchcase(folded, rule):  # "*" in a whole-path form crosses "/"
             return True
     return False
@@ -168,13 +151,7 @@ def plain_path(path: str) -> bool:
 
 
 def link_landing(path: str, target: str | None, links: Mapping[str, object]) -> str | None:
-    """Where the link at ``path`` lands inside the repository, walked the way a file system would.
-
-    ``links`` holds the paths of every symbolic link in the same tree. Returns
-    ``None`` when the link leaves the repository, points into ``.git``, is
-    absolute, or goes through or onto another link: a path that crosses a link cannot
-    be judged from its text ("d/.." is not the parent when "d" is a link).
-    """
+    """Where the link at ``path`` lands inside the repository, walked the way a file system would."""
     if not target or target.startswith("/") or "\x00" in target or "\\" in target:
         return None
     at = [part for part in posixpath.dirname(path).split("/") if part]
@@ -189,7 +166,6 @@ def link_landing(path: str, target: str | None, links: Mapping[str, object]) -> 
             at.pop()
         else:
             at.append(part)
-    # Also where it ends: a link onto another link is only as good as that one, so it is not accepted.
     if "/".join(at) in links or (at and at[0].casefold() == ".git"):
         return None
     return "/".join(at) or "."
@@ -216,10 +192,7 @@ class WriteExecutor:
     def accept_patch(
         self, ticket_id: str, base_sha: str, patch: bytes, message: str, *, allow_protected: bool = False
     ) -> Candidate:
-        """Check and commit a patch. Raises ``PatchRejected``; either outcome is logged.
-
-        ``allow_protected``: a change to the rules (protected paths) is committed too, but marked as needing
-        the owner's signed approval; the broker neither pushes nor merges it before that (SPEC §3)."""
+        """Check and commit a patch. Raises ``PatchRejected``; either outcome is logged."""
         try:
             candidate = self._accept(ticket_id, base_sha, patch, message, allow_protected=allow_protected)
         except PatchRejected as rejected:
@@ -271,7 +244,6 @@ class WriteExecutor:
         odd = [c.path for c in changes if not plain_path(c.path)]
         if odd:
             raise PatchRejected(Reason.BAD_PATH, odd)
-        # A small patch can unpack into very large files; sizes come from object headers, before any reading.
         sizes = self._mirror.sizes([c.new_blob for c in changes if c.status != "D" and c.new_mode != SUBMODULE])
         huge = [c.path for c in changes if sizes.get(c.new_blob, 0) > rules.max_file_bytes]
         if huge:
@@ -292,12 +264,7 @@ class WriteExecutor:
             raise PatchRejected(Reason.BAD_MODE, bad_mode, "only regular files, executables and symlinks are accepted")
 
     def _check_links(self, base: str, tree: str, changes: Sequence[Change]) -> None:
-        """Every link must land inside the repository, outside protected areas, without crossing a link.
-
-        Judged on the whole candidate tree, not only on the links the patch
-        touches: turning a directory into a link changes where existing links
-        that pass through it land.
-        """
+        """Every link must land inside the repository, outside protected areas, without crossing a link."""
         if not any(c.status != "D" and c.new_mode == SYMLINK for c in changes):
             return
         rules = self._rules
@@ -313,18 +280,13 @@ class WriteExecutor:
             return landing is None or is_protected(landing, rules.protected)
 
         changed = {c.path for c in changes}
-        # A link that was already bad before this patch and is not touched by it is not this patch's doing.
         inherited = {path for path in before if path not in changed and bad(path, before)}
         escaping = sorted(path for path in after if path not in inherited and bad(path, after))
         if escaping:
             raise PatchRejected(Reason.SYMLINK_ESCAPE, escaping)
 
     def _check_secrets(self, changes: Sequence[Change]) -> None:
-        """Scan every line the patch adds, read from the files themselves.
-
-        Not from diff text: there a content line starting with "++" looks like a
-        file header, and a file git considers binary shows no lines at all.
-        """
+        """Scan every line the patch adds, read from the files themselves."""
         present = [c for c in changes if c.status != "D"]
         wanted = [c.new_blob for c in present] + [c.old_blob for c in present if c.status != "A"]
         try:
@@ -337,9 +299,6 @@ class WriteExecutor:
             suspicious = _suspicious(text)  # start of the line -> (what it looks like, the unit that must be new)
             if not suspicious:
                 continue
-            # Units the previous version already had are not this patch's doing: once per copy it had. A line is
-            # the unit, except for a private key, whose unit is the whole block: swapping the body under an
-            # unchanged header line is a new key, not an old one.
             previous = blobs[change.old_blob].decode("utf-8", "replace") if change.status != "A" else ""
             lines = Counter(item.rstrip("\r") for item in previous.split("\n"))
             blocks = Counter(unit for label, unit in _suspicious(previous) if label == "private key")
