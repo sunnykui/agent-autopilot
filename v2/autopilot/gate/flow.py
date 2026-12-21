@@ -9,6 +9,7 @@ writer says is sent anywhere — pull request text is written by the gate.
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import fnmatch
 from collections.abc import Callable, Mapping, Sequence
@@ -212,21 +213,21 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
         self._retry_comments()
         # First: what the owner approved or merged goes on in this same pass.
         for ticket in self.ledger.tickets(State.WAITING_HUMAN):
+            if not self._repo_held(ticket) and self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket):
+                done.append((ticket, self._owned(ticket, self._owner_merged)))
+                continue
             if self._held(ticket):
                 continue
             if self._approved(ticket):
                 done.append((ticket, self._owned(ticket, self._carry_on)))
             elif self._fault_fixed(ticket):
                 done.append((ticket, self._owned(ticket, self._retry_fault)))
-            elif (self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge")
-                  or (self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket))):
-                # A waiting ticket whose issue is gone (closed or taken from the owner) but whose pull request
-                # the owner merged is followed to ``MERGED``: ``_let_go`` never releases it (the change is on main).
+            elif self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge"):
                 done.append((ticket, self._owned(ticket, self._owner_merged)))
             elif self._edited_since_block(ticket):
                 done.append((ticket, self._owned(ticket, self._wake_edited)))
         for ticket in self.ledger.tickets(State.WAITING_RESOURCE, State.EXHAUSTED):  # the same, for the other stops
-            if not self._held(ticket) and self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket):
+            if not self._repo_held(ticket) and self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket):
                 done.append((ticket, self._owned(ticket, self._owner_merged)))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
@@ -247,6 +248,7 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
         self._finish_merged()
         self._sync_claims()
         self._retrospect_one()
+        self._settle_auto_checklists()
         for repo in self.repos.values():
             try:
                 claimed = self.intake(repo)
@@ -382,6 +384,19 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
                 figures = retro_numbers(self.ledger, ticket, paths)
                 repo = self.ledger.ticket_repo(ticket)
                 cfg = self.repos.get(repo)
+                takeover_summary = ""
+                takeover_paths: list[str] = []
+                ticket_state = self.ledger.ticket(ticket).state
+                if (
+                    cfg is not None
+                    and ticket_state in (State.RELEASED, State.EXHAUSTED)
+                    and (facts.get("head") or figures.writer_runs > 0 or figures.owner_actions > 0)
+                ):
+                    takeover_summary, takeover_paths = self._human_takeover_evidence(
+                        ticket, cfg, facts, retro_mirror
+                    )
+                    if retro_mirror is None and takeover_paths:
+                        retro_mirror = self.mirrors(repo)
                 if cfg is not None:  # v1's seven rules and candidates, report-only (written once)
                     seeds.install(self.ledger, repo, high_risk_dirs=cfg.high_risk_dirs)
                 if paths:  # before this ticket's own lessons count; only reviews of its final head
@@ -395,17 +410,18 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
                           test_failures=failed_test_checks(self.ledger, ticket),
                           ci_failures=failed_ci_and_gate_checks(self.ledger, ticket),
                           mirror=retro_mirror, base_sha=str(facts.get("base") or ""),
-                          snapshot_bytes=cfg.snapshot_bytes if cfg is not None else 50_000_000)  # fmt: skip
+                          snapshot_bytes=cfg.snapshot_bytes if cfg is not None else 50_000_000,
+                          takeover_summary=takeover_summary, takeover_paths=takeover_paths)  # fmt: skip
                     for entry in checklist.propose(self.ledger, repo, lessons_in(self.ledger, repo)):
                         self._notify(ticket, f"checklist {entry.id}", (
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
                             f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
                         ), urgent=False, report_only=True)  # fmt: skip
                 if cfg is not None and cfg.auto_apply_checklist:
-                    ready_batch = checklist.batch(self.ledger, repo)
+                    ready_batch = checklist.batch(self.ledger, repo, auto_only=True)
                     if ready_batch:
                         sig = checklist.subject(ready_batch)
-                        note = checklist.apply_batch(self.ledger, repo, sig, f"auto:{repo}:{sig}")
+                        note = checklist.apply_batch(self.ledger, repo, sig, f"auto:{repo}:{sig}", auto_only=True)
                         self._notify(ticket, f"checklist auto {sig[:12]}", note, urgent=False, report_only=True)
             except LoginUnavailable as error:  # the login, not the retrospective: never counted as a try
                 self._fact(ticket, retro_login_wait=self.clock() + LOGIN_WAIT_SECONDS,
@@ -415,6 +431,58 @@ class TicketFlow(FlowClaimsMixin, FlowPublishMixin, FlowLocalReviewMixin, FlowRe
                 self._fact(ticket, retro_failures=_int(facts.get("retro_failures")) + 1,
                            retro_error=f"{type(error).__name__}: {error}"[:300])  # fmt: skip
             return
+
+    def _human_takeover_evidence(
+        self, ticket: str, cfg: RepoConfig, facts: Mapping[str, object], mirror: Mirror | None
+    ) -> tuple[str, list[str]]:
+        """When autopilot released or exhausted a ticket that a human subsequently fixed and landed on ``base_branch``,
+        pair autopilot's stall reason with the landed base commit diff so ``retro.learn`` learns the human fix."""
+        issue_num = _int(facts.get("issue"))
+        if issue_num <= 0:
+            return "", []
+        git = mirror if mirror is not None else self.mirrors(cfg.repo)
+        tip = ""
+        with contextlib.suppress(ForgeTemporaryError, ForgeRejected, GitError, OSError):
+            if self._issue_closed_on_host(cfg, ticket):
+                tip = git.fetch(self.forge, cfg.repo, cfg.base_branch)
+        if not tip:
+            for ref in (f"refs/heads/{cfg.base_branch}", f"refs/remotes/origin/{cfg.base_branch}", cfg.base_branch):
+                with contextlib.suppress(GitError):
+                    tip = git.resolve(ref)
+                    if tip:
+                        break
+        if not tip:
+            return "", []
+        own_shas = [str(facts.get(k) or "") for k in ("merge_sha", "head")]
+        found = None
+        with contextlib.suppress(GitError, OSError):
+            found = git.find_issue_commit(tip, issue_num, exclude_shas=own_shas)
+        if found is None:
+            return "", []
+        _sha, landed_paths, diff_excerpt = found
+        stop_reasons: list[str] = []
+        for ev in reversed(self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)):
+            rsn = str(ev.payload.get("reason") or "").strip()
+            to = str(ev.payload.get("to") or "")
+            if rsn and to in ("waiting_human", "exhausted", "released"):
+                stop_reasons.append(f"{to}: {rsn[:240]}")
+                if len(stop_reasons) >= 2:
+                    break
+        stall_header = f"autopilot halted with ({'; '.join(reversed(stop_reasons))})\n" if stop_reasons else ""
+        return f"{stall_header}{diff_excerpt}", landed_paths
+
+    def _settle_auto_checklists(self) -> None:
+        """Apply ready checklist promotions/retirements immediately when ``auto_apply_checklist`` is on, so noisy
+        blocking checks that reached ``RETIRE_HITS`` do not linger waiting for another retrospective."""
+        for repo, cfg in self.repos.items():
+            if not cfg.auto_apply_checklist or cfg.hold or cfg.paused:
+                continue
+            with contextlib.suppress(Exception):
+                ready_batch = checklist.batch(self.ledger, repo, auto_only=True)
+                if ready_batch:
+                    sig = checklist.subject(ready_batch)
+                    note = checklist.apply_batch(self.ledger, repo, sig, f"auto:{repo}:{sig}", auto_only=True)
+                    self._notify(f"checklist:{repo}", f"checklist auto {sig[:12]}", note, urgent=False, report_only=True)
 
     def _guarded(self, ticket: str, step: Callable[[str], Step]) -> Step:
         """One ticket's fault stays with that ticket: it waits (for a resource or the owner), the pass goes on."""

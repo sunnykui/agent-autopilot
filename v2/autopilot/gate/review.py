@@ -679,6 +679,50 @@ the change still does what the ticket asks on the new base; what was reviewed be
 """
 
 
+CHECKLIST_REPAIR_PROMPT = """You just reviewed a change for ticket: {title}
+Your review verdict was "pass", but your final JSON omitted one or more required checklist answers.
+Do not run build/install commands or modify any file. Answer ONLY the required checklist questions below
+against the diff:
+{questions}
+
+Diff under review:
+{fence}diff
+{diff}
+{fence}
+
+End your answer with ONE JSON object and nothing after it:
+{{"checklist": {{{schema}}}, "extra_findings": [{{"severity": "high" | "medium", "category": {categories}, "path": "...", "message": "..."}}]}}
+Leave "extra_findings" empty unless one of the checklist answers has `"problem": true` (every `"problem": true`
+answer must include a matching high or medium finding of that category).
+"""
+
+
+def _extract_partial_verdict(
+    text: str,
+) -> tuple[str, tuple[Finding, ...], dict[str, dict[str, object]]] | None:
+    """Recover a valid ``(verdict, findings, partial_checklist)`` when ``checklist`` was omitted or incomplete."""
+    raw = extract_final_json(text)
+    if not isinstance(raw, dict):
+        return None
+    raw_copy = dict(raw)
+    raw_cl = raw_copy.pop("checklist", None)
+    verdict_pair = _verdict_of(raw_copy)
+    if verdict_pair is None:
+        return None
+    partial: dict[str, dict[str, object]] = {}
+    if isinstance(raw_cl, dict):
+        for k, ans in raw_cl.items():
+            if (
+                isinstance(k, str)
+                and isinstance(ans, dict)
+                and isinstance(ans.get("problem"), bool)
+                and isinstance(ans.get("note"), str)
+                and ans["note"].strip()
+            ):
+                partial[k] = {"problem": ans["problem"], "note": ans["note"][:500]}
+    return verdict_pair[0], verdict_pair[1], partial
+
+
 PROMPT_DIFF_CHARS = 500_000  # keeps reviewer/triage/adjudicate stdin well under CLI limits (codex 1 MiB)
 PROMPT_FILE_DIFF_CHARS = 120_000  # oversized single-file hunks (generated snapshots, lockfiles) are read in workspace
 
@@ -833,6 +877,10 @@ class Reviewer:
             return ReviewResult(Outcome.OUT_OF_QUOTA, family, note=said)
         asked = {e.id: e.category for e in checklist}
         parsed = parse_answer(result.final_text, asked) if result.end_reason is EndReason.COMPLETED else None
+        if parsed is None and asked and result.end_reason is EndReason.COMPLETED:
+            parsed = self._salvage_checklist_answer(
+                agent, ticket_id, head, title, issue_text, checklist, asked, shown_prompt, files, result.final_text
+            )
         if parsed is None:
             missing = "no verdict (or a checklist question left unanswered)" if asked else "no verdict in the answer"
             note = f"{result.end_reason.value}: {result.detail or missing}"[:500]
@@ -872,6 +920,126 @@ class Reviewer:
                     **({"adjudicated": adjudicated} if adjudicated else {})},  # fmt: skip
         )
         return ReviewResult(Outcome.PASSED if passed else Outcome.DEFECTS, family, findings)
+
+    def _salvage_checklist_answer(
+        self,
+        agent: AgentAdapter,
+        ticket_id: str,
+        head: str,
+        title: str,
+        issue_text: str,
+        checklist_entries: Sequence[Entry],
+        asked: Mapping[str, str],
+        shown_diff: str,
+        files: Mapping[str, bytes] | None,
+        final_text: str,
+    ) -> tuple[str, tuple[Finding, ...], Answers] | None:
+        """Self-heal a completed review that produced a valid verdict + findings JSON object but omitted or left
+        incomplete the ``checklist`` map, avoiding a wasted 5-minute ``reviewer_fault`` rerun."""
+        recovered = _extract_partial_verdict(final_text)
+        if recovered is None:
+            return None
+        verdict, findings, partial = recovered
+        blocking_by_cat: dict[str, Finding] = {}
+        for f in findings:
+            if f.severity in BLOCKING and f.category not in blocking_by_cat:
+                blocking_by_cat[f.category] = f
+
+        # 1. If the reviewer already rejected the change with blocking findings, synthesize missing checklist slots
+        #    directly from the blocking findings so the real defects go back to the writer immediately (0 extra calls).
+        if verdict == "fail" and blocking_by_cat:
+            answers: Answers = {}
+            for cid, cat in asked.items():
+                if cid in partial and (not partial[cid]["problem"] or cat in blocking_by_cat):
+                    answers[cid] = partial[cid]
+                elif cat in blocking_by_cat:
+                    answers[cid] = {"problem": True, "note": blocking_by_cat[cat].message[:500]}
+                else:
+                    answers[cid] = {"problem": False, "note": "no blocking finding reported in this category"}
+            return verdict, findings, answers
+
+        # 2. For a passing review with missing checklist answers, run one lightweight 90s follow-up asking ONLY the
+        #    unanswered checklist entries so every signed blocking question is explicitly answered by the model.
+        missing_entries = [e for e in checklist_entries if e.id not in partial or (partial[e.id]["problem"] and e.category not in blocking_by_cat)]
+        if not missing_entries:
+            return verdict, findings, partial
+        schema = ", ".join(f'"{e.id}": {{"problem": true | false, "note": "..."}}' for e in missing_entries)
+        repair_diff = _fit_diff_for_prompt(shown_diff, min(PROMPT_DIFF_MAX_CHARS, 80_000))
+        repair_prompt = CHECKLIST_REPAIR_PROMPT.format(
+            title=title.replace("\n", " ")[:300],
+            questions=questions(missing_entries),
+            fence=fence_for(repair_diff),
+            diff=repair_diff,
+            schema=schema,
+            categories=" | ".join(f'"{c}"' for c in CATEGORIES),
+        )
+        repair_budget = Budget(min(self.timeout_seconds, 120))
+        try:
+            precheck_login(self.rooms, Role.REVIEW, agent, repair_budget)
+            room = self.rooms.open(Role.REVIEW)
+            try:
+                stage_snapshot(room, self.mirror.snapshot(self.mirror.tree_of(head), max_bytes=self.snapshot_bytes))
+                stage_ticket_files(room, files or {})
+                follow = agent.run(
+                    room,
+                    TaskPackage(
+                        ticket_id,
+                        repair_prompt,
+                        hints=(f"The ticket as filed:\n{_fit_issue_hint(issue_text)}",),
+                        read_only=True,
+                    ),
+                    repair_budget,
+                )
+            finally:
+                room.close()
+        except (LoginUnavailable, IsolationError, GitError, TooLarge):
+            return None
+        self.ledger.record(
+            EventKind.COST,
+            ticket_id,
+            {"stage": REVIEW, "agent": agent.name, **cost_fields(follow.usage)},
+        )
+        if follow.end_reason is not EndReason.COMPLETED:
+            return None
+        payload = extract_final_json(follow.final_text)
+        if not isinstance(payload, dict) or not isinstance(payload.get("checklist"), dict):
+            return None
+        merged_answers: Answers = dict(partial)
+        for e in missing_entries:
+            ans = payload["checklist"].get(e.id)
+            if (
+                not isinstance(ans, dict)
+                or not isinstance(ans.get("problem"), bool)
+                or not isinstance(ans.get("note"), str)
+                or not ans["note"].strip()
+            ):
+                return None
+            merged_answers[e.id] = {"problem": ans["problem"], "note": ans["note"][:500]}
+        extra_findings: list[Finding] = list(findings)
+        raw_extra = payload.get("extra_findings")
+        if isinstance(raw_extra, list):
+            for item in raw_extra:
+                if (
+                    isinstance(item, dict)
+                    and isinstance(item.get("severity"), str)
+                    and item["severity"] in SEVERITIES
+                    and isinstance(item.get("path"), str)
+                    and isinstance(item.get("message"), str)
+                ):
+                    cat = item.get("category", "other")
+                    extra_findings.append(
+                        Finding(
+                            item["severity"],
+                            item["path"],
+                            item["message"][:2000],
+                            cat if isinstance(cat, str) and cat in CATEGORIES else "other",
+                        )
+                    )
+        final_blocking_cats = {f.category for f in extra_findings if f.severity in BLOCKING}
+        if any(a["problem"] and asked[k] not in final_blocking_cats for k, a in merged_answers.items()):
+            return None
+        final_verdict = "fail" if final_blocking_cats else verdict
+        return final_verdict, tuple(extra_findings), merged_answers
 
     def _judge_outside(
         self, adjudicator: AgentAdapter, ticket_id: str, base: str, head: str, title: str, issue_text: str,

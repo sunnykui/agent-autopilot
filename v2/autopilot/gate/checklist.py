@@ -131,6 +131,12 @@ class Entry:
         """The question the entry puts to a reviewer once it blocks."""
         return self.check or QUESTIONS[self.category]
 
+    @property
+    def has_anchor(self) -> bool:
+        """Whether this entry is scoped to a concrete folder, directory pattern, line pattern, or custom check
+        rather than an unscoped whole-repository generic category template."""
+        return bool(self.scope or self.dir_names or self.path_pattern or self.pattern or self.check)
+
 
 Reviews = Mapping[str, Sequence[tuple[int, Mapping[str, object]]]]  # ticket -> (seq, review evidence), in order
 
@@ -392,13 +398,21 @@ def families_failed(ledger: Ledger, ticket: str, head: str) -> frozenset[str]:
     )
 
 
-def batch(ledger: Ledger, repo: str) -> list[dict[str, object]]:
-    """The changes waiting for the owner's signature: entries ready to block, entries to retire."""
+def batch(ledger: Ledger, repo: str, *, auto_only: bool = False) -> list[dict[str, object]]:
+    """The changes waiting for signature: entries ready to block, entries to retire.
+    When ``auto_only`` is True (unattended ``retro.auto_apply_checklist``), unscoped whole-repository generic
+    category templates stay report-only so only anchored checks auto-promote without human signature, while
+    noisy checks ready for retirement still auto-retire."""
     out: list[dict[str, object]] = []
     reviews = reviews_by_ticket(ledger)
     for entry in entries(ledger, repo):
         s = stats(ledger, entry, reviews)
-        if entry.status == REPORT and s.hits >= PROMOTE_HITS and s.relevant >= PROMOTE_RELEVANT:
+        if (
+            entry.status == REPORT
+            and (entry.has_anchor or not auto_only)
+            and s.hits >= PROMOTE_HITS
+            and s.relevant >= PROMOTE_RELEVANT
+        ):
             to = BLOCK
         elif entry.status != RETIRED and (
             (s.hits >= RETIRE_HITS and s.relevant == 0)
@@ -436,11 +450,11 @@ def describe(changes: Sequence[Mapping[str, object]]) -> str:
     return " | ".join(parts)
 
 
-def apply_batch(ledger: Ledger, repo: str, signed: str, approval: str) -> str:
+def apply_batch(ledger: Ledger, repo: str, signed: str, approval: str, *, auto_only: bool = False) -> str:
     """Apply a signed batch, all at once; doing it twice does nothing more."""
     if any(b.get("approval") == approval for _, b in _batches(ledger)):
         return f"approved: the checklist batch {approval} of {repo} is in effect"
-    changes = batch(ledger, repo)
+    changes = batch(ledger, repo, auto_only=auto_only)
     if subject(changes) != signed:
         raise ValueError("the checklist batch has changed since it was signed; ask again")
     kept = [{"id": c["id"], "to": c["to"], "question": c["question"]} for c in changes]  # the signed question

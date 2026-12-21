@@ -27,7 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from autopilot.gate import checklist
+from autopilot.gate import checklist, tuning
 from autopilot.gate.approvals import GIVE_COMMAND, SIGN_COMMAND, approve_command
 from autopilot.gate.autonomy import shadow_lines
 from autopilot.gate.brake import KEY as BRAKE
@@ -186,6 +186,7 @@ class Reports:
     pin_days: int = 3
     hour: int = 9  # local hour after which the day's report goes out
     weekday: int = 0  # the patrol runs with the report of this day (0 = Monday)
+    live_option: Callable[[str], Any] | None = None  # live effective host option value for tuning review
 
     def run_once(self) -> None:
         """Send the daily report (and on the patrol day the weekly patrol) once, after ``hour``."""
@@ -850,6 +851,19 @@ class Reports:
                 proposed = [proposal["text"], f"衡量：每单{name}耗时中位数，现为 {_age(proposal['baseline'])}；"
                             f"预期下降 {EXPECTED_GAIN:.0%} 或更多"]  # fmt: skip
         date = time.strftime("%Y-%m-%d", time.localtime(now))
+        tuning_notes: list[str] = []
+        if record and self.live_option is not None:
+            tuning_notes = tuning.review(
+                self.ledger,
+                now=now,
+                live=self.live_option,
+                measure=lambda change: [
+                    t.get(change.segment, 0.0)
+                    for t in self._week_segments(change.applied_at, now).values()
+                ],
+                restore=lambda _key, _old: None,  # ledger rollback recorded by tuning.review removes the tuned layer
+            )
+        rechecked = [*self._recheck(now), *tuning_notes]
         if whole > 0:
             top = totals.most_common(1)[0]
             banner = f"本周最慢环节：{SEGMENTS.get(top[0], top[0])}（占 {top[1] / whole:.0%}）"
@@ -860,7 +874,7 @@ class Reports:
                 section("时间去向", table=Table(("环节", "合计耗时", "占比"), tuple(rows)), empty=NO_DATA),
                 section("反复出现的原因", causes, empty="没有记录到"),
                 section("本周建议（只针对最大环节）", proposed, empty="无：最大环节没有反复出现的原因"),
-                section("早前建议复核（同一指标）", self._recheck(now)),
+                section("早前建议复核（同一指标）", rechecked),
             )),  # fmt: skip
             Module("② 异常与热点", (
                 section("成本远高于本仓库常态的工单", self._costly(now)),

@@ -46,6 +46,21 @@ from autopilot.kernel.interfaces import (
 
 _WRAPPER = 'cd "$1" && shift && exec "$@"'
 _TAIL = 2000
+_STARTUP_NOISE_LINE = re.compile(
+    r"^\s*(?:"
+    r"dbus-daemon\[\d+\]:\s*\[session\b.*|"
+    r"warning:\s*Untrusted project-local configuration is disabled\..*"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_startup_noise(text: str) -> str:
+    """Drop benign session-bus / CLI startup chatter so real crash or quota reasons remain visible."""
+    if not text:
+        return ""
+    kept = [ln for ln in text.splitlines() if not _STARTUP_NOISE_LINE.match(ln)]
+    return "\n".join(kept).strip()
 
 
 class SpecError(ValueError):
@@ -261,7 +276,8 @@ class CliAgent:
         failure = spec.failed.take(events) if spec.failed is not None else None
         failure_words = _failure_text(failure)
         said_failed = spec.failed is not None and failure not in (None, False, "", 0, {}, [])
-        detail = _tail(outcome.stderr) if outcome.exit_code != 0 or said_failed or truncated else ""
+        clean_stderr = _strip_startup_noise(_tail(outcome.stderr))
+        detail = clean_stderr if outcome.exit_code != 0 or said_failed or truncated else ""
         if outcome.timed_out:
             return AgentResult(EndReason.TIMEOUT, usage, final_text, "timed out")
         if outcome.exit_code == 0 and not said_failed and events and not truncated:
@@ -271,11 +287,11 @@ class CliAgent:
         elif outcome.exit_code == 0 and not events:
             detail = "the CLI printed no machine-readable result"
         # Classified from what the CLI said, in the order the rules are written; otherwise it crashed.
-        said = f"{_tail(outcome.stderr)}\n{failure_words}\n{final_text}\n{_tail(outcome.stdout)}"
+        said = f"{clean_stderr}\n{failure_words}\n{final_text}\n{_tail(outcome.stdout)}"
         # A quota rule reads the CLI's own words only: its error output, the failure it reported, and (when it
         # reported one) its final text. What a tool printed or the model quoted is in the rest of stdout.
         reported = failure_words or (final_text if said_failed else "")
-        own = f"{_tail(outcome.stderr)}\n{reported}"
+        own = f"{clean_stderr}\n{reported}"
         if not events:
             own += f"\n{_tail(outcome.stdout)}"  # no event stream: stdout is the CLI's plain text
         # So does a denial rule: a command the model ran prints its output into the event stream (a killed tsc,

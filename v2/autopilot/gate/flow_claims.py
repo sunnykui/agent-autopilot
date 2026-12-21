@@ -37,7 +37,7 @@ from autopilot.kernel.interfaces import (
 )
 from autopilot.kernel.ledger import EventKind, LedgerError, SlotsFull, Verdict
 from autopilot.kernel.redact import redact
-from autopilot.kernel.states import TERMINAL, WAITING, State, TransitionError
+from autopilot.kernel.states import _AFTER_MERGE, TERMINAL, WAITING, State, TransitionError
 
 
 class FlowClaimsMixin(_FlowBase):
@@ -337,14 +337,56 @@ class FlowClaimsMixin(_FlowBase):
             return f"its issue is no longer assigned to {cfg.assignee}"
         return ""
 
+    def _repo_held(self, ticket: str) -> bool:
+        """Repository-level pause/hold only (distinct from an issue's own hold labels)."""
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        return cfg is None or bool(cfg.hold)
+
+    def _issue_closed_on_host(self, cfg: RepoConfig, ticket: str) -> bool:
+        number = _int(self.ledger.facts(ticket).get("issue"))
+        if number <= 0:
+            return False
+        key = (cfg.repo, number)
+        if key not in self._views:
+            try:
+                self._views[key] = self.forge.issue_view(cfg.repo, number)
+            except (ForgeTemporaryError, ForgeRejected):
+                return False
+        view = self._views[key]
+        return view is not None and view.state == "closed"
+
+    def _close_owner_settled(self, ticket: str) -> Step:
+        """Self-heal a post-merge ticket parked in WAITING_HUMAN (e.g. after live acceptance failure reopened its
+        issue) once the owner has resolved and closed the issue on the code host."""
+        current = self.ledger.ticket(ticket)
+        if current.state is not State.WAITING_HUMAN or current.position not in _AFTER_MERGE:
+            return Step.IDLE
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        if cfg is None or bool(cfg.hold) or not self._issue_closed_on_host(cfg, ticket):
+            return Step.IDLE
+        why = "its issue was closed on the code host while waiting for the owner after merge"
+        try:
+            self.ledger.move_ticket(
+                ticket, State.CLOSED, reason=why, by_owner=True,
+                along=[(EventKind.GATE_DECISION, {"gate": "flow", "decision": "closed_by_owner", "note": why})],
+            )
+        except (TransitionError, LedgerError):
+            return Step.IDLE
+        return Step.MERGED
+
     def _let_go(self) -> None:
         """Tickets whose change is not on the main branch yet and whose issue was closed or taken from the
-        owner are let go (released). The pull request, if one is open, is left as it is: nothing more is written
-        for the ticket. After the merge the gate itself closes the issue, so those states are never looked at.
-        A ticket a worker is busy with is skipped; the worker looks before it writes."""
+        owner are let go (released) locally even if the closed/unassigned issue still carries a hold label
+        (no remote write is made). Also self-heals post-merge WAITING_HUMAN tickets whose issue the owner closed."""
         for ticket in self.ledger.tickets(State.CLAIMED, State.RUNNING, State.PUBLISHED, State.ENQUEUED,
                                           State.WAITING_HUMAN, State.WAITING_RESOURCE, State.EXHAUSTED):  # fmt: skip
-            if self.ledger.ticket(ticket).position not in _BEFORE_MERGE | {State.EXHAUSTED} or self._held(ticket):
+            if self._repo_held(ticket):
+                continue
+            current = self.ledger.ticket(ticket)
+            if current.state is State.WAITING_HUMAN and current.position in _AFTER_MERGE:
+                self._owned(ticket, self._close_owner_settled)
+                continue
+            if current.position not in _BEFORE_MERGE | {State.EXHAUSTED}:
                 continue
             self._owned(ticket, self._release_if_gone)
 

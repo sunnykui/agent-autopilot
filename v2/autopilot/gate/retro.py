@@ -426,16 +426,19 @@ def learn(
     numbers_: Numbers, agent: AgentAdapter, rooms: IsolationBackend, ledger: Ledger, *, seconds: int,
     findings: Sequence[str] = (), test_failures: Sequence[str] = (), ci_failures: Sequence[str] = (),
     mirror: Mirror | None = None, base_sha: str = "", snapshot_bytes: int = 50_000_000,
+    takeover_summary: str = "", takeover_paths: Sequence[str] = (),
 ) -> list[Lesson]:  # fmt: skip
-    """Ask a model for lessons (only after rework) and store them; the numbers are stored either way.
-    ``findings``, ``test_failures`` and ``ci_failures``: reviewer, test-check and CI/verify failure summaries."""
-    if not numbers_.needed_rework:
+    """Ask a model for lessons (after rework or a human takeover resolution) and store them; numbers are stored
+    either way. ``takeover_summary`` carries what halted the ticket and how a human fix landed on base."""
+    if not numbers_.needed_rework and not takeover_summary:
         ledger.record(EventKind.FACT, numbers_.ticket, {RETRO: asdict(numbers_)})
-        return []  # SPEC §7: a ticket without rework keeps only its numbers
+        return []  # SPEC §7: a ticket without rework or human takeover keeps only its numbers
     facts = {k: v for k, v in asdict(numbers_).items() if k not in ("ticket", "repo", "paths")}
     shown = [f"finding: {_one_line(f, 400)}" for f in findings[:MAX_FINDINGS]]
     shown += [f"test check: {_one_line(r, SUMMARY_CHARS)}" for r in test_failures[:MAX_TEST_REASONS]]
     shown += [f"ci/gate check: {_one_line(r, SUMMARY_CHARS)}" for r in ci_failures[:MAX_TEST_REASONS]]
+    if takeover_summary:
+        shown.append(f"human takeover resolution landed on base:\n{redact(takeover_summary)[:3600]}")
     evidence = "\n".join(shown) or "(none recorded)"
     prompt = PROMPT.format(
         facts=json.dumps(facts, indent=1), limit=MAX_LESSONS, chars=LESSON_CHARS, fence=fence_for(evidence),
@@ -460,9 +463,10 @@ def learn(
     if result.end_reason is EndReason.NOT_LOGGED_IN:  # tried again on a later pass, with the renewed login
         raise LoginUnavailable(f"{agent.name}: the login ran out during the retrospective")
     lessons = []
+    effective_paths = tuple(numbers_.paths) or tuple(takeover_paths)
     if result.end_reason is EndReason.COMPLETED:
         lessons = parse_lessons(
-            result.final_text, scope_of(numbers_.paths), numbers_.ticket, scopes=scopes_of(numbers_.paths)
+            result.final_text, scope_of(effective_paths), numbers_.ticket, scopes=scopes_of(effective_paths)
         )
     # The lessons and the mark that the ticket has been looked back on are one transaction: a restart between
     # them would ask the model again and keep every lesson twice. A failure before this point leaves the ticket

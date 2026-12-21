@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import resource
 import subprocess
 import tarfile
@@ -373,6 +374,48 @@ class Mirror:
             if kind == "blob" and mode in modes:
                 out[path.decode("utf-8", "surrogateescape")] = blob
         return out
+
+    def find_issue_commit(
+        self, tip: str, issue_number: int, *, exclude_shas: Sequence[str] = (), max_commits: int = 80,
+        max_diff_chars: int = 3500,
+    ) -> tuple[str, list[str], str] | None:
+        """Locate the most recent commit reachable from ``tip`` (within ``max_commits``) whose message references
+        ``#<issue_number>`` as a standalone issue token and is not in ``exclude_shas``.
+
+        Returns ``(commit_sha, changed_paths, diff_excerpt)`` so retrospectives on released/exhausted tickets can
+        learn from how a human operator actually resolved and landed the fix on the base branch."""
+        if issue_number <= 0:
+            return None
+        excluded = {s.strip() for s in exclude_shas if s and s.strip()}
+        raw = self._git(
+            "log", f"-n{max(1, int(max_commits))}", "--format=%H%x1f%B%x1e", tip, ok=(0, 128)
+        ).decode("utf-8", "replace")
+        pattern = re.compile(rf"(?<![0-9A-Za-z])#{issue_number}(?![0-9])")
+        chosen_sha = ""
+        chosen_subject = ""
+        for record in raw.split("\x1e"):
+            record = record.strip()
+            if not record or "\x1f" not in record:
+                continue
+            sha, msg = record.split("\x1f", 1)
+            sha = sha.strip()
+            if not sha or sha in excluded:
+                continue
+            if pattern.search(msg):
+                chosen_sha = sha
+                chosen_subject = msg.strip().splitlines()[0][:240] if msg.strip() else ""
+                break
+        if not chosen_sha:
+            return None
+        names_raw = self._git(
+            "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "-z", chosen_sha
+        )
+        paths = sorted({p.decode("utf-8", "surrogateescape") for p in names_raw.split(b"\0") if p})
+        diff_raw = self._git(
+            "diff-tree", "-p", "-r", "-m", "--first-parent", "--no-renames", "--no-color", "--stat", chosen_sha
+        ).decode("utf-8", "replace")
+        excerpt = f"commit {chosen_sha[:12]}: {chosen_subject}\n{diff_raw}".strip()[:max_diff_chars]
+        return chosen_sha, paths, excerpt
 
     def revert_tree(self, onto: str, commit: str) -> str:
         """The tree of ``onto`` with ``commit``'s change (against its first parent) taken back out.

@@ -29,7 +29,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from autopilot.gate import context
+from autopilot.gate import context, quota
 from autopilot.gate.dream import current_memory
 from autopilot.gate.executor import is_protected
 from autopilot.gate.investigate import (
@@ -69,15 +69,18 @@ Do NOT explore files or run commands; judge solely from the ticket text below.
 Ticket: {title}
 
 Tiers:
-- "simple": copy/i18n/branding updates, single-file split/refactor, dead-code or doc cleanup, or a localized
-  1-3 file bug whose files and fix are already clear.
-- "medium": multi-file feature or refactor across contracts/backend/frontend, pagination, admin CRUD, or normal
-  API/UI changes without irreversible schema or billing redesign.
+- "simple": copy/i18n/branding updates, UI/CSS/component styling or layout tweaks, single-module or 1-5 file
+  bug fixes and refactors where the target module or mechanism is already clear, lint/gate script rules, or
+  dead-code and documentation cleanup. Most well-scoped day-to-day tickets belong here.
+- "medium": cross-layer features or refactors spanning contracts + backend + frontend together, new API
+  endpoints with state/cache coordination, or multi-module behavioural changes without irreversible schema or
+  billing redesign.
 - "complex": database migrations or irreversible schema changes, billing/money/credits/auth-security redesign,
-  cross-service production debugging needing live logs/threads, or ambiguous large epics.
+  cross-service production incidents needing live logs/threads investigation, or ambiguous multi-part epics.
 
-When the ticket could be either of two tiers, pick the higher one: a plan made by too weak a model costs a whole
-rework later, far more than a stronger analysis costs now.
+Most clear 1-5 file tickets belong in "simple"; reserve "complex" strictly for irreversible schema,
+money/auth-security redesign, live log investigation, or ambiguous epics (only when genuinely unsure on
+irreversible data, money or security boundaries between two tiers, pick the higher one).
 
 Reply with ONE JSON object and nothing else:
 {{"tier": "simple" | "medium" | "complex", "why": "<short one-line reason>"}}
@@ -436,6 +439,12 @@ class Analyst:
                 if result.end_reason is EndReason.NOT_LOGGED_IN:
                     missing.append(f"{agent.name}: not logged in")
                     break
+                if quota.hit(result):
+                    self.ledger.record(EventKind.GATE_DECISION, ticket, {
+                        "gate": STAGE, "decision": "out_of_quota", "agent": agent.name,
+                        "note": quota.words(result)[:300],
+                    })  # fmt: skip
+                    break  # fall through to the next configured backup analyst family
                 completed = result.end_reason is EndReason.COMPLETED
                 found = parse(result.final_text) if completed else None
                 if found is not None:

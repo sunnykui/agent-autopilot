@@ -77,11 +77,12 @@ from autopilot.gate.review import Reviewer
 from autopilot.gate.rooms import QueuedRooms
 from autopilot.gate.routines import Routines
 from autopilot.gate.routines import parse as parse_routines
+from autopilot.gate import tuning
 from autopilot.gate.testcheck import LIVE_DEPS_CACHE, RunCache, TestChecker, TestRules
 from autopilot.gate.verify import Environment, RoomVerifier
 from autopilot.gate.workers import ticket_lock
 from autopilot.kernel import locks
-from autopilot.kernel.config import ConfigError, Value
+from autopilot.kernel.config import ConfigError, Layer, LayerInput, Value
 from autopilot.kernel.interfaces import (
     AgentAdapter,
     Forge,
@@ -155,7 +156,10 @@ def build(path: Path) -> Gate:
         raw = tomllib.load(handle)
     validate_host(BUILTIN, raw, str(path))
     gate, team = _table(raw, "gate", ""), _table(raw, "team", "")
-    host = BUILTIN.resolve(host_layers(raw, None, Selection(), str(path))).values
+    ledger = Ledger(Path(str(gate["ledger"])))
+    tuned = tuning.effective(ledger)
+    tuning_prefix = (LayerInput(Layer.HOST, "tuning", tuned),) if tuned else ()
+    host = BUILTIN.resolve([*tuning_prefix, *host_layers(raw, None, Selection(), str(path))]).values
 
     agents_raw: dict[str, Any] = _table(raw, "agents", "")
     if isinstance(team.get("agents"), str):
@@ -195,7 +199,6 @@ def build(path: Path) -> Gate:
         raise ConfigError("team.triagers: a list of agent names")
     triagers = [agent(str(name)) for name in named_triagers]
 
-    ledger = Ledger(Path(str(gate["ledger"])))
     mirrors_dir = Path(str(gate["mirrors"]))
     mirror_cache: dict[str, Mirror] = {}
 
@@ -221,7 +224,10 @@ def build(path: Path) -> Gate:
 
     repos: dict[str, RepoConfig] = {}
     per_repo: dict[str, Mapping[str, Value]] = {}
-    base_layers = {name: host_layers(raw, name, Selection(), str(path)) for name in _table(raw, "repos", "")}
+    base_layers = {
+        name: [*tuning_prefix, *host_layers(raw, name, Selection(), str(path))]
+        for name in _table(raw, "repos", "")
+    }
 
     def number(values: Mapping[str, Value], key: str) -> int:
         value = values[key]
@@ -511,7 +517,9 @@ def build(path: Path) -> Gate:
         except ForgeTemporaryError:
             return  # keep the last known configuration (held if there is none yet)
         decisions = {
-            risk: _policy_decision(mirror(name), tip, raw, name, risk, str(path), confirmed_dir)
+            risk: _policy_decision(
+                mirror(name), tip, raw, name, risk, str(path), confirmed_dir, tuning_values=tuning.effective(ledger)
+            )
             for risk in (None, "high")
         }
         normal, risky = decisions[None], decisions["high"]
@@ -530,10 +538,16 @@ def build(path: Path) -> Gate:
     approval = _table(gate, "approvals", "gate")
     signers = Path(str(approval["signers"])) if "signers" in approval else None
     report = _table(gate, "report", "gate")
+    def live_host_option(key: str) -> Value:
+        cur_tuned = tuning.effective(ledger)
+        prefix = (LayerInput(Layer.HOST, "tuning", cur_tuned),) if cur_tuned else ()
+        return BUILTIN.resolve([*prefix, *host_layers(raw, None, Selection(), str(path))]).values[key]
+
     reports = Reports(
         ledger, flow, channel, clock=_now, delivery=delivery,
         pin_days=int(report.get("pin_days", 3)), hour=int(report.get("hour", 9)),
         weekday=int(report.get("weekday", 0)),
+        live_option=live_host_option,
     )  # fmt: skip
     return Gate(
         flow, ledger, rooms, refresh, tuple(reviewers), delivery, Approvals(ledger, signers), reports,
@@ -553,10 +567,7 @@ def build(path: Path) -> Gate:
             repos=lambda: sorted(repos),
             base_branch=lambda r: repos[r].base_branch,
             snapshot_bytes=lambda r: number(per_repo[r], "snapshot.max_bytes"),
-            busy=lambda: (
-                pressure.busy() is not None
-                or any(locks.is_held(ticket_lock(ledger, t)) for t in ledger.tickets())
-            ),
+            busy=lambda: referee_busy(pressure.busy, ledger),
             host_id=host_id or "local",
             min_new_lessons=number(host, "retro.dream_min_lessons"),
             timeout_seconds=60 * number(host, "retro.dream_max_minutes"),
@@ -786,7 +797,7 @@ def _policy_file(repo: str) -> str:
 
 def _policy_decision(
     mirror: Mirror, tip: str, host_raw: Mapping[str, object], repo: str, risk: str | None, label: str,
-    confirmed_dir: Path | None,
+    confirmed_dir: Path | None, *, tuning_values: Mapping[str, Value] | None = None,
 ) -> PolicyDecision:  # fmt: skip
     """What the repository runs with, for one risk class.
 
@@ -796,7 +807,8 @@ def _policy_decision(
     if _has_priority_overrides(host_raw, repo):
         raise ConfigError("priority overrides are not supported yet; remove them or wait for that version")
     selection = Selection(risk=risk)
-    layers = host_layers(host_raw, repo, selection, label)
+    prefix = (LayerInput(Layer.HOST, "tuning", tuning_values),) if tuning_values else ()
+    layers = [*prefix, *host_layers(host_raw, repo, selection, label)]
     confirmed_path = confirmed_dir / _policy_file(repo) if confirmed_dir is not None else None
     confirmed_raw = read_toml(confirmed_path) if confirmed_path is not None and confirmed_path.is_file() else None
     blob = mirror.file_blob(tip, POLICY_PATH)
