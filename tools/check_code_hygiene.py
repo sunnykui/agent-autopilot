@@ -40,8 +40,8 @@ def check_tree(pkg_root: Path) -> list[str]:
 
 
 def main() -> int:
-    v2_root = Path(__file__).resolve().parent.parent
-    problems = check_tree(v2_root / "autopilot")
+    root = Path(__file__).resolve().parent.parent
+    problems = check_tree(root / "autopilot")
     for line in problems:
         print(line, file=sys.stderr)
     return 1 if problems else 0

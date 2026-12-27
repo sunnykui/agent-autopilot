@@ -1,4 +1,6 @@
-# v2 交接文件
+# 交接文件
+
+> 2026-12-27：仓库只保留当前版本，代码从 `v2/` 移到根目录，`master` 是唯一分支，从 `master` 部署。下文早于这一天的记录里提到的 v1、旧分支和已删文档（DESIGN、PLAN、reviews、research 等）只在 git 历史里。
 
 > 更新：2026-12-08 深夜（提速与去阻塞一批，见同名一节）。2026-12-08（免人工选项与两台主机一起接单已实现，见“免人工 + 两台主机”一节）。2026-12-07：v2 已接管、v1 已停；v1 经验对照表 226 行无“计划中”；三方对抗审查的发现已修完。分支 `sunnykui/v2-first-principles`。规范只看 [`SPEC.md`](SPEC.md)。
 
@@ -35,22 +37,22 @@
 | 3.0 实测一、二 | 通过 | 见“实测记录” |
 | 3.0 实测三、四（续期） | 不做：主人定了共用现有登录，系统不替它续期 | 见“已定的事” |
 | 3.0 实测五（agy） | 没做；第一版不接 agy | 见“已定的事” |
-| 3.1 内核骨架 | 完成 | `v2/autopilot/kernel/`：配置分层与校验、真实配置项登记表（`options.py`）、策略收紧与放宽判定、状态机、账本、插件接口；`v2/autopilot/settings.py` 读宿主机配置和仓库策略文件；`python -m autopilot config show|check|describe` |
-| 3.2 各系统身份 | 完成 | `v2/install/`：7 个用户、启动器、登录同步与交接 |
-| 3.3 写执行器与 broker | 完成（代码托管一侧是假实现，真实 GitHub 插件属第 4 步） | `v2/autopilot/gate/` |
+| 3.1 内核骨架 | 完成 | `autopilot/kernel/`：配置分层与校验、真实配置项登记表（`options.py`）、策略收紧与放宽判定、状态机、账本、插件接口；`autopilot/settings.py` 读宿主机配置和仓库策略文件；`python -m autopilot config show|check|describe` |
+| 3.2 各系统身份 | 完成 | `install/`：7 个用户、启动器、登录同步与交接 |
+| 3.3 写执行器与 broker | 完成（代码托管一侧是假实现，真实 GitHub 插件属第 4 步） | `autopilot/gate/` |
 | 3.4 过关探测 | 完成 | 上表 |
 
-怎么跑检查：`cd v2 && MYPY=<mypy 路径> RUFF=<ruff 路径> ./check.sh`。运行机上这两个工具装在 `~/.cache/agent-work/ap2/venv/bin/`。
+怎么跑检查：`MYPY=<mypy 路径> RUFF=<ruff 路径> ./check.sh`。运行机上这两个工具装在 `~/.cache/agent-work/ap2/venv/bin/`。
 
 怎么跑探测（运行机）：
 
 ```
-sudo v2/install/probe_identities.sh ap2
-sudo -u ap2-gate python3 -I - ap2 < v2/install/probe_launcher.py
-sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
+sudo install/probe_identities.sh ap2
+sudo -u ap2-gate python3 -I - ap2 < install/probe_launcher.py
+sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < install/probe_flow.py
 ```
 
-改了 `v2/install/launch.py` 或 `v2/autopilot/` 之后，探测前要重装：`sudo install -m 755 v2/install/launch.py /usr/local/libexec/autopilot-launch`、`sudo v2/install/app.sh install /opt/ap2/app`。
+改了 `install/launch.py` 或 `autopilot/` 之后，探测前要重装：`sudo install -m 755 install/launch.py /usr/local/libexec/autopilot-launch`、`sudo install/app.sh install /opt/ap2/app`。
 
 ## 成本预检、暂停联动、生成物自愈与 meme-sticker 真机验收闭环（2026-12-20，双机已部署）
 
@@ -118,19 +120,19 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
   - CI：汇总型检查的失败子任务日志按“错误行 + 上下文”摘录并放在末尾；依赖服务额度用尽 / 429 的检查按递增等待重试，不再返工。
 - meme-sticker 配置（两台，`host.toml.bak-20261218-context`）：`context.rules = ["AGENTS.md", "docs/agent/code.md", "docs/knowledge/pitfalls.md"]`，`context.rubrics = [".github/review-rubrics/*.md"]`。videoclaw 没有审查规则目录，默认的 `AGENTS.md` 已覆盖，无需配置。
 - 检查：全量 1816 个测试通过；mypy、ruff 与基线持平（mypy 9 条、ruff 13 条都是原有的）。
-- 回滚：两台检出 `08aa289` 跑 `sudo v2/install/app.sh install /opt/ap2/app`，并恢复上面两份 `.bak-20261218-*`。
+- 回滚：两台检出 `08aa289` 跑 `sudo install/app.sh install /opt/ap2/app`，并恢复上面两份 `.bak-20261218-*`。
 - 衡量：一次通过率（写一次就合并、无返工的单占比）与每张合并单的花费，按 7 天同口径对比。
 
 ## 自动处置影子（2026-12-17，`d6aa580` + `de3befa`，两台已部署，只开 meme-sticker）
 
 主人 2026-12-17 同意“让 v2 无人时自己放行”的方案，先跑影子：只记录“本会怎么做”，不少等一次人、不少要一次签名、不多合并一个 PR。
 
-- 代码：`v2/autopilot/gate/autonomy.py`（反例清单在模块文档串，逐条有测试 `v2/tests/test_autonomy_shadow.py`）；每轮调度在 `_pass` 末尾调用；日报 ③ 多一节“自动处置影子”。
+- 代码：`autopilot/gate/autonomy.py`（反例清单在模块文档串，逐条有测试 `tests/test_autonomy_shadow.py`）；每轮调度在 `_pass` 末尾调用；日报 ③ 多一节“自动处置影子”。
 - 受保护路径（wake `approval:`）：路径分级、削弱词、改动行数、工单是否点名、密钥扫描、审查家数、供应链，全过才请一家没写过这个 head 的模型做四问裁判；记 gate decision `autoapprove`（`shadow_allow` / `shadow_deny`，带 head、路径、各项检查、裁判与家族、原始答复、策略版本）。同一 head 只判一次，每仓库每 24 小时最多 `autonomy.shadow_daily_limit` 次（默认 10），裁判一次一个、在线程里跑，费用记在无工单名下（`for` 字段指向工单）。
 - 等人工单（wake `owner:`）：不调模型，按暂停原因归类为挂起等前置 / 自动续跑 / 摘出留言 / 提问后摘出 / 等资源 / 仍需人；每次暂停记一条 gate decision `dispose`。
 - 开关（主机配置，按仓库）：`autonomy.rules_auto`、`autonomy.owner_waits` 取 off / shadow / on，默认 off；本版本把 on 当 shadow 并在日志写明“on 尚未启用”。
 - 裁判只在主机不忙且没有任何工单锁被持有（没有真实工单在跑）时启动（`referee_busy`）。`wiring.py` 里 dreamer 的 `busy=lambda: pressure.busy() is not None ...` 同样问题（`HostPressure.busy()` 不忙时返回 `""`，`is not None` 恒为真，dreamer 因此从不运行），未修，待所有者决定：修了会让 dreamer 从此开始在线上运行。
-- 部署记录（2026-12-17）：两台都用 `app.sh` 安装（`FORCE_DRIFT=1`：`/opt/ap2/app` 是在 12-15 手工换成 `236c248` 的，和安装记录不一致但与 `236c248` 逐文件相同，没有丢改动）；原 `/opt/ap2/app/autopilot.bak-*` 与安装前的线上副本另存在 `/opt/ap2/app-bak-preserved-20261217/`。两台 `host.toml` 只在 `[repos."one2x-ai/meme-sticker".options]` 加了三行（rules_auto / owner_waits = shadow，daily_limit = 10），备份 `host.toml.bak-20261217`；再跑一次 `app.sh` 等空闲重启读入。回滚：两台检出 `236c248` 跑 `sudo FORCE_DRIFT=1 v2/install/app.sh install /opt/ap2/app`，并恢复 `host.toml.bak-20261217`（只关影子：三行改 off 或删掉后重启即可）。
+- 部署记录（2026-12-17）：两台都用 `app.sh` 安装（`FORCE_DRIFT=1`：`/opt/ap2/app` 是在 12-15 手工换成 `236c248` 的，和安装记录不一致但与 `236c248` 逐文件相同，没有丢改动）；原 `/opt/ap2/app/autopilot.bak-*` 与安装前的线上副本另存在 `/opt/ap2/app-bak-preserved-20261217/`。两台 `host.toml` 只在 `[repos."one2x-ai/meme-sticker".options]` 加了三行（rules_auto / owner_waits = shadow，daily_limit = 10），备份 `host.toml.bak-20261217`；再跑一次 `app.sh` 等空闲重启读入。回滚：两台检出 `236c248` 跑 `sudo FORCE_DRIFT=1 install/app.sh install /opt/ap2/app`，并恢复 `host.toml.bak-20261217`（只关影子：三行改 off 或删掉后重启即可）。
 - 顺带修了 `autopilot ticket hold` 的 `AttributeError: 'PosixPath' object has no attribute 'lock_path'`。
 
 ## 免人工 + 两台主机一起接单（2026-12-08）
@@ -247,7 +249,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 **第二单（issue #6，2026-12-06）暴露审查过严**：6 轮审查才合并（PR #7，`caaab0d`），写手花 0.93 美元，Codex 审查约 44 万 token；改动从 9 行长到 26 行，增加的主要是审查员要求的极端输入处理（特殊浮点值等），不是 issue 要的。由此做了两件事：审查提示按“现实输入、issue 和周边代码的约定”定严重度，每条阻断意见必须写出具体输入和后果；每条意见带类别（正确性、测试、范围、边界、复杂度、安全、其他），供复盘统计。
 
-**审查员考卷**（`autopilot exam`，SPEC §5.3）：一组已知答案的改动，量每个审查员的检出率和误报率。公开种子集 `v2/install/exam_seed.py`：一个小商店代码库，6 道缺陷题（分页偏移、折扣符号、权限恒真、SQL 注入、缓存过期反了、路径穿越）、5 道正确改动的对照题（另有 2 道旧对照题因为没带测试，已改）。每题在全新审查间、独立的一次性账本里跑；判卷要求阻断意见落在答案文件上，**并且**说中答案的关键词之一，否则记“其他缺陷”不算检出；一题出错记“故障”，不丢整卷。考卷和调度器共用一把锁，不会同时跑。
+**审查员考卷**（`autopilot exam`，SPEC §5.3）：一组已知答案的改动，量每个审查员的检出率和误报率。公开种子集 `install/exam_seed.py`：一个小商店代码库，6 道缺陷题（分页偏移、折扣符号、权限恒真、SQL 注入、缓存过期反了、路径穿越）、5 道正确改动的对照题（另有 2 道旧对照题因为没带测试，已改）。每题在全新审查间、独立的一次性账本里跑；判卷要求阻断意见落在答案文件上，**并且**说中答案的关键词之一，否则记“其他缺陷”不算检出；一题出错记“故障”，不丢整卷。考卷和调度器共用一把锁，不会同时跑。
 
 | 审查提示 | Claude 检出 / 误报 | Codex 检出 / 误报 |
 |---|---|---|
@@ -284,7 +286,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 ## 第 5 步（2026-12-06）
 
-**做了什么**：合并之后由闸门把主干交付到 Dev，再到生产（SPEC §6）。代码 `v2/autopilot/gate/delivery.py`（交付控制器）、`gate/features.py`（功能地图）、`gate/verify.py`（验证间里跑 Dev 端到端脚本和生产签名模板）、`plugins/build_archive.py`（构建器）、`plugins/deliver_gitops.py`（GitOps 部署驱动）。
+**做了什么**：合并之后由闸门把主干交付到 Dev，再到生产（SPEC §6）。代码 `autopilot/gate/delivery.py`（交付控制器）、`gate/features.py`（功能地图）、`gate/verify.py`（验证间里跑 Dev 端到端脚本和生产签名模板）、`plugins/build_archive.py`（构建器）、`plugins/deliver_gitops.py`（GitOps 部署驱动）。
 
 - 每个目标同时最多一个批次（发布或回滚），状态全部是账本事实；每次写部署都是一条意图，前提条件是闸门自己上次写的版本，目标声明了别的版本就冻结（“外部”），绝不覆盖别人的部署。
 - Dev 跑整张功能地图的端到端脚本；生产只跑主人签名的模板（改动涉及的功能 + 基线），而且回答必须报出是哪个版本在答，否则算“说不清”。说不清会重试，到期限按未验证处理：回滚并通知主人。
@@ -293,7 +295,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 - 工单按“已部署 → Dev 已验证 → 生产已验证”推进，生产验证后闸门关 issue（每轮重新推算，崩溃不丢）。
 - 主人命令：`autopilot delivery status`；解冻和接受外部版本第 6 步起改为签名批准（`autopilot approve ask release|adopt …`），下一轮调度生效。
 
-**测试仓库上的环境**：`ap2-testenv` 用户下两个 systemd 服务 `ap2-testenv@dev`（18101）、`ap2-testenv@prod`（18201），各自盯部署仓库 `/var/lib/ap2/delivery/deploy.git` 里的 `dev.json`/`prod.json`，迁移记录在端口 +1。安装 `sudo v2/install/testenv/install.sh`，撤掉加 `remove`。主人执行迁移：`sudo -u ap2-testenv python3 /usr/local/libexec/ap2-testenv.py migrate --env dev --state /var/lib/ap2/testenv/dev --stdin NAME < migrations/NAME`（单事务、重复执行跳过）。
+**测试仓库上的环境**：`ap2-testenv` 用户下两个 systemd 服务 `ap2-testenv@dev`（18101）、`ap2-testenv@prod`（18201），各自盯部署仓库 `/var/lib/ap2/delivery/deploy.git` 里的 `dev.json`/`prod.json`，迁移记录在端口 +1。安装 `sudo install/testenv/install.sh`，撤掉加 `remove`。主人执行迁移：`sudo -u ap2-testenv python3 /usr/local/libexec/ap2-testenv.py migrate --env dev --state /var/lib/ap2/testenv/dev --stdin NAME < migrations/NAME`（单事务、重复执行跳过）。
 
 **过关证据**（回执在运行机 `~/.cache/agent-work/ap2/receipts/`，不入库）：
 
@@ -306,7 +308,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 | 额外：版本起不来 | 主人接受外部版本后，起不来的版本被再次发出：超时 → 回滚成功 → 有外部提交，说不清是谁 → 冻结并暂停合并；主人解冻后发布修复版本 |
 | 迁移交主人 | issue #15（需要一张新表）：写手开 PR #16，全部检查通过，闸门在合并前停下通知主人。主人合并、在 Dev 执行迁移 → Dev 自动解冻、部署、验证；生产同样冻结等待 → 主人执行 → 自动部署、验证、关单（14:29:28 UTC） |
 
-演练工具 `v2/install/drills/drill.py`：只对路径里带 `drill` 的账本工作，能直接造“已合并的工单”、跑一轮（可选写入后立即崩溃）、接受、解冻、查看。
+演练工具 `install/drills/drill.py`：只对路径里带 `drill` 的账本工作，能直接造“已合并的工单”、跑一轮（可选写入后立即崩溃）、接受、解冻、查看。
 
 **演练和真实运行抓到并已修的缺陷**（各有先红后绿的测试）：
 
@@ -367,7 +369,7 @@ sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < v2/install/probe_flow.py
 
 #21 被接下后停在“等资源”：Claude 登录剩余有效期 3690 秒，不够一次运行要的 3900 秒。这是第一版“系统不替主人续期”的设计（见“已定的事”），之前没用真的短寿命凭据实测过，这次是真机证据。等主人自己的会话续期后它会继续。实测：08:46 登录续期后自动继续，08:46:48 开 PR（#23），08:47:25 合并，dev 08:47、prod 08:48 都在合并提交 `5b316ca` 上验证通过（`delivery status`），全程无人工。
 
-**调度器改为系统服务**（`v2/install/service.sh`，2026-12-06）：之前调度器靠一个会话里的后台命令运行，到了 2 小时上限就被停掉（10:44 停过一次）。现在是 systemd 服务 `autopilot-gate`，开机自启，以闸门用户运行，日志在 `journalctl -u autopilot-gate`。崩溃后 1 分钟重启；10 分钟内 5 次起不来就停在“失败”，不无限重试；另一个调度器占着账本锁（退出码 75）时不重试。`app.sh install` 装完代码会自动重启它，并等 15 秒确认新代码跑住，否则报错。安装前检查：代码目录每个文件和配置文件都只有 root 能改，配置先以闸门用户身份校验通过。真机验证：强杀后 60 秒自己回来；重装后换了新进程；锁被占时停在 failed、0 次重试；改坏权限的代码副本被拒。两家复审（Codex + 全新 Claude 子代理）提出的 6 个问题都已修（同名组、只查顶层目录、重装重启匹配不准、永久失败无限重试、锁冲突反复重试、停止时只杀主进程）。
+**调度器改为系统服务**（`install/service.sh`，2026-12-06）：之前调度器靠一个会话里的后台命令运行，到了 2 小时上限就被停掉（10:44 停过一次）。现在是 systemd 服务 `autopilot-gate`，开机自启，以闸门用户运行，日志在 `journalctl -u autopilot-gate`。崩溃后 1 分钟重启；10 分钟内 5 次起不来就停在“失败”，不无限重试；另一个调度器占着账本锁（退出码 75）时不重试。`app.sh install` 装完代码会自动重启它，并等 15 秒确认新代码跑住，否则报错。安装前检查：代码目录每个文件和配置文件都只有 root 能改，配置先以闸门用户身份校验通过。真机验证：强杀后 60 秒自己回来；重装后换了新进程；锁被占时停在 failed、0 次重试；改坏权限的代码副本被拒。两家复审（Codex + 全新 Claude 子代理）提出的 6 个问题都已修（同名组、只查顶层目录、重装重启匹配不准、永久失败无限重试、锁冲突反复重试、停止时只杀主进程）。
 
 **登录等待改快，并且不再耗写手次数**（2026-12-06，#24 实测发现）：登录在 16:59 续期，同步在 17:01 带过去，但 #24 在 16:55 检查时登录剩余不够，被排到 30 分钟后才重试。现在：某个代理登录不可用（或写手报“没登录”）时，头 1 小时每 5 分钟试一次（登录每 5 分钟同步一次）；之后按原来的 30 分钟节奏，并且只通知主人一次，工单继续等，不转人工。按代理分别计数，确实拿到登录才清零。另外修了一个已有的毛病：工作间被占或登录不可用时，写手根本没跑起来，却被算作一次写手运行（上限 10 次）；现在会退回。已知且接受：每次重试会先准备工作间、再由代理检查登录，所以头 1 小时最多多做 12 次准备。单家复审两轮，提出的问题（重复准备无上限、配置写错就永远等且没人知道、计数被别的代理清零、注释错位）都已修。之后 #24 在调度器服务下 17:27 合并（`a395bfa`），dev 和 prod 都在该提交上验证通过，issue 已自动关闭，全程无人工。
 
@@ -441,7 +443,7 @@ Codex 和全新的 Claude 再各复核一遍：恢复、巡检已修；另有三
 - root 的定时器（`autopilot-sync-logins.timer`，每 5 分钟）把主人现有登录文件里白名单字段拷进保管用户的种子目录；每个登录一个文件，登录内容和过期时间在同一个文件里原子替换。
 - **刷新令牌不发**：Claude 的整项去掉，Codex 的置空（Codex 要求字段存在）。房间里的 CLI 因此续不了期，也就换不掉主人自己和 v1 正在用的登录。两家在这种登录下各真实调用成功一次。
 - 闸门只能说“把某个登录交给某次运行”，由启动器把种子内容直接写进那次运行的家目录（先写临时文件再改名），内容不经过闸门。剩余有效期不够时返回“暂时不可用”（闸门记“等资源”）。执行间和保管用户自己领不到登录（安装器和启动器两处都拒）。
-- 运行机上多出：`/usr/local/libexec/autopilot-sync-logins`、`/etc/autopilot/logins.json`、`/etc/autopilot/logins-spec.json`、systemd 的 `autopilot-sync-logins.{service,timer}`、`/var/lib/ap2/custodian/seeds/`、`/opt/ap2/app`（闸门代码，root 所有）。撤掉：`sudo v2/install/logins.sh remove`，然后按“启动器”一节的顺序。
+- 运行机上多出：`/usr/local/libexec/autopilot-sync-logins`、`/etc/autopilot/logins.json`、`/etc/autopilot/logins-spec.json`、systemd 的 `autopilot-sync-logins.{service,timer}`、`/var/lib/ap2/custodian/seeds/`、`/opt/ap2/app`（闸门代码，root 所有）。撤掉：`sudo install/logins.sh remove`，然后按“启动器”一节的顺序。
 - 已知边界：闸门能在房间里跑任意命令，所以它其实读得到已交进房间的登录；闸门本来就持有更大的凭据，这里不把“闸门读不到模型登录”当作安全边界。“有效期不够返回暂时不可用”这条路径没有用真的短寿命种子探测过（只测了参数校验）。
 
 ## 实测记录
@@ -468,16 +470,16 @@ Codex 和全新的 Claude 再各复核一遍：恢复、巡检已修；另有三
 **各系统身份（2026-12-06，主人授权后在运行机上执行）**
 
 - 建了 7 个系统用户，前缀 `ap2`：`ap2-gate`、`ap2-work`、`ap2-exec`、`ap2-review`、`ap2-verify-dev`、`ap2-verify-prod`、`ap2-custodian`。家目录在 `/var/lib/ap2/<角色>`，权限 700；各自只在自己的组里，没有登录 shell，没有写任何 `sudoers`。没有改 v1 的用户、目录和定时任务。
-- 命令：`sudo v2/install/identities.sh create ap2`。检查：`v2/install/identities.sh check ap2`。要全部删掉：`sudo v2/install/identities.sh remove ap2`。
-- 隔离探测：`sudo v2/install/probe_identities.sh ap2 /var/lib/ap2 <安装者的家目录>`。每个用户以真实身份去列、读、改写、新建另外 6 个用户家目录里的文件，给对方进程发信号、读对方进程的环境变量，再试 `sudo` 和进入安装者的家目录，共 266 次尝试，全部被拦。探测自身有效性验证过：故意把一个家目录改成 755 后探测报出 6 处泄漏，改回后恢复为 0。
+- 命令：`sudo install/identities.sh create ap2`。检查：`install/identities.sh check ap2`。要全部删掉：`sudo install/identities.sh remove ap2`。
+- 隔离探测：`sudo install/probe_identities.sh ap2 /var/lib/ap2 <安装者的家目录>`。每个用户以真实身份去列、读、改写、新建另外 6 个用户家目录里的文件，给对方进程发信号、读对方进程的环境变量，再试 `sudo` 和进入安装者的家目录，共 266 次尝试，全部被拦。探测自身有效性验证过：故意把一个家目录改成 755 后探测报出 6 处泄漏，改回后恢复为 0。
 
 **启动器（2026-12-06）**
 
 闸门用户唯一的提权入口：一条 `sudoers` 规则，只允许它运行 `/usr/local/libexec/autopilot-launch`。启动器只做五件事：`create`（建一次性家目录）、`run`（以某个角色用户身份在独立控制组里跑一条命令）、`destroy`（杀掉残留并销毁目录）、`list`（列出现存的运行，闸门崩溃后用来清理）、`login`（把一个模型登录交进某次运行，见“登录交接”）。它不以 root 或闸门身份跑任何东西，也不读调用方指定的任何文件；文件进出走 stdin 和 stdout，由角色用户自己处理。
 
-- 运行机上装了：`/usr/local/libexec/autopilot-launch`、`/etc/autopilot/launcher.json`、`/etc/sudoers.d/autopilot-ap2`、`/var/lib/ap2/runs/`、`/opt/ap2/bin/`（两家模型 CLI 的可执行文件）。撤掉：先 `sudo v2/install/launcher.sh remove ap2`，再 `sudo v2/install/identities.sh remove ap2`。
+- 运行机上装了：`/usr/local/libexec/autopilot-launch`、`/etc/autopilot/launcher.json`、`/etc/sudoers.d/autopilot-ap2`、`/var/lib/ap2/runs/`、`/opt/ap2/bin/`（两家模型 CLI 的可执行文件）。撤掉：先 `sudo install/launcher.sh remove ap2`，再 `sudo install/identities.sh remove ap2`。
 - 每次运行里：只看得到自己的一次性家目录（同一角色的并行运行也互相看不到）；系统目录只读；看不到别的进程；用不了 `sudo`；连不到系统总线；连不到云主机的元数据服务；有进程数和内存上限；命令一退出或超时，整个控制组被杀。执行间同一时间只允许一个运行。
-- 真实探测：`sudo -u ap2-gate python3 -I - ap2 < v2/install/probe_launcher.py`，以真实的闸门用户身份走真实的 `sudoers` 规则，现在 75 项全过。Claude 和 Codex 在这个沙箱里各真实调用成功一次。
+- 真实探测：`sudo -u ap2-gate python3 -I - ap2 < install/probe_launcher.py`，以真实的闸门用户身份走真实的 `sudoers` 规则，现在 75 项全过。Claude 和 Codex 在这个沙箱里各真实调用成功一次。
 - 审查：Codex（`gpt-6.2-astra` 快速）和全新上下文的 Claude 各审一轮，Codex 再复核一轮修复；提出的问题都已修并加了探测。**第二轮修复之后没有再送审。**
 - 审查发现并已处理的一件要紧事：这台云主机挂着云角色，任何本机进程都能从元数据服务拿到它的临时凭据。v2 的运行里已经封掉。
 
@@ -614,7 +616,7 @@ v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T
 
 ## v1 经验对照与三方审查（2026-12-07）
 
-- **对照表**：`v2/tests/v1_lessons.toml` 226 行：covered 194、dropped 32（写明理由，其中 7 行为主人 2026-12-07 拍板）、owner_decision 0、planned 0；`tests/test_v1_lessons.py` 要求永远没有 planned 行，covered 行必须指向存在的测试。
+- **对照表**：`tests/v1_lessons.toml` 226 行：covered 194、dropped 32（写明理由，其中 7 行为主人 2026-12-07 拍板）、owner_decision 0、planned 0；`tests/test_v1_lessons.py` 要求永远没有 planned 行，covered 行必须指向存在的测试。
 - **补上的能力**（细节见 SPEC“评审通过后的变更”2026-12-07 各行）：开工前分析（三家模型依次）、读评论与链接与附件图片、基础分支自动同步、半成品接力与种子、CI 与审查轮次规则、额度等待、端到端测试要求与上线后修复、环境类故障退避、质量刹车与主机体检、执行间条数可配、房间低优先级。
 - **三方对抗审查**：同一批改动分三片（流转与状态 / 链接、额度、审查、CI / 主机与安全），Codex（GPT-6.2 Sol）、Claude、Gemini（4 Carbon High）各审三片。Codex 39 条、Claude 18 条、Gemini 42 条；逐条核实后真问题都先写失败测试再修，驳回的写明理由（如基础分支同步按机械差异决定是 SPEC §5.1 的设计）。合并后全量检查通过。
 - **已知未做**：验收回执还不核对评论作者（Forge 评论不带作者）；转给主人那一刻若崩溃提醒可能丢一次；上线后修复的 PR 若只改应用代码而测试已在前一个 PR 合并，端到端测试检查可能误退回（未验证）；依赖缓存键不跟随指向 `cache_inputs` 之外的符号链接内容。
@@ -677,7 +679,7 @@ v1 实际承担的事（只读调查结论）：5 个 issue 项目（videoclaw T
 | 封顶提前到第 2 轮，不许另造更窄边界 | 做了 | 改到第 3 轮后 #304 仍耗 6 轮 |
 | 紧急通知只留三类 | 已经如此 | 核对 `urgent=True` 的 5 处：迁移、不可逆、主人合并、签名批准、登录长时间断 |
 | 改 issue 后自动重新分析 | 做了 | 之前必须签名恢复；只对被分析拦下的单，分析仍然重新判 |
-| Mac 一条命令签名 | 做了 `v2/tools/approve_remote.sh` | 本机用真实网关走通“申请”一步 |
+| Mac 一条命令签名 | 做了 `tools/approve_remote.sh` | 本机用真实网关走通“申请”一步 |
 | Codex 取消加速档、审查顺序改成 Claude/agy/Codex | 不做 | videoclaw 的 38 次审查里 35 次是 Codex，花 3.38 美元；agy 2 次花 10.19 美元。省不了钱，还会让主审查员变慢或换成更贵的 |
 | 两条执行通道、`slots.max=2`、仓库级负载 1.8 | 不做 | 负载来自测试，刚合成一条通道；负载门只拦写手；仓库层按设计不能设主机上限 |
 | `limits.max_rounds=3`、`max_writer_runs=5` | 不做 | 会让更多单“用完轮数”去找主人，与少打扰相反；封顶已在收敛 |

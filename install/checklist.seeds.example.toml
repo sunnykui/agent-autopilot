@@ -1,4 +1,4 @@
-# Repository-specific checklist seeds (SPEC §7, docs/v2/V1_LESSONS_TRIAGE.md "candidates").
+# Repository-specific checklist seeds (SPEC §7).
 #
 # The built-in seeds (v1's seven rules and four generic candidates) need no file. What belongs to one repository
 # only, such as a convention that repository enforces, is written here and installed for that repository:

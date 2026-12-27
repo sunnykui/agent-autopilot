@@ -1,4 +1,4 @@
-"""The checklist entries v1's 102 pitfalls came down to (``docs/v2/V1_LESSONS_TRIAGE.md``), as repo..."""
+"""The checklist entries 102 recorded pitfalls came down to, as repo..."""
 
 from __future__ import annotations
 
