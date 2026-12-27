@@ -64,8 +64,9 @@ TARGETS = ("text", "label", "role", "placeholder", "testid", "css")
 _WORDS_JS = """el => {
   const words = [];
   for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-    const acts = node === el || node.matches('a,button,summary,label,[onclick],[role=button],[role=link],[role=menuitem],[role=tab],'
-                                       + '[role=switch],[role=checkbox],[role=option]');
+    const controls = 'a,button,summary,label,[onclick],[role=button],[role=link],[role=menuitem],[role=tab],'
+      + '[role=switch],[role=checkbox],[role=option]';
+    const acts = node === el || node.matches(controls);
     if (acts) words.push(node.innerText, node.getAttribute('aria-label'), node.getAttribute('title'), node.value);
   }
   return words.filter(w => typeof w === 'string').join(' ');
