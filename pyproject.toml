@@ -1,0 +1,26 @@
+[project]
+name = "agent-autopilot"
+version = "2.0.0.dev0"
+description = "Turns an assigned issue into a verified production release, with the owner involved only where it matters."
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["autopilot", "tools", "tests"]
+mypy_path = "install"  # install/service_check.py is imported by its test
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["SIM115"]
+# Canned code-host answers read better one per line.
+"tests/test_forge_github.py" = ["SIM115", "E501"]
+"tests/test_testcheck.py" = ["SIM115", "E501"]
+"tests/test_flow.py" = ["SIM115", "E501"]
