@@ -66,6 +66,8 @@ MAX_DEFERRED = 6  # tickets with deferred follow-ups
 MAX_DEFERRED_ITEMS = 3  # follow-ups shown per ticket
 MAX_NOTICE_SUBJECTS = 15
 MAX_NOTICE_ITEMS = 3  # notices shown per subject
+LEAK_DAYS, LEAK_WEEKS = 7, 4  # a merge is judged once it is this many days old; merges of this many weeks count
+MAX_LEAKS = 6  # leaked tickets named in the patrol
 MAX_BURNING = 5  # tickets listed that spent money and never opened a pull request
 MAX_FINISHED = 40  # tickets listed as finished in the last day
 DEFERRED = "deferred_followups"  # a ticket's follow-ups the review let wait (a list of strings; absent: none)
@@ -157,6 +159,8 @@ class Reports:
     pin_days: int = 3
     hour: int = 9  # local hour after which the day's report goes out
     weekday: int = 0  # the patrol runs with the report of this day (0 = Monday)
+    # repo, since -> its tickets whose merge was reverted since then (None: the history could not be read)
+    reverts: Callable[[str, float], set[str] | None] | None = None
 
     def run_once(self) -> None:
         """Send the daily report (and on the patrol day the weekly patrol) once, after ``hour``."""
@@ -678,6 +682,48 @@ class Reports:
                 out.append(f"{ticket}：{usd:.2f} USD，至今没有 PR（现在 {self.ledger.ticket(ticket).state.value}）")
         return out
 
+    def _leaks(self, now: float) -> list[str]:
+        """SPEC §2: of the merges old enough to judge, how many were reverted, reopened or failed the live check
+        within ``LEAK_DAYS`` of merging. A ticket counts once, from its first merge (later merges are its fixes)."""
+        newest, oldest = now - LEAK_DAYS * DAY, now - (LEAK_DAYS + LEAK_WEEKS * 7) * DAY
+        merged: dict[str, float] = {}
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            if event.payload.get("to") == "merged" and event.ticket_id is not None:
+                merged.setdefault(event.ticket_id, event.ts)
+        judged = {t: at for t, at in merged.items() if oldest <= at <= newest}
+        if not judged:
+            return [f"还没有已满 {LEAK_DAYS} 天的合并"]
+        causes: dict[str, list[str]] = defaultdict(list)
+        for ticket, at in judged.items():
+            for event in self.ledger.events(ticket_id=ticket):
+                if not at < event.ts <= at + LEAK_DAYS * DAY:
+                    continue
+                if event.kind is EventKind.FACT and event.payload.get("acceptance_failed"):
+                    causes[ticket].append("线上验收失败")
+                elif event.kind is EventKind.TICKET and event.payload.get("reopened"):
+                    causes[ticket].append("重新打开")
+        repos = {t: self.ledger.ticket_repo(t) for t in judged}
+        unread = []
+        for repo in sorted(set(repos.values())):
+            found = self.reverts(repo, oldest) if self.reverts is not None else None
+            if found is None:
+                unread.append(repo)
+            for ticket in sorted((found or set()) & set(judged)):
+                causes[ticket].append("被回滚")
+        kinds = Counter(cause for found_ in causes.values() for cause in dict.fromkeys(found_))
+        split = "、".join(f"{name} {count}" for name, count in kinds.most_common())
+        out = [f"已满 {LEAK_DAYS} 天的合并 {len(judged)} 单，漏出 {len(causes)} 单"
+               f"（{len(causes) / len(judged):.0%}）" + (f"：{split}" if split else "")]  # fmt: skip
+        if len(set(repos.values())) > 1:
+            for repo in sorted(set(repos.values())):
+                mine = [t for t in judged if repos[t] == repo]
+                out.append(f"{repo}：{sum(1 for t in mine if t in causes)}/{len(mine)}")
+        latest = sorted(causes, key=lambda t: -judged[t])[:MAX_LEAKS]
+        out += [f"{t}：{'、'.join(dict.fromkeys(causes[t]))}" for t in latest]
+        if unread:
+            out.append(f"回滚记录读不到（{'、'.join(unread)}）：这些仓库的数字是下限")
+        return out
+
     def _made_candidate(self, ticket: str) -> bool:
         return any(e.payload.get("to") in ("published", "merged") for e in
                    self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket))  # fmt: skip
@@ -815,6 +861,7 @@ class Reports:
                 section("早前建议复核（同一指标）", rechecked),
             )),  # fmt: skip
             Module("② 异常与热点", (
+                section(f"漏出缺陷率（近 {LEAK_WEEKS} 周里已满 {LEAK_DAYS} 天的合并，SPEC §2）", self._leaks(now)),
                 section("成本远高于本仓库常态的工单", self._costly(now)),
                 section("卡点热点：线上验收失败或审查不收敛（近 7 日）", self._stuck(now)),
                 section("需要关注的审查员（SPEC §5.3）", self._reviewer_streaks()),

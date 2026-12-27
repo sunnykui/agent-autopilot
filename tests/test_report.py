@@ -239,6 +239,35 @@ class ReportTest(unittest.TestCase):
             self.assertNotIn(other, section)
             self.assertNotIn("hunter2hunter2", report)
 
+    def test_the_patrol_gives_the_share_of_week_old_merges_that_leaked(self) -> None:
+        self.now[0] = MONDAY_10 - 20 * DAY
+        clean = self.closed(1, {"write": 600})
+        failed = self.closed(2, {"write": 600})
+        self.ledger.record(EventKind.FACT, failed, {"acceptance_failed": "run-1"})
+        reverted = self.closed(3, {"write": 600})
+        reopened = self.closed(4, {"write": 600})
+        self.now[0] += DAY
+        self.ledger.reopen_ticket(reopened, reason="its issue was reopened")
+        self.now[0] = MONDAY_10 - 2 * DAY
+        young = self.closed(5, {"write": 600})  # merged two days ago: not judged yet
+        self.now[0] = MONDAY_10
+        asked: list[tuple[str, float]] = []
+
+        def reverts(repo: str, since: float) -> set[str]:
+            asked.append((repo, since))
+            return {reverted, young}
+
+        self.reports.reverts = reverts
+        section = self.reports.weekly().split("漏出缺陷率")[1].split("成本远高于")[0]
+        self.assertIn("已满 7 天的合并 4 单，漏出 3 单（75%）", section)
+        for ticket, cause in ((failed, "线上验收失败"), (reverted, "被回滚"), (reopened, "重新打开")):
+            self.assertIn(f"{ticket}：{cause}", section)
+        self.assertNotIn(clean, section)
+        self.assertNotIn(young, section)
+        self.assertEqual([repo for repo, _ in asked], [REPO])
+        self.reports.reverts = lambda repo, since: None
+        self.assertIn(f"回滚记录读不到（{REPO}）", self.reports.weekly())
+
     def test_a_reviewer_that_always_says_the_same_is_named(self) -> None:
         name = self.ticket(1, State.CLAIMED)
         for n in range(10):

@@ -742,6 +742,9 @@ def build(path: Path) -> Gate:
         pin_days=int(report.get("pin_days", 3)),
         hour=int(report.get("hour", 9)),
         weekday=int(report.get("weekday", 0)),
+        reverts=lambda repo, since: (
+            _reverted(mirror(repo), forge, ledger, repo, repos[repo].base_branch, since) if repo in repos else None
+        ),
     )
     lesson_sync = LessonSync(ledger, forge, host_id, lambda: sorted(repos), _now) if host_id else None
     return Gate(
@@ -796,12 +799,17 @@ def _brake_rules(res: Resolved) -> Rules:
     )
 
 
-def _count_reverts(mirror: Mirror, forge: Forge, ledger: Ledger, repo: str, base: str, since: float) -> int | None:
+def _reverted(mirror: Mirror, forge: Forge, ledger: Ledger, repo: str, base: str, since: float) -> set[str] | None:
     try:
         tip = mirror.fetch(forge, repo, base)
-        return len(reverted_tickets(mirror, ledger, repo, tip, since))
+        return reverted_tickets(mirror, ledger, repo, tip, since)
     except (ForgeTemporaryError, GitError, OSError):
         return None
+
+
+def _count_reverts(mirror: Mirror, forge: Forge, ledger: Ledger, repo: str, base: str, since: float) -> int | None:
+    found = _reverted(mirror, forge, ledger, repo, base, since)
+    return None if found is None else len(found)
 
 
 def _doctor(
