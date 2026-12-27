@@ -19,6 +19,7 @@ from autopilot.gate.claims import CLAIMED, UNKNOWN
 from autopilot.gate.doctor import HOST as DOCTOR_HOST
 from autopilot.gate.doctor import KEY as DOCTOR
 from autopilot.gate.flow import TicketFlow
+from autopilot.gate.live import report_lines as live_lines
 from autopilot.gate.report_render import (
     ALERT,
     NO_DATA,
@@ -234,6 +235,8 @@ class Reports:
                      "7d 花费 USD"), tuple(self._repo_rows(now)))),
                 section("过去 24h 结束的工单", table=Table(
                     ("工单", "标题", "结果", "PR", "耗时", "写手轮数", "花费 USD"), tuple(self._finished(now)))),
+                section("站点行为验证（近 7 日，合并后在真实浏览器里按工单用例检查）",
+                        live_lines(self.ledger, now - WEEK), empty="近 7 日没有做过（仓库未配置 acceptance.live）"),
             )),  # fmt: skip
             Module("③ 自进化与流程优化", (
                 section("新增实战教训（近 24h）", [*lesson_lines, self._reuse(now)]),

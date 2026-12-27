@@ -132,6 +132,9 @@ def render(results: Sequence[Mapping[str, Any]], limit: int = RESULTS_CHARS) -> 
     return "\n".join(parts)
 
 
+COMMAND_FAILED = "the investigation "  # how every result starts when the command itself gave none
+
+
 def failure_result(requests: Sequence[Mapping[str, Any]], why: str) -> list[dict[str, Any]]:
     return [{"request": r, "ok": False, "text": why} for r in requests]
 

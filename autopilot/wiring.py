@@ -32,6 +32,7 @@ from autopilot.gate.investigate import InvestigateSpec
 from autopilot.gate.investigate import parse as parse_investigate
 from autopilot.gate.jsprojects import ProjectError, TestProject
 from autopilot.gate.jsprojects import parse as parse_tests
+from autopilot.gate.live import LiveCheck
 from autopilot.gate.local_review import LocalReviewSpec
 from autopilot.gate.local_review import parse as parse_local_review
 from autopilot.gate.mirror import GitError, Identity, Mirror
@@ -210,6 +211,8 @@ def validate_full_host(
     for repo_name, spec in accept_raw.items():
         if not spec.handoff:
             _check_owner_cmd(spec.command, f'repos."{repo_name}".acceptance.command')
+        if spec.live is not None:
+            _check_owner_cmd(spec.live.command, f'repos."{repo_name}".acceptance.live.command')
     for repo_name, inv_spec in investigate_raw.items():
         _check_owner_cmd(inv_spec.command, f'repos."{repo_name}".investigate.command')
     for repo_name, lr_spec in local_reviews.items():
@@ -407,6 +410,7 @@ class Gate:
     lesson_sync: LessonSync | None = None
     dreamer: Dreamer | None = None
     autonomy: AutonomyShadow | None = None
+    live: LiveCheck | None = None
 
 
 def build(path: Path) -> Gate:
@@ -747,6 +751,17 @@ def build(path: Path) -> Gate:
         ),
     )
     lesson_sync = LessonSync(ledger, forge, host_id, lambda: sorted(repos), _now) if host_id else None
+    acceptance = (
+        Acceptance(ledger, owner, runs_here, notifier, _now, forge, host_res.int_of("slots.max"), broker=broker)
+        if runs_here
+        else None
+    )
+    live_specs = {name: spec.live for name, spec in runs_here.items() if spec.live is not None}
+    live = None
+    if acceptance is not None and live_specs:
+        live = LiveCheck(flow, ledger, owner, live_specs, notifier, _now,
+                         busy=lambda: referee_busy(pressure.busy, ledger), on_fail=acceptance.live_failed)  # fmt: skip
+        acceptance.hold = live.pending
     return Gate(
         flow,
         ledger,
@@ -756,11 +771,8 @@ def build(path: Path) -> Gate:
         Approvals(ledger, signers),
         reports,
         routines=Routines(ledger, owner, routine_specs, notifier, _now) if routine_specs else None,
-        acceptance=(
-            Acceptance(ledger, owner, runs_here, notifier, _now, forge, host_res.int_of("slots.max"), broker=broker)
-            if runs_here
-            else None
-        ),
+        acceptance=acceptance,
+        live=live,
         brake=brake,
         doctor=doctor,
         lesson_sync=lesson_sync,
