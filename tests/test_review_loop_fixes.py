@@ -6,13 +6,16 @@
   the read and drops the whole answer), and that was reported as "login unusable by the sandbox".
 """
 
+import dataclasses
 import datetime as dt
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "agent-autopilot" / "scripts"
@@ -21,9 +24,9 @@ for _p in (str(SCRIPTS_DIR), str(REPO_ROOT / "tests")):
         sys.path.insert(0, _p)
 
 import agent_autopilot as ap  # noqa: E402
-from ap_core import chef_loop, dream  # noqa: E402
+from ap_core import chef_loop, dream, git_gate  # noqa: E402
 from ap_core.db import AutopilotDB  # noqa: E402
-from ap_core.models import PolicyFreezeError, WorkflowConfig  # noqa: E402
+from ap_core.models import AutopilotError, PolicyFreezeError, WorkflowConfig  # noqa: E402
 from test_agent_autopilot import (  # noqa: E402
     FakeGitHubTransport,
     _init_git_repo,
@@ -444,6 +447,117 @@ class TestDefectsTheWriterCannotFix(unittest.TestCase):
             self.assertEqual(g({"location": "docs/r.md:1", "failure_case": "row still says active", "minimal_fix": "mark the row retired"}), "docs/r.md")
             self.assertEqual(g({"location": "docs/r.md:1", "failure_case": "x", "minimal_fix": "see apps/api and docs/r.md"}), "docs/r.md")
 
+    def test_a_fix_in_a_writable_file_is_recognized_however_it_is_written(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tree = Path(td)
+            for rel in ("src/calc.py", "src/[id]/(app)/p.ts", "docs/r.md", ".github/workflows/ci.yml", ".gitignore", "main.py"):
+                (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tree / rel).write_text("x\n", encoding="utf-8")
+
+            def f(fix: str, loc: str = "docs/r.md:1") -> str:
+                return chef_loop.defect_outside_write_scope(
+                    {"location": loc, "failure_case": "stale", "minimal_fix": fix}, ("src/**", "main.py"), (), tree
+                )
+
+            for fix in ("fix src/calc.py", "the handler (src/calc.py)", "the handler (src/calc.py).", "see [src/calc.py]", "`./src/calc.py`",
+                        "[calc](src/calc.py)", "修改src/calc.py，重试", "b/src/calc.py", "/ap-review-bundle/files/src/calc.py:3",
+                        "src/[id]/(app)/p.ts", "add src/guard.py", "add a guard (./src/new/guard.py)", "calc.py must check", "fix main.py"):
+                self.assertEqual(f(fix), "", fix)
+            for fix in ("mark the row retired", "edit docs/r.md", "add docs/new.md", "client/server and/or i.e. e.g.", "r.md", "../src/calc.py"):
+                self.assertEqual(f(fix), "docs/r.md", fix)
+            self.assertEqual(f("pin it", ".github/workflows/ci.yml:3"), ".github/workflows/ci.yml")
+            self.assertEqual(f("pin it", "./.github/workflows/ci.yml"), ".github/workflows/ci.yml")
+            self.assertEqual(f("add it", ".gitignore:1"), ".gitignore")
+            self.assertEqual(chef_loop._defect_file_path({"location": "./.github/workflows/ci.yml:3"}), ".github/workflows/ci.yml")
+
+    def _claimed_run(self, base, a, uk, runner, gh, n):
+        repo_main, base_sha, sroot, db, cfg, mg = a
+        ce = db.claim_and_reserve(
+            unit_key=uk, cfg=cfg, slot_keys=["s1"], worker_unit_name=f"w{n}.service", expected_cgroup_dir=f"/cg/{n}", base_sha=base_sha,
+            authorized_head_ref="agent/issue-7", bound_gh_login="autopilot-bot", ephemeral_token_file="/tmp/ap-test.tok",
+        )
+        try:
+            return execute_chef_issue_pipeline(
+                db=db, cfg=cfg, unit_key=uk, repo="org/demo", issue_summary="x", claim_epoch=ce, managed_gitdir=mg,
+                worktree_dir=base / f"wt{n}", repo_main=repo_main, run_dir=base / f"run{n}", advisory_dir=sroot / "adv",
+                model_runner=runner, gh_transport=gh, hmac_secret=b"s",
+            )
+        finally:
+            db.begin_reclaim_claim(ce)
+            db.finish_reclaim_leases_free(ce, cleanup_rc=0, unit_terminated=True, worktree_clean=True)
+
+    def _published_then_requeued(self, base):
+        a = list(self._setup(base))
+        db, uk, gh = a[3], "org/demo#7", FakeGitHubTransport()
+        a[4] = dataclasses.replace(a[4], extra={"human_gate": "high_risk_only"})
+        db.upsert_project(a[4])
+        db.ensure_work_unit(unit_key=uk, project_id="demo", repo="org/demo", issue_number=7)
+        res = self._claimed_run(base, a, uk, _LocatedRefereeRunner([[]]), gh, 1)
+        self.assertEqual(res["status"], "published")
+        self._requeue(db, gh, uk, res["pr_id"])
+        return a, uk, gh, res["pr_id"]
+
+    def _requeue(self, db, gh, uk, pid):
+        gh.prs[pid] = dataclasses.replace(gh.prs[pid], is_draft=True)
+        self.assertTrue(db.requeue_unit_for_pr_followup(
+            uk, expected_candidate_sha=db.get_unit(uk)["current_candidate_sha"], feedback_text="CI failed", watermark=f"w{len(gh.sent_ops_log)}"))
+
+    def test_an_unapproved_follow_up_says_so_on_the_pr(self) -> None:
+        class Followup(_LocatedRefereeRunner):
+            tag = ""
+
+            def run_writer(self, **kw):  # type: ignore[override]
+                turn = super().run_writer(**kw)
+                f = kw["worktree"] / "src" / "calc.py"
+                f.write_text(f.read_text(encoding="utf-8") + self.tag, encoding="utf-8")
+                return turn
+
+        with tempfile.TemporaryDirectory() as td:
+            a, uk, gh, pid = self._published_then_requeued(Path(td))
+            db = a[3]
+            try:
+                self.assertRegex(gh.prs[pid].body, r"`APPROVE` for commit `[0-9a-f]{12}`")
+                runner = Followup([["src/calc.py:2"]] * 3)
+                runner.tag = "# one\n"
+                res = self._claimed_run(Path(td), a, uk, runner, gh, 2)
+                self.assertEqual(res["status"], "published")
+                self.assertEqual(len(gh.comments[pid]), 1)
+                self.assertIn(f"`{res['candidate_sha'][:12]}` was **NOT approved**", gh.comments[pid][0])
+                self.assertIn("src/calc.py:2", gh.comments[pid][0])
+                # The next follow-up is approved: the "NOT approved" comment must not stay the last word either.
+                self._requeue(db, gh, uk, pid)
+                runner = Followup([[]])
+                runner.tag = "# two\n"
+                res = self._claimed_run(Path(td), a, uk, runner, gh, 3)
+                self.assertEqual(res["status"], "published")
+                self.assertIn(f"`{res['candidate_sha'][:12]}` was approved", gh.comments[pid][-1])
+                self.assertEqual(len(gh.comments[pid]), 2)
+            finally:
+                db.close()
+
+    def test_a_pr_branch_changed_by_someone_else_stops_before_any_model_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a, uk, gh, pid = self._published_then_requeued(Path(td))
+            db = a[3]
+            try:
+                gh.prs[pid] = dataclasses.replace(gh.prs[pid], head_ref_oid="f" * 40)
+                runner = _LocatedRefereeRunner([[]])
+                res = self._claimed_run(Path(td), a, uk, runner, gh, 2)
+                self.assertEqual((res["status"], res["reason"]), ("needs-human", "pr_branch_changed_externally"))
+                self.assertEqual((runner.writer_prompts, runner.referee_prompts), ([], []))
+                self.assertIn("reset its branch", db.get_unit(uk)["last_error"])
+            finally:
+                db.close()
+
+    def test_the_stop_message_does_not_send_the_owner_into_that_conflict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a = self._setup(Path(td))
+            try:
+                self._run(Path(td), *a, "org/demo#31", _LocatedRefereeRunner([["docs/registry.md:1"]] * 3))
+                self.assertIn("Do not push to the PR branch", a[3].get_unit("org/demo#31")["last_error"])
+            finally:
+                a[3].close()
+
     def test_intermediate_retries_keep_the_owner_side_note(self) -> None:
         prev = [{"location": "docs/r.md:1", "failure_case": "x", "minimal_fix": "y"}]
         fb = chef_loop._append_open_defects("<scope_violation/>", prev, ["docs/r.md"])
@@ -477,3 +591,97 @@ class TestWriterIsToldToFixTheClass(unittest.TestCase):
 
 def ce_tag(uk: str) -> str:
     return uk.split("#")[1]
+
+
+class TestIncrementalDiff(unittest.TestCase):
+    def setUp(self) -> None:
+        import subprocess
+
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.repo = Path(td.name) / "repo"
+        self.first = _init_git_repo(self.repo)
+        for name in ("a.txt", "b.txt", "日 本.txt"):
+            (self.repo / name).write_text("line\n" * 400, encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "x"], cwd=self.repo, check=True)
+        self.second = git_gate.resolve_commit_oid(self.repo, "HEAD")
+
+    def _delta(self, prev: str, **kw):
+        return git_gate.compute_candidate_delta_diff(
+            managed_gitdir=self.repo / ".git", previous_candidate_sha=prev, current_candidate_sha=self.second, **kw)
+
+    def test_a_failure_is_not_an_empty_diff(self) -> None:
+        with self.assertRaisesRegex(AutopilotError, "git diff"):
+            self._delta("a" * 40)
+
+    def test_truncation_is_marked_and_names_the_hidden_files(self) -> None:
+        full, files = self._delta(self.first)
+        self.assertEqual(files, {"a.txt", "b.txt", "日 本.txt"})
+        self.assertNotIn(git_gate.DELTA_TRUNCATED_MARKER, full)
+        cut, files = self._delta(self.first, max_chars=3500)
+        self.assertEqual(len(files), 3)
+        self.assertEqual(cut.split(git_gate.DELTA_TRUNCATED_MARKER)[1].splitlines()[1:], ["- b.txt", "- 日 本.txt"])
+
+    def test_the_referee_is_told_when_the_delta_is_missing_or_cut(self) -> None:
+        h = TestDefectsTheWriterCannotFix()
+        for effect, want, unwanted in (
+            (AutopilotError("boom"), "review the full candidate", "NO MOVING GOALPOSTS"),
+            ([(git_gate.DELTA_TRUNCATED_MARKER, {"src/calc.py"})], "diff is TRUNCATED", "could not be computed"),
+        ):
+            with tempfile.TemporaryDirectory() as td, mock.patch.object(chef_loop, "compute_candidate_delta_diff", side_effect=effect):
+                a = h._setup(Path(td))
+                try:
+                    runner = _LocatedRefereeRunner([["src/calc.py:2"], []])
+                    h._run(Path(td), *a, "org/demo#8", runner)
+                    self.assertIn(want, runner.referee_prompts[1])
+                    self.assertNotIn(unwanted, runner.referee_prompts[1])
+                finally:
+                    a[3].close()
+
+
+class TestSmallGuards(unittest.TestCase):
+    def test_every_pause_that_waits_for_an_approval_sends_the_email(self) -> None:
+        for reason in ("Lockfile change requires human approval: ['uv.lock']",
+                       "PR exceeds size limit (files=30/25, lines=10/1200); kept as Draft for human review",
+                       "Needs human decision: x", "Change needs protected paths (human approval): ['x']"):
+            self.assertTrue(ap._requires_human_approval_email("non_veto_escalation", reason), reason)
+        self.assertFalse(ap._requires_human_approval_email("non_veto_escalation", "PR closed without merging"))
+
+    def test_host_turn_timeout_covers_a_prompt_nobody_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for d in ("run", "wt"):
+                (base / d).mkdir()
+            cli = base / "claude"
+            cli.write_text("#!/bin/bash\nexec sleep 15\n", encoding="utf-8")
+            cli.chmod(0o755)
+            runner = ap.LiveSandboxedModelRunner({"claude_cli": cli}, base / "cache", isolation="host")
+            runner.writer_timeout_sec = 1
+            t0 = time.monotonic()
+            runner.run_writer(family="claude", model="m", worktree=base / "wt", prompt="x" * 300_000, run_dir=base / "run")
+            self.assertLess(time.monotonic() - t0, 8)
+
+    def test_host_turn_delivers_a_large_prompt_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for d in ("run", "wt"):
+                (base / d).mkdir()
+            cli = base / "claude"
+            cli.write_text(f"#!/bin/bash\ncat > {base}/got\n", encoding="utf-8")
+            cli.chmod(0o755)
+            runner = ap.LiveSandboxedModelRunner({"claude_cli": cli}, base / "cache", isolation="host")
+            runner.run_writer(family="claude", model="m", worktree=base / "wt", prompt="é" * 300_000 + "END", run_dir=base / "run")
+            got = (base / "got").read_text(encoding="utf-8")
+            self.assertEqual((got.count("é"), "END" in got), (300_000, True))
+
+    def test_the_writers_family_among_other_referees_is_refused_up_front(self) -> None:
+        from ap_core.models import _coerce_referee_families, resolve_cross_family_referees
+
+        for refs in (["claude", "codex"], ["codex", "claude"]):
+            with self.assertRaisesRegex(AutopilotError, "mixes the writer's own family"):
+                resolve_cross_family_referees("claude", refs, allow_single_family=True)
+            with self.assertRaisesRegex(PolicyFreezeError, "mixes the writer's own family"):
+                _coerce_referee_families(refs, writer_family="claude", source_label="W", allow_single_family=True)
+        self.assertEqual(resolve_cross_family_referees("claude", ["claude"], allow_single_family=True), ("claude",))
+        self.assertEqual(resolve_cross_family_referees("claude", ["codex", "agy"], allow_single_family=True), ("codex", "agy"))
