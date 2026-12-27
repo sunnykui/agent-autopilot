@@ -999,7 +999,18 @@ def _coerce_referee_families(
             )
         if fam not in out:
             out.append(fam)
+    if writer_family in out and len(out) > 1:
+        raise PolicyFreezeError(f"{_mixed_referees_error(writer_family, out)} (in {source_label})")
     return tuple(out)
+
+
+def _mixed_referees_error(writer_family: str, referees: list[str]) -> str:
+    """A review attempt is either cross-family or single-family; the database refuses a mix, after the writer has been paid for."""
+    others = [f for f in referees if f != writer_family]
+    return (
+        f"referee_families {referees} mixes the writer's own family {writer_family!r} with others: use {others} for a cross-family "
+        f"review, or [{writer_family!r}] alone for a single-family one"
+    )
 
 
 def parse_workflow_file(path: Path) -> WorkflowConfig:
@@ -1168,6 +1179,8 @@ def resolve_cross_family_referees(
             out.append(fam)
     if not out:
         return (writer_family,) if allow_single_family else (default_ref,)
+    if writer_family in out and len(out) > 1:
+        raise AutopilotError(_mixed_referees_error(writer_family, out))
     return tuple(out)
 
 

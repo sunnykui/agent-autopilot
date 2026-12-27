@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -614,13 +615,13 @@ class LiveSandboxedModelRunner:
                     host_err_path = sock_dir / "host_stderr.txt"
                     out_fd = os.open(str(host_out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                     err_fd = os.open(str(host_err_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    stdin_bytes = stdin_payload.encode("utf-8")
                     try:
                         p_live = subprocess.Popen(
                             argv,
                             stdin=subprocess.PIPE,
                             stdout=out_fd,
                             stderr=err_fd,
-                            text=True,
                             pass_fds=tuple(model_retain_fds),
                             cwd=run_cwd,
                             env=run_env,
@@ -630,11 +631,16 @@ class LiveSandboxedModelRunner:
                         os.close(out_fd)
                         os.close(err_fd)
                     host_pgid = p_live.pid
-                    if p_live.stdin is not None:
-                        with contextlib.suppress(BrokenPipeError, OSError):
-                            if stdin_payload:
-                                p_live.stdin.write(stdin_payload)
-                            p_live.stdin.close()
+
+                    def _feed_stdin(pipe: Any = p_live.stdin, data: bytes = stdin_bytes) -> None:
+                        with contextlib.suppress(OSError):
+                            pipe.write(data)
+                        with contextlib.suppress(OSError):
+                            pipe.close()
+
+                    # On its own thread: a CLI that does not read a prompt larger than the pipe buffer would block the write here,
+                    # before the turn timeout below even starts.
+                    threading.Thread(target=_feed_stdin, name="ap-host-stdin", daemon=True).start()
                     try:
                         rc_live = p_live.wait(timeout=turn_timeout_sec)
                     except subprocess.TimeoutExpired:
@@ -3734,6 +3740,8 @@ def _requires_human_approval_email(
         low.startswith("needs human decision")
         or low.startswith("needs_human_decision")
         or low.startswith("change needs protected paths")
+        or low.startswith("lockfile change requires human approval")
+        or low.startswith("pr exceeds size limit")
         or low.startswith("kept as draft for human review")
         or low.startswith("promotion requires approval")
     )

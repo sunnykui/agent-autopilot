@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import datetime as dt
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -23,6 +24,7 @@ from .dream import sync_project_pitfalls_markdown
 from .git_gate import (
     CandidateGateResult,
     check_autopilot_scope,
+    DELTA_TRUNCATED_MARKER,
     compute_candidate_delta_diff,
     export_base_clean_tree,
     prepare_isolated_worktree,
@@ -307,14 +309,13 @@ def _is_explicit_low_nit(d: dict[str, Any]) -> bool:
 def _defect_file_path(d: dict[str, Any]) -> str:
     raw = str(d.get("location") or "").strip().strip("`'\"")
     # Strip `:line`, ` L42`, or ` (symbol)` suffixes cleanly
-    part = re.split(r"(?::\d+|\s+L\d+\b|\s+\()", raw, maxsplit=1)[0].strip().lstrip("./")
-    return part
+    return re.split(r"(?::\d+|\s+L\d+\b|\s+\()", raw, maxsplit=1)[0].strip().removeprefix("./")
 
 
 _PATH_SEG = r"[A-Za-z0-9_@+\-\[\]().]+"
-# A plain relative path: either has a directory, or is a root-level file with an extension. Never starts with `.` or `/`.
-_DEFECT_PATH_HEAD_RE = re.compile(rf"^(?![./])(?:{_PATH_SEG}(?:/{_PATH_SEG})+|[A-Za-z0-9_@+\-\[\]()][A-Za-z0-9_@+\-\[\]().]*\.[A-Za-z0-9]+)")
-_DEFECT_PATH_ANY_RE = re.compile(rf"(?<![A-Za-z0-9_@+\-./]){_PATH_SEG}(?:/{_PATH_SEG})+")
+# A plain relative path: either has a directory, or is a root-level file with an extension or a leading dot (`.gitignore`).
+_DEFECT_PATH_HEAD_RE = re.compile(rf"^(?!/|\.{{1,2}}(?:/|$))(?:{_PATH_SEG}(?:/{_PATH_SEG})+|\.?[A-Za-z0-9_@+\-\[\]()][A-Za-z0-9_@+\-\[\]().]*\.[A-Za-z0-9]+|\.[A-Za-z0-9_\-]+)")
+_DEFECT_TOKEN_RE = re.compile(r"[A-Za-z0-9_@+\-\[\]()./]+")
 # What may follow the path in `location` and still mean "this one file": a line reference, an anchor, a bracketed note.
 _DEFECT_LOCATION_TAIL_RE = re.compile(r"^(?::\d+(?:[-–:]\d+)*|\s+L\d+(?:-L?\d+)?|#[^\s]*)?\s*(?:[(（][^)）]*[)）])?\s*$")
 
@@ -336,6 +337,31 @@ def _defect_path_head(location: Any) -> tuple[str, str]:
     return path, raw[len(path):]
 
 
+def _paths_named_in(text: str) -> set[str]:
+    """Every relative path `text` may be naming, whatever it is wrapped in: `(src/a.py)`, `[x](src/a.py)`, `./src/a.py`, a diff's
+    `b/src/a.py`, the review bundle's `/ap-review-bundle/files/src/a.py`. Over-generates on purpose."""
+    out: set[str] = set()
+    for token in _DEFECT_TOKEN_RE.findall(text):
+        forms = {token, *re.split(r"[()\[\]]", token)}  # brackets are either a wrapper or part of the name (`app/(x)/[id].ts`)
+        while token and token[0] in "([":
+            token = token[1:]
+            forms.add(token)
+        for form in list(forms):
+            while form and form[-1] in ".)]-":
+                form = form[:-1]
+                forms.add(form)
+        for form in forms:
+            while form.startswith("./"):
+                form = form[2:]
+            out.add(form)
+            if "/files/" in form:
+                out.add(form.rsplit("/files/", 1)[1])
+            for prefix in ("a/", "b/", "files/"):
+                if form.startswith(prefix):
+                    out.add(form[len(prefix):])
+    return {p for p in out if p and not p.startswith("/") and ".." not in p.split("/")}
+
+
 def defect_outside_write_scope(
     defect: dict[str, Any],
     frozen_write_scope: Any,
@@ -346,9 +372,9 @@ def defect_outside_write_scope(
 
     Deliberately conservative, because a wrong "yes" ends the review early. All of these must hold: `location` is ONE plain relative
     path (plus at most a line reference / anchor / bracketed note); that file exists in the candidate tree, so it is a real file and
-    not prose or a guess; the scope gate rejects it; and neither `failure_case` nor `minimal_fix` names an existing file the writer
-    MAY edit (a referee often cites where the failure shows, e.g. a test, while the fix belongs in the source). Anything that
-    cannot be decided counts as fixable."""
+    not prose or a guess; the scope gate rejects it; and neither `failure_case` nor `minimal_fix` names a file the writer MAY
+    edit or create, by path or by bare file name (a referee often cites where the failure shows, e.g. a test, while the fix belongs
+    in the source). Anything that cannot be decided counts as fixable."""
     if clean_tree_dir is None:
         return ""
     path, tail = _defect_path_head(defect.get("location"))
@@ -356,10 +382,12 @@ def defect_outside_write_scope(
         return ""
     scope, approved = list(frozen_write_scope or ()), list(approved_protected_paths or ())
 
-    def _editable(rel: str) -> bool | None:
-        """True/False when `rel` is an existing file the writer may/may not edit; None when it is not an existing plain file."""
+    def _editable(rel: str, *, may_be_new: bool = False) -> bool | None:
+        """True/False when the writer may/may not edit `rel`; None when it is not an existing file (or, with `may_be_new`, one that
+        could be created)."""
         try:
-            if ".." in rel.split("/") or not (clean_tree_dir / rel).is_file():
+            target = clean_tree_dir / rel
+            if ".." in rel.split("/") or not (target.is_file() or (may_be_new and "/" in rel and not target.exists())):
                 return None
             check_autopilot_scope([rel], scope, approved)
         except ScopeViolationError:
@@ -371,9 +399,15 @@ def defect_outside_write_scope(
     if _editable(path) is not False:
         return ""
     other_text = f"{defect.get('failure_case') or ''}\n{defect.get('minimal_fix') or ''}"
-    for cand in _DEFECT_PATH_ANY_RE.findall(other_text):
-        if _editable(cand.rstrip(".")) is True:
-            return ""
+    named = _paths_named_in(other_text)
+    if any(_editable(cand, may_be_new=True) is True for cand in named):
+        return ""
+    bare = {n for n in named if "/" not in n and "." in n[1:]} - {path.rsplit("/", 1)[-1]}
+    if bare:
+        for parent, _dirs, files in os.walk(clean_tree_dir):
+            for name in bare.intersection(files):
+                if _editable((Path(parent) / name).relative_to(clean_tree_dir).as_posix()) is True:
+                    return ""
     return path
 
 
@@ -1277,6 +1311,18 @@ def _execute_chef_issue_pipeline_body(
         return _park_unit(db, cfg, unit_key, f"Persistent review_rounds_used already reached {max_rounds}",
                           result_reason="review_rounds_exhausted", defect_trajectory=[])
 
+    # The push at the end refuses to overwrite commits autopilot did not make. Find that out now, not after paying for the models.
+    known_head = str((urow_init or {}).get("last_confirmed_head_oid") or "")
+    if urow_init and urow_init.get("pr_id") and known_head:
+        pr_now = gh_transport.fetch_pr_snapshot(repo, str(urow_init["pr_id"]))
+        if pr_now is not None and pr_now.state == "OPEN" and pr_now.head_ref_oid and pr_now.head_ref_oid != known_head:
+            return _park_unit(
+                db, cfg, unit_key,
+                f"pre_send_pr_conflict(push_branch): the PR branch has commits autopilot did not push (head {pr_now.head_ref_oid[:12]}, "
+                f"expected {known_head[:12]}). Finish this PR by hand, or reset its branch to {known_head} and resume.",
+                result_reason="pr_branch_changed_externally", defect_trajectory=[], category="integrity",
+            )
+
     base_sha = str(claim["base_sha"])
     frozen_scope = json.loads(claim["frozen_write_scope_json"])
     frozen_approved_paths = tuple(
@@ -2109,19 +2155,32 @@ def _execute_chef_issue_pipeline_body(
             if prev_round_defects:
                 delta_note = ""
                 if prev_reviewed_sha and prev_reviewed_sha != gate.candidate_sha:
-                    delta_txt, delta_files = compute_candidate_delta_diff(
-                        managed_gitdir=managed_gitdir,
-                        previous_candidate_sha=prev_reviewed_sha,
-                        current_candidate_sha=gate.candidate_sha,
-                        repo_main=repo_main,
-                    )
-                    if gate.review_bundle_dir.is_dir():
-                        (gate.review_bundle_dir / "delta_from_prev_round.diff").write_text(delta_txt, encoding="utf-8")
+                    delta_txt = ""
+                    try:
+                        delta_txt, delta_files = compute_candidate_delta_diff(
+                            managed_gitdir=managed_gitdir,
+                            previous_candidate_sha=prev_reviewed_sha,
+                            current_candidate_sha=gate.candidate_sha,
+                            repo_main=repo_main,
+                        )
+                        if gate.review_bundle_dir.is_dir():
+                            (gate.review_bundle_dir / "delta_from_prev_round.diff").write_text(delta_txt, encoding="utf-8")
+                    except AutopilotError as d_exc:
+                        db.record_event("review_delta_unavailable", unit_key, f"round={reserved_round}: {d_exc}")
+                    # Without a delta the referee must not be told to look only at the delta: it reviews the whole candidate again.
                     delta_note = (
+                        " The incremental diff since the previous reviewed candidate could not be computed: review the full candidate."
+                    ) if not delta_files else (
                         " Incremental diff since the previous reviewed candidate is in `/ap-review-bundle/delta_from_prev_round.diff`. "
                         "NO MOVING GOALPOSTS: only check whether `<previous_round_defects>` are resolved and inspect `delta_from_prev_round.diff` "
                         "for newly introduced regressions; any newly noticed non-HIGH observations on untouched Round-1 code MUST go into "
                         "`uncertainties` (not `three_col_defects`)."
+                        + (
+                            " The incremental diff is TRUNCATED: the marker at its end names the files it does not fully show; review those "
+                            "in the full candidate."
+                            if DELTA_TRUNCATED_MARKER in delta_txt
+                            else ""
+                        )
                     )
                 prev_defects_clause = (
                     f"\n<previous_round_defects>\n{json.dumps(prev_round_defects, ensure_ascii=False, indent=2)}\n</previous_round_defects>\n"
@@ -2439,7 +2498,7 @@ def _execute_chef_issue_pipeline_body(
                 allowed_r2_files: set[str] | None = None
                 if reserved_round >= 2 and delta_files:
                     prev_locs = {_defect_file_path(d) for d in prev_round_defects if _defect_file_path(d)}
-                    allowed_r2_files = {f.strip().lstrip("./") for f in delta_files if f.strip()} | prev_locs
+                    allowed_r2_files = set(delta_files) | prev_locs
 
                 if (allowed_r2_files is not None or is_capped_pr_followup) and valid_outcomes and not hard_errors and not quota_hits:
                     demoted_notes: list[dict[str, str]] = []
@@ -2605,7 +2664,8 @@ def _execute_chef_issue_pipeline_body(
             return _park_unit(
                 db, cfg, unit_key,
                 f"Reviewers require changes to files outside the agent's write scope: {', '.join(scope_blocked_paths)}. "
-                "Edit them yourself on the PR branch, or widen `write_scope` in WORKFLOW.md, then `agent-autopilot resume`.",
+                f"Make that change on `{claim['authorized_base_ref']}` yourself, or widen `write_scope` in WORKFLOW.md, then "
+                "`agent-autopilot resume`. Do not push to the PR branch: autopilot refuses to overwrite commits that are not its own.",
                 result_reason="defect_outside_write_scope", defect_trajectory=defect_trajectory, no_recovery=True,
             )
         if review_budget_spent and (fallback_gate is None or not waiver_ok):
@@ -2699,7 +2759,8 @@ def _execute_chef_issue_pipeline_body(
             f"- Cross-family Referee (`{ref_label}`): **NOT approved** - review rounds ran out with {len(unresolved_defects)} open "
             f"defect(s) (trajectory `{defect_trajectory}`). Listed below; a human decides.\n"
             if unresolved_defects
-            else f"- Cross-family Referee (`{ref_label}`): `APPROVE` (defect trajectory `{defect_trajectory}`)\n"
+            else f"- Cross-family Referee (`{ref_label}`): `APPROVE` for commit `{approved_gate.candidate_sha[:12]}` (defect trajectory "
+            f"`{defect_trajectory}`)\n"
         )
         pr_body = (
             f"Automated candidate for `{unit_key}` (Refs {unit_key} — do not auto-close before live Dev acceptance receipt).\n\n"
@@ -2732,6 +2793,39 @@ def _execute_chef_issue_pipeline_body(
                 "defect_trajectory": defect_trajectory,
             }
         pr_id_out = pr_res.get("pr_id")
+    elif unresolved_defects or "review_unresolved" in str((urow_init or {}).get("risk_classes_json") or ""):
+        # The PR body keeps the verdict of the commit the PR was opened with. Say so on the PR when a follow-up commit differs from it.
+        sha_short = approved_gate.candidate_sha[:12]
+        verdict_line = (
+            f"Commit `{sha_short}` was **NOT approved** by the referee ({', '.join(referee_families)}): review rounds ran out with "
+            f"{len(unresolved_defects)} open defect(s) (trajectory `{defect_trajectory}`). This replaces any earlier verdict on this PR; "
+            "a human decides."
+            if unresolved_defects
+            else f"Commit `{sha_short}` was approved by the referee ({', '.join(referee_families)}; defect trajectory "
+            f"`{defect_trajectory}`). This replaces the earlier NOT approved verdict on this PR."
+        )
+        note_hmac = compute_ref_id_hmac(hmac_secret, unit_key, "post_comment", approved_gate.candidate_sha)
+        note_op = db.prepare_op(
+            unit_key=unit_key,
+            op_type="post_comment",
+            claim_epoch=claim_epoch,
+            candidate_sha=approved_gate.candidate_sha,
+            ref_id_hmac=note_hmac,
+            payload={
+                "subjectId": pr_id_out,
+                "body": f"{verdict_line}\n\n- Ref-ID: {note_hmac}\n{risk_scan.build_risk_section(risk_classes, list(dict.fromkeys(dropped_hard_paths)))}",
+            },
+        )
+        note_grant = db.promote_op_to_in_flight(note_op, caller_owner_kind="worker", caller_epoch=claim_epoch)
+        note_res = execute_granted_op(grant=note_grant, db=db, transport=gh_transport, repo=repo)
+        urow_after_note = db.get_unit(unit_key)
+        if note_res.get("status") != "succeeded_verified" or (urow_after_note and int(urow_after_note["veto_pending"])):
+            return {
+                "status": note_res.get("status", "paused"),
+                "candidate_sha": approved_gate.candidate_sha,
+                "pr_id": pr_id_out,
+                "defect_trajectory": defect_trajectory,
+            }
 
     if claim["effective_tier"] in ("T2", "T3", "T4"):
         raw_max_files = cfg.extra.get("max_pr_changed_files")

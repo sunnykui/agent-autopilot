@@ -1787,6 +1787,9 @@ def try_resume_candidate_into_worktree(
     return False, old_tree, note
 
 
+DELTA_TRUNCATED_MARKER = "[autopilot: incremental diff TRUNCATED]"
+
+
 def compute_candidate_delta_diff(
     *,
     managed_gitdir: Path,
@@ -1795,7 +1798,10 @@ def compute_candidate_delta_diff(
     repo_main: Path | None = None,
     max_chars: int = 120000,
 ) -> tuple[str, set[str]]:
-    """Compute unified diff and touched file set between two candidate commits (`previous..current`)."""
+    """Compute unified diff and touched file set between two candidate commits (`previous..current`).
+
+    Raises AutopilotError when git cannot tell: an empty result always means "no difference". A diff over `max_chars` ends with
+    DELTA_TRUNCATED_MARKER and the files it does not fully show."""
     if not previous_candidate_sha or not current_candidate_sha or previous_candidate_sha == current_candidate_sha:
         return "", set()
     mg = managed_gitdir.resolve()
@@ -1805,27 +1811,28 @@ def compute_candidate_delta_diff(
         if mobj is not None:
             alt.append(mobj)
     env = _safe_git_env(git_dir=mg, alt_object_dirs=alt)
-    names_proc = subprocess.run(
-        ["git", "diff", "--name-only", previous_candidate_sha, current_candidate_sha],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    if names_proc.returncode != 0:
-        return "", set()
-    touched = {ln.strip() for ln in (names_proc.stdout or "").splitlines() if ln.strip()}
-    diff_proc = subprocess.run(
-        ["git", "diff", "--unified=5", previous_candidate_sha, current_candidate_sha],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    diff_txt = (diff_proc.stdout or "")[:max_chars] if diff_proc.returncode == 0 else ""
-    return diff_txt, touched
+
+    def _diff(*opts: str) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", "diff", *opts, previous_candidate_sha, current_candidate_sha],
+                env=env, capture_output=True, timeout=30, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AutopilotError(f"git diff between reviewed candidates failed: {exc}") from exc
+        if proc.returncode != 0:
+            raise AutopilotError(f"git diff between reviewed candidates failed: {proc.stderr.decode(errors='replace').strip()[:300]}")
+        return proc.stdout.decode("utf-8", errors="replace")
+
+    names = [n for n in _diff("--name-only", "--no-renames", "-z").split("\0") if n]
+    diff_txt = _diff("--unified=5", "--no-renames")
+    if len(diff_txt) > max_chars:
+        kept = diff_txt[:max_chars]
+        kept = kept[: kept.rfind("\n") + 1]
+        # One `diff --git` header per file, in the order of --name-only; the last one shown is cut short.
+        whole = max(0, len(re.findall(r"^diff --git ", kept, re.MULTILINE)) - 1)
+        diff_txt = f"{kept}\n{DELTA_TRUNCATED_MARKER} not (fully) shown above:\n" + "".join(f"- {n}\n" for n in names[whole:])
+    return diff_txt, set(names)
 
 
 def verify_worktree_clean(*, managed_gitdir: Path, wt_gitdir: Path, worktree: Path) -> bool:
