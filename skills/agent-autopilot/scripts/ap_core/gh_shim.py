@@ -111,7 +111,9 @@ def main() -> int:
         payload["stdin"] = base64.b64encode(sys.stdin.buffer.read(MAX_FILE)).decode()
     req = urllib.request.Request(url.rstrip("/") + "/gh", data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=1200) as resp:
+        # No timeout: the broker bounds every command itself (up to an hour for --watch) and answers only when gh is done. If the
+        # broker dies, the loopback connection closes.
+        with urllib.request.urlopen(req) as resp:
             res = json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         print(f"gh (autopilot guard): broker refused the request ({exc.code}): {exc.read().decode(errors='replace').strip()}",

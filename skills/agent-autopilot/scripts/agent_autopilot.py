@@ -1938,6 +1938,11 @@ def _submit_delegated_worker_nonblocking(
         raise AutopilotError(f"All lease slots busy for {cfg.project_id}: {slot_pool}")
 
     guard_json = _delegated_guard_json(cfg)
+    if guard_json:
+        try:
+            delegated_guard.check_host_support()
+        except delegated_guard.GuardError as exc:
+            raise AutopilotError(f"Delegated guard cannot run on this host: {exc}") from exc
     is_dedicated = bool(cfg.token_file and cfg.token_file.strip())
     tpath = str(Path(cfg.token_file.strip()).expanduser().resolve()) if is_dedicated else ""
     d_cmd = cfg.delegated_cmd or f"python3 {Path(cfg.workspace_path) / 'scripts/autopilot_run.py'}"
@@ -2356,6 +2361,10 @@ def cmd_routine_exec(args: argparse.Namespace) -> int:
         db.close()
 
 
+class _Terminated(BaseException):
+    """SIGTERM, raised so that a guarded run still cleans up (BaseException: no handler on the way may swallow it)."""
+
+
 def _run_delegated_under_guard(
     *,
     guard_json: str,
@@ -2385,20 +2394,41 @@ def _run_delegated_under_guard(
     slot = re.sub(r"[^A-Za-z0-9_-]", "_", str(env.get("AP_DELEGATED_SLOT") or "1"))[:32]
     # Per slot: an overlayfs upper dir must not back two mounts at once.
     gdir = ensure_secure_dir(state_root / "delegated-guard" / project_id / f"slot-{slot}", 0o700)
-    broker.start()
+    def report(msg: str) -> None:
+        print(msg, file=sys.stderr, flush=True)
+
+    # systemd stops a unit with SIGTERM and allows 20s: end the run, then write refreshed model logins back.
+    armed = True
+    terminated = False
+
+    def on_term(_sig: int, _frame: Any) -> None:
+        nonlocal armed, terminated
+        terminated = True
+        if armed:
+            armed = False
+            raise _Terminated
+
     plan: delegated_guard.GuardPlan | None = None
+    previous = signal.signal(signal.SIGTERM, on_term)
     try:
+        broker.start()
         plan = delegated_guard.build_delegated_bwrap(
             settings=settings, shell_cmd=shell_cmd, run_dir=Path(run_dir_raw), broker_url=broker.base_url,
-            broker_port=broker.port, state_dir=gdir, base_env=env,
+            broker_port=broker.port, state_dir=gdir, base_env=env, report=report,
         )
         return subprocess.run(plan.argv, env=plan.env, check=False)
     except (delegated_guard.GuardError, OSError) as exc:
         raise AutopilotError(f"delegated guard: {exc}") from exc
+    except _Terminated:
+        raise AutopilotError("delegated guard: terminated") from None  # not reached by the caller: the signal is re-sent below
     finally:
-        broker.stop()
+        armed = False
         if plan is not None:
-            delegated_guard.discard_plan(plan, report=lambda msg: print(msg, file=sys.stderr, flush=True))
+            delegated_guard.discard_plan(plan, report=report)
+        broker.stop()
+        signal.signal(signal.SIGTERM, previous)
+        if terminated:
+            os.kill(os.getpid(), signal.SIGTERM)
 
 
 def cmd_delegated_exec(args: argparse.Namespace) -> int:

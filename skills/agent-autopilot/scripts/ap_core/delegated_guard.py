@@ -4,7 +4,9 @@ A delegated project runs the repository's own autopilot script and the coding mo
 this module that runs as the owner with the owner's ambient `gh` token (every repository, `workflow` scope), keyring, SSH keys and the
 Mac CLI bridge in reach. With `extra.delegated_isolation: thin` the command runs in `build_delegated_bwrap`:
 
-* the home directory is an allowlist: a private tmpfs with toolchains, shell profiles and a few named configs bound back READ-ONLY;
+* the home directory is an allowlist: a private tmpfs with toolchains bound back READ-ONLY. The owner's shell profile is not shown
+  (it may export credentials): only PATH and toolchain directories are taken from it; ~/.gitconfig and cargo's config are rebuilt from
+  allowlisted settings;
 * model-CLI state (~/.codex, ~/.claude, ~/.gemini), package caches and cargo's registry are copy-on-write overlays whose writes land
   in a per-project upper dir, so nothing the host later executes or obeys (CLI binaries, hooks, shell snapshots, MCP settings, crate
   sources) can be changed; only the login files are bound writable, so a token refresh inside is not lost to the host;
@@ -13,7 +15,7 @@ Mac CLI bridge in reach. With `extra.delegated_isolation: thin` the command runs
   worktree outside the guard is refused (git obeys `.git/commondir`, `config.worktree`, hooks: a host-side git there would run
   whatever the guard planted);
 * TCP connect is limited by Landlock to the listed ports plus the broker's; abstract unix sockets (the desktop X server) and signals
-  outside are scoped away; the environment is an allowlist;
+  outside are scoped away; a seccomp filter leaves no other transport (MPTCP, ...) around those limits; the environment is an allowlist;
 * `gh` is `gh_shim.py`, `bwrap` is the Landlock stand-in (nested user namespaces are refused by Ubuntu's AppArmor profile), only the
   listed SSH aliases and their keys are visible.
 
@@ -47,6 +49,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -57,6 +60,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+from . import landlock_guard
 from .models import PolicyFreezeError, WorkflowConfig
 
 
@@ -70,10 +74,23 @@ class Blocked(Exception):
 
 # Home entries bound back READ-ONLY (everything else under $HOME is invisible). Missing entries are skipped.
 HOME_RO_ALLOW: tuple[str, ...] = (
-    ".profile", ".bashrc", ".bash_logout", ".bash_profile", ".gitconfig", ".cargo/bin", ".cargo/env", ".cargo/config.toml", ".rustup",
+    ".cargo/bin", ".cargo/env", ".rustup",
     ".local/bin", ".local/share/uv", ".local/share/claude", ".local/share/agent-autopilot/routines", ".orca/agent-runtimes", ".config/orca-managed-agy-path.sh", ".config/antigravity",
     ".antigravity-hub-server",
 )
+# The owner's profile, git and cargo configs may carry credentials (exports, extraHeader, URL userinfo, registry tokens), so the guard
+# gets rebuilt ones with only these settings.
+_LOGIN_ENV_KEEP = re.compile(r"PATH|GOPATH|[A-Z][A-Z0-9_]*_(HOME|ROOT|DIR)")
+_LOGIN_ENV_DROP = re.compile(r"XDG_.*|GH_.*|GIT_.*|GNUPG.*|SSH_.*")
+_LOGIN_PATHS = re.compile(r"/[A-Za-z0-9_./+@ -]*(:/[A-Za-z0-9_./+@ -]*)*")
+_GITCONFIG_KEEP = re.compile(
+    r"user\.(name|email|useconfigonly)|init\.defaultbranch|safe\.directory|core\.(autocrlf|eol|safecrlf|quotepath|longpaths|filemode|"
+    r"symlinks|ignorecase|precomposeunicode|abbrev)|pull\.(rebase|ff)|push\.(default|autosetupremote|followtags)|fetch\.(prune|prunetags|"
+    r"parallel)|rebase\.(autostash|autosquash|updaterefs)|merge\.(conflictstyle|ff|renamelimit)|diff\.(algorithm|renames|renamelimit|"
+    r"colormoved|mnemonicprefix|noprefix)|rerere\.(enabled|autoupdate)|color\.ui|advice\.[a-z]+|filter\.lfs\.(clean|smudge|process|required)")
+_CARGO_TABLES = {"alias", "build", "future-incompat-report", "install", "net", "patch", "profile", "registries", "registry", "source",
+                 "target", "term", "unstable"}
+_URL_USERINFO = re.compile(r"://[^/\s]*@")
 # Copy-on-write package caches: the guard sees the host content, its writes go to a per-slot upper dir that persists.
 HOME_OVERLAYS: tuple[str, ...] = (".npm", ".local/share/pnpm", ".cargo/registry", ".cargo/git", ".cache/node")
 # Model CLI homes are NOT shown as a whole (they hold host session transcripts, shell snapshots with exported secrets, state
@@ -142,7 +159,7 @@ _REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _WORKFLOW_RE = re.compile(r"[A-Za-z0-9_.-]+\.ya?ml")
 _PROTECTED = (".github",)
-_DEFAULT_PORTS = (22, 80, 443)
+_DEFAULT_PORTS = (22, 443)  # not 80: cloud metadata services hand out the host's credentials on http://169.254.169.254
 
 
 @dataclasses.dataclass(frozen=True)
@@ -896,8 +913,9 @@ _MAX_OUT = 64 * 1024 * 1024
 _GIT_PATH_RE = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/(info/refs|git-upload-pack|git-receive-pack)")
 
 
-def gh_sandbox_argv(real_gh: str, workdir: Path, env: dict[str, str]) -> list[str]:
-    """The real gh in a bwrap that sees system dirs and the scratch dir only: no home, no /proc (no /proc/self/environ), no git repo."""
+def gh_sandbox_argv(real_gh: str, workdir: Path) -> list[str]:
+    """The real gh in a bwrap that sees system dirs and the scratch dir only: no home, no /proc (no /proc/self/environ), no git repo.
+    gh inherits bwrap's environment: the token must not be an argument, every local user can read command lines."""
     argv = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/usr", "/usr"]
     for name in ("bin", "sbin", "lib", "lib32", "lib64"):
         src = Path("/") / name
@@ -912,10 +930,22 @@ def gh_sandbox_argv(real_gh: str, workdir: Path, env: dict[str, str]) -> list[st
     real = str(Path(real_gh).resolve())
     if not real.startswith("/usr/"):
         argv += ["--ro-bind", real, real]
-    argv += ["--clearenv"]
-    for k, v in env.items():
-        argv += ["--setenv", k, v]
     return argv + ["--", real]
+
+
+def _peer_uid(client: tuple[str, int], server_port: int) -> int | None:
+    """Owner of the other end of a 127.0.0.1 connection."""
+    ends = [f"0100007F:{client[1]:04X}", f"0100007F:{server_port:04X}"]
+    if client[0] != "127.0.0.1":
+        return None
+    for _ in range(3):  # the kernel's table can skip an entry while other connections come and go
+        with contextlib.suppress(OSError):
+            for line in Path("/proc/net/tcp").read_text(encoding="ascii").splitlines()[1:]:
+                f = line.split()
+                if f[1:3] == ends:
+                    return int(f[7])
+        time.sleep(0.01)
+    return None
 
 
 class Broker:
@@ -1048,6 +1078,10 @@ class Broker:
     # ---- dispatch
     def _handle(self, h: http.server.BaseHTTPRequestHandler, method: str) -> None:
         try:
+            # The URL secret shows up in command lines (git passes URLs to its helpers), which other local users can read.
+            if _peer_uid(h.client_address, self.port) != os.getuid():
+                self._send(h, 403, b"forbidden\n")
+                return
             parts = h.path.split("/", 3)  # "", "s", secret, rest
             if len(parts) < 4 or parts[1] != "s" or not hmac.compare_digest(parts[2].encode(), self._secret.encode()):
                 self._send(h, 403, b"forbidden\n")
@@ -1079,7 +1113,7 @@ class Broker:
             "NO_COLOR": "1", "GIT_TERMINAL_PROMPT": "0",
         }
         try:
-            return subprocess.run([*gh_sandbox_argv(self.real_gh, workdir, env), *argv], input=stdin, capture_output=True,
+            return subprocess.run([*gh_sandbox_argv(self.real_gh, workdir), *argv], input=stdin, capture_output=True, env=env,
                                   timeout=timeout or self.gh_timeout)
         except subprocess.TimeoutExpired as exc:
             return subprocess.CompletedProcess(argv, 124, exc.stdout or b"", (exc.stderr or b"") + b"\nautopilot guard: gh timed out\n")
@@ -1203,7 +1237,16 @@ class Broker:
     def _handle_git(self, h: http.server.BaseHTTPRequestHandler, method: str, rest: str) -> None:
         path, _, query = rest.partition("?")
         m = _GIT_PATH_RE.fullmatch(path)
-        if not m or f"{m.group(1)}/{m.group(2)}".lower() != self.settings.repo.lower():
+        repo = f"{m.group(1)}/{m.group(2)}" if m else ""
+        if (m and method == "GET" and query == "service=git-upload-pack" and m.group(3) == "info/refs"
+                and repo.startswith(self.settings.repo) and repo != self.settings.repo):
+            # insteadOf matches by prefix, so owner/name-lib arrives here too: send it back to GitHub, without the token.
+            h.send_response(302)
+            h.send_header("Location", f"{self.upstream}/{repo}.git/info/refs?{query}")
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return
+        if not m or repo.lower() != self.settings.repo.lower():
             raise Blocked(f"git access is limited to {self.settings.repo}")
         op = m.group(3)
         if op == "info/refs":
@@ -1290,6 +1333,9 @@ class GuardPlan:
     env: dict[str, str]
     scratch: tuple[Path, ...] = ()  # host-only per-run dirs; discard_plan() after the run
     logins: tuple[LoginCopy, ...] = ()
+
+
+_LOGIN_JOURNAL = "logins.json"  # in the (host-only) state dir: what each login copy of the current run started from
 
 
 def _rmtree(path: Path) -> None:
@@ -1399,6 +1445,23 @@ def sync_logins(plan: GuardPlan, report: Callable[[str], None] | None = None) ->
     return done
 
 
+def _recover_logins(state_dir: Path, home: Path, report: Callable[[str], None] | None) -> None:
+    """A run that was killed outright never reached discard_plan(): write its refreshed logins back before the copies are reset."""
+    journal = state_dir / _LOGIN_JOURNAL
+    try:
+        seeds = json.loads(journal.read_text(encoding="utf-8"))
+        logins = tuple(LoginCopy(host=home / rel, copy=state_dir / "fresh" / "home" / rel, seeded=str(seeded), spec=HOME_LOGINS[rel])
+                       for rel, seeded in seeds.items())
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, KeyError, AttributeError):
+        logins = ()
+    with contextlib.suppress(Exception):
+        sync_logins(GuardPlan(argv=[], env={}, logins=logins), report)
+    with contextlib.suppress(OSError):
+        journal.unlink()
+
+
 def discard_plan(plan: GuardPlan, report: Callable[[str], None] | None = None) -> None:
     """After the run: write back refreshed logins, then remove the per-run scratch."""
     with contextlib.suppress(Exception):
@@ -1471,6 +1534,74 @@ def _write_config_copy(src: Path, dst: Path) -> None:
         raw = _scrub_toml(raw)
     dst.write_text(raw, encoding="utf-8")
     dst.chmod(0o600)
+
+
+def _login_env(home: Path) -> dict[str, str]:
+    """PATH and toolchain directories as the owner's login shell sets them. The profile runs out here; only plain absolute paths
+    get into the guard, nothing else it exports."""
+    try:
+        r = subprocess.run(["/bin/bash", "-lc", "printf '\\0'; env -0"], capture_output=True, timeout=20, stdin=subprocess.DEVNULL,
+                           cwd=str(home), env={"HOME": str(home), "USER": home.name, "LOGNAME": home.name, "SHELL": "/bin/bash",
+                                               "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin"})
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out: dict[str, str] = {}
+    for item in (r.stdout or b"").decode(errors="replace").split("\0")[1:]:
+        k, _, v = item.partition("=")
+        if _LOGIN_ENV_KEEP.fullmatch(k) and not _LOGIN_ENV_DROP.fullmatch(k) and not _ENV_SECRET.search(k) and _LOGIN_PATHS.fullmatch(v):
+            out[k] = v
+    return out
+
+
+def _gitconfig_copy(src: Path) -> str:
+    try:
+        r = subprocess.run(["git", "config", "--file", str(src), "--no-includes", "--list", "-z"], capture_output=True, timeout=20,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    out: list[str] = []
+    for item in (r.stdout or b"").decode(errors="replace").split("\0"):
+        key, _, value = item.partition("\n")
+        if not _GITCONFIG_KEEP.fullmatch(key) or _URL_USERINFO.search(value):
+            continue
+        section, _, name = key.rpartition(".")
+        top, _, subsection = section.partition(".")
+        if not re.fullmatch(r"[A-Za-z0-9_./@+-]+", value):
+            value = '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t") + '"'
+        out.append(f"[{top}" + (f' "{subsection}"' if subsection else "") + f']\n\t{name}' + (f" = {value}\n" if "\n" in item else "\n"))
+    return "".join(out)
+
+
+def _drop_userinfo(obj: Any) -> Any:
+    """Without any string holding a URL with a user or password in it."""
+    def bad(v: Any) -> bool:
+        return isinstance(v, str) and bool(_URL_USERINFO.search(v))
+    if isinstance(obj, dict):
+        return {k: _drop_userinfo(v) for k, v in obj.items() if not bad(v) and not bad(k)}
+    if isinstance(obj, list):
+        return [_drop_userinfo(v) for v in obj if not bad(v)]
+    return obj
+
+
+def _cargo_config_copy(src: Path) -> str:
+    import tomllib
+    try:
+        data = tomllib.loads(src.read_text(encoding="utf-8"))
+        return _scrub_toml(_toml_dump(_drop_userinfo({k: v for k, v in data.items() if k in _CARGO_TABLES})))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return ""
+
+
+def check_host_support() -> None:
+    """Refuse up front, with the reason, on a host where the guard cannot run or would hold less than it promises."""
+    try:
+        r = subprocess.run(["bwrap", "--help"], capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GuardError(f"cannot run bwrap: {exc}") from exc
+    if b"--overlay-src" not in r.stdout + r.stderr:
+        raise GuardError("bwrap has no overlay support (need bubblewrap 0.11 or newer; Ubuntu 24.04 ships 0.9)")
+    if (abi := landlock_guard.abi()) < landlock_guard.MIN_ABI:
+        raise GuardError(f"kernel Landlock ABI {abi} is too old (need {landlock_guard.MIN_ABI}, Linux 6.12 or newer)")
 
 
 def _binaries(name: str) -> list[Path]:
@@ -1549,6 +1680,7 @@ def build_delegated_bwrap(
     state_dir: Path,
     home: Path | None = None,
     base_env: dict[str, str] | None = None,
+    report: Callable[[str], None] | None = None,
 ) -> GuardPlan:
     """`state_dir` (host-only, per project) holds the overlay upper dirs and the private history/cache dirs."""
     hhome = (home or Path.home()).resolve()
@@ -1594,6 +1726,24 @@ def build_delegated_bwrap(
             argv += ["--symlink", os.readlink(p), str(p)]
         elif p.exists():
             argv += ["--ro-bind", str(p), str(p)]
+    login_env = _login_env(hhome)
+    src_env = base_env if base_env is not None else dict(os.environ)
+    path_parts = [str(p / "bin") for p in sorted((hhome / ".local").glob("node*")) if (p / "bin").is_dir()]
+    path_parts += [str(hhome / ".local" / "bin"), str(hhome / ".cargo" / "bin")]
+    path_parts += [p for raw in (login_env.pop("PATH", ""), src_env.get("PATH", "")) for p in raw.split(":") if p]
+    path = ":".join(dict.fromkeys([*path_parts, "/usr/local/bin", "/usr/bin", "/bin"]))
+    # /etc/profile sets PATH (and may set others) again in the login shell the command runs in; the owner's values win there too.
+    exports = {k: v for k, v in login_env.items() if k not in src_env} | {"PATH": path}
+    rebuilt = {".profile": "".join(f"export {k}={shlex.quote(v)}\n" for k, v in exports.items())}
+    if (hhome / ".gitconfig").is_file():
+        rebuilt[".gitconfig"] = _gitconfig_copy(hhome / ".gitconfig")
+    if (hhome / ".cargo" / "config.toml").is_file():
+        rebuilt[".cargo/config.toml"] = _cargo_config_copy(hhome / ".cargo" / "config.toml")
+    for rel, text in rebuilt.items():
+        f = side / ("home_" + rel.replace("/", "_"))
+        f.write_text(text, encoding="utf-8")
+        f.chmod(0o600)
+        argv += ["--ro-bind", str(f), str(hhome / rel)]
     priv = state_dir / "private"
     cache = priv / "cache"
     cache.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1615,6 +1765,7 @@ def build_delegated_bwrap(
                     mp.unlink()
             _overlay(argv, p, state_dir, rel.replace("/", "_"))
     fresh = state_dir / "fresh"
+    _recover_logins(state_dir, hhome, report)
     try:
         _rmtree(fresh)
         fresh.mkdir(mode=0o700)
@@ -1655,6 +1806,9 @@ def build_delegated_bwrap(
             src = hhome / rel
             if rel.startswith(top + "/") and src.is_dir() and not src.is_symlink():
                 _overlay(argv, src, fresh, rel.replace("/", "_"))
+    journal = state_dir / _LOGIN_JOURNAL
+    journal.touch(mode=0o600)
+    journal.write_text(json.dumps({str(lg.host.relative_to(hhome)): lg.seeded for lg in logins}), encoding="utf-8")
     for rel in HOME_PRIVATE_DIRS:
         if (hhome / rel.split("/", 1)[0]).is_dir():
             d = priv / rel.replace("/", "_")
@@ -1705,15 +1859,11 @@ def build_delegated_bwrap(
         argv += ["--ro-bind", str(side / "bwrap"), str(bw)]
     argv += ["--ro-bind", str(side / "landlock_guard"), "/run/ap-guard/landlock_guard"]
 
-    src_env = base_env if base_env is not None else dict(os.environ)
     git_base = broker_url.rstrip("/") + "/git/"
-    env: dict[str, str] = {k: v for k, v in src_env.items() if _ENV_ALLOW.fullmatch(k) and not _ENV_SECRET.search(k)}
-    path_parts = [str(p / "bin") for p in sorted((hhome / ".local").glob("node*")) if (p / "bin").is_dir()]
-    path_parts += [str(hhome / ".local" / "bin"), str(hhome / ".cargo" / "bin")]
-    path_parts += [p for p in env.get("PATH", "").split(":") if p] + ["/usr/local/bin", "/usr/bin", "/bin"]
+    env: dict[str, str] = login_env | {k: v for k, v in src_env.items() if _ENV_ALLOW.fullmatch(k) and not _ENV_SECRET.search(k)}
     env.update({
         "HOME": str(hhome),
-        "PATH": ":".join(dict.fromkeys(path_parts)),
+        "PATH": path,
         "AP_GH_BROKER": broker_url,
         "GIT_TERMINAL_PROMPT": "0",
         "GH_PROMPT_DISABLED": "1",
@@ -1733,4 +1883,4 @@ def build_delegated_bwrap(
     ports = ",".join(str(p) for p in sorted({*settings.tcp_ports, broker_port}))
     argv += ["--", "/run/ap-guard/landlock_guard", "--ports", ports, "--", "/bin/bash", "-lc", shell_cmd]
     # bwrap itself gets a minimal environment; the guarded command's comes from --setenv above.
-    return GuardPlan(argv=argv, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}, scratch=(side, fresh), logins=tuple(logins))
+    return GuardPlan(argv=argv, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"}, scratch=(journal, side, fresh), logins=tuple(logins))

@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import dataclasses
 import http.server
+import io
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "agent-autopilot" / "scripts"
@@ -566,6 +573,39 @@ class BrokerTest(unittest.TestCase):
             capture_output=True, env=env, cwd=str(cwd or self.tmp), input=stdin, timeout=60,
         )
 
+    def test_token_is_not_in_any_command_line(self) -> None:
+        argvs = []
+        real = subprocess.run
+        with mock.patch.object(dg.subprocess, "run", lambda cmd, **kw: (argvs.append(cmd), real(cmd, **kw))[1]):
+            r = self.broker._run_gh(["pr", "list"], workdir=Path(tempfile.mkdtemp(dir=self.tmp)))
+        self.assertIn(b"tok=set", r.stdout)
+        self.assertNotIn("tok-123", " ".join(argvs[0]))
+
+    def test_other_local_users_are_refused(self) -> None:
+        with mock.patch.object(dg.os, "getuid", return_value=os.getuid() + 1):
+            r = self.shim("pr", "list")
+        self.assertEqual((r.returncode, b"forbidden" in r.stderr), (4, True))
+        self.assertEqual(self.shim("pr", "list").returncode, 0)
+
+    def test_shim_waits_as_long_as_the_broker_lets_gh_run(self) -> None:
+        from ap_core import gh_shim
+
+        with (mock.patch.dict(os.environ, {"AP_GH_BROKER": "http://127.0.0.1:9/s/x"}), mock.patch.object(sys, "argv", ["gh", "run", "watch", "1"]),
+              mock.patch.object(gh_shim.urllib.request, "urlopen", side_effect=OSError("x")) as op, contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(gh_shim.main(), 5)
+        self.assertIsNone(op.call_args.kwargs.get("timeout"))
+
+    def test_same_prefix_repo_is_sent_back_to_github_without_the_token(self) -> None:
+        env = {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{self.broker.base_url}/git/{REPO}.insteadOf",
+               "GIT_CONFIG_VALUE_0": f"https://github.com/{REPO}", "GIT_TERMINAL_PROMPT": "0", "no_proxy": "127.0.0.1"}
+        subprocess.run(["git", "ls-remote", "https://github.com/acme/widget-lib"], env=env, capture_output=True, timeout=30)
+        self.assertEqual([(x[1], x[-1]) for x in _StubUpstream.seen], [("/acme/widget-lib.git/info/refs?service=git-upload-pack", "")])
+        for bad in ("acme/widget-lib.git/info/refs?service=git-receive-pack", "acme/other.git/info/refs?service=git-upload-pack"):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urllib.request.urlopen(f"{self.broker.base_url}/git/{bad}")
+            self.assertEqual(cm.exception.code, 403)
+            cm.exception.close()
+
     def test_gh_passthrough_runs_with_token_and_forced_repo(self) -> None:
         r = self.shim("pr", "list", "--json", "number")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -846,6 +886,31 @@ class WorkspaceExclusiveTest(unittest.TestCase):
         _git(self.ws, "worktree", "add", "-q", str(self.tmp / "wt"), "-b", "wt")
         with self.assertRaises(dg.GuardError):
             dg.check_workspace_exclusive((str(self.tmp / "wt"),))
+
+
+class HostSupportTest(unittest.TestCase):
+    def check(self, help_text: bytes, abi: int) -> None:
+        with (mock.patch.object(dg.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, help_text, b"")),
+              mock.patch.object(dg.landlock_guard, "abi", return_value=abi)):
+            dg.check_host_support()
+
+    def test_old_bwrap_or_kernel_is_refused_with_the_reason(self) -> None:
+        self.check(b"--overlay-src SRC", 6)
+        with self.assertRaisesRegex(dg.GuardError, "0.11"):
+            self.check(b"--ro-bind", 6)
+        with self.assertRaisesRegex(dg.GuardError, "ABI 5"):
+            self.check(b"--overlay-src SRC", 5)
+
+    def test_plain_http_is_closed_by_default(self) -> None:
+        s = dg.guard_settings_from_cfg(_cfg({"delegated_isolation": "thin"}))
+        self.assertEqual(s.tcp_ports, (22, 443))
+
+    def test_socket_filter_builds_for_both_architectures(self) -> None:
+        for machine in ("x86_64", "aarch64"):
+            for udp in (True, False):
+                prog = dg.landlock_guard.socket_filter(machine, udp=udp)
+                for i, (_, jt, jf, _k) in enumerate(prog):
+                    self.assertLess(i + 1 + max(jt, jf), len(prog) + (i == len(prog) - 1))
 
 
 class DelegatedExecWiringTest(unittest.TestCase):
@@ -1165,6 +1230,93 @@ class RealGuardTest(unittest.TestCase):
         self.run_dir = nxt
         self.assertGuardOk(self.guard(f"echo ok > {nxt / 'telemetry.json'}"))
         self.assertEqual((nxt / "telemetry.json").read_text().strip(), "ok")
+
+    def test_no_other_transport_around_the_port_limits(self) -> None:
+        srv, udp = socket.socket(), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(srv.close)
+        self.addCleanup(udp.close)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(5)
+        port, udp_port = srv.getsockname()[1], udp.getsockname()[1]
+        (self.ws / "t.py").write_text(
+            "import ctypes, socket, sys\n"
+            "def tcp(fam, proto):\n"
+            "    try:\n"
+            "        s = socket.socket(fam, socket.SOCK_STREAM, proto); s.settimeout(3)\n"
+            "        s.connect(('127.0.0.1', int(sys.argv[1])) if fam == 2 else ('::ffff:127.0.0.1', int(sys.argv[1]))); return 'REACHED'\n"
+            "    except OSError: return 'no'\n"
+            "def makes(*a):\n"
+            "    try: socket.socket(*a).close(); return 'yes'\n"
+            "    except OSError: return 'no'\n"
+            "try: socket.socket(2, 2).sendto(b'hi', ('127.0.0.1', int(sys.argv[2]))); u = 'sent'\n"
+            "except OSError: u = 'no'\n"
+            "uring = ctypes.CDLL(None, use_errno=True).syscall(425, 1, ctypes.create_string_buffer(256)); a, b = socket.socketpair()\n"
+            "print(tcp(2, 0), tcp(2, 262), tcp(10, 262), makes(40, 1), makes(43, 1), makes(2, 1, 132), makes(1, 1), makes(16, 3), uring, u)\n",
+            encoding="utf-8")
+        r = self.guard(f"python3 ~/ws/t.py {port} {udp_port}; bwrap --unshare-net --bind / / -- python3 ~/ws/t.py {port} {udp_port}")
+        self.assertGuardOk(r)
+        self.assertEqual(r.stdout.decode().split("\n")[:2], ["no no no no no no yes yes -1 sent", "no no no no no no yes yes -1 no"])
+        self.assertEqual(udp.recv(9), b"hi")
+
+    def test_profile_git_and_cargo_secrets_stay_out(self) -> None:
+        h = self.home
+        (h / ".profile").write_text("export GH_TOKEN=SEKRIT1 MY_HOME=/x:SEKRIT2 JAVA_HOME=/opt/java\n. ~/.bashrc\nPATH=/opt/tools/bin:$PATH\n")
+        (h / ".bashrc").write_text("export DATABASE_URL=SEKRIT3\n")
+        (h / ".gitconfig").write_text(
+            '[user]\n\tname = "A \\"B\\" # c"\n[init]\n\tdefaultBranch = main\n[http "https://github.com/"]\n\textraHeader = SEKRIT4\n'
+            '[url "https://x:SEKRIT5@github.com/"]\n\tinsteadOf = https://github.com/\n[credential]\n\thelper = SEKRIT6\n'
+            '[filter "lfs"]\n\tprocess = git-lfs filter-process\n\trequired\n[commit]\n\tgpgsign = true\n')
+        (h / ".cargo/config.toml").write_text(
+            '[registry]\ntoken = "SEKRIT7"\n[registries.corp]\nindex = "sparse+https://u:SEKRIT8@corp/"\ntoken = "SEKRIT9"\n'
+            '[http]\nproxy = "u:SEKRIT10@p:1"\n[env]\nX = "SEKRIT11"\n[build]\njobs = 3\n[source."https://u:SEKRIT12@h/"]\nreplace-with = "x"\n')
+        r = self.guard("env; cat ~/.profile ~/.bashrc ~/.bash_profile ~/.gitconfig ~/.cargo/config.toml 2>/dev/null; "
+                       "echo \"[$(git config user.name)][$(git config init.defaultbranch)][$(git config filter.lfs.process)]"
+                       "[$(git config --bool filter.lfs.required)][$(git config commit.gpgsign)]\"")
+        out = (r.stdout + r.stderr).decode()
+        self.assertNotIn("SEKRIT", out)
+        self.assertIn('[A "B" # c][main][git-lfs filter-process][true][]', out)
+        self.assertIn("jobs = 3", out)
+        self.assertIn("JAVA_HOME=/opt/java", out)
+        self.assertIn(":/opt/tools/bin:", out)
+
+    def _codex_login(self, refresh: str) -> Path:
+        f = self.home / ".codex/auth.json"
+        f.write_text(json.dumps({"tokens": {"account_id": "A", "access_token": "a", "refresh_token": refresh}}), encoding="utf-8")
+        return f
+
+    _ROTATE = "sed -i s/ORIG/ROTATED/ ~/.codex/auth.json"
+
+    def test_refreshed_login_survives_a_killed_run(self) -> None:
+        f = self._codex_login("ORIG")
+        with mock.patch.object(dg, "discard_plan", lambda plan: None):  # SIGKILL, power loss
+            self.assertGuardOk(self.guard(self._ROTATE))
+        self.assertIn("ORIG", f.read_text())
+        self.assertGuardOk(self.guard("grep -q ROTATED ~/.codex/auth.json; test ! -e " + str(self.state / "logins.json")))
+        self.assertIn("ROTATED", f.read_text())
+        self.assertFalse((self.state / "logins.json").exists())
+
+    def test_sigterm_ends_the_run_and_writes_the_login_back(self) -> None:
+        f = self._codex_login("ORIG")
+        guard = dg.GuardSettings(repo=REPO, branch_prefix="agent/", base_ref="main", rw_paths=(str(self.ws),), ssh_hosts=()).to_json()
+        code = (
+            "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import agent_autopilot as ap\n"
+            "ap._run_delegated_under_guard(guard_json=sys.argv[2], shell_cmd=sys.argv[3], env={'PATH': '/usr/bin:/bin'}, token='t',\n"
+            "    run_dir_raw=sys.argv[4], project_id='p', claim_epoch=1, state_root=Path(sys.argv[5]))\n"
+        )
+        self.state.mkdir()
+        p = subprocess.Popen([sys.executable, "-c", code, str(SCRIPTS_DIR), guard, f"{self._ROTATE}; touch ~/ws/ready; sleep 60",
+                              str(self.run_dir), str(self.state)], env={**os.environ, "HOME": str(self.home)}, stderr=subprocess.PIPE)
+        self.addCleanup(p.stderr.close)
+        self.addCleanup(p.kill)
+        deadline = time.monotonic() + 30
+        while not (self.ws / "ready").exists() and p.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        p.terminate()
+        self.assertEqual(p.wait(15), -signal.SIGTERM, p.stderr.read().decode())
+        self.assertIn("ROTATED", f.read_text())
+        self.assertFalse((self.state / "delegated-guard/p/slot-1/fresh").exists())
 
     def test_only_this_repo_is_rewritten_to_the_broker(self) -> None:
         r = self.guard("set -e; git config --get-regexp '^url\\..*insteadof$' > " + str(self.ws / "urls"))
