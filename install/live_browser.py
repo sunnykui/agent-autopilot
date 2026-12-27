@@ -60,10 +60,12 @@ RESULT_CHARS = 9000  # one request's whole result
 VERBS = ("goto", "click", "fill", "press", "wait", "expect", "absent", "look")
 TARGETS = ("text", "label", "role", "placeholder", "testid", "css")
 # The words of an element and of every interactive thing it sits in: a click on an icon is a click on its button.
+# Only controls count, not the dialog or the region around them: a sheet that holds a forbidden button is not forbidden.
 _WORDS_JS = """el => {
   const words = [];
   for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-    const acts = node === el || node.matches('a,button,summary,label,[role],[onclick],input,select,textarea');
+    const acts = node === el || node.matches('a,button,summary,label,[onclick],[role=button],[role=link],[role=menuitem],[role=tab],'
+                                       + '[role=switch],[role=checkbox],[role=option]');
     if (acts) words.push(node.innerText, node.getAttribute('aria-label'), node.getAttribute('title'), node.value);
   }
   return words.filter(w => typeof w === 'string').join(' ');
