@@ -897,6 +897,33 @@ class GitHubForge:
     def close_issue(self, repo: str, number: int) -> None:
         self._write("PATCH", f"/repos/{_repo(repo)}/issues/{int(number)}", {"state": "closed"})
 
+    def open_issue(self, repo: str, title: str, body: str, assignee: str, labels: Sequence[str] = ()) -> int:
+        payload: dict[str, object] = {"title": title, "body": body}
+        if assignee:
+            payload["assignees"] = [assignee]
+        if labels:
+            payload["labels"] = list(labels)
+        reply = self._write("POST", f"/repos/{_repo(repo)}/issues", payload)
+        number = reply.get("number") if isinstance(reply, dict) else None
+        if not isinstance(number, int):
+            raise ForgeTemporaryError("the reply to the new issue names no number")  # made or not: not known
+        return number
+
+    def issue_titled(self, repo: str, title: str) -> int | None:
+        # The newest issues are listed (the search index runs minutes behind); older ones are searched for.
+        listed = self._call("GET", f"/repos/{_repo(repo)}/issues?state=all&sort=created&direction=desc&per_page=100")
+        words = urllib.parse.quote(f'repo:{_repo(repo)} is:issue in:title "{title}"', safe="")
+        searched = self._call("GET", f"/search/issues?q={words}&per_page=50")
+        found = searched.body.get("items") if isinstance(searched.body, dict) else None
+        if listed.status != 200 or searched.status != 200 or not isinstance(listed.body, list) \
+                or not isinstance(found, list):  # fmt: skip
+            raise ForgeTemporaryError(f"issues of {repo} could not be read: {listed.status}, {searched.status}")
+        for item in (*listed.body, *found):
+            if isinstance(item, dict) and "pull_request" not in item and item.get("title") == title \
+                    and isinstance(item.get("number"), int):  # fmt: skip
+                return int(item["number"])
+        return None
+
     def reopen_issue(self, repo: str, number: int) -> None:
         self._write("PATCH", f"/repos/{_repo(repo)}/issues/{int(number)}", {"state": "open"})
 

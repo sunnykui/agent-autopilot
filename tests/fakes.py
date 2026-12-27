@@ -126,6 +126,9 @@ class FakeForge:
     unstarted: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
     sources: dict[str, Path] = field(default_factory=dict)
     closed_issues: set[tuple[str, int]] = field(default_factory=set)
+    new_issues: list[tuple[str, str, str, str]] = field(default_factory=list)  # (repo, title, body, assignee)
+    new_labels: list[tuple[str, ...]] = field(default_factory=list)  # the labels of each of new_issues
+    no_issues: bool = False  # the repository takes no issues
     talk: dict[tuple[str, int], list[Comment]] = field(default_factory=dict)
     reviews: dict[tuple[str, int], list[ReviewNote]] = field(default_factory=dict)
     threads: dict[tuple[str, int], IssueView] = field(default_factory=dict)
@@ -327,6 +330,17 @@ class FakeForge:
 
     def close_issue(self, repo: str, number: int) -> None:
         self._write(f"close {repo} #{number}", lambda: self.closed_issues.add((repo, number)))
+
+    def open_issue(self, repo: str, title: str, body: str, assignee: str, labels: Sequence[str] = ()) -> int:
+        if self.no_issues:
+            raise ForgeRejected("POST issues: 410 Issues are disabled for this repo")
+        self._write(f"open issue {repo}", lambda: self.new_issues.append((repo, title, body, assignee)))
+        self.new_labels.append(tuple(labels))
+        return 9000 + len(self.new_issues)
+
+    def issue_titled(self, repo: str, title: str) -> int | None:
+        found = [n for n, issue in enumerate(self.new_issues, 9001) if issue[:2] == (repo, title)]
+        return found[-1] if found else None
 
     def reopen_issue(self, repo: str, number: int) -> None:
         def effect() -> None:

@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from autopilot.gate import checklist, context, diagnosis, e2e, quota, ramp, seeds, supplychain
+from autopilot.gate import checklist, context, diagnosis, e2e, quota, ramp, rules, seeds, supplychain
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, protected_named, text_key
 from autopilot.gate.analysis import STAGE as ANALYSIS_STAGE
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
@@ -622,6 +622,9 @@ class TicketFlow:
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
                             f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
                         ), urgent=False, report_only=True)  # fmt: skip
+                if cfg is not None and cfg.rule_tickets != "off" and not cfg.hold and not cfg.paused:
+                    for said in rules.open_due(self.ledger, self.broker, cfg, ticket, self.clock()):
+                        self._notify(ticket, f"rule ticket {said[:40]}", said, urgent=False, report_only=True)
                 if cfg is not None and cfg.auto_apply_checklist:
                     ready_batch = checklist.batch(self.ledger, repo, auto_only=True)
                     if ready_batch:
