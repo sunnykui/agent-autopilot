@@ -608,6 +608,25 @@ BUILTIN = Schema(
             stricter=Stricter.LOWER,
         ),
         Option(
+            "retro.rule_tickets",
+            Kind.STR,
+            "off",
+            "When lessons of one category have come from several tickets (a checklist entry exists), an issue is"
+            " opened in the repository asking for a structure, a type, a lint rule or a CI check that makes the"
+            " mistake impossible, or else one line in the repository's rules. off: none; open: opened unassigned,"
+            " for a person to take or close; work: assigned to intake.assignee, so the system works it itself.",
+            choices=("off", "open", "work"),
+        ),
+        Option(
+            "retro.rule_tickets_weekly",
+            Kind.INT,
+            2,
+            "Per repository: at most this many rule tickets (retro.rule_tickets) opened in 7 days.",
+            minimum=0,
+            maximum=20,
+            stricter=Stricter.LOWER,
+        ),
+        Option(
             "retro.auto_apply_checklist",
             Kind.BOOL,
             False,

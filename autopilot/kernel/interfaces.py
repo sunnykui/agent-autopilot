@@ -396,6 +396,14 @@ class Forge(Protocol):
 
     def close_issue(self, repo: str, number: int) -> None: ...
 
+    def open_issue(self, repo: str, title: str, body: str, assignee: str, labels: Sequence[str] = ()) -> int:
+        """Open an issue (assigned to ``assignee`` unless it is "", with ``labels``); its number."""
+        ...
+
+    def issue_titled(self, repo: str, title: str) -> int | None:
+        """An issue of the repository, open or closed, with exactly this title; ``None`` when there is none."""
+        ...
+
     def reopen_issue(self, repo: str, number: int) -> None:
         """Open issue ``number`` again (a closed issue whose merged change failed its live acceptance). Idempotent."""
         ...

@@ -538,6 +538,8 @@ def build(path: Path) -> Gate:
             owner_waits=res.str_of("autonomy.owner_waits"),
             shadow_daily_limit=res.int_of("autonomy.shadow_daily_limit"),
             auto_apply_checklist=res.bool_of("retro.auto_apply_checklist"),
+            rule_tickets=res.str_of("retro.rule_tickets"),
+            rule_tickets_weekly=res.int_of("retro.rule_tickets_weekly"),
             writer_lessons=res.int_of("retro.writer_lessons"),
             limits=limits_of(res),
             limits_high_risk=limits_of(_as_resolved(high_risk)) if high_risk is not None else None,

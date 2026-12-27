@@ -6,7 +6,7 @@ import contextlib
 import functools
 import hashlib
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 
 from autopilot.gate import checklist
@@ -21,7 +21,8 @@ from autopilot.kernel.redact import redact
 BRANCH = re.compile(r"agent/[A-Za-z0-9][A-Za-z0-9_-]{0,80}")
 REVIEW, CHECKS, TEST_VALIDITY, RUN_RECORD = "review", "checks", "test_validity", "run_record"
 ABSENT = "absent"
-KINDS = frozenset({"push", "open_pr", "comment", "command", "merge", "close_issue", "reopen_issue", "add_label"})
+KINDS = frozenset({"push", "open_pr", "comment", "command", "merge", "close_issue", "reopen_issue", "add_label",
+                   "open_issue"})  # fmt: skip
 _SLUG_LENGTH = 60
 
 
@@ -51,6 +52,10 @@ class NotMergeable(Refused):
 
 class MergeHeld(Exception):
     """Merging is stopped in this repository for now (the quality brake, a blocking doctor finding)."""
+
+
+class AlreadyExists(Refused):
+    """What was to be made is there already (an issue of that title)."""
 
 
 class OutcomeUnknown(Exception):
@@ -390,6 +395,25 @@ class Broker:
         self._ledger.complete_intent(op_id, {})
 
     @_one_writer
+    def open_issue(self, repo: str, title: str, body: str, assignee: str, labels: Sequence[str] = (), *,
+                   ticket_id: str, generation: int) -> int:  # fmt: skip
+        """Open a new issue in the ticket's repository (a rule ticket: gate/rules.py). One title is opened once:
+        the title is how a send with an unknown outcome is settled."""
+        title, body = " ".join(redact(title).split())[:200], redact(body)
+        if not title or closing_keyword(body) or closing_keyword(title):
+            raise Refused("an issue needs a title and no issue-closing keyword")
+        self._require_repo(ticket_id, repo)
+        if self._forge.issue_titled(repo, title) is not None:
+            raise AlreadyExists(f"an issue titled {title!r} exists already")
+        op_id = self._ledger.prepare_intent(
+            "open_issue", f"{repo}:{title}", generation=generation, ticket_id=ticket_id,
+            detail={"repo": repo, "title": title},
+        )  # fmt: skip
+        number = self._send(op_id, lambda: self._forge.open_issue(repo, title, body, assignee, tuple(labels)))
+        self._ledger.complete_intent(op_id, {"number": number})
+        return number
+
+    @_one_writer
     def reopen_issue(self, repo: str, number: int, *, ticket_id: str, generation: int) -> None:
         """Open the ticket's issue again: its merged change failed the live acceptance after the issue was..."""
         self._require_repo(ticket_id, repo)
@@ -444,6 +468,8 @@ class Broker:
         if intent.kind == "close_issue":
             number = _int_field(detail, "number")
             return self._forge.issue_closed(repo, number)
+        if intent.kind == "open_issue":
+            return self._forge.issue_titled(repo, str(detail["title"])) is not None
         if intent.kind == "reopen_issue":
             number = _int_field(detail, "number")
             return not self._forge.issue_closed(repo, number)

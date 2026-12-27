@@ -293,6 +293,8 @@ class RepoConfig:
     owner_waits: str = "off"  # option autonomy.owner_waits (gate/autonomy.py; this version: off or shadow)
     shadow_daily_limit: int = 10  # option autonomy.shadow_daily_limit
     auto_apply_checklist: bool = False  # option retro.auto_apply_checklist
+    rule_tickets: str = "off"  # option retro.rule_tickets (gate/rules.py): off, open or work
+    rule_tickets_weekly: int = 2  # option retro.rule_tickets_weekly
     writer_lessons: int = WRITER_LESSONS  # option retro.writer_lessons
     prerequisite_patterns: tuple[str, ...] = ()
     prerequisite_notify_after: int = 86400  # option intake.prerequisite_notify_after: the owner hears of a long wait
