@@ -1,6 +1,6 @@
 # `agent-autopilot` 交接状态与通用运维手册（`STATUS.md`）
 
-更新时间：2026-12-03（`America/Los_Angeles`）
+更新时间：2026-12-27（`America/Los_Angeles`）
 仓库：`sunnykui/agent-autopilot`
 
 ---
@@ -101,8 +101,16 @@
     - **agy 宿主机裁判**：登录没问题。`execution_isolation: host` 下 agy 会去读审查包以外的文件（本机技能文件、仓库目录），无人值守模式自动拒绝后整轮输出为空，表现为“No valid JSON object”，事件又写死成“login unusable by the sandbox”。现在提示开头写明硬限制并列出审查包文件（过滤带换行或尖括号的文件名）；被拒绝时报真实原因；`review_degraded` 事件写真实原因。
     - **自进化指标**：失败或转人工率按工单算（每个工单最后一次已释放认领的结局，`failed:auto-retry` 与 `waiting_quota` 不算失败）；“审了 3 轮以上”按 7 天窗口内真实审查次数算。
     - **验证**：`python3 -B -m unittest discover -s tests -p "test_*.py"` 257 个里仅 `test_round22_all_codex_closures` 1 个旧失败；新增 `tests/test_review_loop_fixes.py` 10 个测试。agy 加提示后在一份真实审查包上手动实跑两次，都给出完整结论、读取全部在包内。独立对抗性审查一轮提 4 条，修 3 条，修后未再复审。上线后第一轮调度正常；只读重跑 `audit`，“失败或转人工率高”不再触发，“审查返工高”仍触发（17 次审查 16 次打回）。
-    - **线上代码不等于 `master`**：线上是 PR #16 分支（`sunnykui/delegated-thin-guard`，未合并）加新 `master` 的本地合并（本地分支 `local/install-16-plus-17`，未推送）。从 `master` 直接重装会回滚 #16。重装前先 `diff -rq -x __pycache__ ~/.claude/skills/agent-autopilot <源>/skills/agent-autopilot`。上一份线上代码备份在 `~/.cache/agent-work/review-loop-fixes/live-backup-before-17`。
+    - **线上代码与 `master`（2026-12-27 更新）**：当时线上是 PR #16 旧版分支加 `master` 的本地合并（本地分支 `local/install-16-plus-17`，未推送）。#16 现已合入 `master`，从 `master` 重装不再回滚它；重装步骤见第 14 条。重装前仍先 `diff -rq -x __pycache__ ~/.claude/skills/agent-autopilot <源>/skills/agent-autopilot`。更早的线上代码备份在 `~/.cache/agent-work/review-loop-fixes/live-backup-before-17`。
     - **未闭环**：①agy 裁判上线后还没有在真实高风险工单上跑过；②codex 裁判近 7 天 18 次审查 18 次打回，是严格还是吹毛求疵没有核过；③额外裁判出错仍让整轮作废重跑，应就地降级继续；④“第二轮起只核对上轮缺陷和增量”仍只是提示加低级别意见降级，功能性缺陷换文件挑不会被拦；⑤移除 `agent:needs-human` 标签会自动恢复并重置审查额度（按人的操作处理）。
+
+14. **`delegated` 薄护栏与审查回路修复合入 `master`（2026-12-27，PR #16 `b3bc517`、PR #21 `d08f84d`；截至本条尚未在实际主机安装）**：两者都来自一轮对抗性审查，修复后未再做独立复审。
+    - **PR #16：`extra.delegated_isolation: thin`（默认关闭）**：`delegated_cmd` 在 bwrap、Landlock 与 seccomp 内运行，里面没有 GitHub 凭据；`gh` 与 git 只能经宿主机 broker 访问本仓库。配置键与限制见 `skills/agent-autopilot/SKILL.md` 的 “Delegated Thin Guard”。
+    - **PR #16 合并前修的 8 处**：①GitHub token 不再出现在进程命令行，broker 拒绝本机其他用户；②禁掉 MPTCP、SCTP、vsock、io_uring 等绕过端口限制的旁路；③收到 SIGTERM 先回写刷新过的模型登录，被 SIGKILL 则由下次运行补写；④不再挂入 shell profile，`.gitconfig` 与 cargo 配置按白名单重建；⑤默认只开 22 与 443（80 可连到云主机元数据服务）；⑥`gh` 等待 CI 不再 20 分钟误报；⑦同名前缀仓库（如 `widget-lib`）转回 GitHub 直连且不带 token；⑧领取任务前先检查 bwrap 与内核版本。
+    - **PR #21 修的 7 处**：①修复建议里的路径换种写法（括号、`./`、裸文件名、新文件）也能识别，不再把能修的缺陷判为超出范围而提前停止；②PR 正文写明批准的是哪个提交，后续提交结论不同时在 PR 上发评论；③PR 分支被别人改过时，在调用模型前就停下，停止提示也不再让人去改 PR 分支；④锁文件与 PR 过大的暂停会发审批邮件；⑤增量 diff 出错时改审完整改动，截断时列出未完整显示的文件；⑥宿主机模式下超长提示词不再绕过回合超时；⑦裁判列表混入写手自己的模型家族时，加载配置即拒绝。
+    - **验证**：在云端容器里把两者合在一起跑全量测试，367 个里 26 个失败，与改动前的 `master` 完全相同（该容器没有 systemd 用户会话，也没有 codex 与 agy；未逐个归因）。新增 22 个回归测试。没有用真实 GitHub token 或模型登录实跑，aarch64 未实跑。仓库没有配置 GitHub CI。
+    - **上线前要做**：①用薄护栏的主机需 bubblewrap 0.11 以上、Linux 6.12 以上（Landlock ABI 6），否则护栏任务拒绝启动；②检查各 `WORKFLOW.md` 的裁判列表没有混用写手自己的家族；③在实际主机跑全量测试；④`./install.sh`；⑤试跑一个护栏任务，留意依赖 `.bashrc` 自定义变量或 80 端口的命令（后者在 `delegated_tcp_ports` 加回 80）。
+    - **未闭环**：①护栏内 UDP 不受限制（DNS 需要）；②缺陷位置在可写范围外、修复建议又只写函数名时，仍会被判为超出范围。
 
 ## 2. 支持的三类工作流模式
 
