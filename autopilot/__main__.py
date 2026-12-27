@@ -225,6 +225,8 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
     workers = gate.flow.workers = _workers(config, gate)
     if once and gate.autonomy is not None:
         gate.autonomy.spawn = lambda work: work()
+    if once and gate.live is not None:
+        gate.live.spawn = lambda work: work()
     if gate.doctor is not None:
         try:
             for note in gate.doctor.run_once(force=True):
@@ -232,7 +234,7 @@ def _run(config: Path, *, once: bool, interval: int) -> int:
         except Exception as error:  # noqa: BLE001 - the gate starts either way
             print(f"doctor: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
     if not _any_ticket_worked(gate):
-        _clean_rooms(gate.rooms, gate.ledger, gate.autonomy)
+        _clean_rooms(gate.rooms, gate.ledger, gate.autonomy, gate.live)
     return _serve(gate, workers, once=once, interval=interval)
 
 
@@ -320,6 +322,7 @@ def _pass(gate: Gate, workers: Workers, *, once: bool) -> None:
         for ticket, what in workers.wait_all():
             print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {ticket} worker {what}", flush=True)
     for part in (
+        getattr(gate, "live", None),  # before the acceptance: a verdict frees its ticket for the same pass
         gate.acceptance,
         gate.routines,
         getattr(gate, "lesson_sync", None),
@@ -626,7 +629,7 @@ def _workers(config: Path, gate: Gate) -> Workers:
         clock=time.monotonic,
         deadline_seconds=WORKER_DEADLINE_SECONDS,
         on_too_many=flow.worker_failed,
-        clean_rooms=lambda: _clean_rooms(gate.rooms, gate.ledger, gate.autonomy),
+        clean_rooms=lambda: _clean_rooms(gate.rooms, gate.ledger, gate.autonomy, gate.live),
     )
 
 
@@ -654,7 +657,7 @@ def _any_ticket_worked(gate: Gate) -> bool:
     return any(locks.is_held(ticket_lock(gate.ledger, t)) for t in gate.ledger.tickets())
 
 
-def _clean_rooms(rooms: object, ledger: object, autonomy: object | None = None) -> None:
+def _clean_rooms(rooms: object, ledger: object, *background: object | None) -> None:
     from autopilot.kernel import locks
     from autopilot.kernel.interfaces import Role
 
@@ -662,9 +665,9 @@ def _clean_rooms(rooms: object, ledger: object, autonomy: object | None = None) 
     if stale is None or adopt is None:
         return
     lock_path_fn = getattr(ledger, "lock_path", None)
-    inflight_fn = getattr(autonomy, "has_inflight", None) if autonomy is not None else None
+    inflight = [getattr(part, "has_inflight", None) for part in background if part is not None]
     review_in_use = bool(
-        (callable(inflight_fn) and inflight_fn())
+        any(callable(fn) and fn() for fn in inflight)
         or (callable(lock_path_fn) and locks.is_held(lock_path_fn("dream-room")))
     )
     roles = (Role.WORK, Role.EXEC) if review_in_use else (Role.WORK, Role.EXEC, Role.REVIEW)

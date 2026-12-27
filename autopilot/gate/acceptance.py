@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from autopilot.gate.broker import Broker, OutcomeUnknown, Refused
+from autopilot.gate.live import LiveSpec
+from autopilot.gate.live import parse as parse_live
 from autopilot.gate.review import fence_for
 from autopilot.kernel.interfaces import (
     Forge,
@@ -48,10 +50,11 @@ class AcceptSpec:
     e2e_note: str = ""  # how the test accounts and fixtures are used
     e2e_strip_prefix: str = ""  # taken off a spec's path in its Verify-E2E-Spec line (the script wants it so)
     handoff: bool = False
+    live: LiveSpec | None = None  # the per-ticket check of the deployed site in a browser (gate/live.py)
 
 
 _KEYS = {"command", "interval", "max_failures", "max_fix_forwards", "fixture_patterns", "e2e_specs", "e2e_examples",
-         "e2e_note", "e2e_strip_prefix", "handoff"}  # fmt: skip
+         "e2e_note", "e2e_strip_prefix", "handoff", "live"}  # fmt: skip
 
 
 def _strings(raw: Mapping[str, Any], key: str, where: str) -> tuple[str, ...]:
@@ -69,7 +72,10 @@ def parse(raw: Mapping[str, Any], where: str) -> AcceptSpec:
         raise ValueError(f"{where}: handoff = true hands the acceptance to another host; it takes no command")
     if set(raw) - _KEYS or not isinstance(raw.get("command", "" if handoff else None), str):
         raise ValueError(f"{where}: command (an owner command), interval, max_failures, max_fix_forwards, "
-                         "fixture_patterns, e2e_specs, e2e_examples, e2e_note, e2e_strip_prefix, handoff")  # fmt: skip
+                         "fixture_patterns, e2e_specs, e2e_examples, e2e_note, e2e_strip_prefix, handoff, "
+                         "live")  # fmt: skip
+    if handoff and "live" in raw:
+        raise ValueError(f"{where}: the live check runs on the host that accepts; handoff = true takes none")
     interval, failures = raw.get("interval", 600), raw.get("max_failures", 3)
     for key, value in (("interval", interval), ("max_failures", failures)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
@@ -77,6 +83,9 @@ def parse(raw: Mapping[str, Any], where: str) -> AcceptSpec:
     forwards = raw.get("max_fix_forwards", 2)
     if isinstance(forwards, bool) or not isinstance(forwards, int) or forwards < 0:
         raise ValueError(f"{where}.max_fix_forwards: a whole number, 0 or more")
+    if forwards == 0 and isinstance(raw.get("live"), Mapping) and raw["live"].get("mode") == "enforce":
+        raise ValueError(f"{where}: live.mode = \"enforce\" sends a failure back to work; max_fix_forwards = 0 has "
+                         "nowhere to send it")
     patterns = _strings(raw, "fixture_patterns", where)
     for pattern in patterns:
         try:
@@ -88,7 +97,7 @@ def parse(raw: Mapping[str, Any], where: str) -> AcceptSpec:
         raise ValueError(f"{where}: e2e_note and e2e_strip_prefix are text")
     return AcceptSpec(str(raw.get("command", "")), int(interval), int(failures), forwards, patterns,
                       _strings(raw, "e2e_specs", where), _strings(raw, "e2e_examples", where), note, strip,
-                      handoff)  # fmt: skip
+                      handoff, parse_live(raw["live"], f"{where}.live") if "live" in raw else None)  # fmt: skip
 
 
 def is_fixture_fault(reason: str, patterns: Sequence[str]) -> bool:
@@ -106,6 +115,7 @@ class Acceptance:
     forge: Forge | None = None  # reads the issue's comments (the receipt) and its state; None: neither is checked
     slots: int = 1  # execution slots a fix-forward may take
     broker: Broker | None = None
+    hold: Callable[[str], bool] = lambda ticket: False  # true: the ticket's live check has no verdict yet
 
     def run_once(self) -> list[str]:
         notes = []
@@ -179,7 +189,7 @@ class Acceptance:
             self._record(repo, run_id="")  # forgotten only once settled
             return note
         pending = self._pending_fixes(repo, spec)
-        waiting = self._waiting(repo)
+        waiting = {issue: ticket for issue, ticket in self._waiting(repo).items() if not self.hold(ticket)}
         if not waiting or now < float(state.get("next_at") or 0):
             return ", ".join(pending)
         run_id, issues = new_run_id(), sorted(waiting)
@@ -281,6 +291,13 @@ class Acceptance:
         return f"{ticket} passed but the issue has no receipt comment ({missing})"
 
     # -- what a failure does --------------------------------------------------
+
+    def live_failed(self, ticket: str, issue: int, reason: str, run_id: str) -> str:
+        """The live check (in enforce mode) found the merged change wrong on the site: a failed acceptance."""
+        spec = self.specs.get(self.ledger.ticket_repo(ticket))
+        if spec is None or self.ledger.ticket(ticket).state is not State.MERGED:
+            return ""
+        return self._failed(ticket, issue, spec, reason, run_id)
 
     def _failed(self, ticket: str, issue: int, spec: AcceptSpec, reason: str, run_id: str) -> str:
         facts = self.ledger.facts(ticket)
