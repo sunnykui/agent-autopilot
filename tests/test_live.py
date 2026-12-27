@@ -30,7 +30,7 @@ from autopilot.gate.live import (
     parse_verdict,
     report_lines,
 )
-from autopilot.kernel.interfaces import AgentResult, EndReason, Usage
+from autopilot.kernel.interfaces import AgentResult, EndReason, LoginUnavailable, Usage
 from autopilot.kernel.ledger import EventKind, Ledger
 from autopilot.kernel.states import State
 from tests.fakes import FakeAgent, FakeNotifier
@@ -53,8 +53,11 @@ class Answers:
     def __init__(self, *texts: str) -> None:
         self.texts = list(texts)
         self.seen: list[tuple[str, str, str]] = []  # (head, prompt, hint)
+        self.out: set[str] = set()  # agents whose login is not usable
 
     def ask_read_only(self, agent: object, ticket: str, head: str, prompt: str, hint: str, stage: str) -> AgentResult:
+        if getattr(agent, "name", "") in self.out:
+            raise LoginUnavailable("no login")
         self.seen.append((head, prompt, hint))
         text = self.texts.pop(0) if self.texts else ""
         return AgentResult(EndReason.COMPLETED, Usage(known=True, cost_usd=0.0), text)
@@ -83,7 +86,8 @@ class LiveTest(unittest.TestCase):
 
     def live(self, defer: bool = False, **spec: Any) -> LiveCheck:
         flow = SimpleNamespace(
-            review_agents=[FakeAgent(name="reader", family="other")], analysts=[], triagers=[],
+            review_agents=[FakeAgent(name="reader", family="other")], analysts=[],
+            triagers=[FakeAgent(name="second", family="third")],
             _wrote_all=lambda facts: frozenset({"writer"}), _quota_back=lambda family: 0.0,
             _benched=lambda name: 0.0, reviewers=lambda repo: self.answers,
             mirrors=lambda repo: SimpleNamespace(tree_of=self.tree_of),
@@ -142,6 +146,20 @@ class LiveTest(unittest.TestCase):
         self.assertIn("role:switch:Dark mode", self.answers.seen[-1][1])  # the next check starts from the note
         self.assertEqual(self.decisions(other)[-1]["decision"], NOT_APPLICABLE)
         self.assertEqual(self.failed, [])
+
+    def test_an_agent_that_is_not_logged_in_is_passed_over_for_the_next(self) -> None:
+        ticket = self.merged(1)
+        self.sessions((True, "1 ok goto /settings"))
+        self.answers.out = {"reader"}
+        self.answers.texts = [ASK, answer(PASS, ("dark", PASS, "the page went dark"))]
+        live = self.live()
+        live.run_once()
+        self.assertEqual(self.decisions(ticket)[-1]["agent"], "second")
+        late = self.merged(2, "m2")
+        self.answers.out = {"reader", "second"}  # nobody can begin: the try is given back
+        live.run_once()
+        self.assertEqual(live.state_of(late)["tries"], 0)
+        self.assertIn("reader: not logged in", live.state_of(late)["waits"])
 
     def test_a_merge_that_is_not_on_the_site_yet_is_tried_again_later_and_costs_no_try(self) -> None:
         ticket = self.merged(1)

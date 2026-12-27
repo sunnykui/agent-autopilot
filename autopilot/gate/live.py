@@ -312,33 +312,39 @@ class LiveCheck:
             with self._guard:
                 self._inflight.discard(ticket)
 
-    def _agent(self, facts: Mapping[str, object]) -> AgentAdapter | None:
-        """The first configured read-only agent of a family that wrote none of the change, with quota, not benched."""
+    def _agents(self, facts: Mapping[str, object]) -> list[AgentAdapter]:
+        """The configured read-only agents of families that wrote none of the change, with quota and not benched,
+        in the order they are configured."""
         flow = self.flow
         wrote = flow._wrote_all(facts)
-        seen: set[str] = set()
+        found: list[AgentAdapter] = []
         for agent in (*flow.review_agents, *flow.analysts, *flow.triagers):
             family = agent.capabilities().family
-            if agent.name in seen or family in wrote:
+            if family in wrote or any(agent.name == other.name for other in found):
                 continue
-            seen.add(agent.name)
             if not flow._quota_back(family) and not flow._benched(agent.name):
-                return agent
-        return None
+                found.append(agent)
+        return found
 
     def _check_once(self, ticket: str, spec: LiveSpec, merge: str) -> None:
         facts = self.ledger.facts(ticket)
         repo = self.ledger.ticket_repo(ticket)
-        agent = self._agent(facts)
-        if agent is None:
-            self._untried(ticket, merge, "no model of another family is free")
-            return
         tree = self._tree(repo, merge, str(facts.get("head") or ""))
         if not tree:
             self._untried(ticket, merge, "the merged code is not in the mirror yet")
             return
         prompt = PROMPT.format(title=" ".join(str(facts.get("title") or "").split())[:300], rounds=spec.max_rounds,
                                requests=spec.max_requests, guide=_guide(spec, notes_of(self.ledger, repo)))  # fmt: skip
+        out: list[str] = []  # why each agent asked could not begin: the next one is asked
+        for agent in self._agents(facts):
+            if self._ask(ticket, spec, merge, tree, prompt, facts, agent, out):
+                return
+        self._untried(ticket, merge, "; ".join(out) or "no model of another family is free")
+
+    def _ask(self, ticket: str, spec: LiveSpec, merge: str, tree: str, prompt: str, facts: Mapping[str, object],
+             agent: AgentAdapter, out: list[str]) -> bool:  # fmt: skip
+        """The check with ``agent``; false when it could not even begin (not logged in, out of quota)."""
+        repo = self.ledger.ticket_repo(ticket)
         extra: list[str] = []
         rounds = 0
         while True:
@@ -346,11 +352,14 @@ class LiveCheck:
             try:
                 result = self.flow.reviewers(repo).ask_read_only(agent, ticket, tree, prompt, hint, STAGE)
             except LoginUnavailable:
-                self._untried(ticket, merge, f"{agent.name}: its login is not usable now")
-                return
-            if result.end_reason is EndReason.NOT_LOGGED_IN or quota.hit(result):
-                self._untried(ticket, merge, f"{agent.name}: not logged in or out of quota")
-                return
+                result = None
+            if result is None or result.end_reason is EndReason.NOT_LOGGED_IN or quota.hit(result):
+                why = f"{agent.name}: not logged in or out of quota"
+                if rounds == 0:
+                    out.append(why)
+                    return False
+                self._untried(ticket, merge, why)  # in the middle of a check: the whole check is made again later
+                return True
             completed = result.end_reason is EndReason.COMPLETED
             verdict = parse_verdict(result.final_text) if completed else None
             if verdict is not None:
@@ -358,7 +367,7 @@ class LiveCheck:
                 if rounds == 0 and verdict.verdict in (PASS, FAIL):  # nothing was looked at: that is no finding
                     verdict, why = Verdict(CANNOT_TELL, notes=verdict.notes), "answered without a browser session"
                 self._decide(ticket, spec, merge, verdict, agent=agent.name, rounds=rounds, why=why)
-                return
+                return True
             asked = [r for r in requests_of(result.final_text, spec.max_requests) if r.get("tool") == "browser"] \
                 if completed else []  # fmt: skip
             if not asked or rounds >= spec.max_rounds:
@@ -367,7 +376,7 @@ class LiveCheck:
                     "gate": KEY, "decision": "no_answer", "merge": merge, "agent": agent.name,
                     "note": f"{result.end_reason.value}: {said}",
                 })  # fmt: skip
-                return  # the try is counted; the next pass begins another, up to MAX_TRIES
+                return True  # the try is counted; the next pass begins another, up to MAX_TRIES
             rounds += 1
             sized = [{**r, "merge": merge} for r in asked]
             fits = [r for r in sized if len(json.dumps(r, separators=(",", ":"))) <= REQUEST_CHARS]
@@ -375,11 +384,11 @@ class LiveCheck:
             results = runner.run(fits) if fits else []
             if results and all(str(r.get("text", "")).startswith(NOT_DEPLOYED) for r in results):
                 self._untried(ticket, merge, "the merge is not on the site yet")
-                return
+                return True
             if results and all(str(r.get("text", "")).startswith(COMMAND_FAILED) for r in results):
                 # the command itself did not run (the test account busy, a helper down): not the change's fault
                 self._untried(ticket, merge, str(results[0]["text"]))
-                return
+                return True
             results += [{"request": r, "ok": False, "text": "not run: the request is too long; use fewer steps"}
                         for r in sized if r not in fits]  # fmt: skip
             left = spec.max_rounds - rounds
