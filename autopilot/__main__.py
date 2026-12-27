@@ -76,6 +76,16 @@ def parser() -> argparse.ArgumentParser:
     _add_host_arg(report)
     report.add_argument("--weekly", action="store_true", help="the weekly global patrol instead")
 
+    exam = commands.add_parser("exam", help="take the review again on merges whose outcome is known")
+    _add_host_arg(exam)
+    exam.add_argument("--repo", required=True, help="owner/name")
+    exam.add_argument("--clean", type=int, default=None, help="merges that held to include (default: as many as "
+                                                               "leaked)")  # fmt: skip
+    exam.add_argument("--agent", action="append", default=[], help="a review agent's name (default: all of them)")
+    exam.add_argument("--run", action="store_true", help="run the reviews (they cost model time); without it the "
+                                                         "cases are only listed")  # fmt: skip
+    exam.add_argument("--out", type=Path, default=None, help="write every row as JSON here")
+
     doctor = commands.add_parser("doctor", help="check this host and each repository before merging by itself")
     _add_host_arg(doctor)
 
@@ -174,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
             return _brake(args.config)
         if args.command == "report":
             return _report(args.config, weekly=args.weekly)
+        if args.command == "exam":
+            return _exam(args)
         if args.action == "describe":
             print("\n".join(BUILTIN.describe()))
             return 0
@@ -587,6 +599,34 @@ def _approve(args: argparse.Namespace) -> int:
     except (ApprovalError, KeyError) as error:
         print(f"not approved: {error}", file=sys.stderr)
         return 1
+
+
+def _exam(args: argparse.Namespace) -> int:
+    import json
+    import time
+
+    from autopilot.gate import exam
+    from autopilot.kernel import locks
+    from autopilot.wiring import build
+
+    gate = build(args.config)
+    if args.repo not in gate.flow.repos:
+        raise ConfigError(f"{args.repo} is not a repository of this gate")
+    todo = exam.cases(gate.ledger, args.repo, time.time(), args.clean)
+    for case in todo:
+        print(f"{case.ticket}\t{'leaked: ' + case.leaked[:80] if case.leaked else 'held'}\t{case.head[:12]}")
+    if not args.run or not todo:
+        print(f"{len(todo)} case(s); nothing was run" + ("" if todo else " (no leaked merge old enough to judge)"))
+        return 0
+    agents = [a for a in gate.flow.review_agents if not args.agent or a.name in args.agent]
+    if not agents:
+        raise ConfigError("no review agent of that name")
+    with locks.held(gate.ledger.lock_path("dream-room")):  # the running gate leaves the review rooms alone meanwhile
+        rows = exam.run(todo, gate.flow.reviewers(args.repo), agents, print)
+    if args.out is not None:
+        args.out.write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    print("\n".join(exam.score(rows)))
+    return 0
 
 
 def _report(config: Path, *, weekly: bool) -> int:
