@@ -1488,6 +1488,16 @@ class FlowTest(unittest.TestCase):
         flow.run_once()
         self.assertEqual(len([n for n in self.notifier.sent if "closed without merging" in n.body]), 1)
 
+    def test_a_branch_that_requires_no_check_is_never_merged_by_the_gate(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        ticket = "o/r#1"
+        self.forge.checks[(REPO, self.head_of(ticket))] = CheckState.NONE_REQUIRED
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(ticket).state, State.WAITING_HUMAN)
+        self.assertFalse(any(w.startswith("merge") for w in self.forge.writes))
+        self.assertIn("requires no checks", self.notifier.sent[-1].body)
+
     def test_a_draft_only_repository_waits_for_the_owner_to_merge(self) -> None:
         flow = self.flow()
         flow.repos[REPO] = RepoConfig(REPO, assignee="me", owner_merges=True)  # type: ignore[index]

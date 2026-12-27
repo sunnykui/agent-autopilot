@@ -662,9 +662,10 @@ class Reports:
         hours = sum(self._slot_seconds(start, now).values()) / 3600
         delivered = len(self._closed_within(start, now))
         spent: defaultdict[str, float] = defaultdict(float)
+        tickets = set(self.ledger.tickets())  # cost is also booked under ids that are no ticket (the memory dream)
         for event in self.ledger.events(kind=EventKind.COST):
-            if event.ts >= start and event.ticket_id is not None:
-                spent[event.ticket_id] += _number(event.payload.get("usd"))
+            if event.ts >= start and event.ticket_id in tickets:
+                spent[str(event.ticket_id)] += _number(event.payload.get("usd"))
         wasted = {t: usd for t, usd in spent.items() if usd > 0 and not self._made_candidate(t)}
         out = [f"占用执行槽 {hours:.1f} 小时，交付 {delivered} 单"]
         if hours >= 1 and delivered == 0:

@@ -140,6 +140,15 @@ class ReportTest(unittest.TestCase):
         self.assertIn("- 近 7 日关闭工单：1 单", report)
         self.assertIn("- 你的操作：1 次（目标：每周不超过 2 次）", report)
 
+    def test_model_cost_that_belongs_to_no_ticket_does_not_stop_the_report(self) -> None:
+        # The memory dream books its cost under "memory:<repo>", which is no ticket: the report raised and was not sent.
+        self.ledger.record(EventKind.COST, f"memory:{REPO}", {"stage": "dream", "usd": 3.0})
+        stuck = self.ticket(1, State.CLAIMED)
+        self.ledger.record(EventKind.COST, stuck, {"stage": "write", "usd": 2.0})
+        report = self.reports.daily()
+        self.assertIn("1 个工单花了模型费用却始终没开出 PR：共 2.00 USD", report)
+        self.assertNotIn(f"memory:{REPO}", report)
+
     def test_the_patrol_names_the_largest_segment_and_checks_its_proposal_a_week_later(self) -> None:
         self.now[0] = MONDAY_10 - 3 * DAY
         for n in range(3):
