@@ -471,6 +471,94 @@ class SyncTest(unittest.TestCase):
         flow.run_once()
         self.assertEqual(flow._rounds("o/r#1"), 1)
 
+    def test_required_status_check_merge_refusal_waits_then_merges(self) -> None:
+        from autopilot.gate.flow_types import MERGE_CHECK_WAIT_SECONDS
+        from autopilot.kernel.interfaces import ForgeNotMergeable
+
+        h = self.h
+        flow = h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        h.forge.checks[(REPO, head)] = CheckState.PASSED
+        real_merge = h.forge.merge
+
+        def refusing_merge(repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
+            raise ForgeNotMergeable(
+                f'PUT /repos/{repo}/pulls/{number}/merge: 405 Required status check "ai-review-verified" is failing.'
+            )
+
+        h.forge.merge = refusing_merge  # type: ignore[method-assign]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PENDING)])
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.ENQUEUED)
+        self.assertIsInstance(h.ledger.facts("o/r#1").get("merge_refused"), dict)
+        # Still inside the grace window: stays pending rather than jumping to WAITING_HUMAN.
+        h.now[0] += MERGE_CHECK_WAIT_SECONDS - 1
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PENDING)])
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.ENQUEUED)
+        # Check turns green before timeout: merges cleanly and clears merge_refused.
+        h.forge.merge = real_merge  # type: ignore[method-assign]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.MERGED)])
+        self.assertIsNone(h.ledger.facts("o/r#1").get("merge_refused"))
+
+    def test_required_status_check_merge_refusal_escalates_after_timeout(self) -> None:
+        from autopilot.gate.flow_types import MERGE_CHECK_WAIT_SECONDS
+        from autopilot.kernel.interfaces import ForgeNotMergeable
+
+        h = self.h
+        flow = h.flow()
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        h.forge.checks[(REPO, head)] = CheckState.PASSED
+
+        def refusing_merge(repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
+            raise ForgeNotMergeable(
+                f'PUT /repos/{repo}/pulls/{number}/merge: 405 Required status check "ai-review-verified" is failing.'
+            )
+
+        h.forge.merge = refusing_merge  # type: ignore[method-assign]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PENDING)])
+        h.now[0] += MERGE_CHECK_WAIT_SECONDS + 1
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.WAITING)])
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.WAITING_HUMAN)
+        self.assertIn("merge refused", h.notifier.sent[-1].body)
+
+    def test_required_pr_only_check_merge_refusal_triggers_local_review_without_respawn(self) -> None:
+        from dataclasses import replace
+
+        from autopilot.gate.local_review import LocalReviewSpec
+        from autopilot.kernel.interfaces import FailedCheck, ForgeNotMergeable
+        from tests.test_investigate import FakeOwner
+
+        h = self.h
+        flow = h.flow()
+        owner = FakeOwner(state="running", polls=5)
+        flow.owner = owner
+        flow.local_reviews = {REPO: LocalReviewSpec(command="repo-review", release_comment="", providers={"o": "p"})}
+        flow.repos = {REPO: replace(flow.repos[REPO], pr_only_checks=("ai-review-verified",))}
+        h.writer.script = FIX_ADD
+        flow.run_once()
+        head = h.head_of("o/r#1")
+        h.forge.checks[(REPO, head)] = CheckState.PASSED
+        failing = (FailedCheck("ai-review-verified", ""),)
+        h.forge.failed_checks = lambda repo, sha, base_branch: failing  # type: ignore[method-assign]
+
+        def refusing_merge(repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
+            raise ForgeNotMergeable(
+                f'PUT /repos/{repo}/pulls/{number}/merge: 405 Required status check "ai-review-verified" is failing.'
+            )
+
+        h.forge.merge = refusing_merge  # type: ignore[method-assign]
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PENDING)])
+        self.assertIs(h.ledger.ticket("o/r#1").state, State.ENQUEUED)
+        self.assertEqual(len(owner.started), 1)
+        self.assertEqual(owner.started[0][0], "repo-review")
+        # Pass 2 while check_state still reports PASSED must poll the running review, not spawn a second one.
+        self.assertEqual(flow.run_once(), [("o/r#1", Step.PENDING)])
+        self.assertEqual(len(owner.started), 1)
+        self.assertGreaterEqual(owner.looked, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

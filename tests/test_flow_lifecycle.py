@@ -211,6 +211,154 @@ class ReopenTest(Merged):
         self.assertEqual(flow.run_once(), [])
         self.assertIs(self.ledger.ticket(TICKET).state, State.CLOSED)
 
+    def test_handed_back_ticket_keeps_analysis_head_and_pr_without_rewriting(self) -> None:
+        ready = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "fix add",
+                            "files": ["calc.py"], "cases": [{"case": "add(2,2)==4", "check": "test"}]})
+        flow, analyst = self.h.analysed([ready])
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        facts_before = self.ledger.facts(TICKET)
+        head_before = facts_before["head"]
+        pull_before = facts_before["pull"]
+        analysis_before = facts_before["analysis"]
+        self.assertEqual(len(analyst.seen), 1)
+        self.assertEqual(len(self.writer.started), 1)
+        flow.hold_and_release(TICKET, "cost stop")
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        issue = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = replace(issue, labels=frozenset())
+        self.now[0] += GRACE
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        facts_after = self.ledger.facts(TICKET)
+        self.assertEqual(facts_after["reopens"], 1)
+        self.assertEqual(facts_after["head"], head_before)
+        self.assertEqual(facts_after["pull"], pull_before)
+        self.assertEqual(facts_after["analysis"], analysis_before)
+        self.assertEqual(len(analyst.seen), 1, "analysis must not be rerun when issue text did not change")
+        self.assertEqual(len(self.writer.started), 1, "writer must not rerun when PR head is unchanged")
+
+    def test_handed_back_ticket_after_issue_edit_clears_head_and_reanalyses(self) -> None:
+        ready = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "fix add",
+                            "files": ["calc.py"], "cases": [{"case": "add(2,2)==4", "check": "test"}]})
+        flow, analyst = self.h.analysed([ready, ready])
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        old_head = self.ledger.facts(TICKET)["head"]
+        flow.hold_and_release(TICKET, "owner narrows scope")
+        issue = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = replace(issue, body="narrowed scope", labels=frozenset())
+        self.now[0] += GRACE
+        flow.run_once()
+        self.assertEqual(len(analyst.seen), 2, "edited issue must be re-analysed")
+        self.assertNotEqual(self.ledger.facts(TICKET).get("head"), old_head)
+
+    def test_handed_back_ticket_before_pr_keeps_analysis(self) -> None:
+        ready = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "fix add",
+                            "files": ["calc.py"], "cases": [{"case": "add(2,2)==4", "check": "test"}]})
+        flow, analyst = self.h.analysed([ready])
+        self.ledger.create_ticket(TICKET, REPO)
+        issue = self.forge.open_issues[REPO][0]
+        flow._fact(TICKET, issue=issue.number, title=issue.title, body=issue.body, kind="bug")
+        self.ledger.move_ticket(TICKET, State.CLAIMED, reason="assigned", slot_limit=flow.limits.slots)
+        self.ledger.move_ticket(TICKET, State.RUNNING, reason="started", slot_limit=flow.limits.slots)
+        base = flow.mirrors(REPO).fetch(self.forge, REPO, flow.repos[REPO].base_branch)
+        flow._fact(TICKET, base=base)
+        self.assertIsNone(flow._analyse(TICKET, flow.repos[REPO]))
+        self.assertEqual(len(analyst.seen), 1)
+        flow.hold_and_release(TICKET, "cost stop during write")
+        self.forge.open_issues[REPO][0] = replace(issue, labels=frozenset())
+        self.now[0] += GRACE
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.PUBLISHED)
+        self.assertEqual(len(analyst.seen), 1, "existing analysis must be reused before PR exists")
+
+    def test_handed_back_ticket_branch_read_error_does_not_keep_stale_head(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        old_head = str(self.ledger.facts(TICKET)["head"])
+        flow.hold_and_release(TICKET, "cost stop")
+        issue = self.forge.open_issues[REPO][0]
+        self.forge.open_issues[REPO][0] = replace(issue, labels=frozenset())
+
+        def branch_down(repo: str, branch: str) -> str | None:
+            raise ForgeTemporaryError("down")
+
+        self.forge.branch_head = branch_down  # type: ignore[method-assign]
+        flow._reopen(TICKET, replace(issue, labels=frozenset()))
+        self.assertEqual(self.ledger.facts(TICKET).get("head"), "")
+        self.assertNotEqual(self.ledger.facts(TICKET).get("head"), old_head)
+
+    def test_handed_back_ticket_with_blocked_analysis_does_not_preserve_analysis_of(self) -> None:
+        flow = self.flow()
+        flow.run_once()
+        flow._fact(TICKET, analysis_of="k1", analysis={"verdict": "blocked", "reasons": ["x"]})
+        flow.hold_and_release(TICKET, "blocked")
+        issue = self.forge.open_issues[REPO][0]
+        flow._reopen(TICKET, replace(issue, labels=frozenset()))
+        self.assertIsNone(self.ledger.facts(TICKET).get("analysis_of"))
+        self.assertIsNotNone(self.ledger.facts(TICKET).get("analysis"))
+
+    def test_externally_merged_released_ticket_is_adopted_for_delivery_and_closing(self) -> None:
+        flow = self.flow()
+        flow.repos = {REPO: replace(flow.repos[REPO], delivers=True)}
+        flow.run_once()
+        number = int(str(self.ledger.facts(TICKET)["pull"]))
+        flow.hold_and_release(TICKET, "merge refused")
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+        # External merge happens while issue is still open and still carries the hold label.
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = replace(pull, merged=True, merge_sha="a" * 40)
+        self.now[0] += 60
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.MERGED)
+        self.assertEqual(self.ledger.facts(TICKET)["merge_sha"], "a" * 40)
+        decisions = [e.payload.get("decision") for e in self.ledger.events(kind=EventKind.GATE_DECISION)]
+        self.assertIn("external_merge_adopted", decisions)
+
+    def test_released_ticket_skips_adoption_when_other_host_holds_claim(self) -> None:
+        from autopilot.gate.claims import ClaimBook
+
+        flow = self.flow()
+        flow.repos = {REPO: replace(flow.repos[REPO], delivers=True)}
+        flow.claims = ClaimBook(self.forge, "host-a", clock=lambda: int(self.now[0]))
+        flow.run_once()
+        number = int(str(self.ledger.facts(TICKET)["pull"]))
+        flow.hold_and_release(TICKET, "merge refused")
+        peer = ClaimBook(self.forge, "host-b", clock=lambda: int(self.now[0]))
+        self.assertIsNotNone(peer.take(REPO, 1))
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = replace(pull, merged=True, merge_sha="d" * 40)
+        self.now[0] += 60
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+
+    def test_released_ticket_with_closed_issue_is_not_adopted(self) -> None:
+        flow = self.flow()
+        flow.repos = {REPO: replace(flow.repos[REPO], delivers=True)}
+        flow.run_once()
+        number = int(str(self.ledger.facts(TICKET)["pull"]))
+        flow.hold_and_release(TICKET, "let go")
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = replace(pull, merged=True, merge_sha="b" * 40)
+        self.forge.closed_issues.add((REPO, 1))
+        self.now[0] += 60
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.RELEASED)
+
+    def test_externally_merged_waiting_human_ticket_with_open_issue_advances_to_merged(self) -> None:
+        flow = self.flow()
+        flow.repos = {REPO: replace(flow.repos[REPO], delivers=True)}
+        flow.run_once()
+        number = int(str(self.ledger.facts(TICKET)["pull"]))
+        flow._wait_human(TICKET, "merge refused: something")
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
+        pull = self.forge.pulls[(REPO, number)]
+        self.forge.pulls[(REPO, number)] = replace(pull, merged=True, merge_sha="c" * 40)
+        flow.run_once()
+        self.assertIs(self.ledger.ticket(TICKET).state, State.MERGED)
+        self.assertEqual(self.ledger.facts(TICKET)["merge_sha"], "c" * 40)
+
 
 UNREADABLE = "not json at all"
 BROWSER_SPEC = e2e.E2eConfig(("e2e/**/*.spec.ts",), ("e2e/example.spec.ts",), "", "")

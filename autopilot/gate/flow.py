@@ -72,6 +72,7 @@ from autopilot.gate.flow_types import (
     MAX_PR_NOTES,
     MAX_RETRO_TRIES,
     MAX_REVIEWER_FAULTS,
+    MERGE_CHECK_WAIT_SECONDS,
     NO_CHANGE_NOTE,
     NOTICE_CHARS,
     OPEN_FINDINGS_NOTE,
@@ -86,6 +87,8 @@ from autopilot.gate.flow_types import (
     PROTECTED_UNASKED,
     PYTHON_TESTS,
     QUOTA_KEY,
+    RELEASED_CLOSED_PR_RECHECK_SECONDS,
+    RELEASED_PR_RECHECK_SECONDS,
     REOPEN_GRACE_SECONDS,
     REVIEW_NOTE,
     ROOM_WAIT,
@@ -131,6 +134,7 @@ from autopilot.gate.flow_types import (
     owner_side_note,
     parse_pr_body,
     prerequisites,
+    required_check_refusal,
     resume_hint,
     writer_cannot_fix,
 )
@@ -407,6 +411,7 @@ class TicketFlow:
     _prerequisites_told: dict[tuple[str, int], tuple[tuple[int, ...], float, bool]] = field(
         default_factory=dict, init=False, repr=False)
     _chain: dict[tuple[str, str], list[str]] = field(default_factory=dict, init=False, repr=False)
+    _released_checked: dict[str, float] = field(default_factory=dict, init=False, repr=False)
 
     # -- scheduler ----------------------------------------------------------
 
@@ -425,8 +430,8 @@ class TicketFlow:
         self._let_go()
         self._retry_comments()
         for ticket in self.ledger.tickets(State.WAITING_HUMAN):
-            if not self._repo_held(ticket) and self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket):
-                done.append((ticket, self._owned(ticket, self._owner_merged)))
+            if self._check_owner_merged(ticket):
+                done.append((ticket, Step.MERGED))
                 continue
             if self._held(ticket):
                 continue
@@ -434,13 +439,18 @@ class TicketFlow:
                 done.append((ticket, self._owned(ticket, self._carry_on)))
             elif self._fault_fixed(ticket):
                 done.append((ticket, self._owned(ticket, self._retry_fault)))
-            elif self.ledger.facts(ticket).get("migration") or self.ledger.facts(ticket).get("owner_merge"):
-                done.append((ticket, self._owned(ticket, self._owner_merged)))
             elif self._edited_since_block(ticket):
                 done.append((ticket, self._owned(ticket, self._wake_edited)))
         for ticket in self.ledger.tickets(State.WAITING_RESOURCE, State.EXHAUSTED):  # the same, for the other stops
-            if not self._repo_held(ticket) and self.ledger.facts(ticket).get("pull") and self.issue_gone(ticket):
-                done.append((ticket, self._owned(ticket, self._owner_merged)))
+            if self._check_owner_merged(ticket):
+                done.append((ticket, Step.MERGED))
+        for ticket in self.ledger.tickets(State.RELEASED):  # externally merged PR of a released ticket
+            if (
+                not self._repo_held(ticket)
+                and self.ledger.facts(ticket).get("pull")
+                and self._owned(ticket, self._released_merged) is Step.MERGED
+            ):
+                done.append((ticket, Step.MERGED))
         for ticket in self.ledger.tickets(State.PUBLISHED, State.ENQUEUED):
             if not self._held(ticket):
                 done.append((ticket, self._owned(ticket, self.settle)))
@@ -979,21 +989,43 @@ class TicketFlow:
                 return False
         return True
 
-    def _handed_back(self, ticket: str, pull: PullRequest) -> bool:
-        """Whether an open pull request is the gate's own one, left when the gate let the ticket go with th..."""
-        if pull.head_branch != branch_of(ticket):
+    def _was_handed_back(self, ticket: str) -> bool:
+        """Whether the ticket was let go with a hold label on its issue (removing the label hands it back)."""
+        if self.ledger.ticket(ticket).state is not State.RELEASED:
             return False
         released = [e for e in self.ledger.events(kind=EventKind.GATE_DECISION, ticket_id=ticket)
                     if e.payload.get("gate") == "flow" and e.payload.get("decision") == "released"]  # fmt: skip
         return bool(released and released[-1].payload.get("hold_label"))
 
-    def _reopen(self, ticket: str, issue: Issue) -> None:
-        """Start a finished ticket again as fresh work: its history stays in the log, its per-attempt facts..."""
-        reopens = _int(self.ledger.facts(ticket).get("reopens")) + 1
+    def _handed_back(self, ticket: str, pull: PullRequest) -> bool:
+        """Whether an open pull request is the gate's own one, left when the gate let the ticket go with th..."""
+        return pull.head_branch == branch_of(ticket) and self._was_handed_back(ticket)
+
+    def _commits_readable(self, repo: str, base: str, head: str) -> bool:
+        """Whether ``base`` and ``head`` both exist in this host's mirror."""
+        if not base or not head:
+            return False
         try:
-            branch_head = self.forge.branch_head(self.ledger.ticket_repo(ticket), branch_of(ticket)) or None
+            mirror = self.mirrors(repo)
+            mirror.tree_of(base)
+            mirror.tree_of(head)
+            return True
+        except Exception:  # noqa: BLE001 - unreadable commits simply mean restart from fresh base
+            return False
+
+    def _reopen(self, ticket: str, issue: Issue) -> None:
+        """Start a finished ticket again: fresh for closed/unheld reopens, resuming progress when handed back."""
+        repo = self.ledger.ticket_repo(ticket)
+        prev = self.ledger.facts(ticket)
+        handed_back = self._was_handed_back(ticket)
+        reopens = _int(prev.get("reopens")) + 1
+        branch = branch_of(ticket)
+        branch_head_ok = True
+        try:
+            branch_head = self.forge.branch_head(repo, branch) or None
         except (ForgeTemporaryError, ForgeRejected):
             branch_head = None
+            branch_head_ok = False
         fresh: dict[str, object] = {
             "reopens": reopens, "head": "", "base": "", "pull": "", "merge_sha": "", "feedback": [], "hints": [],
             "writer_failures": 0, "writer_verify_refusals": 0, "writer_families": [], "writer_runs": 0,
@@ -1004,7 +1036,7 @@ class TicketFlow:
             "verify_specs": [], "migration": None, "owner_merge": None, "needs_approval": None, "ci_pending": None,
             "merged_by_owner": None, "analysis_of": None, "analysis": None, "analysis_failed_of": None,
             "analysis_failures": 0, "analysis_blocked_of": None, "edit_woken": None, "pr_notes_seen": [],
-            "pr_notes_backlog": [], "comment_pending": None,
+            "pr_notes_backlog": [], "comment_pending": None, "merge_refused": None,
             "fault_retries": 0, "fault_code": None, "adjudicated_heads": [], "adjudication": None,
             "adjudicators_failed": [], "writer_said": None, "retro_failures": 0, **_env_reset(),
             "assumptions": [], "published_assumptions": [], "outside_release_of": None, "outside_release_text": None,
@@ -1013,10 +1045,72 @@ class TicketFlow:
             "retro": None, "adopted_claim": None, "adopted_from": None,
             "claimed_elsewhere": None, "notified_foreign_claim": None, "adopted_branch_head": branch_head,
             "resolve_threads": [], "pr_body": "", "published_pr_body": "",
-            "pr_notes_pending": None, "rules_signed": None,
+            "pr_notes_pending": None, "rules_signed": None, "cost_stop": None,
             "owner_resumes": 0, "local_review": None,
             "cost_allowance_base": round(self._ticket_cost(ticket), 4),  # a new life: the full cost allowance again
         }  # fmt: skip
+        if handed_back:
+            text_same = prev.get("title") == issue.title and prev.get("body") == issue.body
+            prev_analysis = prev.get("analysis")
+            if prev_analysis is not None:
+                fresh["analysis"] = prev_analysis
+                not_blocked = not isinstance(prev_analysis, dict) or prev_analysis.get("verdict") != BLOCKED
+                if text_same and prev.get("analysis_of") and not_blocked:
+                    fresh["analysis_of"] = prev["analysis_of"]
+            old_base = str(prev.get("base") or "")
+            old_head = str(prev.get("head") or "")
+            pull_raw = str(prev.get("pull") or "")
+            keep_head = False
+            if pull_raw.isdigit():
+                try:
+                    old_pull = self.forge.pull_request(repo, int(pull_raw))
+                except (ForgeTemporaryError, ForgeRejected):
+                    old_pull = None
+                if (
+                    old_pull is not None
+                    and not old_pull.merged
+                    and not old_pull.closed
+                    and old_pull.head_branch == branch
+                ):
+                    fresh["pull"] = old_pull.number
+                    fresh["branch"] = branch
+                    if (
+                        text_same
+                        and old_head
+                        and old_base
+                        and old_pull.head_sha == old_head
+                        and branch_head_ok
+                        and (branch_head is None or branch_head == old_head)
+                        and self._commits_readable(repo, old_base, old_head)
+                    ):
+                        keep_head = True
+                        for k in (
+                            "verify_specs", "follow_ups", "published_pr_body",
+                            "published_assumptions", "published_deferred", "pr_notes_seen",
+                            "pr_notes_backlog", "resolve_threads", "followups", "followups_head",
+                        ):
+                            if k in prev:
+                                fresh[k] = prev[k]
+            elif text_same:
+                if old_base and self._commits_readable(repo, old_base, old_base):
+                    fresh["base"] = old_base
+                if (
+                    old_head
+                    and old_base
+                    and branch_head_ok
+                    and (branch_head is None or branch_head == old_head)
+                    and self._commits_readable(repo, old_base, old_head)
+                ):
+                    keep_head = True
+            if keep_head:
+                fresh["head"] = old_head
+                fresh["base"] = old_base
+                for k in (
+                    "writer_families", "head_writer_family", "review_families",
+                    "assumptions", "deferred_followups", "rules_signed", "pr_body",
+                ):
+                    if k in prev:
+                        fresh[k] = prev[k]
         self.ledger.reopen_ticket(
             ticket, reason=f"issue #{issue.number} is open and assigned again",
             along=[(EventKind.FACT, fresh),
@@ -2382,7 +2476,7 @@ class TicketFlow:
                                     **({} if keep_pr_feedback else {"feedback": [], "hints": []}),
                                     "base_syncs": 0, "base_red_waits": 0,
                                     "ci_base_waits": 0, "analysis_blocked_of": None, "edit_woken": None,
-                                    "cost_stop": None,
+                                    "cost_stop": None, "merge_refused": None,
                                     "cost_allowance_base": round(self._ticket_cost(ticket), 4),
                                     **_env_reset()}  # fmt: skip
         if pending_notes and not keep_pr_feedback and isinstance(pend, Mapping):
@@ -3484,8 +3578,11 @@ class TicketFlow:
             return self._rework(ticket, ci_fb, ci_hints)
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
         running = facts.get(LOCAL_REVIEW_KEY)
-        if isinstance(running, dict) and running.get("run_id"):  # the check turned before the run was read: the
-            self._fact(ticket, **{LOCAL_REVIEW_KEY: {**running, "run_id": ""}})  # run no longer counts as running
+        refused_now = facts.get("merge_refused")
+        refused_this_head = isinstance(refused_now, dict) and refused_now.get("head") == head
+        if isinstance(running, dict) and running.get("run_id") and not refused_this_head:
+            # The check turned before the run was read: the run no longer counts as running.
+            self._fact(ticket, **{LOCAL_REVIEW_KEY: {**running, "run_id": ""}})
         if hasattr(self.forge, "changes_requested"):
             try:
                 blocking = self.forge.changes_requested(cfg.repo, number, head)
@@ -3605,13 +3702,54 @@ class TicketFlow:
             return Step.PENDING  # reconciliation settles it; the ticket stays enqueued
         except MergeHeld:
             return Step.PENDING  # the brake closed since the last look: nothing was sent; wait for it to open
-        except NotMergeable as error:  # out of date or conflicting: the gate brings it up to date itself
-            return self._sync_base(ticket, cfg, running=False, why=f"merge refused: {error}")
+        except NotMergeable as error:  # out of date, conflicting, or a required status check not yet satisfied
+            return self._not_mergeable(ticket, cfg, number, head, facts, error)
         except Refused as error:
             return self._wait_human(ticket, f"merge refused: {error}")
-        self._fact(ticket, merge_sha=merge_sha)
+        self._fact(ticket, merge_sha=merge_sha, merge_refused=None)
         self.ledger.move_ticket(ticket, State.MERGED, reason=f"merged #{number}")
         return Step.MERGED
+
+    def _not_mergeable(
+        self, ticket: str, cfg: RepoConfig, number: int, head: str, facts: Mapping[str, object], error: NotMergeable
+    ) -> Step:
+        """Handle a 405/409 merge refusal: sync base, run/wait on a required status check, or escalate."""
+        why = f"merge refused: {error}"
+        refusal = required_check_refusal(str(error))
+        if refusal is None:
+            return self._sync_base(ticket, cfg, running=False, why=why)
+        try:
+            moved = self._base_moved(ticket, cfg)
+        except ForgeTemporaryError:
+            return Step.PENDING
+        if moved:
+            return self._sync_base(ticket, cfg, running=False, why=why)
+        check_name, status = refusal
+        if status == "expected" and _int(facts.get("merge_suite_heals")) < 1:
+            return self._sync_base(ticket, cfg, running=False, why=why)
+        now = self.clock()
+        raw = facts.get("merge_refused")
+        valid_since = (
+            isinstance(raw, dict)
+            and raw.get("head") == head
+            and not isinstance(raw.get("since"), bool)
+            and isinstance(raw.get("since"), (int, float))
+        )
+        since = float(raw["since"]) if valid_since and isinstance(raw, dict) else now
+        if not valid_since:
+            self._fact(ticket, merge_refused={"head": head, "since": since, "reason": str(error)[:200]})
+        if (
+            status == "failing"
+            and cfg.repo in self.local_reviews
+            and (not check_name or check_name in cfg.pr_only_checks)
+        ):
+            step = self._local_review(ticket, cfg, number, head, red=True)
+            if step is not None:
+                return step
+        if now - since < MERGE_CHECK_WAIT_SECONDS:
+            self._ci_pending(ticket, head)
+            return Step.PENDING
+        return self._sync_base(ticket, cfg, running=False, why=why)
 
     def _people_asked(
         self, ticket: str, cfg: RepoConfig, number: int, head: str, *, allow_bots: bool = True
@@ -3878,22 +4016,54 @@ class TicketFlow:
         self.ledger.move_ticket(ticket, State.PUBLISHED, reason="updated pull request body")
         return Step.PUBLISHED
 
+    def _check_owner_merged(self, ticket: str) -> bool:
+        """Check whether a stopped ticket's PR was merged externally (throttled when its issue is still open)."""
+        if self._repo_held(ticket):
+            return False
+        facts = self.ledger.facts(ticket)
+        if not facts.get("pull") or facts.get("merge_sha"):
+            return False
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        if cfg is None:
+            return False
+        position = self.ledger.ticket(ticket).position
+        if position is State.EXHAUSTED:
+            position = State.RUNNING
+        if position not in _OWNER_MERGE_WALK:
+            return False
+        urgent_check = bool(facts.get("migration") or facts.get("owner_merge") or self.issue_gone(ticket))
+        if not urgent_check:
+            if not cfg.delivers:
+                return False
+            if self.clock() < self._released_checked.get(ticket, 0.0):
+                return False
+        return self._owned(ticket, self._owner_merged) is Step.MERGED
+
     def _owner_merged(self, ticket: str) -> Step:
-        """A migration ticket waits for the owner to merge it; once merged it goes on like any other."""
+        """A ticket whose pull request was merged outside the gate goes on to delivery/closing like any other."""
         facts = self.ledger.facts(ticket)
         cfg = self.repos[self.ledger.ticket_repo(ticket)]
         number = str(facts.get("pull") or "")
-        if not number.isdigit():  # no pull request (yet) to wait for: a fix forward cleared it
+        if not number.isdigit() or facts.get("merge_sha"):  # no PR (or already recorded as merged)
             return Step.IDLE
-        pull = self.forge.pull_request(cfg.repo, int(number))
-        if pull is None or not pull.merged or not pull.merge_sha:
-            return Step.IDLE
-        if pull.base_branch and pull.base_branch != cfg.base_branch:
-            return Step.IDLE  # merged somewhere else: not a delivery of this ticket (the owner sees it waiting)
         position = self.ledger.ticket(ticket).position
         if position is State.EXHAUSTED:
             position = State.RUNNING  # the owner's merge restores it: out of exhausted only by the owner, to work
         if position not in _OWNER_MERGE_WALK:
+            return Step.IDLE
+        try:
+            pull = self.forge.pull_request(cfg.repo, int(number))
+        except (ForgeTemporaryError, ForgeRejected):
+            self._released_checked[ticket] = self.clock() + RELEASED_PR_RECHECK_SECONDS
+            return Step.IDLE
+        if (
+            pull is None
+            or not pull.merged
+            or not pull.merge_sha
+            or (pull.head_branch and pull.head_branch != branch_of(ticket))
+            or (pull.base_branch and pull.base_branch != cfg.base_branch)
+        ):
+            self._released_checked[ticket] = self.clock() + RELEASED_PR_RECHECK_SECONDS
             return Step.IDLE
         walk = _OWNER_MERGE_WALK[_OWNER_MERGE_WALK.index(position):]
         if self.ledger.ticket(ticket).state is position:
@@ -3904,8 +4074,101 @@ class TicketFlow:
                                         slot_limit=self.limits.slots)  # fmt: skip
         except SlotsFull:
             return Step.IDLE  # a later pass goes on from where this one stopped
-        self._fact(ticket, merge_sha=pull.merge_sha, merged_by_owner=True)
+        self._fact(ticket, merge_sha=pull.merge_sha, merged_by_owner=True, merge_refused=None)
         self.ledger.move_ticket(ticket, State.MERGED, reason=f"#{pull.number} merged by the owner", by_owner=True)
+        self._released_checked.pop(ticket, None)
+        return Step.MERGED
+
+    def _released_merged(self, ticket: str) -> Step:
+        """A released ticket whose pull request was merged outside the gate re-enters at merged."""
+        facts = self.ledger.facts(ticket)
+        cfg = self.repos.get(self.ledger.ticket_repo(ticket))
+        pull_raw = str(facts.get("pull") or "")
+        if cfg is None or not pull_raw.isdigit() or facts.get("merge_sha"):
+            return Step.IDLE
+        now = self.clock()
+        if now < self._released_checked.get(ticket, 0.0):
+            return Step.IDLE
+        issue_num = _int(facts.get("issue"))
+        if issue_num > 0:
+            key = (cfg.repo, issue_num)
+            if key not in self._views:
+                try:
+                    self._views[key] = self.forge.issue_view(cfg.repo, issue_num)
+                except (ForgeTemporaryError, ForgeRejected):
+                    self._released_checked[ticket] = now + RELEASED_PR_RECHECK_SECONDS
+                    return Step.IDLE
+            view = self._views[key]
+            assigned = view is not None and cfg.assignee.casefold() in {name.casefold() for name in view.assignees}
+            if (
+                view is None
+                or view.is_pull
+                or view.state != "open"
+                or not assigned
+                or (cfg.require_label and cfg.require_label not in view.labels)
+            ):
+                self._released_checked[ticket] = now + RELEASED_CLOSED_PR_RECHECK_SECONDS
+                return Step.IDLE
+        if self.claims is not None and issue_num > 0:
+            try:
+                claim = self.claims.of(cfg.repo).get(issue_num)
+            except (ForgeTemporaryError, ForgeRejected):
+                self._released_checked[ticket] = now + RELEASED_PR_RECHECK_SECONDS
+                return Step.IDLE
+            if claim is not None and not self.claims.mine(claim) and (
+                claim.state == MERGED or self.claims.fresh(claim)
+            ):
+                self._released_checked[ticket] = now + RELEASED_PR_RECHECK_SECONDS
+                return Step.IDLE
+        try:
+            pull = self.forge.pull_request(cfg.repo, int(pull_raw))
+        except (ForgeTemporaryError, ForgeRejected):
+            self._released_checked[ticket] = now + RELEASED_PR_RECHECK_SECONDS
+            return Step.IDLE
+        if pull is None or (pull.closed and not pull.merged):
+            self._released_checked[ticket] = now + RELEASED_CLOSED_PR_RECHECK_SECONDS
+            return Step.IDLE
+        if (
+            not pull.merged
+            or not pull.merge_sha
+            or pull.head_branch != branch_of(ticket)
+            or (pull.base_branch and pull.base_branch != cfg.base_branch)
+        ):
+            self._released_checked[ticket] = now + RELEASED_PR_RECHECK_SECONDS
+            return Step.IDLE
+        adopted_facts: dict[str, object] = {
+            "merge_sha": pull.merge_sha,
+            "merged_by_owner": True,
+            "fix_forwards": 0,
+            "fix_forward_wait": "",
+            "acceptance_failures": 0,
+            "receipt_missing": 0,
+            "acceptance_round": "",
+            "acceptance_failed": "",
+            "claimed_elsewhere": None,
+            "merge_refused": None,
+        }
+        try:
+            self.ledger.adopt_merged(
+                ticket,
+                cfg.repo,
+                reason=f"#{pull.number} merged outside the gate",
+                along=[
+                    (EventKind.FACT, adopted_facts),
+                    (
+                        EventKind.GATE_DECISION,
+                        {
+                            "gate": "flow",
+                            "decision": "external_merge_adopted",
+                            "pull": pull.number,
+                            "merge_sha": pull.merge_sha,
+                        },
+                    ),
+                ],
+            )
+        except (TransitionError, LedgerError):
+            return Step.IDLE
+        self._released_checked.pop(ticket, None)
         return Step.MERGED
 
     def _delivers(self, ticket: str) -> bool:
@@ -4097,7 +4360,11 @@ class TicketFlow:
         old_base, old_head = str(facts["base"]), str(facts["head"])
         new_base = mirror.fetch(self.forge, cfg.repo, cfg.base_branch)
         if new_base == old_base:  # no ``why``: a catch-up whose base went back meanwhile, nothing to ask
-            if why and "is expected" in why.lower() and _int(facts.get("merge_suite_heals")) < 1:
+            expected_check = bool(why) and (
+                "is expected" in why.lower()
+                or ((r := required_check_refusal(why)) is not None and r[1] == "expected")
+            )
+            if expected_check and _int(facts.get("merge_suite_heals")) < 1:
                 return self._refresh_merge_suite(ticket, cfg, mirror, old_base, old_head, facts, running)
             return self._wait_human(ticket, why) if why else Step.AGAIN
         syncs = _int(facts.get("base_syncs"))

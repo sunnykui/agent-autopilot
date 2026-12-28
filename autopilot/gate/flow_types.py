@@ -45,6 +45,14 @@ _PREREQUISITE_LIST = re.compile(
 _PREREQUISITE_NEGATED = re.compile(r"(?:不再|不|无需|无须|不用|不必|\bno\s+longer|\bnot|\bnever)[ \t]*$", re.I)
 _PREREQUISITE_BEFORE = re.compile(r"[ \t]*(?:之前|以前)")
 REOPEN_GRACE_SECONDS = 600  # a finished ticket's issue counts as reopened only this long after the gate's last move
+MERGE_CHECK_WAIT_SECONDS = 300.0  # how long a required-status-check merge refusal waits before escalating
+RELEASED_PR_RECHECK_SECONDS = 300.0  # how often an open PR of a released ticket is checked for external merge
+RELEASED_CLOSED_PR_RECHECK_SECONDS = 3600.0  # how often a closed/unmerged PR of a released ticket is rechecked
+_REQUIRED_CHECK_REFUSAL = re.compile(
+    r'required status check\s+(?:"([^"]+)"|\'([^\']+)\')?\s*(?:is\s+)?'
+    r"(failing|expected|pending|queued|in progress|missing)",
+    re.IGNORECASE,
+)
 MAX_FAULT_RETRIES = 2  # automatic retries of a ticket paused by a gate fault, each after a new gate version
 HOLD_LABEL = "autopilot-hold"  # on a ticket's issue: nothing is written, pushed or merged for it until removed
 HIGH_RISK_PATHS = (
@@ -64,6 +72,14 @@ DIFF_HINT_BYTES = 60_000  # how much of the earlier change a writer is shown whe
 LARGE_CHANGE_FILES = 25  # v1 never merged more than this by itself; v2 has two families review it
 LOGIN_WAIT_SECONDS = 300
 LOGIN_QUICK_TRIES = 12
+
+
+def required_check_refusal(error_text: str) -> tuple[str, str] | None:
+    """Parse a 405/409 required-status-check merge refusal as ``(check_name, status)``."""
+    match = _REQUIRED_CHECK_REFUSAL.search(error_text)
+    if not match:
+        return None
+    return (match.group(1) or match.group(2) or ""), match.group(3).lower()
 
 
 def is_high_risk(paths: Sequence[str], dirs: Sequence[str]) -> bool:
