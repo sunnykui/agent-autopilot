@@ -175,10 +175,23 @@ class LocalReviewTest(FlowFixture):
         flow.run_once()
         self.owner.files = verdict(head, "pass")
         flow.run_once()
-        self.now[0] += 601
+        self.now[0] += 599
+        flow.run_once()
+        self.assertNotIn("cloud", self.local())
+        self.now[0] += 2
         flow.run_once()
         self.assertTrue(self.local()["cloud"])
         self.assertEqual(len(self.owner.started), 1)
+
+    def test_a_check_that_turned_before_the_run_was_read_frees_the_runs_place(self) -> None:
+        flow, head = self.published(LocalReviewSpec("repo-review", "", {"openai": "codex"}))
+        self.owner.polls = 5
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertTrue(self.local()["run_id"])
+        self.forge.unstarted[(REPO, head)] = ()
+        self.forge.checks[(REPO, head)] = CheckState.PASSED  # the command's own release was read at once
+        flow.run_once()
+        self.assertEqual(self.local()["run_id"], "")
 
     def test_a_red_code_check_is_not_the_local_reviews(self) -> None:
         flow, head = self.published()

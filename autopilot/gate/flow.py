@@ -3483,6 +3483,9 @@ class TicketFlow:
             self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL, detail={"reasons": ci_reasons})
             return self._rework(ticket, ci_fb, ci_hints)
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
+        running = facts.get(LOCAL_REVIEW_KEY)
+        if isinstance(running, dict) and running.get("run_id"):  # the check turned before the run was read: the
+            self._fact(ticket, **{LOCAL_REVIEW_KEY: {**running, "run_id": ""}})  # run no longer counts as running
         if hasattr(self.forge, "changes_requested"):
             try:
                 blocking = self.forge.changes_requested(cfg.repo, number, head)
