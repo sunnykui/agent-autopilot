@@ -3220,13 +3220,16 @@ class TicketFlow:
         if state.get("cloud"):
             return None if red else self._ask_cloud(ticket, cfg, number, head)
         if state.get("released"):
+            waited = now - float(str(state["released"])) >= spec.release_wait_seconds
             if not red:
                 try:
                     unstarted = self.forge.unstarted_pr_checks(cfg.repo, head, cfg.base_branch)
                 except (ForgeTemporaryError, ForgeRejected):
                     return Step.PENDING
-                if not unstarted or now - float(state["released"]) < spec.release_wait_seconds:
+                if not unstarted or not waited:
                     return Step.PENDING
+            elif not waited:
+                return Step.PENDING  # the check reads the release and turns by itself: that takes a moment
             return self._local_cloud(ticket, cfg, number, head, state, "the release started no passing check", red)
         if state.get("verdict") == "fail":
             if not red and spec.max_reworks and _int(state.get("reworks")) >= spec.max_reworks:
@@ -3301,8 +3304,9 @@ class TicketFlow:
                 )
             return step
         try:
-            self.broker.command(cfg.repo, number, spec.release_comment, ticket_id=ticket,
-                                generation=self.ledger.generation())  # fmt: skip
+            if spec.release_comment:  # "": the command released the check itself
+                self.broker.command(cfg.repo, number, spec.release_comment, ticket_id=ticket,
+                                    generation=self.ledger.generation())  # fmt: skip
         except (ForgeTemporaryError, LedgerError):
             return Step.PENDING  # nothing was sent: again on a later pass
         except OutcomeUnknown:
@@ -3479,6 +3483,9 @@ class TicketFlow:
             self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL, detail={"reasons": ci_reasons})
             return self._rework(ticket, ci_fb, ci_hints)
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
+        running = facts.get(LOCAL_REVIEW_KEY)
+        if isinstance(running, dict) and running.get("run_id"):  # the check turned before the run was read: the
+            self._fact(ticket, **{LOCAL_REVIEW_KEY: {**running, "run_id": ""}})  # run no longer counts as running
         if hasattr(self.forge, "changes_requested"):
             try:
                 blocking = self.forge.changes_requested(cfg.repo, number, head)
