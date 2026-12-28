@@ -239,6 +239,29 @@ class ReportTest(unittest.TestCase):
             self.assertNotIn(other, section)
             self.assertNotIn("hunter2hunter2", report)
 
+    def test_the_patrol_names_the_agent_and_stage_of_calls_far_above_the_usual(self) -> None:
+        self.now[0] = MONDAY_10 - 20 * DAY
+        for number in range(1, 7):  # the usual analysis of this repository: 0.20 USD
+            self.ledger.record(EventKind.COST, self.closed(number, {"write": 600}),
+                               {"stage": "analysis", "agent": "cheap", "usd": 0.2, "tokens": 200_000})  # fmt: skip
+        cost = EventKind.COST
+        self.ledger.record(cost, f"{REPO}#1", {"stage": "analysis", "agent": "dear", "usd": 9.0})  # weeks ago
+        self.now[0] = MONDAY_10 - DAY
+        costly = self.closed(7, {"write": 600})
+        self.ledger.record(cost, costly, {"stage": "analysis", "agent": "dear", "usd": 8.97, "tokens": 5_506_300})
+        self.ledger.record(cost, costly, {"stage": "analysis", "agent": "slow", "usd": 3.0, "tokens": 5_472_948})
+        self.ledger.record(cost, costly, {"stage": "analysis", "agent": "cheap", "usd": 0.3})
+        self.ledger.record(cost, costly, {"stage": "write", "agent": "dear", "usd": 6.0})  # nothing to compare
+        self.ledger.record(cost, f"memory:{REPO}", {"stage": "dream", "usd": 30.0})  # no ticket of a repo
+        self.now[0] = MONDAY_10
+        section = self.reports.weekly().split("成本远高于同环节常态的模型调用")[1].split("卡点热点")[0]
+        self.assertIn(f"{REPO} 的 analysis 环节，dear：1 次，共 8.97 USD（该环节其余调用中位数 0.20 USD）；"
+                      f"最高 {costly} 8.97 USD、551 万 token", section)  # fmt: skip
+        self.assertIn("analysis 环节，slow：1 次，共 3.00 USD", section)
+        self.assertLess(section.index("dear"), section.index("slow"))
+        for absent in ("cheap", "write", "dream"):
+            self.assertNotIn(absent, section)
+
     def test_the_patrol_gives_the_share_of_week_old_merges_that_leaked(self) -> None:
         self.now[0] = MONDAY_10 - 20 * DAY
         clean = self.closed(1, {"write": 600})

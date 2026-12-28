@@ -16,6 +16,7 @@ from autopilot.gate.approvals import GIVE_COMMAND, SIGN_COMMAND, approve_command
 from autopilot.gate.autonomy import shadow_lines
 from autopilot.gate.brake import KEY as BRAKE
 from autopilot.gate.claims import CLAIMED, UNKNOWN
+from autopilot.gate.costs import costly as costly_calls
 from autopilot.gate.doctor import HOST as DOCTOR_HOST
 from autopilot.gate.doctor import KEY as DOCTOR
 from autopilot.gate.flow import TicketFlow
@@ -866,6 +867,7 @@ class Reports:
             Module("② 异常与热点", (
                 section(f"漏出缺陷率（近 {LEAK_WEEKS} 周里已满 {LEAK_DAYS} 天的合并，SPEC §2）", self._leaks(now)),
                 section("成本远高于本仓库常态的工单", self._costly(now)),
+                section("成本远高于同环节常态的模型调用（谁、在哪一步）", self._costly_calls(now)),
                 section("卡点热点：线上验收失败或审查不收敛（近 7 日）", self._stuck(now)),
                 section("需要关注的审查员（SPEC §5.3）", self._reviewer_streaks()),
                 section(f"返工最多 Top {TOP}", self._rework_top(now, slowest=False), empty="没有写手超过 1 轮的工单"),
@@ -966,6 +968,20 @@ class Reports:
                 if costs[ticket] >= COST_FLOOR_USD and costs[ticket] >= COST_FACTOR * usual:
                     out.append(f"{ticket}：{costs[ticket]:.2f} USD，是 {repo} 其余 {len(others)} 单中位数"
                                f" {usual:.2f} USD 的 {costs[ticket] / usual:.1f} 倍")  # fmt: skip
+        return out
+
+    def _costly_calls(self, now: float) -> list[str]:
+        """Model calls of this week that cost far more than the median of the other calls at the same stage of the
+        same repository, by agent and stage: where the money of a costly ticket went, and who spent it."""
+        found: dict[tuple[str, str, str], list[tuple[float, str, int, float]]] = defaultdict(list)
+        for call in costly_calls(self.ledger, since=now - WEEK):
+            found[call.repo, call.stage, call.agent].append((call.usd, call.ticket, call.tokens, call.usual))
+        out = []
+        for (repo, stage, agent), hits in sorted(found.items(), key=lambda kv: -sum(h[0] for h in kv[1]))[:TOP]:
+            usd, ticket, tokens, usual = max(hits)
+            out.append(f"{repo} 的 {stage} 环节，{agent}：{len(hits)} 次，共 {sum(h[0] for h in hits):.2f} USD"
+                       f"（该环节其余调用中位数 {usual:.2f} USD）；最高 {ticket} {usd:.2f} USD、"
+                       f"{tokens / 10000:.0f} 万 token")  # fmt: skip
         return out
 
     def _recheck(self, now: float) -> list[str]:
