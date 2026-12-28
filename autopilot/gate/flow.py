@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from autopilot.gate import checklist, context, diagnosis, e2e, quota, ramp, rules, seeds, supplychain
+from autopilot.gate import checklist, context, costs, diagnosis, e2e, quota, ramp, rules, seeds, supplychain
 from autopilot.gate.analysis import BLOCKED, Analysis, Analyst, protected_named, text_key
 from autopilot.gate.analysis import STAGE as ANALYSIS_STAGE
 from autopilot.gate.approvals import IRREVERSIBLE, RULES, ApprovalError, Request, approve_hint
@@ -622,6 +622,11 @@ class TicketFlow:
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
                             f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
                         ), urgent=False, report_only=True)  # fmt: skip
+                try:  # on its own: a failure here is no failed retrospective and skips nothing after it
+                    for said in costs.learn(self.ledger, ticket, self.clock(), (ANALYSIS_STAGE,)):
+                        self._notify(ticket, f"costly call {said[:40]}", said, urgent=False, report_only=True)
+                except Exception as error:  # noqa: BLE001 - best effort, as the retrospective is
+                    self._fact(ticket, costs_error=f"{type(error).__name__}: {error}"[:300])
                 if cfg is not None and cfg.rule_tickets != "off" and not cfg.hold and not cfg.paused:
                     for said in rules.open_due(self.ledger, self.broker, cfg, ticket, self.clock()):
                         self._notify(ticket, f"rule ticket {said[:40]}", said, urgent=False, report_only=True)
@@ -1244,6 +1249,7 @@ class TicketFlow:
                 pool = ordered
         unbenched = [a for a in pool if not self._benched(a.name, BENCH_ANALYSIS)]
         free = [a for a in unbenched if not self._quota_back(a.capabilities().family)] or unbenched
+        free = costs.last(free, self.ledger, cfg.repo, ANALYSIS_STAGE, self.clock())  # a costly analyst is asked last
         if not free:  # every analyst is benched: a wait until the first bench ends, never a failed analysis
             back = min(self._benched(a.name, BENCH_ANALYSIS) or self.clock() for a in pool)
             return self._wait_resource(ticket, "every analyst is benched until " + _when(back),
