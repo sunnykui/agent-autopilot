@@ -3294,16 +3294,26 @@ class TicketFlow:
 
     def _fact(self, ticket: str, **values: object) -> None:
         self.ledger.record(EventKind.FACT, ticket, values)
-    def _local_review(self, ticket: str, cfg: RepoConfig, number: int, head: str, *, red: bool) -> Step | None:
+    def _local_review(
+        self,
+        ticket: str,
+        cfg: RepoConfig,
+        number: int,
+        head: str,
+        *,
+        red: bool,
+        failed: Sequence[FailedCheck] | None = None,
+    ) -> Step | None:
         """Drive the local review of ``head``."""
         spec = self.local_reviews[cfg.repo]
         if red:
-            try:
-                failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
-            except ForgeTemporaryError:
-                return Step.PENDING
-            except ForgeRejected:
-                return None
+            if failed is None:
+                try:
+                    failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+                except ForgeTemporaryError:
+                    return Step.PENDING
+                except ForgeRejected:
+                    return None
             if not failed or any(f.name not in cfg.pr_only_checks for f in failed):
                 return None
         raw = self.ledger.facts(ticket).get(LOCAL_REVIEW_KEY)
@@ -3567,13 +3577,33 @@ class TicketFlow:
                         unseen = [n for n in blocking_on_fail if n.key not in seen_notes]
                         if unseen:
                             return self._rework_from_notes(ticket, cfg, number, unseen, seen_notes)
-            if cfg.repo in self.local_reviews:  # a red pull-request-only check: the local review decides it
-                step = self._local_review(ticket, cfg, number, head, red=True)
+            failed_now: list[FailedCheck] | None = None
+            if cfg.repo in self.local_reviews:  # fetch once so local_review and rework never race on failed_checks
+                try:
+                    failed_now = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+                except ForgeTemporaryError:
+                    return Step.PENDING
+                except ForgeRejected:
+                    failed_now = None
+                step = self._local_review(ticket, cfg, number, head, red=True, failed=failed_now)
                 if step is not None:
                     return step
-            if self._retry_failed_ci(ticket, cfg, number, head, facts):
+            if self._retry_failed_ci(ticket, cfg, number, head, facts, failed=failed_now):
                 return Step.PENDING
-            ci_fb, ci_hints, ci_reasons = self._ci_feedback_with_reasons(ticket, cfg, head)
+            if (
+                cfg.repo in self.local_reviews
+                and failed_now is not None
+                and (not failed_now or all(f.name in cfg.pr_only_checks for f in failed_now))
+            ):
+                if not failed_now:
+                    return Step.PENDING
+                names = ", ".join(f.name for f in failed_now)
+                return self._wait_human(
+                    ticket,
+                    f"only pull-request-only check(s) failed ({names}) after local review fallback; "
+                    "not sending back to the writer",
+                )
+            ci_fb, ci_hints, ci_reasons = self._ci_feedback_with_reasons(ticket, cfg, head, failed=failed_now)
             self.ledger.record_evidence(ticket, CHECKS, head, Verdict.FAIL, detail={"reasons": ci_reasons})
             return self._rework(ticket, ci_fb, ci_hints)
         self.ledger.record_evidence(ticket, CHECKS, head, Verdict.PASS)
@@ -4237,7 +4267,14 @@ class TicketFlow:
             self._fact(ticket, checks_triggered=head)
 
     def _retry_failed_ci(
-        self, ticket: str, cfg: RepoConfig, number: int, head: str, facts: Mapping[str, object]
+        self,
+        ticket: str,
+        cfg: RepoConfig,
+        number: int,
+        head: str,
+        facts: Mapping[str, object],
+        *,
+        failed: Sequence[FailedCheck] | None = None,
     ) -> bool:
         """Retry transient CI runner crashes or failed comment-triggered PR checks once per head before rework."""
         retry = facts.get("ci_retry")
@@ -4249,12 +4286,15 @@ class TicketFlow:
         if isinstance(retry, dict) and retry.get("head") == head:
             if not retry.get("started") and now - float(str(retry.get("at") or 0.0)) < CI_RETRY_SETTLE_SECONDS:
                 return True
-            try:  # the retry ran and failed again: out of quota still is a wait, not the writer's to fix
-                again = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
-            except ForgeTemporaryError:
-                return True
-            except ForgeRejected:
-                return False
+            if failed is None:
+                try:  # the retry ran and failed again: out of quota still is a wait, not the writer's to fix
+                    again = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+                except ForgeTemporaryError:
+                    return True
+                except ForgeRejected:
+                    return False
+            else:
+                again = list(failed)
             if not _is_resource_ci_failure(again):
                 return False
             count = _int(waiting.get("count")) + 1
@@ -4267,12 +4307,15 @@ class TicketFlow:
                     " is not sent back to the writer"
                 ), urgent=False)  # fmt: skip
             return True
-        try:
-            failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
-        except ForgeTemporaryError:
-            return True  # try reading again on the next pass before blaming the writer
-        except ForgeRejected:
-            return False
+        if failed is None:
+            try:
+                failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+            except ForgeTemporaryError:
+                return True  # try reading again on the next pass before blaming the writer
+            except ForgeRejected:
+                return False
+        else:
+            failed = list(failed)
         if not _is_retryable_ci_failure(cfg, failed):
             return False
         pr_only = set(cfg.pr_only_checks)
@@ -4583,25 +4626,41 @@ class TicketFlow:
         return fb, hints
 
     def _ci_feedback_with_reasons(
-        self, ticket: str, cfg: RepoConfig, head: str
+        self,
+        ticket: str,
+        cfg: RepoConfig,
+        head: str,
+        *,
+        failed: Sequence[FailedCheck] | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
         """What the writer is told when the required CI checks fail, plus one-line summaries for the retrospective."""
-        try:
-            failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
-        except (ForgeTemporaryError, ForgeRejected):
-            failed = []  # the logs help the writer; they are no condition of anything
+        if failed is None:
+            try:
+                failed = list(self.forge.failed_checks(cfg.repo, head, cfg.base_branch))
+            except (ForgeTemporaryError, ForgeRejected):
+                failed = []  # the logs help the writer; they are no condition of anything
+        writer_failed = (
+            [f for f in failed if f.name not in cfg.pr_only_checks]
+            if cfg.repo in self.local_reviews and cfg.pr_only_checks
+            else list(failed)
+        )
+        if not writer_failed:
+            writer_failed = list(failed)
         text = "The required CI checks failed on your change"
-        if failed:
-            text += f" ({', '.join(f.name for f in failed)}); the end of each failing log is in the reference material"
+        if writer_failed:
+            names = ", ".join(f.name for f in writer_failed)
+            text += f" ({names}); the end of each failing log is in the reference material"
         hints = []
-        reasons = []
-        for f in failed:
+        for f in writer_failed:
             masked = redact(f.log_tail) if f.log_tail else ""
             hints.append(
                 f'The CI check "{f.name}" failed. Its errors and the end of its log:\n{masked[-6000:]}'
                 if masked
                 else f'The CI check "{f.name}" failed; the code host gave no log.'
             )
+        reasons = []
+        for f in failed:
+            masked = redact(f.log_tail) if f.log_tail else ""
             if masked:
                 err_lines = [
                     ln.strip()
