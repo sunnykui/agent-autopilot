@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import unittest
 
@@ -199,6 +200,43 @@ class LocalReviewTest(FlowFixture):
         self.forge.failures[(REPO, head)] = [FailedCheck("typecheck", "src/a.ts(1,1): error TS2322: bad")]
         self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))
         self.assertEqual(self.owner.started, [])
+
+    def test_pr_only_check_is_omitted_from_writer_feedback_when_code_check_also_fails(self) -> None:
+        flow, head = self.published()
+        self.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.forge.failures[(REPO, head)] = [
+            FailedCheck("ai-review", "Missing current PASS Scoreboard"),
+            FailedCheck("typecheck", "src/a.ts(1,1): error TS2322: bad"),
+        ]
+        self.assertEqual(flow.run_once()[0], (TICKET, Step.REWORK))
+        self.assertEqual(self.owner.started, [])
+        rework_task = self.writer.started[-1]
+        self.assertNotIn("ai-review", rework_task.instructions)
+        self.assertNotIn("Missing current PASS Scoreboard", " ".join(rework_task.hints))
+        self.assertIn("typecheck", rework_task.instructions)
+
+    def test_failed_checks_is_read_once_and_pr_only_never_reworks_writer_after_fallback(self) -> None:
+        flow, head = self.published(LocalReviewSpec("repo-review", "", {"openai": "codex"}, release_wait_seconds=60))
+        self.forge.unstarted[(REPO, head)] = ()
+        self.forge.checks[(REPO, head)] = CheckState.FAILED
+        calls = [0]
+        real_failed = self.forge.failed_checks
+
+        def counted(repo: str, sha: str, base_branch: str) -> list[FailedCheck]:
+            calls[0] += 1
+            if calls[0] == 1:
+                return [FailedCheck("ai-review", "Missing current PASS Scoreboard")]
+            return list(real_failed(repo, sha, base_branch))
+
+        self.forge.failed_checks = counted  # type: ignore[method-assign]
+        # Force cloud fallback state with no trigger comment so _retry_failed_ci returns False.
+        flow.repos = {REPO: dataclasses.replace(flow.repos[REPO], trigger_comments=())}
+        flow._fact(TICKET, **{KEY: {"head": head, "cloud": True}})
+        writers = len(self.writer.started)
+        self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(len(self.writer.started), writers)
+        self.assertIs(self.ledger.ticket(TICKET).state, State.WAITING_HUMAN)
 
     def test_runs_at_once_are_limited_and_a_failed_start_counts_as_no_verdict(self) -> None:
         flow, head = self.published()
