@@ -542,7 +542,7 @@ class SyncTest(unittest.TestCase):
         head = h.head_of("o/r#1")
         h.forge.checks[(REPO, head)] = CheckState.PASSED
         failing = (FailedCheck("ai-review-verified", ""),)
-        h.forge.failed_checks = lambda repo, sha, base: failing  # type: ignore[method-assign]
+        h.forge.failed_checks = lambda repo, sha, base_branch: failing  # type: ignore[method-assign]
 
         def refusing_merge(repo: str, number: int, *, expected_head: str, expected_base: str) -> str:
             raise ForgeNotMergeable(
