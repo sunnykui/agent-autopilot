@@ -16,7 +16,7 @@ _KEYS = {"command", "release_comment", "providers", "other_family", "timeout_sec
 @dataclass(frozen=True)
 class LocalReviewSpec:
     command: str
-    release_comment: str
+    release_comment: str  # "": the command releases the check itself (it posts what the check reads)
     providers: Mapping[str, str] = field(default_factory=dict)  # family -> name, in order of preference
     other_family: bool = True
     timeout_seconds: int = 3600
@@ -39,8 +39,9 @@ def parse(raw: Mapping[str, Any], where: str) -> LocalReviewSpec:
     command, release = raw.get("command"), raw.get("release_comment")
     if not isinstance(command, str) or not command.strip():
         raise ValueError(f"{where}.command: the owner command that runs the review")
-    if not isinstance(release, str) or not release.strip() or "\n" in release.strip():
-        raise ValueError(f"{where}.release_comment: one line of text")
+    release = "" if release is None else release
+    if not isinstance(release, str) or "\n" in release.strip():
+        raise ValueError(f"{where}.release_comment: one line of text; left out when the command releases the check")
     providers = raw.get("providers", {})
     if not isinstance(providers, dict) or not providers or not all(
         isinstance(k, str) and k and isinstance(v, str) and v.isidentifier() for k, v in providers.items()

@@ -148,6 +148,38 @@ class LocalReviewTest(FlowFixture):
         self.assertEqual(self.notes(), ["iamconfident"])
         self.assertEqual(len(self.writer.started), 1)
 
+    def test_a_command_that_releases_the_check_itself_posts_nothing_and_a_still_red_check_is_waited_for(self) -> None:
+        flow, head = self.published(LocalReviewSpec("repo-review", "", {"openai": "codex"}, release_wait_seconds=600))
+        self.forge.unstarted[(REPO, head)] = ()
+        self.forge.checks[(REPO, head)] = CheckState.FAILED  # red until the check has read what the command posted
+        self.forge.failures[(REPO, head)] = [FailedCheck("ai-review", "no board for this head yet")]
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.owner.files = verdict(head, "pass")
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])
+        self.assertTrue(self.local()["released"])
+        self.now[0] += 300
+        self.assertEqual(flow.run_once(), [(TICKET, Step.PENDING)])  # still red, still within the wait
+        self.assertEqual((self.notes(), len(self.owner.started), len(self.writer.started)), ([], 1, 1))
+        self.assertNotIn("cloud", self.local())
+        self.forge.checks[(REPO, head)] = CheckState.PASSED
+        self.forge.failures[(REPO, head)] = []
+        flow.run_once()
+        self.assertIs(self.ledger.latest_evidence(TICKET, head).get(("checks", None)), Verdict.PASS)
+        self.assertEqual(self.notes(), [])
+
+    def test_a_check_still_red_after_the_wait_is_no_longer_the_local_reviews(self) -> None:
+        flow, head = self.published(LocalReviewSpec("repo-review", "", {"openai": "codex"}, release_wait_seconds=600))
+        self.forge.unstarted[(REPO, head)] = ()
+        self.forge.checks[(REPO, head)] = CheckState.FAILED
+        self.forge.failures[(REPO, head)] = [FailedCheck("ai-review", "no board for this head yet")]
+        flow.run_once()
+        self.owner.files = verdict(head, "pass")
+        flow.run_once()
+        self.now[0] += 601
+        flow.run_once()
+        self.assertTrue(self.local()["cloud"])
+        self.assertEqual(len(self.owner.started), 1)
+
     def test_a_red_code_check_is_not_the_local_reviews(self) -> None:
         flow, head = self.published()
         self.forge.checks[(REPO, head)] = CheckState.FAILED
@@ -202,6 +234,7 @@ class ParseTest(unittest.TestCase):
         got = parse({"command": "c", "release_comment": "iamconfident", "providers": {"openai": "codex"},
                      "other_family": False, "max_running": 3}, "t")  # fmt: skip
         self.assertEqual((got.command, got.max_running, got.other_family), ("c", 3, False))
+        self.assertEqual(parse({"command": "c", "providers": {"a": "b"}}, "t").release_comment, "")
         for bad in ({"release_comment": "x", "providers": {"a": "b"}},
                     {"command": "c", "release_comment": "two\nlines", "providers": {"a": "b"}},
                     {"command": "c", "release_comment": "x", "providers": {}},
