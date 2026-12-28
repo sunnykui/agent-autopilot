@@ -11,7 +11,7 @@ import unittest
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from autopilot.gate import checklist
+from autopilot.gate import checklist, costs
 from autopilot.gate.analysis import Analyst
 from autopilot.gate.approvals import ApprovalError, Approvals, Request, approve_hint
 from autopilot.gate.approve import apply, ask, give
@@ -923,6 +923,29 @@ class FlowTest(unittest.TestCase):
         self.assertIn("make every acceptance case in it hold", self.writer.started[0].instructions)
         self.assertIn("Acceptance cases agreed before work:\n- [test] add(2, 3) returns 5",
                       "\n".join(self.review_agent.seen[0].hints))  # fmt: skip
+
+    def test_an_analyst_whose_call_cost_far_more_than_usual_is_asked_last_and_the_ticket_adds_its_own(self) -> None:
+        ready = json.dumps({"verdict": "ready", "reasons": [], "suggestion": "", "plan": "fix add() in calc.py",
+                            "files": ["calc.py"], "cases": [{"case": "add(2, 3) returns 5", "check": "test"}]})
+        flow, dear = self.analysed([ready])
+        dear.name = "dear"
+        cheap = ScriptedReviewer("cheap-family", [ready], name="cheap")
+        flow.analysts = [dear, cheap]
+        for number in range(90, 96):  # the usual analysis here: 0.20 USD
+            self.ledger.record(EventKind.COST, f"{REPO}#{number}", {"stage": "analysis", "agent": "cheap", "usd": 0.2})
+        self.ledger.record(EventKind.COST, f"{REPO}#77", {"stage": "analysis", "agent": "dear", "usd": 9.0})
+        self.assertEqual(len(costs.learn(self.ledger, f"{REPO}#77", self.now[0], ("analysis",))), 1)
+        self.ledger.record(EventKind.COST, "o/r#1", {"stage": "analysis", "agent": "odd", "usd": 8.0})  # this ticket's
+        flow.run_once()
+        self.assertEqual((len(cheap.seen), len(dear.seen)), (1, 0))  # the configured first analyst was asked last
+        self.forge.checks[(REPO, self.head_of("o/r#1"))] = CheckState.PASSED
+        flow.run_once()  # merged
+        flow.run_once()  # retrospective: this ticket's costly call is remembered too
+        pits = self.ledger.facts(costs.KEY + REPO)["pits"]
+        assert isinstance(pits, dict)
+        self.assertEqual(sorted(pits), ["analysis/dear", "analysis/odd"])
+        self.assertIn("retro", self.ledger.facts("o/r#1"))
+        self.assertNotIn("costs_error", self.ledger.facts("o/r#1"))
 
     def test_a_ticket_that_cannot_be_done_waits_for_the_owner_before_any_writer_runs(self) -> None:
         blocked = json.dumps({"verdict": "blocked", "reasons": ["half of it is built in another repository"],

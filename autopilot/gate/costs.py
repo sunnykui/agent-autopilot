@@ -60,33 +60,34 @@ def costly(ledger: Ledger, *, repo: str = "", since: float = 0.0, ticket: str = 
         for index, call in enumerate(seen):
             if call.ts < since or (ticket and call.ticket != ticket) or call.usd < FLOOR_USD:
                 continue
-            others = [c.usd for i, c in enumerate(seen) if i != index]
-            if len(others) < MIN_CALLS:
+            if len(seen) <= MIN_CALLS:
                 continue
-            usual = statistics.median(others)
+            usual = statistics.median(c.usd for i, c in enumerate(seen) if i != index)
             if call.usd >= FACTOR * usual:
                 found.append(replace(call, usual=usual))
     return found
 
 
-def learn(ledger: Ledger, ticket: str, now: float) -> list[str]:
-    """Remember the costly calls of a finished ticket against their agents; one sentence for each."""
+def learn(ledger: Ledger, ticket: str, now: float, stages: Sequence[str]) -> list[str]:
+    """One sentence for each costly call of a finished ticket. Those at one of ``stages`` (the stages whose order
+    of agents ``last`` decides) are remembered against their agent; the others are only told."""
     repo = ticket.rpartition("#")[0]
     found = costly(ledger, repo=repo, ticket=ticket) if repo else []
-    if not found:
-        return []
-    pits = _pits(ledger, repo)
+    pits = _pits(ledger, repo) if found else {}
     notes = []
     for call in found:
+        said = (f"{call.agent} at {call.stage} cost {call.usd:.2f} USD on {call.ticket} ({call.tokens} tokens;"
+                f" the other calls at this stage: median {call.usual:.2f} USD)")  # fmt: skip
+        if call.stage not in stages:
+            notes.append(said + ": told only, the order of agents at this stage is not changed")
+            continue
         name = f"{call.stage}/{call.agent}"
-        old = pits.get(name, {})
-        count = old.get("count")
+        count = pits.get(name, {}).get("count")
         pits[name] = {"count": (count if isinstance(count, int) else 0) + 1, "usd": round(call.usd, 4),
                       "tokens": call.tokens, "ticket": call.ticket, "at": now}  # fmt: skip
-        notes.append(f"{call.agent} at {call.stage} cost {call.usd:.2f} USD on {call.ticket} ({call.tokens} tokens;"
-                     f" the other calls at this stage: median {call.usual:.2f} USD): it is asked last at this stage"
-                     f" for {KEEP_SECONDS // 86400} days")  # fmt: skip
-    ledger.record(EventKind.FACT, KEY + repo, {"pits": pits})
+        notes.append(said + f": it is asked last at this stage for {KEEP_SECONDS // 86400} days")
+    if pits:
+        ledger.record(EventKind.FACT, KEY + repo, {"pits": pits})
     return notes
 
 

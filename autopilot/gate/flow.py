@@ -622,8 +622,11 @@ class TicketFlow:
                             f"lessons of category {entry.category} came from {len(entry.sources)} tickets"
                             f" ({', '.join(entry.sources)}); a report-only check now watches {entry.where()}"
                         ), urgent=False, report_only=True)  # fmt: skip
-                for said in costs.learn(self.ledger, ticket, self.clock()):
-                    self._notify(ticket, f"costly call {said[:40]}", said, urgent=False, report_only=True)
+                try:  # on its own: a failure here is no failed retrospective and skips nothing after it
+                    for said in costs.learn(self.ledger, ticket, self.clock(), (ANALYSIS_STAGE,)):
+                        self._notify(ticket, f"costly call {said[:40]}", said, urgent=False, report_only=True)
+                except Exception as error:  # noqa: BLE001 - best effort, as the retrospective is
+                    self._fact(ticket, costs_error=f"{type(error).__name__}: {error}"[:300])
                 if cfg is not None and cfg.rule_tickets != "off" and not cfg.hold and not cfg.paused:
                     for said in rules.open_due(self.ledger, self.broker, cfg, ticket, self.clock()):
                         self._notify(ticket, f"rule ticket {said[:40]}", said, urgent=False, report_only=True)

@@ -12,6 +12,7 @@ from autopilot.kernel.ledger import EventKind, Ledger
 
 REPO = "o/r"
 DAY = 86400.0
+STAGES = ("analysis",)
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ class CostsTest(unittest.TestCase):
         self.call(7, "slow", 0.9)  # under the floor
         self.call(7, "cheap", 0.3)
         self.call(8, "slow", 9.0)  # another ticket's call: learnt with that ticket
-        notes = costs.learn(self.ledger, ticket, self.now[0])
+        notes = costs.learn(self.ledger, ticket, self.now[0], STAGES)
         self.assertEqual(len(notes), 1)
         self.assertIn(f"dear at analysis cost 8.97 USD on {ticket}", notes[0])
         self.assertIn("median 0.20 USD", notes[0])
@@ -56,21 +57,30 @@ class CostsTest(unittest.TestCase):
 
     def test_the_agent_gets_its_place_back_after_a_while_and_a_second_call_is_counted(self) -> None:
         self.usual()
-        costs.learn(self.ledger, self.call(7, "dear", 8.0), self.now[0])
+        costs.learn(self.ledger, self.call(7, "dear", 8.0), self.now[0], STAGES)
         self.now[0] += 20 * DAY
-        costs.learn(self.ledger, self.call(8, "dear", 9.0), self.now[0])
+        costs.learn(self.ledger, self.call(8, "dear", 9.0), self.now[0], STAGES)
         self.assertIn("'count': 2", str(self.ledger.facts(costs.KEY + REPO)["pits"]))
         self.now[0] += 29 * DAY
         self.assertEqual(self.order(), ["slow", "cheap", "dear"])
         self.now[0] += 2 * DAY
         self.assertEqual(self.order(), ["dear", "slow", "cheap"])
 
+    def test_a_costly_call_at_a_stage_whose_order_is_not_decided_here_is_told_and_not_remembered(self) -> None:
+        for number in range(1, 7):
+            self.call(number, "cheap", 0.2, stage="write")
+        notes = costs.learn(self.ledger, self.call(7, "dear", 9.0, stage="write"), self.now[0], STAGES)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("told only", notes[0])
+        self.assertNotIn("pits", self.ledger.facts(costs.KEY + REPO))
+        self.assertEqual(self.order("write"), ["dear", "slow", "cheap"])
+
     def test_nothing_is_learnt_without_enough_other_calls_or_from_calls_without_a_price(self) -> None:
         for number in range(1, 5):  # four others: too few to call anything usual
             self.call(number, "cheap", 0.2)
-        self.assertEqual(costs.learn(self.ledger, self.call(7, "dear", 8.0), self.now[0]), [])
+        self.assertEqual(costs.learn(self.ledger, self.call(7, "dear", 8.0), self.now[0], STAGES), [])
         self.usual()
         for bad in (None, True, "9", -1, 0):
-            self.assertEqual(costs.learn(self.ledger, self.call(9, "odd", bad), self.now[0]), [])
-        self.assertEqual(costs.learn(self.ledger, "memory:" + REPO, self.now[0]), [])
+            self.assertEqual(costs.learn(self.ledger, self.call(9, "odd", bad), self.now[0], STAGES), [])
+        self.assertEqual(costs.learn(self.ledger, "memory:" + REPO, self.now[0], STAGES), [])
         self.assertEqual(self.order(), ["dear", "slow", "cheap"])
