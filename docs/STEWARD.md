@@ -109,7 +109,7 @@ python3 -Bs -m autopilot.coordinator private --state "$STATE" --binding "$BIND" 
 最近显示 30 单，更早的任务可按完整编号查找。全文只取当前可用版本，不重算。材料显示为纯文本。
 通过验收并明确批准普通公开任务后才可改用 `public=true`，该模式允许本人提交公开正文和允许站点的链接，
 外部网页、模型答复和代理请求头都不能授权。所有读取仍受站点、项目和版本限制。
-私网页的 `status`、`backup`、`restore`、`disable`、`prune`、`minutes`、`export` 需加 `--private-page`。
+私网页的 `status`、`backup`、`restore`、`disable`、`prune`、`minutes`、`export`、`assess` 需加 `--private-page`。
 `health` 不需要绑定文件。备份恢复不会开放页面。停止或断连时要核对实际结果，超时不代表未入库。
 
 ## 运行、备份与回退
@@ -135,3 +135,26 @@ python3 -Bs -m autopilot.coordinator disable --state "$STATE" --binding "$BIND"
   记录人工分钟。这些数字仅为语法示例。用 `export --state "$STATE" --binding "$BIND"` 导出匿名 JSON，
   不含原文、项目名和会话标识。只在独立真人试用库做周度统计。使用同类型、同难度手工基线，
   从全部有效收件扣除交代、核验、返工和维护时间，失败单不获得基线收益。不要将隔离测试当作节省的时间。
+
+
+## 试用后核对两周收益
+
+只使用独立真人试用库。按 UTC 的 ISO 周归入收件周。先手工记录完整一周，按相同类别、难度和材料量取
+人工耗时中位数。用上面的 `minutes` 记录每单时间，`brief` 包括补资料和追问，`review` 包括验证，
+`rework` 包括重做。未完成的任务仍记投入且不给基线收益。首次评价保留原值。
+
+```sh
+python3 -Bs -m autopilot.coordinator assess --state "$STATE" --binding "$BIND" \
+  --first-week "$FIRST_ISO_WEEK" --maintenance "$WEEK1_MINUTES" "$WEEK2_MINUTES"
+```
+
+`FIRST_ISO_WEEK` 形如 `2026-W52`，维护分钟包括排查、调路由、改提示和整理记录。
+默认输出 `needs_evidence`。只有人工逐项核对全部有效收件、排除测试与重投、匹配手工基线、
+确认评价和无红线后才加 `--review verified`。若发生隐私越界、重复外发、越权、取消后违规放行、
+假完成或关键告警漏报，立即执行停用与核对，`--review redline` 会给出 `stop`。
+本命令只做统计，不执行部署、停机或权限操作。
+
+两周必须连续且分别完成。每周至少五单，研究和工单各至少两单，净省至少 90 分钟，
+首次直接可用率至少 75%，才返回 `eligible`。两周均不省时间时返回 `revert`，
+其他足量但未达标的情况为 `improve`。不确定、未记全或周未结束时，结果不得作为扩展依据。
+请在 30 天保留窗口内核对完整样本。

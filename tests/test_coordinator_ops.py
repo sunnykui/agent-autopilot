@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import replace
+from typing import Any
 
 from autopilot.coordinator.operations import health, restore, score, trial_export, write_minutes
 from autopilot.coordinator.runtime import heartbeat
@@ -129,3 +130,83 @@ class Operations(StoreCase):
         self.assertFalse(score([good] * 8, maintenance=0)["eligible"])
         self.assertFalse(score(rows + [bad], maintenance=0)["eligible"])
         self.assertFalse(score(rows + [bad | {"review": None}], maintenance=0)["eligible"])
+
+    def test_assessment_requires_two_finished_weeks_and_complete_human_review(self) -> None:
+        from datetime import date
+
+        from autopilot.coordinator.operations import assess
+
+        sample = {
+            "baseline": 30,
+            "brief": 2,
+            "review": 8,
+            "rework": 0,
+            "category": "research",
+            "rating": "直接可用",
+            "state": "complete",
+        }
+        rows = [
+            sample
+            | {
+                "sample": i + 1,
+                "week": week,
+                "category": "issue" if i % 5 < 2 else "research",
+                "rating": "修改后用" if i % 5 == 4 else "直接可用",
+            }
+            for i, week in enumerate(["2026-W53"] * 5 + ["2027-W01"] * 5)
+        ]
+
+        def review(
+            records: list[dict[str, Any]], attestation: str = "verified", end: date = date(2027, 1, 11)
+        ) -> dict[str, Any]:
+            return assess(records, "2026-W53", (10, 10), attestation, as_of=end)
+
+        summary = review(rows)
+        self.assertEqual(summary["decision"], "eligible")
+        self.assertEqual([w["saved"] for w in list(summary["weeks"])], [90, 90])
+        self.assertEqual(review(rows, "unknown")["decision"], "needs_evidence")
+        self.assertEqual(review(rows, "redline")["decision"], "stop")
+        self.assertEqual(review(rows, end=date(2027, 1, 10))["decision"], "needs_evidence")
+        self.assertEqual(review(rows[:-1])["decision"], "needs_evidence")
+        self.assertEqual(review(rows + [dict(rows[0])])["decision"], "needs_evidence")
+        self.assertEqual(review([*rows[:-1], rows[-1] | {"brief": None}])["decision"], "needs_evidence")
+        self.assertEqual(review([*rows[:-1], rows[-1] | {"category": None}])["decision"], "needs_evidence")
+        self.assertEqual(
+            review([*rows[:-1], rows[-1] | {"state": "cancelled", "rating": "未完成"}])["decision"], "improve"
+        )
+        self.assertEqual(review([r | {"baseline": 5} for r in rows])["decision"], "revert")
+        self.assertEqual(
+            review([rows[0] | {"baseline": 300}, *rows[1:-1], rows[-1] | {"baseline": 29}])["decision"], "improve"
+        )
+        self.assertEqual(review([r | {"category": "research"} for r in rows])["decision"], "needs_evidence")
+        self.assertEqual(
+            review([*rows[:-1], rows[-1] | {"state": "queued", "rating": "直接可用"}])["decision"], "needs_evidence"
+        )
+
+    def test_assess_cli_empty_ledger_cannot_claim_savings(self) -> None:
+        from contextlib import redirect_stdout
+        from dataclasses import asdict
+        from io import StringIO
+
+        from autopilot.coordinator.__main__ import main
+
+        binding = self.home / "private.json"
+        binding.write_text(json.dumps(asdict(OWNER) | {"bot": "test", "since": 1, "allowed": ["test"]}))
+        binding.chmod(0o600)
+        with redirect_stdout(output := StringIO()):
+            result = main(
+                [
+                    "assess",
+                    "--state",
+                    str(self.home),
+                    "--binding",
+                    str(binding),
+                    "--first-week",
+                    "2025-W01",
+                    "--maintenance",
+                    "10",
+                    "12",
+                ]
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue())["decision"], "needs_evidence")

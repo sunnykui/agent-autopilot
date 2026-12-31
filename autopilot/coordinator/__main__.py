@@ -13,12 +13,13 @@ import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 
 from autopilot.coordinator.bridge import Controller
 from autopilot.coordinator.isolation import LaunchDenied
 from autopilot.coordinator.lark import Binding, Channel, TransportError
-from autopilot.coordinator.operations import health, restore, trial_export, write_minutes
+from autopilot.coordinator.operations import assess, health, restore, trial_export, write_minutes
 from autopilot.coordinator.private import Access, run_private
 from autopilot.coordinator.runtime import Runtime
 from autopilot.coordinator.service import RunPolicy
@@ -39,6 +40,7 @@ def parser() -> argparse.ArgumentParser:
         "disable",
         "prune",
         "export",
+        "assess",
         "minutes",
     ):
         cmd = commands.add_parser(name)
@@ -57,6 +59,15 @@ def parser() -> argparse.ArgumentParser:
                 cmd.add_argument("--enable-private-page", required=True, action="store_true")
         elif name not in ("replay", "health"):
             cmd.add_argument("--private-page", action="store_true", help="load the private device binding")
+        if name == "assess":
+            cmd.add_argument("--first-week", required=True, help="first of two consecutive UTC ISO weeks")
+            cmd.add_argument("--maintenance", required=True, nargs=2, type=int, metavar=("MIN1", "MIN2"))
+            cmd.add_argument(
+                "--review",
+                choices=("unknown", "verified", "redline"),
+                default="unknown",
+                help="confirm coverage, matched manual baseline, ratings and safety for both weeks",
+            )
         if name == "minutes":
             cmd.add_argument("--task", required=True)
             for metric in ("baseline", "brief", "review", "rework"):
@@ -123,6 +134,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             db.prune()
         elif name == "export":
             print(json.dumps(trial_export(db), ensure_ascii=False))
+            return 0
+        elif name == "assess":
+            result = assess(
+                trial_export(db), args.first_week, tuple(args.maintenance), args.review, as_of=datetime.now(UTC).date()
+            )
+            print(json.dumps(result))
             return 0
         elif name == "minutes":
             write_minutes(

@@ -7,7 +7,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +105,8 @@ def score(records: list[Record], *, maintenance: int) -> Record:
     if type(maintenance) is not int or maintenance < 0:
         raise ValueError("invalid maintenance minutes")
     count = len(records)
+    if not count:
+        return {"saved": None, "direct": None, "count": 0, "eligible": False}
     sufficient = all(sum(r.get("category") == kind for r in records) >= 2 for kind in ("research", "issue"))
     complete = {"直接可用", "修改后用", "重做完成"}
     total = -maintenance
@@ -126,3 +128,52 @@ def score(records: list[Record], *, maintenance: int) -> Record:
         "count": count,
         "eligible": count >= 5 and sufficient and total >= 90 and fraction >= 0.75,
     }
+
+
+def assess(records: list[Record], first_week: str, maintenance: tuple[int, int], review: str, *, as_of: date) -> Record:
+    """Two non-compensating UTC receipt weeks; human completeness is explicit."""
+    if review not in ("verified", "redline", "unknown") or len(maintenance) != 2:
+        raise ValueError("review and both weekly maintenance times required")
+    start = date.fromisoformat(first_week + "-1")
+    if start.strftime("%G-W%V") != first_week:
+        raise ValueError("expected a valid ISO calendar week")
+    weeks: list[Record] = []
+    seen: set[int] = set()
+    for n in range(2):
+        monday = start + timedelta(days=n * 7)
+        week = monday.strftime("%G-W%V")
+        rows = [r for r in records if r.get("week") == week]
+        result = score(rows, maintenance=maintenance[n])
+        reasons = []
+        if as_of < monday + timedelta(days=7):
+            reasons.append("incomplete_week")
+        if len(rows) < 5 or any(sum(r.get("category") == k for r in rows) < 2 for k in ("research", "issue")):
+            reasons.append("insufficient_samples")
+        if result["saved"] is None:
+            reasons.append("missing_times_or_rating")
+        for row in rows:
+            sample = row.get("sample")
+            if type(sample) is not int or sample < 1 or sample in seen:
+                reasons.append("uncertain_receipts")
+            else:
+                seen.add(sample)
+            if row.get("category") not in ("research", "issue"):
+                reasons.append("unknown_category")
+            if row.get("rating") != "未完成" and row.get("state") not in ("partial", "complete"):
+                reasons.append("uncertain_outcome")
+        if review != "verified":
+            reasons.append("human_review_required" if review == "unknown" else "redline")
+        if reasons:
+            result["eligible"] = False
+        weeks.append(result | {"week": week, "missing": sorted(set(reasons))})
+    if review == "redline":
+        decision = "stop"
+    elif any(w["missing"] for w in weeks):
+        decision = "needs_evidence"
+    elif all(w["saved"] <= 0 for w in weeks):
+        decision = "revert"
+    elif all(w["eligible"] for w in weeks):
+        decision = "eligible"
+    else:
+        decision = "improve"
+    return {"decision": decision, "weeks": weeks}
