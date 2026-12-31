@@ -99,6 +99,68 @@ class OwnerChannel(unittest.TestCase):
         with self.assertRaises(TransportError):
             self.channel.poll(0)
 
+    def test_plain_mobile_post_keeps_same_owner_gate_and_message_id(self) -> None:
+        post = json.loads((Path(__file__).parent / "fixtures/steward/mobile_post.json").read_text())
+        self.row.update(msg_type="post", body={"content": json.dumps(post)})
+        self.channel.verify()
+        self.assertEqual(self.channel.poll(0), [])
+        bound = Channel(replace(BINDING, allowed=("S-000001 全文",)), self.call)
+        bound.verify()
+        [event] = bound.poll(0)
+        self.assertEqual((event.text, event.mid), ("S-000001 全文", "om_example"))
+        self.assertEqual(bound.poll(0), [event])
+        self.assertEqual(bound.parents, {"om_example"})
+        patch: dict[str, Any]
+        for patch in ({"chat_type": "group"}, {"updated": True}, {"mentions": [{}]}, {"sender": {}}):
+            self.row = fixture() | {"msg_type": "post", "body": {"content": json.dumps(post)}} | patch
+            self.assertEqual(bound.poll(0), [])
+
+    def test_mobile_post_keeps_paragraphs_and_does_not_invent_a_control(self) -> None:
+        public = Channel(replace(BINDING, public=True), self.call)
+        public.verify()
+        self.row["msg_type"] = "post"
+        content = [[{"tag": "text", "text": "Steward 公开 研究"}], [{"tag": "text", "text": "S-000001 取消"}]]
+        self.row["body"] = {"content": json.dumps({"title": "", "content": content})}
+        [event] = public.poll(0)
+        self.assertEqual(event.text, "研究\nS-000001 取消")
+        self.assertFalse(self.db.accept(event).duplicate)
+        self.assertTrue(self.db.accept(public.poll(0)[0]).duplicate)
+
+    def test_ambiguous_or_decorated_posts_do_not_become_plain_commands(self) -> None:
+        public = Channel(replace(BINDING, public=True), self.call)
+        public.verify()
+        self.row["msg_type"] = "post"
+        text = {"tag": "text", "text": "S-000001 全文"}
+        basic = {"title": "", "content": [[text]]}
+        patch: dict[str, Any]
+        for patch in (
+            {"title": "context"},
+            {"content_v2": [[{"tag": "text", "text": "取消"}]]},
+            {"content_v2": None},
+            {"extra": "discarded"},
+            {"content": [[text, {"tag": "img"}]]},
+            {"content": [[text | {"tag": "a", "href": "https://example.com/"}]]},
+            {"content": [[text | {"tag": "at"}]]},
+            {"content": [[text | {"style": ["lineThrough"]}]]},
+            {"content": [[text | {"hidden": True}]]},
+            {"content": [[text | {"text": 1}]]},
+            {"content": [[], [text]]},
+            {"content": [1]},
+            {"content": []},
+        ):
+            with self.subTest(patch=patch):
+                self.row["body"] = {"content": json.dumps(basic | patch)}
+                self.assertEqual(public.poll(0), [])
+        self.assertFalse(public.parents)
+
+    def test_bot_post_cannot_reconcile_a_text_reply(self) -> None:
+        self.row = json.loads((Path(__file__).parent / "fixtures/steward/reply.json").read_text())
+        body = {"title": "", "content": [[{"tag": "text", "text": "Synthetic reply"}]]}
+        self.row.update(msg_type="post", body={"content": json.dumps(body)})
+        self.channel.verify()
+        self.assertEqual(self.channel.poll(0), [])
+        self.assertFalse(self.channel.echoes)
+
     def test_record_updated_bot_echo_only_for_exact_parent_body_and_identity(self) -> None:
         self.row = json.loads((Path(__file__).parent / "fixtures/steward/reply.json").read_text())
         self.channel.verify()

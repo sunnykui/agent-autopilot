@@ -97,6 +97,35 @@ class Binding:
         return cls(address, obj["bot"], obj["since"], tuple(obj["allowed"]), obj.get("public", False))
 
 
+def _plain_post(post: dict[str, Any]) -> str:
+    """A mobile paste may be a post. Never strip other content to manufacture a command."""
+    content = post.get("content")
+    if (
+        post.keys() - {"title", "content", "content_v2"}
+        or post.get("title", "") != ""
+        or not isinstance(content, list)
+        or post.get("content_v2", content) != content
+    ):
+        return ""
+    lines = []
+    for paragraph in content:
+        if not isinstance(paragraph, list) or not paragraph:
+            return ""
+        parts = []
+        for node in paragraph:
+            if (
+                not isinstance(node, dict)
+                or node.keys() - {"tag", "text", "style"}
+                or node.get("tag") != "text"
+                or node.get("style", []) != []
+                or not isinstance(node.get("text"), str)
+            ):
+                return ""
+            parts.append(node["text"])
+        lines.append("".join(parts))
+    return "\n".join(lines)
+
+
 class Channel:
     def __init__(self, binding: Binding, call: Call = cli):
         self.binding, self.call = binding, call
@@ -128,13 +157,21 @@ class Channel:
                 or row.get("forward_from")
                 or user.get("tenant_key") != a.tenant
                 or row.get("deleted") is not False
-                or row.get("msg_type") != "text"
+                or row.get("msg_type") not in ("text", "post")
                 or stamp < self.binding.since * 1000
                 or not _MID.fullmatch(mid)
                 or row.get("mentions")
             ):
                 return None
-            body = json.loads(row["body"]["content"])["text"]
+            content = json.loads(row["body"]["content"])
+            if not isinstance(content, dict):
+                return None
+            if row["msg_type"] == "post":
+                if user.get("sender_type") != "user":
+                    return None
+                body = _plain_post(content)
+            else:
+                body = content["text"]
             parent = row.get("parent_id") or ""
             if not isinstance(body, str) or (parent and not _MID.fullmatch(parent)):
                 return None
@@ -155,7 +192,7 @@ class Channel:
                 return None
             self.parents.add(mid)
             return Envelope(a, mid, stamp, body, parent)
-        except (TypeError, ValueError, KeyError, AttributeError):
+        except (TypeError, ValueError, KeyError, AttributeError, RecursionError):
             return None
 
     def poll(self, cursor: int) -> list[Envelope]:
