@@ -30,3 +30,53 @@ class OfflineIntake(unittest.TestCase):
             first = subprocess.run(command, input=event, capture_output=True, text=True, check=False)
             self.assertNotEqual(first.returncode, 0)
             self.assertIn("unknown task", first.stderr)
+
+    def test_independent_admin_commands_backup_health_and_disabled_restore(self) -> None:
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            target = root / "restore"
+            backup = root / "snapshot.db"
+            binding = root / "binding.json"
+            binding.write_text(
+                json.dumps(
+                    {
+                        "tenant": "offline",
+                        "app": "test",
+                        "owner": "owner",
+                        "chat": "local",
+                        "since": 1,
+                        "bot": "bot",
+                        "allowed": ["synthetic"],
+                    }
+                )
+            )
+            binding.chmod(0o600)
+
+            def run(action: str, *extra: str, home: Path = state) -> subprocess.CompletedProcess[str]:
+                args = [sys.executable, "-m", "autopilot.coordinator", action, "--state", str(home)]
+                if action not in ("replay", "health"):
+                    args += ["--binding", str(binding)]
+                return subprocess.run(
+                    args + list(extra),
+                    input=json.dumps({"message": "1", "sent_ms": 1, "text": "synthetic"}),
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                )
+
+            self.assertEqual(run("replay").returncode, 0)
+            self.assertEqual(run("health").returncode, 1)
+            self.assertEqual(json.loads(run("status").stdout)["waiting"], 1)
+            self.assertEqual(run("backup", "--file", str(backup)).returncode, 0)
+            self.assertEqual(run("restore", "--file", str(backup), home=target).returncode, 0)
+            self.assertTrue(json.loads(run("status", home=target).stdout)["frozen"])
+            self.assertEqual(run("disable").returncode, 0)
+            self.assertTrue(json.loads(run("status").stdout)["frozen"])
+            self.assertEqual(run("serve").returncode, 2)
+            self.assertNotIn("synthetic", run("export").stdout)
+            self.assertNotIn("owner", run("export").stdout)
+            binding.chmod(0o644)
+            self.assertNotEqual(run("status").returncode, 0)

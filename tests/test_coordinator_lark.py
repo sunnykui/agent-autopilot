@@ -108,3 +108,21 @@ class OwnerChannel(unittest.TestCase):
         self.row["sender"]["tenant_key"] = "other"
         self.assertEqual(self.channel.poll(0), [])
         self.assertFalse(self.channel.echoes)
+
+    def test_optional_public_input_requires_explicit_marker_or_bare_public_link(self) -> None:
+        public = Channel(replace(BINDING, public=True), self.call)
+        public.verify()
+        for body, accepted in (
+            ("ordinary unrelated chat", False),
+            ("Steward 私人材料", False),
+            ("Steward 公开 这里有一份明确允许处理的模拟正文", True),
+            ("https://x.com/example/status/123456789", True),
+            ("S-000001 全文", True),
+            ("暂停", True),
+            ("联系某人", False),
+        ):
+            self.row["body"] = {"content": json.dumps({"text": body})}
+            self.assertEqual(bool(public.poll(0)), accepted)
+        self.channel.verify()
+        self.row["body"] = {"content": json.dumps({"text": "S-000001 全文"})}
+        self.assertEqual(self.channel.poll(0), [])

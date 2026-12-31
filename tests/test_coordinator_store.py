@@ -296,3 +296,12 @@ class StoreControls(StoreCase):
         self.assertIn(t.task, report)
         self.assertIn(s.task, report)
         self.assertEqual(len(self.store.recent()), 2)
+
+    def test_recovered_running_ticket_is_claimable_by_cold_scheduler(self) -> None:
+        self.create()
+        old = self.work()
+        self.store.startup("")
+        self.assertEqual(self.store.stats()["waiting"], 1)
+        self.assertEqual(self.store.stats()["running"], 0)
+        self.assertFalse(self.store.active(old))
+        self.assertEqual(self.work().generation, old.generation + 1)

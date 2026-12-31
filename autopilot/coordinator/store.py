@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS runs(
  task INTEGER NOT NULL,rev INTEGER NOT NULL,generation INTEGER NOT NULL,kind TEXT NOT NULL, project TEXT NOT NULL,
  started REAL NOT NULL, deadline REAL NOT NULL, PRIMARY KEY(task,rev,generation)
 );
+CREATE TABLE IF NOT EXISTS minutes(
+ task INTEGER PRIMARY KEY,baseline INTEGER NOT NULL,brief INTEGER NOT NULL,
+ review INTEGER NOT NULL,rework INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS feedback(
  task INTEGER PRIMARY KEY, rev INTEGER NOT NULL, rating TEXT NOT NULL, at REAL NOT NULL
 );
@@ -167,6 +171,7 @@ class Store:
             c.row_factory = sqlite3.Row
             c.execute("PRAGMA synchronous=FULL")
             c.execute("PRAGMA foreign_keys=ON")
+            c.execute("PRAGMA secure_delete=ON")
             c.execute("PRAGMA trusted_schema=OFF")
             with c:
                 yield c
@@ -312,6 +317,8 @@ class Store:
         if op in ("read", "status"):
             return tid, str(r["result"] if op == "read" and r["result"] else _DISPLAY[state] + " " + r["reason"])
         if op == "rate":
+            if state not in ("partial", "complete", "failed") and words != "未完成":
+                return tid, "尚无交付结果，暂不记录评价。"
             if not c.execute("SELECT 1 FROM feedback WHERE task=?", (tid,)).fetchone():
                 c.execute("INSERT INTO feedback VALUES(?,?,?,?)", (tid, r["rev"], words, self.clock()))
                 return tid, "已记录首次评价。"
@@ -433,14 +440,29 @@ class Store:
     def stats(self) -> dict[str, int]:
         with self.connection() as c:
             now = self.clock()
+
+            def age(query: str) -> int:
+                value = c.execute(query).fetchone()[0]
+                return max(0, int(now - value)) if value is not None else 0
+
             return {
+                "oldest_pending": age("SELECT min(created) FROM outbox WHERE status='pending'"),
+                "oldest_waiting": age("SELECT min(updated) FROM tasks WHERE state='queued'"),
+                "oldest_expired": age("SELECT min(lease) FROM tasks WHERE state='running'"),
+                "failed_sends": int(c.execute("SELECT count(*) FROM outbox WHERE status='failed'").fetchone()[0]),
                 "tasks": int(c.execute("SELECT count(*) FROM tasks").fetchone()[0]),
                 "calls": int(c.execute("SELECT count(*) FROM charges WHERE at>=?", (now - 86400,)).fetchone()[0]),
                 "tokens": int(
                     c.execute("SELECT coalesce(sum(tokens),0) FROM metering WHERE at>=?", (now - 86400,)).fetchone()[0]
                 ),
-                "waiting": int(c.execute("SELECT count(*) FROM tasks WHERE state='queued'").fetchone()[0]),
-                "running": int(c.execute("SELECT count(*) FROM tasks WHERE state='running'").fetchone()[0]),
+                "waiting": int(
+                    c.execute(
+                        "SELECT count(*) FROM tasks WHERE state='queued' OR (state='running' AND lease<=?)", (now,)
+                    ).fetchone()[0]
+                ),
+                "running": int(
+                    c.execute("SELECT count(*) FROM tasks WHERE state='running' AND lease>?", (now,)).fetchone()[0]
+                ),
                 "unknown": int(
                     c.execute("SELECT count(*) FROM outbox WHERE status IN ('unknown','inflight')").fetchone()[0]
                 ),
@@ -580,7 +602,11 @@ class Store:
 
     def backup(self, destination: Path) -> None:
         """Build a consistent, non-sending recovery copy. Never replace a file."""
-        if destination.parent.stat().st_mode & 0o077:
+        if (
+            destination.parent.is_symlink()
+            or destination.parent.stat().st_mode & 0o077
+            or destination.parent.stat().st_uid != os.geteuid()
+        ):
             raise PermissionError("backup directory must be private")
         os.close(os.open(destination, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600))
         backup = sqlite3.connect(destination)
@@ -594,3 +620,59 @@ class Store:
                     raise ValueError("invalid backup")
         finally:
             backup.close()
+
+    def startup(self, profile: str) -> None:
+        with self.write() as c:
+            c.execute("INSERT OR IGNORE INTO meta VALUES('policy',?)", (profile,))
+            old = c.execute("SELECT value FROM meta WHERE key='policy'").fetchone()[0]
+            changed = c.execute(
+                "SELECT 1 FROM tasks t JOIN outbox o ON t.id=o.task AND t.rev=o.rev "
+                "WHERE o.status='pending' AND t.profile<>'' AND t.profile<>?",
+                (profile,),
+            ).fetchone()
+            if old != profile or changed:
+                c.execute("INSERT OR REPLACE INTO meta VALUES('frozen','policy')")
+            c.execute("UPDATE outbox SET status='unknown' WHERE status='inflight'")
+            c.execute("UPDATE tasks SET lease=0 WHERE state='running'")
+
+    def reconcile(self, echoes: list[list[str]]) -> int:
+        matched = 0
+        with self.write() as c:
+            for parent, body, remote in echoes:
+                if not remote or c.execute("SELECT 1 FROM outbox WHERE remote=?", (remote,)).fetchone():
+                    continue
+                rows = c.execute(
+                    "SELECT op FROM outbox WHERE status='unknown' AND parent=? AND body=?", (parent, body)
+                ).fetchall()
+                if len(rows) == 1:
+                    matched += c.execute(
+                        "UPDATE outbox SET status='sent',remote=? WHERE op=?", (remote, rows[0][0])
+                    ).rowcount
+        return matched
+
+    def prune(self) -> None:
+        """Remove completed input after 24h, results and diagnostics after 30d.
+
+        Keep the inbox key and a minimal tombstone so replay cannot regenerate a
+        deleted result. Open tasks are never purged by this operation.
+        """
+        now = self.clock()
+        cutoff = now - 30 * 86400
+        with self.write() as c:
+            c.execute(
+                "UPDATE tasks SET source='',instruction='' WHERE updated<? AND source<>'' AND state IN "
+                "('complete','partial','cancelled','failed')",
+                (now - 86400,),
+            )
+            expired = c.execute(
+                "UPDATE tasks SET result=NULL,digest=NULL,state='expired',reason='',parent='',profile='' "
+                "WHERE updated<? AND state IN ('complete','partial','cancelled','failed') RETURNING id",
+                (cutoff,),
+            ).fetchall()
+            for (tid,) in expired:
+                c.execute("DELETE FROM seals WHERE op IN (SELECT op FROM outbox WHERE task=?)", (tid,))
+                for table in ("outbox", "events", "runs", "feedback", "minutes"):
+                    c.execute(f"DELETE FROM {table} WHERE task=?", (tid,))
+            c.execute("DELETE FROM charges WHERE at<?", (cutoff,))
+            c.execute("DELETE FROM metering WHERE at<?", (cutoff,))
+            c.execute("DELETE FROM events WHERE at<?", (cutoff,))

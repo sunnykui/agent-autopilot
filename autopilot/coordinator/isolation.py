@@ -10,6 +10,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -164,12 +165,18 @@ def execute(command: list[str], payload: str, timeout: int, active: Callable[[],
         with subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={}, text=True
         ) as child:
-            try:
-                out, _ = child.communicate(payload, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.communicate()
-                raise LaunchDenied("execution timed out") from None
+            deadline = time.monotonic() + timeout
+            pending: str | None = payload
+            while True:
+                if not active() or deadline <= time.monotonic():
+                    child.kill()
+                    child.communicate()
+                    raise LaunchDenied("cancelled or timed out")
+                try:
+                    out, _ = child.communicate(pending, timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    pending = None
             if child.returncode or len(out) > 3_000_000 or not active():
                 raise LaunchDenied("unconfirmed or cancelled")
             return out
@@ -318,4 +325,6 @@ def guest() -> None:
             )
         )
     else:
-        raise LaunchDenied("missing core")
+        from autopilot.coordinator.bridge import worker
+
+        worker()

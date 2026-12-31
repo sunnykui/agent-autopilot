@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from autopilot.coordinator.commands import command
 from autopilot.coordinator.store import Address, Envelope, Outgoing
 
 Call = Callable[[list[str], str | None], dict[str, Any]]
@@ -57,13 +58,31 @@ class Binding:
     bot: str
     since: int
     allowed: tuple[str, ...]
+    public: bool = False
 
     def __post_init__(self) -> None:
         self.address.fingerprint()
         if not self.bot or self.bot == self.address.owner or not isinstance(self.since, int) or self.since < 1:
             raise ValueError("missing owner binding or cut-off")
-        if not self.allowed or not all(isinstance(s, str) and 0 < len(s) <= 24000 for s in self.allowed):
+        if (
+            type(self.public) is not bool
+            or (not self.public and not self.allowed)
+            or not all(isinstance(s, str) and 0 < len(s) <= 24000 for s in self.allowed)
+        ):
             raise ValueError("no approved test inputs")
+
+    def accept_text(self, body: str) -> str:
+        if body in self.allowed:
+            return body
+        if self.public and 0 < len(body) <= 24000:
+            if body.startswith("Steward 公开 "):
+                return body.removeprefix("Steward 公开 ").strip()
+            if re.fullmatch(r"https://[a-z0-9.-]+/[a-zA-Z0-9_./~+-]+", body):
+                return body
+            op, _, _ = command(body, False)
+            if op and op != "edit":
+                return body
+        return ""
 
     @classmethod
     def load(cls, path: Path) -> Binding:
@@ -73,7 +92,7 @@ class Binding:
         address = Address(obj["tenant"], obj["app"], obj["owner"], obj["chat"])
         if not isinstance(obj["allowed"], list):
             raise ValueError("expected an explicit input list")
-        return cls(address, obj["bot"], obj["since"], tuple(obj["allowed"]))
+        return cls(address, obj["bot"], obj["since"], tuple(obj["allowed"]), obj.get("public", False))
 
 
 class Channel:
@@ -127,8 +146,10 @@ class Channel:
                 or user.get("sender_type") != "user"
                 or user.get("id_type") != "open_id"
                 or user.get("is_agent") is not False
-                or body not in self.binding.allowed
             ):
+                return None
+            body = self.binding.accept_text(body)
+            if not body:
                 return None
             self.parents.add(mid)
             return Envelope(a, mid, stamp, body, parent)
