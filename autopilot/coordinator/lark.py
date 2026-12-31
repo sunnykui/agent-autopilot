@@ -79,6 +79,8 @@ class Binding:
                 return body.removeprefix("Steward 公开 ").strip()
             if re.fullmatch(r"https://[a-z0-9.-]+/[a-zA-Z0-9_./~+-]+", body):
                 return body
+            if len(body.splitlines()) > 1:
+                return ""
             op, _, _ = command(body, False)
             if op and op != "edit":
                 return body

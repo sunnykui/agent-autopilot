@@ -118,3 +118,32 @@ class CounterExamples(StoreCase):
         self.assertIsNone(self.store.claim())
         self.assertIsNone(self.store.release())
         self.assertEqual(self.store.get(t.task).rev, 1)
+
+    def test_append_material_body_cannot_retarget_another_task_or_change_project(self) -> None:
+        t = self.create("阅读器 " + X)
+        other = self.create("另一个 " + X)
+        self.create(t.task + " 补充 这里是原文\n另一个项目只看三条风险\n暂停 " + other.task)
+        self.assertEqual(self.store.get(other.task).rev, 1)
+        self.assertEqual(self.store.get(t.task).state, "queued")
+        with self.store.connection() as db:
+            source, changes = db.execute("SELECT source,instruction FROM tasks WHERE id=1").fetchone()
+        routed = route(source, changes, (PROJECT, OTHER))
+        self.assertEqual(routed.project, PROJECT)
+        self.assertFalse(routed.risks_only)
+        self.assertIn("暂停 " + other.task, routed.paste)
+
+    def test_queued_receipt_and_precheck_distinguish_unread_and_verified_scope(self) -> None:
+        from tests.test_coordinator_sources import SITE
+
+        text = "阅读器 " + X + " " + SITE
+        policy = RunPolicy(Gateway((text,), (PROJECT,), ("x.com", "docs.example.org"), True), None)
+        handle(self.store, policy, {"op": "intake", "events": [asdict(self.message(text))], "echoes": []}, Mock())
+        receipt = self.drain()[0]
+        self.assertIn(PROJECT.version, receipt)
+        self.assertIn("待核", receipt)
+        docs = [Source(X, "full", TEXT), Source(SITE, "timeout")]
+        Engine(self.store, policy, Mock(return_value=docs), Mock()).run_once()
+        precheck = self.drain()[0]
+        self.assertIn("1/2", precheck)
+        self.assertIn("第2项超时", precheck)
+        self.assertIn(PROJECT.version, precheck)

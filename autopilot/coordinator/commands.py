@@ -47,9 +47,24 @@ def command(text: str, linked: bool) -> tuple[str, str, set[int]]:
     text = text.strip()
     if text.startswith("新建 ") and not linked:
         return "", text[3:].strip(), set()
+    # Only the command line can address a task. Keep pasted continuations
+    # explicitly marked as material when appending to the revision history.
+    lines = text.splitlines()
+    if len(lines) > 1:
+        action, head, ids = command(lines[0], linked)
+        if not action:
+            return "", text, set()
+        if action == "edit":
+            return action, "\n".join([head, *("补充 " + line for line in lines[1:] if line.strip())]), ids
+        if action in ("cancel", "pause", "all"):
+            return action, head, ids
+        raise ValueError("one control per message")
     trimmed = text.strip(" ，,。:：\t\n！!")
     # A task number is a reference only at a command boundary.
     explicit = re.match(r"^(S-\d{6,12})(?:$|[ ，,。:：\t\n！!])", trimmed, re.I)
+    tail = trimmed[explicit.end() :].lstrip(" ，,。:：\t！!") if explicit else trimmed
+    if tail.startswith(("补充", "补文", "追加")):
+        return "edit", tail, {number(explicit[1])} if explicit else set()
     words = _TASK.sub("", trimmed).strip(" ，,。:：\t\n！!")
     action = _ACTIONS.get(words, "")
     if not explicit and not action and not _EDIT.match(trimmed):

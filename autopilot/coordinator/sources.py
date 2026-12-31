@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 
@@ -120,11 +121,15 @@ class Reader:
             raise ValueError("source limit")
         seen: dict[str, int] = {}
         out: list[Source] = []
+        # A single admission authorizes the bounded batch. Deduplicate before
+        # starting any reads, preserve input order regardless of completion.
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            readers = {url: pool.submit(_guarded, url, partial(self._one, url)) for url in dict.fromkeys(urls)}
         for i, url in enumerate(urls, 1):
             if url in seen:
                 doc = Source(out[seen[url] - 1].url, "duplicate", note=f"同第 {seen[url]} 项")
             else:
-                doc = _guarded(url, partial(self._one, url))
+                doc = readers[url].result()
                 if doc.digest and doc.digest in seen:
                     doc = Source(url, "duplicate", note=f"正文同第 {seen[doc.digest]} 项")
                 elif doc.digest:
@@ -155,9 +160,13 @@ class Reader:
         docs = [_guarded(url, ticket)]
         if not docs[0].text:
             return docs
-        for path in repo.files:
+
+        def read_code(path: str) -> Source:
             target = f"https://github.com/{repo.name}/blob/{repo.sha}/{path}"
-            docs.append(_guarded(target, partial(self._code, root, repo, path, target)))
+            return _guarded(target, partial(self._code, root, repo, path, target))
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            docs.extend(pool.map(read_code, repo.files))
         return docs
 
     def _code(self, root: str, repo: Repository, path: str, target: str) -> Source:

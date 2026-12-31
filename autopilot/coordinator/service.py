@@ -44,6 +44,23 @@ class RunPolicy:
     model: ModelSettings | None
     engineering: tuple[Engineering, ...] = ()
 
+    @staticmethod
+    def scope(t: Route) -> str:
+        if t.question:
+            return "范围待核，尚未外读"
+        p = t.project
+        snapshot = f"{p.name} {p.version}" if p else "通用"
+        if t.kind == "issue" and p and p.repo:
+            return f"{snapshot} · 工单静态分析 · {p.repo.sha[:12]}"
+        return f"{snapshot} · 公开材料初读"
+
+    def preview(self, source: str, instruction: str) -> str:
+        t = route(source, instruction, self.gateway.projects)
+        if t.question:
+            return self.scope(t)
+        count = len(t.urls) + int(bool(t.paste))
+        return f"{self.scope(t)} · {count} 份输入待核"
+
     def status(self, t: Route) -> str:
         if t.kind == "issue" and t.project and t.project.repo:
             repo = t.project.repo
@@ -133,14 +150,22 @@ class Engine:
         if any(s.kind not in ("code", "issue", "page", "post", "paste") for s in docs):
             raise LaunchDenied("unapproved data class")
         useful = sum(readable(s) for s in docs)
+        labels = {
+            "timeout": "超时",
+            "denied": "不在白名单",
+            "restricted": "受限或无正文",
+            "duplicate": "重复",
+            "full": "有正文",
+            "partial": "部分可读",
+        }
+        details = "，".join(f"第{i}项{labels.get(s.status, '未核')}" for i, s in enumerate(docs, 1))
+        scope = self.policy.scope(t)
         if not useful or (t.kind == "issue" and not any(s.kind == "code" and readable(s) for s in docs)):
-            labels = {"timeout": "超时", "denied": "不在白名单", "restricted": "受限或无正文", "duplicate": "重复"}
-            reasons = "，".join(f"第{i}项{labels.get(s.status, '未核')}" for i, s in enumerate(docs, 1))
-            self.db.wait(job, reasons + "。请补充正文或核对获准版本。")
+            self.db.wait(job, f"{scope}。{details}。请补充正文或核对获准版本。")
             return
         check_sources(t, docs)
-        kind = "工单静态分析" if t.kind == "issue" else "公开材料初读"
-        if not self.db.progress(job, f"预检 · {kind}。{useful}/{len(docs)} 份有可引用文字，未读附件不作判断。"):
+        status = f"预检 · {scope}。{useful}/{len(docs)} 份有可引用文字。{details}。未读附件不作判断。"
+        if not self.db.progress(job, status):
             return
         settings = self.policy.model
         today = datetime.fromtimestamp(self.db.clock(), UTC).date()

@@ -220,3 +220,38 @@ class Sources(unittest.TestCase):
         )
         self.assertFalse(Reader(issue_reader, ()).issue(ISSUE.replace("example", "evil"), REPO)[0].text)
         self.assertNotEqual(Source(SITE, "full", "text one").digest, Source(SITE, "full", "text two").digest)
+
+    def test_independent_reads_overlap_without_reordering_or_refetching_duplicates(self) -> None:
+        import threading
+
+        first, second = SITE + "/a", SITE + "/b"
+        met = threading.Barrier(2)
+        calls: list[str] = []
+
+        def get(url: str) -> str:
+            calls.append(url)
+            met.wait(timeout=1)
+            if url == second:
+                raise TimeoutError()
+            return "public material " * 20
+
+        docs = Reader(get, ("docs.example.org",)).collect((first, second, first))
+        self.assertCountEqual(calls, [first, second])
+        self.assertEqual([d.url for d in docs], [first, second, first])
+        self.assertEqual([d.status for d in docs], ["full", "timeout", "duplicate"])
+
+    def test_issue_identity_first_then_read_each_approved_file_in_parallel(self) -> None:
+        import threading
+
+        arrived = threading.Barrier(2)
+        validated = threading.Event()
+
+        def get(url: str) -> str:
+            if "/issues/" in url:
+                validated.set()
+            else:
+                self.assertTrue(validated.is_set())
+                arrived.wait(timeout=1)
+            return issue_reader(url)
+
+        self.assertEqual([d.kind for d in Reader(get, ()).issue(ISSUE, REPO)], ["issue", "code", "code"])

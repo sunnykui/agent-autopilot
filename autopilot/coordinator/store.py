@@ -20,6 +20,8 @@ from pathlib import Path
 
 from autopilot.coordinator.commands import command, number, ref
 
+type Describe = Callable[[str, str], str]
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(
@@ -240,7 +242,9 @@ class Store:
                 for r in c.execute("SELECT id,rev,state FROM tasks ORDER BY id DESC LIMIT 20")
             ]
 
-    def accept(self, event: Envelope, *, expected: tuple[str, int] | None = None) -> Receipt:
+    def accept(
+        self, event: Envelope, *, expected: tuple[str, int] | None = None, describe: Describe | None = None
+    ) -> Receipt:
         if event.address != self.address or event.kind != "p2p" or event.sender_type != "user":
             raise PermissionError("not an owner message")
         if not (0 < len(event.mid) <= 200 and 0 < event.sent_ms < 2**63 and 0 < len(event.text.strip()) <= 24000):
@@ -267,6 +271,8 @@ class Store:
                 raise ValueError("task mismatch")
             row = self._row(c, tid)
             c.execute("INSERT INTO inbox VALUES(?,?,?,?,?)", (event.mid, tid, row["rev"], row["state"], self.clock()))
+            if describe and row["state"] == "queued" and row["parent"] == event.mid:
+                reply += "\n" + describe(row["source"], row["instruction"])
             for pos in range(0, len(reply), 2500):
                 part = f"（{1 + pos // 2500}/{(len(reply) + 2499) // 2500}）" if len(reply) > 2500 else ""
                 self._queue(c, tid, event.mid, f"receipt-{pos}", part + reply[pos : pos + 2500])
@@ -725,7 +731,7 @@ class Store:
                 )
             ]
 
-    def page(self, task: str = "", revision: int = 0) -> dict[str, object]:
+    def page(self, task: str = "", revision: int = 0, *, describe: Describe | None = None) -> dict[str, object]:
         """Expose only the current version after verifying its stored content."""
         if self.address.app != "private-page":
             raise PermissionError("different channel")
@@ -757,6 +763,8 @@ class Store:
                     if not self._intact(c, note):
                         raise PermissionError("report integrity")
                     notices[note["kind"]] = note["body"].partition("　")[2]
+                if describe and row["state"] in _BUSY and "precheck" not in notices:
+                    notices["precheck"] = describe(row["source"], row["instruction"])
                 rating = c.execute("SELECT rating FROM feedback WHERE task=?", (tid,)).fetchone()
                 items.append(
                     {

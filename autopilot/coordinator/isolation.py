@@ -65,14 +65,22 @@ class Gateway:
     def fetch(self, query: Json, active: Callable[[], bool]) -> list[Source]:
         self.validate(query)
         cmd = package_command("read", network=True)
-        raw = execute(cmd, json.dumps(query), 60, active)
+        raw = execute(cmd, json.dumps(query), 9, active)
         return [Source(**s) for s in json.loads(raw)]
 
 
 def public_fetch(data: Json) -> list[Source]:
     hosts = tuple(data["hosts"])
     fixed = ("api.github.com", "api.fxtwitter.com")
-    reader = Reader(PageFetcher(hosts + fixed, seconds=7, max_bytes=380_000).read, hosts, fx=data["fx"])
+    deadline = time.monotonic() + 6.0
+
+    def read(url: str) -> str:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return PageFetcher(hosts + fixed, seconds=remaining, max_bytes=380_000).read(url)
+
+    reader = Reader(read, hosts, fx=data["fx"])
     if "repo" in data:
         approved = data["repo"]
         repo = Repository(approved["name"], approved["sha"], tuple(approved["files"]))

@@ -34,7 +34,7 @@ def handle(db: Store, policy: RunPolicy, req: Json, ask: Talk) -> Json:
         return {"urls": list(dict.fromkeys(urls))}
     if op == "page":
         try:
-            return db.page(req.get("task", ""), req.get("rev", 0))
+            return db.page(req.get("task", ""), req.get("rev", 0), describe=policy.preview)
         except ValueError:
             return {"error": "conflict"}
         except PermissionError:
@@ -63,7 +63,7 @@ def handle(db: Store, policy: RunPolicy, req: Json, ask: Talk) -> Json:
             if event.text not in policy.gateway.approved:
                 raise PermissionError("not a bound test input")
             try:
-                rec = db.accept(event)
+                rec = db.accept(event, describe=policy.preview)
             except ValueError as exc:
                 # An unknown ID cannot block a valid later stop in the same batch.
                 if str(exc) not in (
@@ -72,6 +72,8 @@ def handle(db: Store, policy: RunPolicy, req: Json, ask: Talk) -> Json:
                     "no recent tasks",
                     "specify a task",
                     "at most six links",
+                    "one control per message",
+                    "instruction limit reached",
                 ):
                     raise
                 rejected += int(db.reject(event.mid))
