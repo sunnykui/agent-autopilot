@@ -220,7 +220,10 @@ class Desk:
 
 class PhoneServer(ThreadingHTTPServer):
     daemon_threads = False
-    allow_reuse_address = False
+    # Rebind after our previous server closed an HTTP connection (TIME_WAIT).
+    # Never join a live listener. The owner and state locks remain mandatory.
+    allow_reuse_address = True
+    allow_reuse_port = False
     request_queue_size = 8
 
     def __init__(self, addr: tuple[str, int], desk: Desk, guard: Callable[[str], bool]):

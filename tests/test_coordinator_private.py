@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import socket
 import threading
 from dataclasses import replace
 from http.client import HTTPConnection
@@ -133,6 +135,32 @@ class PrivatePage(StoreCase):
             self.desk.snapshot()
         with self.assertRaises(PermissionError):
             self.send("cf" * 16, text=X)
+
+    def test_restart_same_private_endpoint_after_server_initiated_close(self) -> None:
+        guard = Mock(return_value=True)
+        with PhoneServer(("127.0.0.1", 0), self.desk, guard) as first:
+            endpoint = ("127.0.0.1", first.server_port)
+            # Close from the server side first, as for an HTTP/1.0 response.
+            with socket.create_connection(endpoint, timeout=3) as client:
+                accepted, _ = first.socket.accept()
+                with accepted:
+                    accepted.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(1), b"")
+                    client.shutdown(socket.SHUT_WR)
+                    accepted.settimeout(3)
+                    self.assertEqual(accepted.recv(1), b"")
+        with PhoneServer(endpoint, self.desk, guard) as restarted:
+            self.assertEqual(restarted.server_port, endpoint[1])
+
+    def test_active_private_listener_cannot_be_shared(self) -> None:
+        guard = Mock(return_value=False)
+        with PhoneServer(("127.0.0.1", 0), self.desk, guard) as first:
+            endpoint = ("127.0.0.1", first.server_port)
+            with self.assertRaises(OSError) as conflict, PhoneServer(endpoint, self.desk, guard):
+                self.fail("a second listener was admitted")
+            self.assertEqual(conflict.exception.errno, errno.EADDRINUSE)
+            if hasattr(socket, "SO_REUSEPORT"):
+                self.assertFalse(first.socket.getsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT))
 
     def test_origin_host_json_and_peer_guards_on_real_socket(self) -> None:
         guard = Mock(return_value=False)
