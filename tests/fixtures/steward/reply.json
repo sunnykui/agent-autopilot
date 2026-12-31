@@ -1,0 +1,23 @@
+{
+  "body": {
+    "content": "{\"text\": \"Synthetic reply\"}"
+  },
+  "chat_default_name": "",
+  "chat_id": "oc_target",
+  "chat_type": "p2p",
+  "create_time": "1700000005000",
+  "deleted": false,
+  "message_id": "om_reply",
+  "msg_type": "text",
+  "parent_id": "om_example",
+  "root_id": "om_example",
+  "sender": {
+    "id": "cli_sample",
+    "id_type": "app_id",
+    "is_agent": false,
+    "sender_type": "app",
+    "tenant_key": "tenant"
+  },
+  "update_time": "1700000005000",
+  "updated": true
+}
