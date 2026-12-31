@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Steward · 我的收件箱</title>
+<style>
+:root{color-scheme:light;--ink:#172f2b;--sub:#55635e;--hair:#d6dbd3;--page:#f7f7f0;--teal:#005c4a;--warm:#f3cc68}
+*{box-sizing:border-box}
+body{background:var(--page);color:var(--ink);margin:0;font:16px/1.62 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;line-break:strict}
+main{width:min(100% - 40px,720px);margin:0 auto;padding:max(18px,env(safe-area-inset-top)) 0 72px}
+header,.line,.bar,.tools,.id{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.bar,.line{justify-content:space-between}
+header{border-bottom:1px solid var(--ink);padding-bottom:13px}
+.brand{display:flex;align-items:center;gap:9px;font:bold 24px/1.2 Georgia,serif;letter-spacing:-.5px}
+small,.quiet,time,#status{font-size:13px;color:var(--sub)}
+#status:before{content:"";width:7px;height:7px;background:#8a6d2c;display:inline-block;border-radius:50%;margin:0 6px 1px 0}
+#status.ok:before{background:#027456}
+h1{font-size:clamp(26px,5vw,34px);line-height:1.24;letter-spacing:-.04em;margin:34px 0 8px}
+h2{font-size:19px;margin:0}
+p{margin:6px 0 12px}
+button,textarea,input{font:inherit;color:inherit}
+button{min-height:44px;background:none;border:1px solid transparent;border-radius:7px;padding:6px 12px;font-weight:550;cursor:pointer;line-height:1.4}
+button:disabled{opacity:.48;cursor:progress}
+button:hover{background:#e4eee7}
+:focus-visible{outline:3px solid #277362;outline-offset:3px}
+textarea,input{display:block;width:100%;font-size:16px;line-height:1.5;background:white;resize:vertical;border:1px solid #9caea4;border-radius:8px;padding:14px}
+#compose{border:1px solid #91a79b;border-radius:12px;background:white;box-shadow:0 4px 0 #182b2410}
+#compose:focus-within{border-color:var(--teal);box-shadow:0 0 0 2px #1a74551f}
+#draft{background:transparent;border:0;border-radius:12px;min-height:124px;resize:none;outline:none}
+#compose .line{padding:0 10px 10px 15px;gap:6px}
+.primary{border:1px solid var(--teal);color:#fff;background:var(--teal);min-width:102px}
+.primary:hover{background:#00483c}
+.highlight{background:var(--warm);color:#172619}
+.highlight:hover{background:#eabb47}
+#notice{font-size:14px;line-height:1.5;min-height:26px;padding-top:9px;color:var(--teal);overflow-wrap:anywhere}
+#notice.warn,.danger{color:#9c411f}
+.bar{padding:15px 0 5px;border-bottom:2px solid var(--ink)}
+#lookup{display:flex;align-items:center;gap:4px;padding:12px 0;flex-wrap:wrap}
+#lookup input{width:min(58%,245px);padding:9px 10px}
+.outline{border-color:#bdc7bf;background:#fff}
+article{padding:20px 0 21px;border-bottom:1px solid var(--hair);overflow-wrap:anywhere}
+.id{gap:8px;font:13px/1.5 ui-monospace,Menlo,monospace;color:var(--sub)}
+.id b{color:var(--teal);font-size:14px}
+.state{font-size:13px;font-weight:600;line-height:1.6;color:#1c614f}
+.state[data-k=resource],.state[data-k=partial],.state[data-k=needs_input],.state[data-k=failed]{color:#975112}
+h3{font-size:18px;line-height:1.52;margin:11px 0 6px;overflow-wrap:anywhere}
+.summary,.reason,.report{white-space:pre-wrap;font-size:15px}
+.summary{margin:11px 0 9px}
+.reason{color:#7f3d1c}
+.tools{gap:4px;margin-top:11px}
+.tools button{font-size:15px;padding:8px 10px}
+.tools button:first-child{margin-left:-1px}
+#empty{text-align:center;padding:36px 0 44px;border-bottom:1px solid var(--hair)}
+#empty b{font-size:18px}
+dialog{color:inherit;width:min(100% - 28px,660px);border:1px solid var(--hair);border-radius:14px;background:#fff;max-height:88dvh;padding:20px;overflow:auto}
+dialog::backdrop{background:#0b201dc2}
+dialog .bar{padding:0 0 6px}
+.report{font-size:16px;overflow-wrap:anywhere;line-height:1.75;padding:10px 0}
+#editor{margin:15px 0}
+#detail small{display:block;overflow-wrap:anywhere;margin:12px 0}
+footer{font-size:13px;color:var(--sub);padding:18px 0}
+[hidden]{display:none!important}
+@media(max-width:390px){main{width:calc(100% - 32px)}.tools button{padding-inline:8px}.id{gap:5px}dialog{padding:14px}.bar{gap:4px}.bar button{padding:6px 8px}#compose small{font-size:12px}}
+</style>
+</head>
+<body>
+<main>
+<header><div class="brand">
+<svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#005c4a"/><path d="M6 13.5V23h20v-9.5M9 19h4l1.5 2h3l1.5-2h4" stroke="#f6f7ef" stroke-width="1.8" stroke-linejoin="round"/><path d="M16 5v11m-5-5 5 5 5-5" stroke="#f3cc68" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
+Steward</div><span id="status">正在连接</span></header>
+<h1><label for="draft">交给我做什么？</label></h1>
+<p class="quiet" id="tip">仅提交已批准的公开或模拟材料。请勿填写私人信息。</p>
+<form id="compose">
+<textarea id="draft" required maxlength="23000" rows="4" placeholder="第一行写目标和项目名&#10;下一行粘贴公开链接或正文" autocomplete="off" spellcheck="false" aria-describedby="tip"></textarea>
+<div class="line"><small>最多 6 个链接或 1 张工单</small><button class="primary" id="send">提交任务 ↑</button></div>
+</form>
+<div id="notice" role="status"></div>
+<div class="bar"><h2 id="heading">最近任务</h2><div><button id="find">按编号查找</button><button id="reload">刷新</button></div></div>
+<form id="lookup" hidden><input id="number" placeholder="S-000001" aria-label="任务编号" autocomplete="off" required pattern="[sS]-[0-9]{6,12}"><button class="outline">查询</button><button type="button" id="clear">返回</button></form>
+<section id="tasks" aria-labelledby="heading"></section>
+<div id="empty" hidden><b>还没有任务</b><p class="quiet">提交后会在这里显示编号、进度和成果。</p></div>
+<footer>个人收件箱 · 仅做只读分析。暂停或取消只影响这里的任务。</footer>
+</main>
+<dialog id="detail" aria-labelledby="caption">
+<div class="bar"><h2 id="caption"></h2><button id="close">关闭</button></div>
+<div id="content"></div>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const dialog = $('detail');
+let view = '', serial = 0, stamp = '', busy = false, timer, reading = '';
+const pending = new Map();
+const labels = {revise:'改要求',append:'补材料',resume:'继续',pause:'暂停',cancel:'取消任务',rate:'评价'};
+function el(tag, value, kind) {
+  const node = document.createElement(tag);
+  if (value) node.textContent = value;
+  if (kind) node.className = kind;
+  return node;
+}
+function button(title, fn, kind) {
+  const b = el('button', title, kind);
+  b.type = 'button';
+  b.addEventListener('click', fn);
+  return b;
+}
+function note(text, error = false) {
+  $('notice').textContent = text;
+  $('notice').className = error ? 'warn' : '';
+}
+function network(online) {
+  $('status').textContent = online ? '私网已连接' : '连接已断开';
+  $('status').className = online ? 'ok' : '';
+}
+async function api(path = '', body) {
+  const abort = new AbortController();
+  const limit = setTimeout(() => abort.abort(), 12000);
+  try {
+    const headers = {'X-Steward':'1'};
+    const config = {headers,cache:'no-store',signal:abort.signal,referrerPolicy:'same-origin'};
+    if (body) {
+      headers['Content-Type'] = 'application/json';
+      config.method = 'POST';
+      config.body = JSON.stringify(body);
+    }
+    const r = await fetch('/api/tasks' + path, config);
+    if (!r.ok) throw Object.assign(new Error('request'), {status:r.status});
+    return await r.json();
+  } finally { clearTimeout(limit); }
+}
+function explain(error, write) {
+  if (error.status === 403) return '当前设备或内容未获准，或收件箱已停用。';
+  if (error.status === 409) return '请核对编号、当前版本和输入，再试一次。';
+  network(false);
+  return write ? '尚未确认保存。请先刷新，再用相同内容重试。' : '无法核对最新状态，连接恢复后请刷新。';
+}
+function open(title, ...children) {
+  $('caption').textContent = title;
+  $('content').replaceChildren(...children);
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+}
+function closeDialog() { reading = ''; dialog.close(); }
+async function full(t) {
+  const id = t.task + '/' + t.rev;
+  try {
+    reading = id;
+    const r = await api('/' + id);
+    if (reading !== id || r.rev !== t.rev || r.task !== t.task) return;
+    open(t.task + '  ·  v' + t.rev, el('div', r.body, 'report'), el('small','SHA-256  ' + r.digest));
+  } catch (e) { reading = ''; note(explain(e), true); await refresh(); }
+}
+function edit(t, action) {
+  const input = el('textarea');
+  input.id = 'editor'; input.rows = 4; input.maxLength = 23000;
+  input.placeholder = action === 'revise' ? '这次希望怎么做？' : '补充公开材料';
+  input.setAttribute('aria-label', labels[action]); input.autocomplete = 'off';
+  const send = button('确认' + labels[action], () => {
+    if (!input.value.trim()) { input.focus(); return; }
+    submit(action, t, input.value.trim());
+  }, 'primary');
+  open(labels[action] + ' · ' + t.task, input, el('small','保存后，旧版停止新增动作。已经发出的请求可能仍在处理。'), send);
+  input.focus();
+}
+function control(t, action) {
+  if (action === 'revise' || action === 'append') { edit(t, action); return; }
+  if (action === 'rate') {
+    const area = el('div', '', 'tools');
+    for (const label of ['直接可用','修改后用','重做完成','未完成'])
+      area.append(button(label, () => submit('rate', t, label), 'outline'));
+    open('评价 · ' + t.task, el('p','仅保存第一次评价。'), area);
+    return;
+  }
+  if (action === 'cancel') {
+    open('取消 ' + t.task + '？', el('p','取消后无法继续。已经发出的请求可能仍在处理。'),
+      button('确认取消', () => submit('cancel', t), 'outline danger'));
+    return;
+  }
+  submit(action, t);
+}
+function card(t) {
+  const row = el('article'), line = el('div','','line'), id = el('div','','id'), state = el('span',t.label,'state');
+  row.dataset.task = t.task;
+  id.append(el('b',t.task), el('span','v' + t.rev), el('time',new Date(t.created * 1000).toLocaleString('zh-CN',{
+    month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false
+  })));
+  state.dataset.k = t.state;
+  line.append(id, state);
+  row.append(line, el('h3', t.title || '原始材料已按期清理'));
+  if (t.precheck) row.append(el('p',t.precheck,'quiet'));
+  if (t.reason) row.append(el('p',t.reason,'reason'));
+  if (t.result) row.append(el('div',t.result.replace(t.label + '\n',''),'summary'));
+  const actions = el('div','','tools'), ended = ['cancelled','expired'].includes(t.state);
+  if (t.result) actions.append(button('查看全文', () => full(t), 'highlight'));
+  const controls = [];
+  if (['running','queued'].includes(t.state)) controls.push('pause');
+  if (['paused','resource','failed'].includes(t.state)) controls.push('resume');
+  if (!ended) controls.push('revise','append');
+  if (!t.rating && ['partial','complete','failed'].includes(t.state)) controls.push('rate');
+  if (!ended && !t.result) controls.push('cancel');
+  controls.forEach(k => actions.append(button(labels[k], () => control(t, k),k === 'cancel' ? 'danger' : 'outline')));
+  if (t.rating) actions.append(el('small','首次评价 · ' + t.rating));
+  row.append(actions);
+  return row;
+}
+async function refresh() {
+  clearTimeout(timer);
+  const gate = ++serial;
+  let delay = 20000;
+  try {
+    const data = await api(view ? '/' + view : '');
+    if (gate !== serial) return;
+    network(true);
+    const list = data.tasks;
+    if (reading && !list.some(t => t.task + '/' + t.rev === reading && t.result)) closeDialog();
+    if (stamp !== JSON.stringify(list)) {
+      stamp = JSON.stringify(list);
+      $('tasks').replaceChildren(...list.map(card));
+    }
+    $('empty').hidden = !!list.length;
+    if (list.some(t => t.state === 'running' || t.state === 'queued')) delay = 1600;
+  } catch (error) {
+    if (gate !== serial) return;
+    note(explain(error),true);
+    if (error.status === 403 || error.status === 409) {
+      stamp = ''; $('tasks').replaceChildren(); $('empty').hidden = true; closeDialog();
+    }
+  } finally {
+    if (gate === serial && !document.hidden) timer = setTimeout(refresh, delay);
+  }
+}
+async function submit(action, task, text) {
+  if (busy) return;
+  if (action === 'submit' && !text) { $('draft').focus(); return; }
+  busy = true; ++serial; clearTimeout(timer);
+  const raw = {action};
+  if (task) { raw.task = task.task; raw.rev = task.rev; }
+  if (text) raw.text = text;
+  const fingerprint = JSON.stringify(raw);
+  if (!pending.has(fingerprint)) {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2,'0')).join('');
+    pending.set(fingerprint, id);
+  }
+  $('send').disabled = true;
+  note('正在保存…');
+  try {
+    const receipt = await api('', {id:pending.get(fingerprint), ...raw});
+    pending.delete(fingerprint);
+    closeDialog();
+    if (!task) {
+      if ($('draft').value.trim() === text) $('draft').value = '';
+      view = ''; $('lookup').hidden = true;
+    }
+    note(receipt.task + ' · v' + receipt.rev + (receipt.duplicate ? ' 已保存，沿用原编号。' : ' 已保存。'));
+  } catch (error) {
+    if (error.status === 403 || error.status === 409) pending.delete(fingerprint);
+    const warning = explain(error, true);
+    note(warning, true);
+    if (dialog.open) {
+      let message = $('problem');
+      if (!message) { message = el('p','','danger'); message.id = 'problem'; $('content').append(message); }
+      message.textContent = warning;
+      if (error.status === 409) closeDialog();
+    }
+  } finally {
+    busy = false; $('send').disabled = false;
+    await refresh();
+  }
+}
+$('compose').onsubmit = e => { e.preventDefault(); submit('submit', null, $('draft').value.trim()); };
+$('close').onclick = closeDialog;
+dialog.onclose = () => { reading = ''; };
+$('reload').onclick = () => { note(''); refresh(); };
+$('find').onclick = () => { $('lookup').hidden = false; $('number').focus(); };
+$('lookup').onsubmit = e => {
+  e.preventDefault(); view = $('number').value.toUpperCase(); note(''); refresh();
+};
+$('clear').onclick = () => { view = ''; $('lookup').hidden = true; note(''); refresh(); };
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(timer);
+  if (!document.hidden && !busy) refresh();
+});
+refresh();
+</script>
+</body></html>

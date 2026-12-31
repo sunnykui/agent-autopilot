@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from autopilot.coordinator.isolation import Json, LaunchDenied, package_command
+from autopilot.coordinator.routing import route
 from autopilot.coordinator.service import Active, Engine, RunPolicy
 from autopilot.coordinator.sources import Source
 from autopilot.coordinator.store import Address, Envelope, Outgoing, Store
@@ -26,10 +27,33 @@ type Talk = Callable[[str, Any], Any]
 
 def handle(db: Store, policy: RunPolicy, req: Json, ask: Talk) -> Json:
     op = req["op"]
+    if op == "queue-urls":
+        urls = [
+            u for source, changes in db.waiting_inputs() for u in route(source, changes, policy.gateway.projects).urls
+        ]
+        return {"urls": list(dict.fromkeys(urls))}
+    if op == "page":
+        try:
+            return db.page(req.get("task", ""), req.get("rev", 0))
+        except ValueError:
+            return {"error": "conflict"}
+        except PermissionError:
+            return {"error": "forbidden"}
+    if op == "web-submit":
+        from autopilot.coordinator.private import accept_web
+
+        try:
+            return accept_web(db, req["payload"], policy.gateway.approved, req["public"])
+        except ValueError:
+            return {"error": "conflict"}
+        except PermissionError:
+            return {"error": "forbidden"}
     if op == "start":
         db.startup(policy.fingerprint())
         return {"cursor": db.cursor(), "frozen": db.frozen()}
     if op == "intake":
+        if db.address.app == "private-page":
+            raise LaunchDenied("cannot mix ingress channels")
         matched = db.reconcile(req["echoes"]) if req["echoes"] else 0
         saved = rejected = 0
         cursor = db.cursor()

@@ -20,6 +20,7 @@ _COMPONENTS = (
     "isolation",
     "lark",
     "operations",
+    "private",
     "routing",
     "runtime",
     "service",
@@ -37,7 +38,9 @@ def build(root: Path, destination: Path, revision: str) -> None:
     for component in _COMPONENTS:
         name = f"autopilot/coordinator/{component}.py"
         sources[name] = root / name
-    for example in ("binding.json", "policy.json"):
+    page = "autopilot/coordinator/phone.html"
+    sources[page] = root / page
+    for example in ("binding.json", "policy.json", "private.json"):
         sources["examples/" + example] = root / "docs" / "steward" / example
     sources["LICENSE"] = root / "LICENSE"
     sources["README.md"] = root / "docs" / "STEWARD.md"

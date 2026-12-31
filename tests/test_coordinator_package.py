@@ -33,6 +33,8 @@ class Packaging(unittest.TestCase):
                 self.assertNotIn("autopilot/gate/flow.py", paths)
                 self.assertNotIn("autopilot/kernel/ledger.py", paths)
                 self.assertIn("autopilot/gate/pagefetch.py", paths)
+                self.assertIn("autopilot/coordinator/phone.html", paths)
+                self.assertIn("examples/private.json", paths)
                 self.assertFalse(any("inbox.db" in s for s in paths))
                 package.extractall(release, filter="data")
             manifest = json.loads((release / "RELEASE.json").read_text())
@@ -55,6 +57,20 @@ class Packaging(unittest.TestCase):
 
             self.assertNotEqual(run().returncode, 0)
             self.assertNotEqual(run("serve").returncode, 0)
+            trial = [
+                "private",
+                "--state",
+                str(tmp / "new"),
+                "--binding",
+                str(release / "examples/private.json"),
+                "--policy",
+                str(release / "examples/policy.json"),
+                "--seconds",
+                "1",
+            ]
+            self.assertIn("--enable-private-page", run(*trial).stderr)
+            self.assertNotEqual(run(*trial, "--enable-private-page").returncode, 0)
+            self.assertFalse((tmp / "new").exists())
             self.assertEqual(run("--help").returncode, 0)
             args = ["replay", "--state", str(tmp / "state")]
             self.assertFalse(json.loads(run(*args).stdout)["duplicate"])

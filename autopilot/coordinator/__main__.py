@@ -6,7 +6,9 @@ import argparse
 import json
 import os
 import signal
+import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 from collections.abc import Sequence
@@ -17,6 +19,7 @@ from autopilot.coordinator.bridge import Controller
 from autopilot.coordinator.isolation import LaunchDenied
 from autopilot.coordinator.lark import Binding, Channel, TransportError
 from autopilot.coordinator.operations import health, restore, trial_export, write_minutes
+from autopilot.coordinator.private import Access, run_private
 from autopilot.coordinator.runtime import Runtime
 from autopilot.coordinator.service import RunPolicy
 from autopilot.coordinator.store import Address, Envelope, Store
@@ -25,17 +28,35 @@ from autopilot.coordinator.store import Address, Envelope, Store
 def parser() -> argparse.ArgumentParser:
     cli = argparse.ArgumentParser(prog="python -m autopilot.coordinator")
     commands = cli.add_subparsers(dest="action", required=True)
-    for name in ("replay", "serve", "health", "status", "backup", "restore", "disable", "prune", "export", "minutes"):
+    for name in (
+        "replay",
+        "serve",
+        "private",
+        "health",
+        "status",
+        "backup",
+        "restore",
+        "disable",
+        "prune",
+        "export",
+        "minutes",
+    ):
         cmd = commands.add_parser(name)
         cmd.add_argument("--state", required=True, type=Path)
         if name not in ("replay", "health"):
             cmd.add_argument("--binding", required=True, type=Path)
         if name in ("backup", "restore"):
             cmd.add_argument("--file", required=True, type=Path)
-        if name == "serve":
+        if name in ("serve", "private"):
             cmd.add_argument("--policy", required=True, type=Path)
             cmd.add_argument("--seconds", required=True, type=int)
-            cmd.add_argument("--enable-owner-channel", required=True, action="store_true")
+            if name == "serve":
+                cmd.add_argument("--enable-owner-channel", required=True, action="store_true")
+            else:
+                cmd.add_argument("--port", type=int, default=8327)
+                cmd.add_argument("--enable-private-page", required=True, action="store_true")
+        elif name not in ("replay", "health"):
+            cmd.add_argument("--private-page", action="store_true", help="load the private device binding")
         if name == "minutes":
             cmd.add_argument("--task", required=True)
             for metric in ("baseline", "brief", "review", "rework"):
@@ -43,7 +64,7 @@ def parser() -> argparse.ArgumentParser:
     return cli
 
 
-def serve(state: Path, binding: Binding, config: Path, seconds: int) -> None:
+def serve(state: Path, binding: Binding | Access, config: Path, seconds: int, port: int = 8327) -> None:
     if (
         config.is_symlink()
         or config.stat().st_mode & 0o077
@@ -58,9 +79,15 @@ def serve(state: Path, binding: Binding, config: Path, seconds: int) -> None:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
-    controller = Controller(state, binding.address, policy)
-    with Runtime(controller, Channel(binding)) as live:
-        live.serve(seconds, stop)
+    # One foreground transport per Linux service identity, even across state
+    # directories. An abstract datagram socket is only used for exclusion.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as lock:
+        lock.bind(b"\0steward-owner-" + str(os.geteuid()).encode())
+        if isinstance(binding, Access):
+            run_private(Controller(state, binding.address(), policy), binding, seconds, port, stop)
+        else:
+            with Runtime(Controller(state, binding.address, policy), Channel(binding)) as live:
+                live.serve(seconds, stop)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -77,16 +104,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             probe = health(args.state)
             print(json.dumps(probe))
             return int(bool(probe["alarms"]))
-        binding = Binding.load(args.binding)
-        if name == "restore":
-            db = restore(args.file, args.state, binding.address)
-        elif name == "serve":
-            serve(args.state, binding, args.policy, args.seconds)
+        if name in ("serve", "private"):
+            binding = Access.load(args.binding) if name == "private" else Binding.load(args.binding)
+            serve(args.state, binding, args.policy, args.seconds, getattr(args, "port", 8327))
             return 0
+        address = Access.load(args.binding).address() if args.private_page else Binding.load(args.binding).address
+        if name == "restore":
+            db = restore(args.file, args.state, address)
         else:
             if not (args.state / "inbox.db").is_file():
                 raise FileNotFoundError("no existing ledger")
-            db = Store(args.state, binding.address)
+            db = Store(args.state, address)
         if name == "backup":
             db.backup(args.file)
         elif name == "disable":
@@ -109,6 +137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         TypeError,
         AttributeError,
         sqlite3.Error,
+        subprocess.SubprocessError,
         LaunchDenied,
         TransportError,
     ) as exc:

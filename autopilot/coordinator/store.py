@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS minutes(
  task INTEGER PRIMARY KEY,baseline INTEGER NOT NULL,brief INTEGER NOT NULL,
  review INTEGER NOT NULL,rework INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS requests(mid TEXT PRIMARY KEY, digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rejected(mid TEXT PRIMARY KEY,at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback(
  task INTEGER PRIMARY KEY, rev INTEGER NOT NULL, rating TEXT NOT NULL, at REAL NOT NULL
@@ -212,6 +213,8 @@ class Store:
         ).rowcount:
             seal = self._seal(op, tid, rev, mid, prefix + body)
             c.execute("INSERT INTO seals VALUES(?,?)", (op, seal))
+            if self.address.app == "private-page":
+                c.execute("UPDATE outbox SET status='available' WHERE op=?", (op,))
 
     def _seal(self, op: str, tid: int, rev: int, parent: str, body: str) -> str:
         return hashlib.sha256(json.dumps([self.address.fingerprint(), op, tid, rev, parent, body]).encode()).hexdigest()
@@ -237,7 +240,7 @@ class Store:
                 for r in c.execute("SELECT id,rev,state FROM tasks ORDER BY id DESC LIMIT 20")
             ]
 
-    def accept(self, event: Envelope) -> Receipt:
+    def accept(self, event: Envelope, *, expected: tuple[str, int] | None = None) -> Receipt:
         if event.address != self.address or event.kind != "p2p" or event.sender_type != "user":
             raise PermissionError("not an owner message")
         if not (0 < len(event.mid) <= 200 and 0 < event.sent_ms < 2**63 and 0 < len(event.text.strip()) <= 24000):
@@ -246,9 +249,22 @@ class Store:
             if c.execute("SELECT 1 FROM meta WHERE key='frozen'").fetchone():
                 raise PermissionError("intake is disabled")
             old = c.execute("SELECT task,rev,state FROM inbox WHERE mid=?", (event.mid,)).fetchone()
+            if self.address.app == "private-page":
+                digest = hashlib.sha256(json.dumps([event.text, expected]).encode()).hexdigest()
+                previous = c.execute("SELECT digest FROM requests WHERE mid=?", (event.mid,)).fetchone()
+                if old and (not previous or previous[0] != digest):
+                    raise ValueError("request key already used for different input")
+                if not old:
+                    if expected:
+                        task, rev = expected
+                        if self._row(c, number(task))["rev"] != rev:
+                            raise ValueError("refresh the task before changing it")
+                    c.execute("INSERT INTO requests VALUES(?,?)", (event.mid, digest))
             if old:
                 return Receipt(ref(old[0]), old[1], old[2], True)
-            tid, reply = self._apply(c, event)
+            tid, reply = self._apply(c, event, versioned=expected is not None)
+            if expected and tid != number(expected[0]):
+                raise ValueError("task mismatch")
             row = self._row(c, tid)
             c.execute("INSERT INTO inbox VALUES(?,?,?,?,?)", (event.mid, tid, row["rev"], row["state"], self.clock()))
             for pos in range(0, len(reply), 2500):
@@ -256,7 +272,7 @@ class Store:
                 self._queue(c, tid, event.mid, f"receipt-{pos}", part + reply[pos : pos + 2500])
             return Receipt(ref(tid), row["rev"], row["state"])
 
-    def _apply(self, c: sqlite3.Connection, msg: Envelope) -> tuple[int, str]:
+    def _apply(self, c: sqlite3.Connection, msg: Envelope, *, versioned: bool = False) -> tuple[int, str]:
         text = msg.text.strip()
         op, words, found = command(text, bool(msg.reply_to))
         if op == "list":
@@ -275,6 +291,7 @@ class Store:
                 return int(linked[0][0]), "引用的是旧版，未恢复。请核对最新状态再继续。"
             found.update(int(row[0]) for row in linked)
         if not op:
+            text = words
             if len(re.findall(r"https?://", text, re.I)) > 6:
                 raise ValueError("at most six links")
             cur = c.execute(
@@ -321,18 +338,23 @@ class Store:
             return tid, str(r["result"] if op == "read" and r["result"] else _DISPLAY[state] + " " + r["reason"])
         if op == "rate":
             if state not in ("partial", "complete", "failed") and words != "未完成":
+                if versioned:
+                    raise ValueError("no result to rate")
                 return tid, "尚无交付结果，暂不记录评价。"
             if not c.execute("SELECT 1 FROM feedback WHERE task=?", (tid,)).fetchone():
                 c.execute("INSERT INTO feedback VALUES(?,?,?,?)", (tid, r["rev"], words, self.clock()))
                 return tid, "已记录首次评价。"
             return tid, "已保留原始评价。"
-        if (
-            state in _TERMINAL
-            or msg.sent_ms < r["stamp"]
-            or (msg.sent_ms == r["stamp"] and op not in ("pause", "cancel"))
+        if state in _TERMINAL or (
+            not versioned
+            and (msg.sent_ms < r["stamp"] or (msg.sent_ms == r["stamp"] and op not in ("pause", "cancel")))
         ):
+            if versioned:
+                raise ValueError("no further changes allowed")
             return tid, "未应用过期指令或任务已结束。" + _DISPLAY[state]
         if op == "resume" and state not in ("paused", "resource", "failed"):
+            if versioned:
+                raise ValueError("not resumable")
             return tid, "当前状态不支持继续。" + _DISPLAY[state]
         new = {"pause": "paused", "cancel": "cancelled"}.get(op, "queued")
         if op == "edit" and not words:
@@ -509,7 +531,8 @@ class Store:
             )
             self._event(c, tid, state)
             note = (summary or result)[:2000]
-            self._queue(c, tid, work.parent, "result", f"{_DISPLAY[state]}\n{note}\n回复“全文”查看证据。")
+            hint = "" if self.address.app == "private-page" else "\n回复“全文”查看证据。"
+            self._queue(c, tid, work.parent, "result", f"{_DISPLAY[state]}\n{note}" + hint)
             return True
 
     def wait(self, work: Work, reason: str, state: str = "needs_input") -> bool:
@@ -686,3 +709,66 @@ class Store:
             c.execute("DELETE FROM charges WHERE at<?", (cutoff,))
             c.execute("DELETE FROM metering WHERE at<?", (cutoff,))
             c.execute("DELETE FROM events WHERE at<?", (cutoff,))
+
+    def waiting_inputs(self) -> list[tuple[str, str]]:
+        """Only authenticated, runnable input. Never include fetched text or artifacts."""
+        if self.address.app != "private-page":
+            raise PermissionError("different channel")
+        with self.connection() as c:
+            return [
+                (r[0], r[1])
+                for r in c.execute(
+                    "SELECT source,instruction FROM tasks WHERE "
+                    "(state='queued' OR (state='running' AND lease<=?)) "
+                    "AND NOT EXISTS (SELECT 1 FROM meta WHERE key='frozen') ORDER BY updated,id LIMIT 16",
+                    (self.clock(),),
+                )
+            ]
+
+    def page(self, task: str = "", revision: int = 0) -> dict[str, object]:
+        """Expose only the current version after verifying its stored content."""
+        if self.address.app != "private-page":
+            raise PermissionError("different channel")
+        with self.connection() as c:
+            c.execute("BEGIN")
+            if c.execute("SELECT 1 FROM meta WHERE key='frozen'").fetchone():
+                raise PermissionError("intake is disabled")
+            if task and revision:
+                t = self._row(c, number(task))
+                if t["rev"] != revision or not t["result"] or t["state"] not in ("complete", "partial"):
+                    raise ValueError("no current report")
+                if hashlib.sha256(t["result"].encode()).hexdigest() != t["digest"]:
+                    raise PermissionError("report integrity")
+                return {"task": task, "rev": revision, "digest": t["digest"], "body": t["result"]}
+            items = []
+            rows = (
+                [self._row(c, number(task))]
+                if task
+                else c.execute("SELECT * FROM tasks ORDER BY updated DESC,id DESC LIMIT 30").fetchall()
+            )
+            for row in rows:
+                tid = row["id"]
+                notices = {}
+                for note in c.execute(
+                    "SELECT * FROM outbox WHERE task=? AND rev=? AND status='available' "
+                    "AND kind IN ('result','precheck') ORDER BY seq",
+                    (tid, row["rev"]),
+                ):
+                    if not self._intact(c, note):
+                        raise PermissionError("report integrity")
+                    notices[note["kind"]] = note["body"].partition("　")[2]
+                rating = c.execute("SELECT rating FROM feedback WHERE task=?", (tid,)).fetchone()
+                items.append(
+                    {
+                        "task": ref(tid),
+                        "rev": row["rev"],
+                        "state": row["state"],
+                        "label": _DISPLAY[row["state"]],
+                        "title": row["source"].split("\n")[0][:120],
+                        "created": int(row["created"]),
+                        "rating": rating[0] if rating else "",
+                        "reason": row["reason"],
+                        **notices,
+                    }
+                )
+            return {"tasks": items}
