@@ -35,6 +35,7 @@ _STATUS = {
 _FIELDS = {"recommendation", "claim", "evidence", "counterexample", "next_step", "risks", "change", "regression"}
 _UNSUPPORTED = re.compile(
     r"(?:已(?:经)?(?:成功)?(?:复现|修复|解决|修改|发布|验证通过|部署|合并|上线|回滚|执行|停掉|暂停|发送|关闭|测试通过)|"
+    r"(?:修复|部署|复现|上线)(?:完成|成功)|(?:I|we)\s+(?:deployed|fixed|reproduced)\b|"
     r"(?:confirmed|successfully)\s+(?:fixed|deployed|reproduced)|https?://|www\.|<at\b|@\w|[\x00-\x1f])",
     re.I,
 )
@@ -48,7 +49,9 @@ quote 必须是原文的唯一连续片段，保留原语言、空格、大小�
 interpretation 用一句中文说明引文支持的判断。不要复制链接、提及人名或输出额外网址。不得虚构证据。
 工单仅做指定版本静态分析，指出可疑调用与其他可能，change 写最小修法，regression 写具体回归用例。
 研究时 change 和 regression 填空字符串。若 three_risks 为真，risks 是恰好三条不同的具体风险，
-每条一句不加编号，仅据上述证据。否则 risks 为 []。其余非空字段每项不要超过 130 个字符。
+每条一句不加编号，说明实际风险及其后果，不评价用户要求的格式。否则 risks 为 []。
+建议要包含今天可做的一件事。区分作者声称的效果与实际测量。不要把例子当实际发生的事实。
+只谈材料本身。不得说已操作、已确认实际效果。其余非空字段每项不要超过 130 个字符。
 """
 
 
@@ -82,7 +85,7 @@ def _line(value: object, *, allow_empty: bool = False) -> str:
     return value.strip()
 
 
-def _check_sources(t: Route, sources: list[Source]) -> None:
+def check_sources(t: Route, sources: list[Source]) -> None:
     if t.question or not any(readable(s) for s in sources):
         raise Invalid("no original text")
     if t.kind == "issue":
@@ -99,7 +102,11 @@ def _check_sources(t: Route, sources: list[Source]) -> None:
     if len(sources) != len(expected):
         raise Invalid("incomplete manifest")
     for doc, url in zip(sources, expected, strict=True):
-        if doc.status not in _STATUS or (doc.url != url and doc.status != "denied") or bool(doc.text) != readable(doc):
+        if (
+            doc.status not in _STATUS
+            or (doc.url != url and doc.status not in ("denied", "duplicate"))
+            or bool(doc.text) != readable(doc)
+        ):
             raise Invalid("unrecognized evidence")
 
 
@@ -132,7 +139,7 @@ def _citations(sources: list[Source], evidence: object) -> list[tuple[int, str, 
 def build(
     t: Route, sources: list[Source], proposal: dict[str, Any], today: date, *, engineering: str = "未知"
 ) -> Result:
-    _check_sources(t, sources)
+    check_sources(t, sources)
     if not isinstance(proposal, dict) or set(proposal) != _FIELDS:
         raise Invalid("unexpected fields")
     issue = t.kind == "issue"

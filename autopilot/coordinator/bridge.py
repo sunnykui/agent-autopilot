@@ -31,21 +31,35 @@ def handle(db: Store, policy: RunPolicy, req: Json, ask: Talk) -> Json:
         return {"cursor": db.cursor(), "frozen": db.frozen()}
     if op == "intake":
         matched = db.reconcile(req["echoes"]) if req["echoes"] else 0
-        saved = 0
+        saved = rejected = 0
         cursor = db.cursor()
         changes = []
         for raw in req["events"]:
             event = Envelope(**(raw | {"address": Address(**raw["address"])}))
             if event.text not in policy.gateway.approved:
                 raise PermissionError("not a bound test input")
-            rec = db.accept(event)
+            try:
+                rec = db.accept(event)
+            except ValueError as exc:
+                # An unknown ID cannot block a valid later stop in the same batch.
+                if str(exc) not in (
+                    "unknown task",
+                    "unknown reply target",
+                    "no recent tasks",
+                    "specify a task",
+                    "at most six links",
+                ):
+                    raise
+                rejected += int(db.reject(event.mid))
+                cursor = max(cursor, event.sent_ms // 1000)
+                continue
             if not rec.duplicate:
                 saved += 1
                 changes.append(asdict(rec))
             cursor = max(cursor, event.sent_ms // 1000)
-        if saved:
+        if saved or rejected:
             db.advance(cursor)
-        return {"saved": saved, "matched": matched, "cursor": cursor, "changes": changes}
+        return {"saved": saved, "rejected": rejected, "matched": matched, "cursor": cursor, "changes": changes}
     if op == "work":
 
         def fetch(query: Json, active: Active) -> list[Source]:

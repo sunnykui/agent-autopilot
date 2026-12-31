@@ -13,7 +13,7 @@ from autopilot.coordinator.isolation import Gateway, Json, LaunchDenied, ModelSe
 from autopilot.coordinator.routing import Project, Repository, Route, route
 from autopilot.coordinator.sources import Source
 from autopilot.coordinator.store import Store, Work
-from autopilot.coordinator.verify import Invalid, build, prompt, readable
+from autopilot.coordinator.verify import Invalid, build, check_sources, prompt, readable
 from autopilot.kernel.interfaces import Budget, Usage
 
 type Active = Callable[[], bool]
@@ -22,15 +22,47 @@ type Generate = Callable[[str, Active], tuple[Json, Usage]]
 
 
 @dataclass(frozen=True)
+class Engineering:
+    repository: str
+    issue: int
+    state: str
+    observed: str
+    reference: str
+
+    def __post_init__(self) -> None:
+        if self.issue < 1 or self.state not in ("claimed", "finished", "released"):
+            raise ValueError("invalid imported status")
+        if datetime.fromisoformat(self.observed).tzinfo is None or not re.fullmatch(
+            "[a-zA-Z0-9_.-]{1,80}", self.reference
+        ):
+            raise ValueError("require an observer timestamp and sanitized reference")
+
+
+@dataclass(frozen=True)
 class RunPolicy:
     gateway: Gateway
     model: ModelSettings | None
+    engineering: tuple[Engineering, ...] = ()
+
+    def status(self, t: Route) -> str:
+        if t.kind == "issue" and t.project and t.project.repo:
+            repo = t.project.repo
+            matches = [
+                e for e in self.engineering if e.repository == repo.name and e.issue == repo.issue_number(t.urls[0])
+            ]
+            if matches:
+                record = max(matches, key=lambda e: datetime.fromisoformat(e.observed))
+                labels = {"claimed": "工程侧已认领", "finished": "工程侧已结束", "released": "工程侧已释放"}
+                return f"{labels[record.state]}（{record.reference} 于 {record.observed} 记录，当前状态待核）"
+        return "未知"
 
     def fingerprint(self) -> str:
         # Approved message text is held in the binding. Never hash the entire
         # test inbox into a policy version: adding a query must not stop a run.
         fields = asdict(self)
         fields["gateway"].pop("approved")
+        if not self.engineering:
+            fields.pop("engineering")
         return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
     @classmethod
@@ -51,7 +83,9 @@ class RunPolicy:
             ):
                 raise ValueError("expected literal public host names")
             model = ModelSettings(**value["model"]) if value["model"] is not None else None
-            obj = cls(Gateway(tuple(gateway["approved"]), tuple(projects), hosts, gateway["fx"]), model)
+            statuses = tuple(Engineering(**e) for e in value.get("engineering", []))
+            obj = cls(Gateway(tuple(gateway["approved"]), tuple(projects), hosts, gateway["fx"]), model, statuses)
+            value = {"engineering": [], **value}
             if json.loads(json.dumps(asdict(obj))) != value:
                 raise ValueError("unsupported fields or incomplete configuration")
             return obj
@@ -104,6 +138,7 @@ class Engine:
             reasons = "，".join(f"第{i}项{labels.get(s.status, '未核')}" for i, s in enumerate(docs, 1))
             self.db.wait(job, reasons + "。请补充正文或核对获准版本。")
             return
+        check_sources(t, docs)
         kind = "工单静态分析" if t.kind == "issue" else "公开材料初读"
         if not self.db.progress(job, f"预检 · {kind}。{useful}/{len(docs)} 份有可引用文字，未读附件不作判断。"):
             return
@@ -119,12 +154,12 @@ class Engine:
             if not active():
                 return
             try:
-                been_checked = build(t, docs, proposal, today)
+                checked = build(t, docs, proposal, today, engineering=self.policy.status(t))
             except Invalid as exc:
                 if attempt:
                     self.db.wait(job, "两次核对未通过，请核对原始材料与任务范围。", "failed")
                     return
                 request = "上次草稿核对失败（" + str(exc) + "），逐字回查原始片段，避免未经验证的陈述。\n" + request
                 continue
-            self.db.finish(job, been_checked.body, partial=been_checked.partial, summary=been_checked.summary)
+            self.db.finish(job, checked.body, partial=checked.partial, summary=checked.summary)
             return

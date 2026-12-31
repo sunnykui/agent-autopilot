@@ -119,10 +119,10 @@ class Reader:
         if len(urls) > 6:
             raise ValueError("source limit")
         seen: dict[str, int] = {}
-        out = []
+        out: list[Source] = []
         for i, url in enumerate(urls, 1):
             if url in seen:
-                doc = Source(url, "duplicate", note=f"同第 {seen[url]} 项")
+                doc = Source(out[seen[url] - 1].url, "duplicate", note=f"同第 {seen[url]} 项")
             else:
                 doc = _guarded(url, partial(self._one, url))
                 if doc.digest and doc.digest in seen:

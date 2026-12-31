@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS minutes(
  task INTEGER PRIMARY KEY,baseline INTEGER NOT NULL,brief INTEGER NOT NULL,
  review INTEGER NOT NULL,rework INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS rejected(mid TEXT PRIMARY KEY,at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback(
  task INTEGER PRIMARY KEY, rev INTEGER NOT NULL, rating TEXT NOT NULL, at REAL NOT NULL
 );
@@ -265,11 +266,13 @@ class Store:
             return int(items[0][0]), "最近任务\n" + "\n".join(f"{ref(i)} {_DISPLAY[state]}" for i, state in items)
         if msg.reply_to:
             linked = c.execute(
-                "SELECT task FROM inbox WHERE mid=? UNION SELECT task FROM outbox WHERE remote=?",
+                "SELECT task,rev FROM inbox WHERE mid=? UNION SELECT task,rev FROM outbox WHERE remote=?",
                 (msg.reply_to, msg.reply_to),
             ).fetchall()
             if not linked:
                 raise ValueError("unknown reply target")
+            if op == "resume" and self._row(c, int(linked[0][0]))["rev"] != linked[0][1]:
+                return int(linked[0][0]), "引用的是旧版，未恢复。请核对最新状态再继续。"
             found.update(int(row[0]) for row in linked)
         if not op:
             if len(re.findall(r"https?://", text, re.I)) > 6:
@@ -478,6 +481,8 @@ class Store:
             if c.execute("SELECT COUNT(*) FROM charges WHERE at>=?", (now - 86400,)).fetchone()[0] >= limit:
                 return False
             tid = number(work.task)
+            if c.execute("SELECT count(*) FROM charges WHERE task=? AND rev=?", (tid, work.rev)).fetchone()[0] >= 2:
+                return False
             c.execute("INSERT INTO charges VALUES(?,?,?)", (now, tid, work.rev))
             self._event(c, tid, "reserve")
             return True
@@ -621,6 +626,10 @@ class Store:
         finally:
             backup.close()
 
+    def reject(self, mid: str) -> bool:
+        with self.write() as c:
+            return bool(c.execute("INSERT OR IGNORE INTO rejected VALUES(?,?)", (mid, self.clock())).rowcount)
+
     def startup(self, profile: str) -> None:
         with self.write() as c:
             c.execute("INSERT OR IGNORE INTO meta VALUES('policy',?)", (profile,))
@@ -673,6 +682,7 @@ class Store:
                 c.execute("DELETE FROM seals WHERE op IN (SELECT op FROM outbox WHERE task=?)", (tid,))
                 for table in ("outbox", "events", "runs", "feedback", "minutes"):
                     c.execute(f"DELETE FROM {table} WHERE task=?", (tid,))
+            c.execute("DELETE FROM rejected WHERE at<?", (cutoff,))
             c.execute("DELETE FROM charges WHERE at<?", (cutoff,))
             c.execute("DELETE FROM metering WHERE at<?", (cutoff,))
             c.execute("DELETE FROM events WHERE at<?", (cutoff,))

@@ -81,3 +81,19 @@ class Boundary(unittest.TestCase):
         lines.pop()
         with self.assertRaises(LaunchDenied):
             decode_model(get())
+
+    def test_subscription_check_fails_closed_before_any_generation(self) -> None:
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        with (
+            patch.object(ModelSettings, "command", return_value=["/runtime/codex", "exec", "-"]),
+            patch(
+                "autopilot.coordinator.isolation.subprocess.run", return_value=CompletedProcess([], 0, "API key", "")
+            ) as check,
+            patch("autopilot.coordinator.isolation.execute") as invoke,
+            self.assertRaises(LaunchDenied),
+        ):
+            ModelSettings("example", 1, 20).generate("example", lambda: True)
+        invoke.assert_not_called()
+        self.assertEqual(check.call_args.args[0][-2:], ["login", "status"])

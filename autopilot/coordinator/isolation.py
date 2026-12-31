@@ -262,7 +262,24 @@ class ModelSettings:
     def generate(self, payload: str, active: Callable[[], bool]) -> tuple[Json, Usage]:
         if len(payload) > 100000:
             raise LaunchDenied("context limit")
-        return decode_model(execute(self.command(Path.home()), payload, self.seconds, active))
+        cmd = self.command(Path.home())
+        if not active():
+            raise LaunchDenied("stale request")
+        try:
+            check = subprocess.run(
+                cmd[: cmd.index("exec")] + ["login", "status"],
+                capture_output=True,
+                timeout=10,
+                env={},
+                text=True,
+                stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise LaunchDenied("could not confirm subscription") from None
+        profile = (check.stdout + check.stderr).casefold()
+        if check.returncode or "logged in using chatgpt" not in profile or "api key" in profile:
+            raise LaunchDenied("subscription required")
+        return decode_model(execute(cmd, payload, self.seconds, active))
 
 
 def decode_model(raw: str) -> tuple[Json, Usage]:

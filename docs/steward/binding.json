@@ -1,0 +1,15 @@
+{
+  "tenant": "test-tenant",
+  "app": "cli_example",
+  "owner": "ou_owner",
+  "bot": "ou_bot",
+  "chat": "oc_example",
+  "since": 0,
+  "allowed": [
+    "Steward synthetic",
+    "S-000001 查询",
+    "S-000001 全文",
+    "S-000001 暂停"
+  ],
+  "public": false
+}

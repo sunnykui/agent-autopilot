@@ -79,11 +79,20 @@ def route(source: str, instruction: str, projects: tuple[Project, ...]) -> Route
     top = _URL.sub("", first).strip()
     changes = instruction.splitlines()
     additions = [
-        re.sub(r"^(?:补充|追加|补文)[ ：:]*", "", s) for s in changes if s.startswith(("补充", "追加", "补文"))
+        re.sub(r"^(?:补充|追加|补文)[ ：:]*", "", _URL.sub("", s))
+        for s in changes
+        if s.startswith(("补充", "追加", "补文"))
     ]
     edits = [_URL.sub("", s).strip() for s in changes if not s.startswith(("补充", "追加", "补文"))]
-    request = " ".join([top, *edits]).strip()
-    aliases = [p for p in projects if any(a.casefold() in request.casefold() for a in p.aliases)]
+    # The latest explicit change controls the deliverable. A later unambiguous
+    # project selection resolves an earlier ambiguous reference.
+    current = next((s for s in reversed(edits) if s.strip()), "")
+    request = current or top
+    aliases = []
+    for line in reversed([top, *edits]):
+        aliases = [p for p in projects if any(a.casefold() in line.casefold() for a in p.aliases)]
+        if aliases:
+            break
     urls = tuple(x.rstrip(".,;，。)）】") for x in _URL.findall(source + "\n" + instruction))
     if len(urls) > 6:
         return Route(question="一次最多读六个链接，请保留哪六个？")

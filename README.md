@@ -4,6 +4,8 @@
 
 Turns an assigned GitHub issue into a verified production release, with the owner involved only where it matters. Python 3.12+, standard library only, Linux.
 
+An optional [read-only personal inbox](docs/STEWARD.md) runs separately. It is disabled by default and has its own package and state.
+
 | Path | What |
 | :--- | :--- |
 | `autopilot/` | The gate (scheduler), kernel and plugins |
