@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS seals(op TEXT PRIMARY KEY, digest TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS sendable ON outbox(status, seq);
 CREATE INDEX IF NOT EXISTS claims ON tasks(state,lease,id);
 CREATE TABLE IF NOT EXISTS charges(at REAL NOT NULL, task INTEGER NOT NULL, rev INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS metering(
+ task INTEGER NOT NULL,rev INTEGER NOT NULL,generation INTEGER NOT NULL,tokens INTEGER,usd REAL,at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs(
+ task INTEGER NOT NULL,rev INTEGER NOT NULL,generation INTEGER NOT NULL,kind TEXT NOT NULL, project TEXT NOT NULL,
+ started REAL NOT NULL, deadline REAL NOT NULL, PRIMARY KEY(task,rev,generation)
+);
 CREATE TABLE IF NOT EXISTS feedback(
  task INTEGER PRIMARY KEY, rev INTEGER NOT NULL, rating TEXT NOT NULL, at REAL NOT NULL
 );
@@ -395,6 +402,50 @@ class Store:
     def active(self, work: Work) -> bool:
         with self.connection() as c:
             return self._live(c, work)
+
+    def begin(self, work: Work, kind: str, project: str, seconds: int) -> bool:
+        with self.write() as c:
+            if not self._live(c, work):
+                return False
+            now = self.clock()
+            tid = number(work.task)
+            c.execute("UPDATE tasks SET lease=MIN(lease,?) WHERE id=?", (now + seconds, tid))
+            c.execute(
+                "INSERT INTO runs VALUES(?,?,?,?,?,?,?)",
+                (tid, work.rev, work.generation, kind, project, now, now + seconds),
+            )
+            return True
+
+    def authorize_read(self, work: Work) -> bool:
+        with self.write() as c:
+            if not self._live(c, work):
+                return False
+            self._event(c, number(work.task), "release-read")
+            return True
+
+    def meter(self, work: Work, tokens: int | None, usd: float | None) -> None:
+        with self.write() as c:
+            c.execute(
+                "INSERT INTO metering VALUES(?,?,?,?,?,?)",
+                (number(work.task), work.rev, work.generation, tokens, usd, self.clock()),
+            )
+
+    def stats(self) -> dict[str, int]:
+        with self.connection() as c:
+            now = self.clock()
+            return {
+                "tasks": int(c.execute("SELECT count(*) FROM tasks").fetchone()[0]),
+                "calls": int(c.execute("SELECT count(*) FROM charges WHERE at>=?", (now - 86400,)).fetchone()[0]),
+                "tokens": int(
+                    c.execute("SELECT coalesce(sum(tokens),0) FROM metering WHERE at>=?", (now - 86400,)).fetchone()[0]
+                ),
+                "waiting": int(c.execute("SELECT count(*) FROM tasks WHERE state='queued'").fetchone()[0]),
+                "running": int(c.execute("SELECT count(*) FROM tasks WHERE state='running'").fetchone()[0]),
+                "unknown": int(
+                    c.execute("SELECT count(*) FROM outbox WHERE status IN ('unknown','inflight')").fetchone()[0]
+                ),
+                "pending": int(c.execute("SELECT count(*) FROM outbox WHERE status='pending'").fetchone()[0]),
+            }
 
     def reserve(self, work: Work, limit: int) -> bool:
         """Consume a call before launching it. A timeout still counts."""

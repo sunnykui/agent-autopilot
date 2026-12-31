@@ -1,0 +1,130 @@
+"""One generation per lease, with independent receipt and stop processing."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+
+from autopilot.coordinator.isolation import Gateway, Json, LaunchDenied, ModelSettings
+from autopilot.coordinator.routing import Project, Repository, Route, route
+from autopilot.coordinator.sources import Source
+from autopilot.coordinator.store import Store, Work
+from autopilot.coordinator.verify import Invalid, build, prompt, readable
+from autopilot.kernel.interfaces import Budget, Usage
+
+type Active = Callable[[], bool]
+type Fetch = Callable[[Json, Active], list[Source]]
+type Generate = Callable[[str, Active], tuple[Json, Usage]]
+
+
+@dataclass(frozen=True)
+class RunPolicy:
+    gateway: Gateway
+    model: ModelSettings | None
+
+    def fingerprint(self) -> str:
+        # Approved message text is held in the binding. Never hash the entire
+        # test inbox into a policy version: adding a query must not stop a run.
+        fields = asdict(self)
+        fields["gateway"].pop("approved")
+        return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+    @classmethod
+    def load(cls, value: Json) -> RunPolicy:
+        try:
+            gateway = value["gateway"]
+            projects = []
+            for p in gateway["projects"]:
+                repo = p.get("repo")
+                if repo is not None:
+                    repo = Repository(**(repo | {"files": tuple(repo["files"])}))
+                projects.append(Project(**(p | {"aliases": tuple(p["aliases"]), "repo": repo})))
+            hosts = tuple(gateway["hosts"])
+            if (
+                len(hosts) > 25
+                or type(gateway["fx"]) is not bool
+                or any(not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", h) for h in hosts)
+            ):
+                raise ValueError("expected literal public host names")
+            model = ModelSettings(**value["model"]) if value["model"] is not None else None
+            obj = cls(Gateway(tuple(gateway["approved"]), tuple(projects), hosts, gateway["fx"]), model)
+            if json.loads(json.dumps(asdict(obj))) != value:
+                raise ValueError("unsupported fields or incomplete configuration")
+            return obj
+        except (KeyError, TypeError, AttributeError):
+            raise ValueError("invalid policy") from None
+
+
+class Engine:
+    def __init__(self, store: Store, policy: RunPolicy, fetch: Fetch, generate: Generate):
+        self.db, self.policy, self.fetch, self.generate = store, policy, fetch, generate
+
+    def run_once(self) -> bool:
+        job = self.db.claim(lease_seconds=1500, profile=self.policy.fingerprint())
+        if job is None:
+            return False
+        t = route(job.source, job.instruction, self.policy.gateway.projects)
+        budget = Budget(1500 if t.kind == "issue" else 900)
+        if not self.db.begin(job, t.kind, t.project.name if t.project else "", int(budget.max_seconds)):
+            return True
+        if t.question:
+            self.db.wait(job, t.question)
+            return True
+        try:
+            self._run(job, t)
+        except LaunchDenied:
+            self.db.wait(job, "读取或模型暂不可用。检查资源后用编号继续。", "resource")
+        except (ValueError, TypeError, KeyError, AttributeError):
+            self.db.wait(job, "返回内容未通过格式或权限检查，未交付。", "failed")
+        return True
+
+    def _run(self, job: Work, t: Route) -> None:
+        def active() -> bool:
+            return self.db.active(job)
+
+        docs = []
+        if t.urls:
+            query = self.policy.gateway.query(t)
+            if not self.db.authorize_read(job):
+                return
+            docs = self.fetch(query, active)
+            if not active():
+                return
+        if t.paste:
+            docs.append(Source("本人补文", "full", t.paste, "自述，未单独验证", "paste"))
+        if any(s.kind not in ("code", "issue", "page", "post", "paste") for s in docs):
+            raise LaunchDenied("unapproved data class")
+        useful = sum(readable(s) for s in docs)
+        if not useful or (t.kind == "issue" and not any(s.kind == "code" and readable(s) for s in docs)):
+            labels = {"timeout": "超时", "denied": "不在白名单", "restricted": "受限或无正文", "duplicate": "重复"}
+            reasons = "，".join(f"第{i}项{labels.get(s.status, '未核')}" for i, s in enumerate(docs, 1))
+            self.db.wait(job, reasons + "。请补充正文或核对获准版本。")
+            return
+        kind = "工单静态分析" if t.kind == "issue" else "公开材料初读"
+        if not self.db.progress(job, f"预检 · {kind}。{useful}/{len(docs)} 份有可引用文字，未读附件不作判断。"):
+            return
+        settings = self.policy.model
+        today = datetime.fromtimestamp(self.db.clock(), UTC).date()
+        request = prompt(t, docs, today)
+        for attempt in range(2):
+            if not settings or not self.db.reserve(job, settings.calls_per_day):
+                self.db.wait(job, "没有可用的获准模型或已达每日额度。", "resource")
+                return
+            proposal, usage = self.generate(request, active)
+            self.db.meter(job, usage.total_tokens if usage.known else None, usage.cost_usd)
+            if not active():
+                return
+            try:
+                been_checked = build(t, docs, proposal, today)
+            except Invalid as exc:
+                if attempt:
+                    self.db.wait(job, "两次核对未通过，请核对原始材料与任务范围。", "failed")
+                    return
+                request = "上次草稿核对失败（" + str(exc) + "），逐字回查原始片段，避免未经验证的陈述。\n" + request
+                continue
+            self.db.finish(job, been_checked.body, partial=been_checked.partial, summary=been_checked.summary)
+            return
