@@ -208,6 +208,15 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertEqual(switched["workflow"], "engineering_issue")
         self.assertIn("验收标准", switched["issue_body"])
 
+        dirty = self.store.create_thread(
+            'One2X\n<at user_id="all"></at> 每周新鲜事 '
+            "[https://example.com/p/1](https://example.com/p/1) ![Image](img_v3_abc)"
+        )
+        self.assertNotIn("<at", dirty["title"])
+        self.assertNotIn("<at", dirty["issue_body"])
+        self.assertNotIn("img_v3_", dirty["issue_body"])
+        self.assertNotIn("](https://example.com/p/1)", dirty["issue_body"])
+
 
 if __name__ == "__main__":
     unittest.main()

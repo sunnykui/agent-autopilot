@@ -29,7 +29,34 @@ _PERSONAL_EMAIL_RE = re.compile(
 _PAUSE_RE = re.compile(r"(暂停|先停|挂起|hold|block)", re.I)
 _RESUME_RE = re.compile(r"(恢复|继续|放行|resume|unblock)", re.I)
 _CLOSE_RE = re.compile(r"(关单|关闭\s*issue|取消这单|close\s*issue)", re.I)
-_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.I)
+_URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
+_AT_TAG_RE = re.compile(r"<at\b[^>]*>(.*?)</at>", re.I | re.S)
+_AT_ALL_RE = re.compile(r"@_all\b", re.I)
+_IMG_TOKEN_RE = re.compile(r"!\[[^\]]*\]\((?:img_v\d+[^)]*)\)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
+
+
+def clean_intake_text(text: str) -> str:
+    """Normalize raw IM/Markdown markup (<at>, ![Image](img_v3_...), duplicate [url](url)) into readable text."""
+    def _at(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        if inner:
+            return f"@{inner}"
+        tag = m.group(0).casefold()
+        return "@所有人" if 'user_id="all"' in tag or "user_id='all'" in tag else ""
+
+    def _link(m: re.Match[str]) -> str:
+        label, url = m.group(1).strip(), m.group(2).strip()
+        if label == url or label.rstrip("/") == url.rstrip("/"):
+            return url
+        return f"{label} ({url})"
+
+    cleaned = _AT_TAG_RE.sub(_at, text)
+    cleaned = _AT_ALL_RE.sub("@所有人", cleaned)
+    cleaned = _IMG_TOKEN_RE.sub("[图片]", cleaned)
+    cleaned = _MD_LINK_RE.sub(_link, cleaned)
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
 
 WORKFLOW_LABELS: dict[str, str] = {
     "engineering_issue": "工程 Issue",
@@ -434,8 +461,10 @@ class CommandDeckStore:
         return "\n".join(lines).strip()
 
     def _derive_title(self, text: str, project: ProjectEntry | None) -> str:
-        first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "新建任务")
-        short = first_line[:68].rstrip("，。；,. ")
+        cleaned = clean_intake_text(text)
+        first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "新建任务")
+        first_line = re.sub(r"^(?:\[@我\]\s*|@所有人\s*)+", "", first_line).strip()
+        short = first_line[:56].rstrip("，。；,.-:： ")
         if project is not None and project.key.casefold() not in short.casefold():
             return f"[{project.key}] {short}"
         return short
@@ -443,7 +472,7 @@ class CommandDeckStore:
     def create_thread(
         self, text: str, *, pulse_id: str | None = None, workflow: str | None = None
     ) -> dict[str, Any]:
-        cleaned = text.strip()
+        cleaned = clean_intake_text(text)
         if not cleaned:
             raise ValueError("input text must not be empty")
         now = int(time.time())
