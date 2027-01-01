@@ -66,6 +66,9 @@ class _DeckHandler(BaseHTTPRequestHandler):
         if path == "/api/deck/threads":
             self._send_json({"threads": self.server.store.list_threads()})
             return
+        if path == "/api/deck/summaries":
+            self._send_json({"summaries": self.server.store.list_context_summaries()})
+            return
         if path.startswith("/api/deck/threads/"):
             tid = path.removeprefix("/api/deck/threads/").strip("/")
             try:
@@ -99,6 +102,11 @@ class _DeckHandler(BaseHTTPRequestHandler):
                     return
                 if action == "workflow":
                     self._send_json(self.server.store.set_workflow(tid, str(body.get("workflow", ""))))
+                    return
+                if action == "archive":
+                    self._send_json(
+                        self.server.store.archive_context_only(tid, note=str(body.get("note", "")))
+                    )
                     return
                 if action == "state":
                     self._send_json(

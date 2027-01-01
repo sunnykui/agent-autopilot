@@ -8,9 +8,12 @@ import re
 import sqlite3
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 from autopilot.coordinator.context_bridge import ContextBridge, ProjectEntry, PulseItem
 
@@ -29,6 +32,15 @@ _PERSONAL_EMAIL_RE = re.compile(
 _PAUSE_RE = re.compile(r"(暂停|先停|挂起|hold|block)", re.I)
 _RESUME_RE = re.compile(r"(恢复|继续|放行|resume|unblock)", re.I)
 _CLOSE_RE = re.compile(r"(关单|关闭\s*issue|取消这单|close\s*issue)", re.I)
+_ARCHIVE_ONLY_RE = re.compile(r"(不需要创建\s*issue|不用建单|不建单|正常沟通|仅归档|只留上下文|no\s*issue)", re.I)
+_BUG_SIGNAL_RE = re.compile(
+    r"(bug|报错|黑屏|崩溃|异常|失败|卡死|超时|漏了|有些问题|不对|修复|排查|消耗|缓存复用|打不开|crash|error|fix)",
+    re.I,
+)
+_CHAT_SIGNAL_RE = re.compile(
+    r"(用了吗|记得提交|新鲜事|同步一下|辛苦|收到|好的|谢谢|求互动|周报|日历|有空吗|问一下|怎么看)",
+    re.I,
+)
 _URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 _AT_TAG_RE = re.compile(r"<at\b[^>]*>(.*?)</at>", re.I | re.S)
 _AT_ALL_RE = re.compile(r"@_all\b", re.I)
@@ -105,6 +117,128 @@ def infer_workflow(text: str, *, pulse_action: str = "") -> str:
     if any(k in lower for k in ("知识卡", "总结归档", "笔记沉淀", "digest_only")):
         return "knowledge_card"
     return "engineering_issue"
+
+
+@dataclass(frozen=True)
+class TriageResult:
+    kind: str  # "bug_or_task" | "normal_chat" | "reference_share"
+    label: str
+    needs_issue: bool
+    reason: str
+    source: str  # "llm" | "heuristic"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "label": self.label,
+            "needs_issue": self.needs_issue,
+            "reason": self.reason,
+            "source": self.source,
+        }
+
+
+TriageClassifier = Callable[[str], TriageResult | None]
+
+
+def make_openai_triage_classifier(
+    endpoint_url: str,
+    *,
+    model: str = "qwen",
+    api_key: str = "",
+    timeout: int = 4,
+) -> TriageClassifier:
+    """Optional zero-cost local or remote OpenAI-compatible LLM classifier with safe fallback."""
+
+    def _classify(text: str) -> TriageResult | None:
+        prompt = (
+            "你是个人工程助理的分诊器。判断下面消息属于哪一类，只返回严格 JSON："
+            '{"kind":"bug_or_task"|"normal_chat"|"reference_share","reason":"不超过20字中文理由"}。\n'
+            "- bug_or_task：明确的 Bug 反馈、线上故障、需要改代码或排期处理的工程任务。\n"
+            "- normal_chat：同事日常问询、状态确认、提醒通知、寒暄等正常沟通（不需要建 GitHub Issue）。\n"
+            "- reference_share：文章/视频/资料链接分享。\n"
+            f"消息内容：{text[:400]}"
+        )
+        body = json.dumps(
+            {
+                "model": model,
+                "temperature": 0,
+                "max_tokens": 90,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+        ).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        req = Request(endpoint_url, data=body, headers=headers, method="POST")
+        try:
+            with urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content = str(data["choices"][0]["message"]["content"]).strip()
+            match = re.search(r"\{.*\}", content, re.S)
+            if not match:
+                return None
+            parsed = json.loads(match.group(0))
+            kind = str(parsed.get("kind", "")).strip()
+            reason = str(parsed.get("reason", "")).strip()[:40]
+            if kind == "bug_or_task":
+                return TriageResult(
+                    "bug_or_task", "疑似 Bug / 工程任务", True, reason or "模型识别为待排查工程事项", "llm"
+                )
+            if kind == "normal_chat":
+                return TriageResult(
+                    "normal_chat", "正常沟通 · 无需建单", False, reason or "模型识别为日常沟通/通知", "llm"
+                )
+            if kind == "reference_share":
+                return TriageResult(
+                    "reference_share", "资料 / 链接分享", False, reason or "模型识别为参考资料分享", "llm"
+                )
+        except (OSError, URLError, TimeoutError, KeyError, IndexError, ValueError):
+            return None
+        return None
+
+    return _classify
+
+
+def triage_intake(text: str, *, classifier: TriageClassifier | None = None) -> TriageResult:
+    """Classify whether an incoming message needs a GitHub Issue or should be archived as context only."""
+    cleaned = clean_intake_text(text)
+    if classifier is not None:
+        llm_result = classifier(cleaned)
+        if llm_result is not None:
+            return llm_result
+    if _BUG_SIGNAL_RE.search(cleaned):
+        return TriageResult(
+            "bug_or_task",
+            "疑似 Bug / 工程任务",
+            True,
+            "包含故障、报错或排查诉求，建议建单跟踪",
+            "heuristic",
+        )
+    if _URL_RE.search(cleaned):
+        return TriageResult(
+            "reference_share",
+            "资料 / 链接分享",
+            False,
+            "包含外部参考链接，建议沉淀为知识卡或创作素材",
+            "heuristic",
+        )
+    if _CHAT_SIGNAL_RE.search(cleaned) or (
+        len(cleaned) < 42 and ("?" in cleaned or "？" in cleaned or "了吗" in cleaned)
+    ):
+        return TriageResult(
+            "normal_chat",
+            "正常沟通 · 无需建单",
+            False,
+            "属于同事问询或日常提醒，建议仅归档进上下文总结",
+            "heuristic",
+        )
+    return TriageResult(
+        "bug_or_task",
+        "待确认事项",
+        True,
+        "可按需建单，若仅属沟通可一键归档上下文",
+        "heuristic",
+    )
 
 
 @dataclass(frozen=True)
@@ -302,6 +436,7 @@ class CommandDeckStore:
         backend: IssueBackend | None = None,
         *,
         private_terms: tuple[str, ...] = (),
+        triage_classifier: TriageClassifier | None = None,
     ) -> None:
         self.state_dir = state_dir.resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -310,6 +445,15 @@ class CommandDeckStore:
         self.context = context
         self.backend: IssueBackend = backend or DryRunIssueBackend()
         self.private_terms = private_terms
+        if triage_classifier is not None:
+            self.triage_classifier: TriageClassifier | None = triage_classifier
+        else:
+            env_url = os.environ.get("STEWARD_TRIAGE_URL", "").strip()
+            env_model = os.environ.get("STEWARD_TRIAGE_MODEL", "qwen").strip() or "qwen"
+            env_key = os.environ.get("STEWARD_TRIAGE_API_KEY", "").strip()
+            self.triage_classifier = (
+                make_openai_triage_classifier(env_url, model=env_model, api_key=env_key) if env_url else None
+            )
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -327,6 +471,7 @@ class CommandDeckStore:
                     id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
                     workflow TEXT NOT NULL DEFAULT 'engineering_issue',
+                    triage_json TEXT NOT NULL DEFAULT '{}',
                     project_key TEXT NOT NULL,
                     repo_slug TEXT NOT NULL,
                     visibility TEXT NOT NULL,
@@ -348,11 +493,22 @@ class CommandDeckStore:
                     evidence_json TEXT NOT NULL,
                     created_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS context_summaries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL UNIQUE REFERENCES threads(id) ON DELETE CASCADE,
+                    project_key TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    triage_kind TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
                 """
             )
             cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
             if "workflow" not in cols:
                 conn.execute("ALTER TABLE threads ADD COLUMN workflow TEXT NOT NULL DEFAULT 'engineering_issue'")
+            if "triage_json" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN triage_json TEXT NOT NULL DEFAULT '{}'")
 
     def _next_id(self, conn: sqlite3.Connection) -> str:
         row = conn.execute("SELECT COUNT(*) AS n FROM threads").fetchone()
@@ -477,11 +633,15 @@ class CommandDeckStore:
             raise ValueError("input text must not be empty")
         now = int(time.time())
         pulse_item = self.context.get_pulse(pulse_id) if pulse_id else None
-        resolved_workflow = (
-            workflow
-            if workflow in _VALID_WORKFLOWS
-            else infer_workflow(cleaned, pulse_action=pulse_item.recommended_action if pulse_item else "")
-        )
+        triage = triage_intake(cleaned, classifier=self.triage_classifier)
+        if workflow in _VALID_WORKFLOWS:
+            resolved_workflow = workflow
+        elif not triage.needs_issue and triage.kind == "normal_chat":
+            resolved_workflow = "knowledge_card"
+        else:
+            resolved_workflow = infer_workflow(
+                cleaned, pulse_action=pulse_item.recommended_action if pulse_item else ""
+            )
         route = self.context.match(cleaned)
         candidates = route.candidates
         if not candidates and pulse_item is not None:
@@ -493,13 +653,24 @@ class CommandDeckStore:
             related = (pulse_item, *related)
 
         choices: list[dict[str, str]] = []
-        if resolved_workflow != "engineering_issue":
+        if not triage.needs_issue and triage.kind == "normal_chat" and workflow is None:
             project: ProjectEntry | None = candidates[0] if candidates else None
+            status = "preview_ready"
+            choices = [
+                {"id": "archive_context_only", "label": "不需要创建 Issue（归档进上下文总结）"},
+                {"id": "workflow:engineering_issue", "label": "还是要按工程 Issue 跟进"},
+            ]
+            reply = (
+                f"分诊判断：这条更像「{triage.label}」（{triage.reason}），通常不需要创建 GitHub Issue。"
+                "可直接点下方按钮或右侧按钮归档进上下文总结；如果确实要跟进修复，也可以一键转为工程 Issue。"
+            )
+        elif resolved_workflow != "engineering_issue":
+            project = candidates[0] if candidates else None
             status = "preview_ready"
             wf_label = WORKFLOW_LABELS[resolved_workflow]
             reply = (
-                f"已按「{wf_label}」工作流生成右侧结构化预览卡。"
-                "你可以在右侧一键切换其他工作流（工程 Issue / 内容草稿 / 视频拆解 / 知识卡），或继续补充要求。"
+                f"已按「{wf_label}」工作流生成右侧结构化预览卡（分诊：{triage.label}）。"
+                "你可以在右侧一键切换工作流或归档进上下文总结。"
             )
         elif len(candidates) == 1:
             matched_project = candidates[0]
@@ -548,25 +719,27 @@ class CommandDeckStore:
             labels = [f"workflow:{resolved_workflow}"]
         else:
             labels = ["agent:auto"] if status == "preview_ready" else ["needs-clarification"]
-        evidence = [f"{item.source_label or item.kind} · {item.title}" for item in related[:3]]
+        evidence_raw = [f"{item.source_label or item.kind} · {item.title}" for item in related[:3]]
         for url in _URL_RE.findall(cleaned)[:2]:
-            evidence.append(f"外部来源 · {detect_url_platform(url)} · {url}")
+            evidence_raw.append(f"外部来源 · {detect_url_platform(url)} · {url}")
         if project and project.recent_rev:
-            evidence.append(f"项目线索 · {project.key} @ {project.recent_rev} ({project.recent_day})")
+            evidence_raw.append(f"项目线索 · {project.key} @ {project.recent_rev} ({project.recent_day})")
+        evidence = list(dict.fromkeys(evidence_raw))
 
         with self._connect() as conn:
             tid = self._next_id(conn)
             conn.execute(
                 """
                 INSERT INTO threads (
-                    id, status, workflow, project_key, repo_slug, visibility, title, issue_body,
+                    id, status, workflow, triage_json, project_key, repo_slug, visibility, title, issue_body,
                     labels_json, choices_json, issue_number, issue_url, privacy_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
                 """,
                 (
                     tid,
                     status,
                     resolved_workflow,
+                    json.dumps(triage.to_dict(), ensure_ascii=False),
                     project.key if project else "",
                     repo_slug,
                     visibility,
@@ -650,6 +823,9 @@ class CommandDeckStore:
             raise ValueError("reply text or choice_id is required")
         now = int(time.time())
 
+        if choice_id == "archive_context_only":
+            return self.archive_context_only(thread_id, note=cleaned)
+
         if choice_id and choice_id.startswith("workflow:"):
             wf = choice_id.split(":", 1)[1]
             return self.set_workflow(thread_id, wf)
@@ -664,6 +840,9 @@ class CommandDeckStore:
         if choice_id and choice_id.startswith("scope:"):
             scope_label = "缺陷排查与最小修复" if choice_id.endswith("bugfix") else "新需求设计与实现"
             return self._append_clarification(thread, cleaned or f"按{scope_label}处理", now)
+
+        if thread["issue_number"] is None and _ARCHIVE_ONLY_RE.search(cleaned):
+            return self.archive_context_only(thread_id, note=cleaned)
 
         # Natural-language state control when an issue is already linked.
         if thread["issue_number"] is not None:
@@ -788,8 +967,91 @@ class CommandDeckStore:
             )
         return self.get_thread(str(thread["id"]))
 
+    def archive_context_only(self, thread_id: str, *, note: str = "") -> dict[str, Any]:
+        """Mark a thread as not needing a GitHub Issue and persist a concise entry into context_summaries."""
+        thread = self.get_thread(thread_id)
+        if thread["issue_number"] is not None:
+            raise RuntimeError("Thread already has a linked GitHub Issue; close or pause it instead")
+        now = int(time.time())
+        first_owner = next((m["content"] for m in thread["messages"] if m["role"] == "owner"), thread["title"])
+        compact_summary = re.sub(r"\s+", " ", first_owner).strip()
+        if note and note not in compact_summary and not _ARCHIVE_ONLY_RE.fullmatch(note.strip()):
+            compact_summary = f"{compact_summary}（补充：{note.strip()}）"
+        if len(compact_summary) > 220:
+            compact_summary = compact_summary[:219].rstrip() + "…"
+        triage_kind = str((thread.get("triage") or {}).get("kind") or "normal_chat")
+        reply_msg = (
+            "已标记为「不需要创建 Issue」并归档至上下文总结（状态：`context_only`），不会创建 GitHub Issue。"
+            "如需反悔，可随时在右侧切换工作流重新转为建单。"
+        )
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE threads
+                SET status = 'context_only', labels_json = ?, choices_json = '[]', updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps(["context:archived"], ensure_ascii=False), now, thread_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO context_summaries (thread_id, project_key, title, summary, triage_kind, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    project_key = excluded.project_key,
+                    title = excluded.title,
+                    summary = excluded.summary,
+                    triage_kind = excluded.triage_kind,
+                    created_at = excluded.created_at
+                """,
+                (
+                    thread_id,
+                    str(thread["project_key"]),
+                    str(thread["title"]),
+                    compact_summary,
+                    triage_kind,
+                    now,
+                ),
+            )
+            if note:
+                conn.execute(
+                    "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) "
+                    "VALUES (?, ?, ?, '[]', ?)",
+                    (thread_id, "owner", note, now),
+                )
+            conn.execute(
+                "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, '[]', ?)",
+                (thread_id, "steward", reply_msg, now),
+            )
+        return self.get_thread(thread_id)
+
+    def list_context_summaries(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT thread_id, project_key, title, summary, triage_kind, created_at
+                FROM context_summaries
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "thread_id": str(r["thread_id"]),
+                "project_key": str(r["project_key"]),
+                "title": str(r["title"]),
+                "summary": str(r["summary"]),
+                "triage_kind": str(r["triage_kind"]),
+                "created_at": int(r["created_at"]),
+            }
+            for r in rows
+        ]
+
     def publish_issue(self, thread_id: str) -> dict[str, Any]:
         thread = self.get_thread(thread_id)
+        if thread["status"] == "context_only":
+            raise RuntimeError("Thread is archived as context_only; switch workflow before creating an Issue")
         if not thread["project_key"] or thread["repo_slug"] == "unassigned":
             raise RuntimeError("Cannot create GitHub Issue before a target project is selected")
         if thread["issue_number"] is not None:
@@ -894,6 +1156,7 @@ class CommandDeckStore:
             "id": str(row["id"]),
             "status": str(row["status"]),
             "workflow": str(row["workflow"]),
+            "triage": json.loads(str(row["triage_json"] or "{}")),
             "project_key": str(row["project_key"]),
             "repo_slug": str(row["repo_slug"]),
             "visibility": str(row["visibility"]),

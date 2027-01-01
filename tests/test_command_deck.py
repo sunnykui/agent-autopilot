@@ -217,6 +217,27 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertNotIn("img_v3_", dirty["issue_body"])
         self.assertNotIn("](https://example.com/p/1)", dirty["issue_body"])
 
+    def test_triage_distinguishes_bug_vs_normal_chat_and_archives_context_only(self) -> None:
+        bug_thread = self.store.create_thread("计费后端报错黑屏，麻烦抽时间排查一下")
+        self.assertEqual(bug_thread["triage"]["kind"], "bug_or_task")
+        self.assertTrue(bug_thread["triage"]["needs_issue"])
+
+        chat_thread = self.store.create_thread("计费后端 playground skill 用了吗")
+        self.assertEqual(chat_thread["triage"]["kind"], "normal_chat")
+        self.assertFalse(chat_thread["triage"]["needs_issue"])
+        self.assertEqual(chat_thread["workflow"], "knowledge_card")
+
+        archived = self.store.archive_context_only(chat_thread["id"], note="正常沟通，留作上下文即可")
+        self.assertEqual(archived["status"], "context_only")
+        self.assertIsNone(archived["issue_number"])
+        self.assertIn("context:archived", archived["labels"])
+        summaries = self.store.list_context_summaries()
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["thread_id"], chat_thread["id"])
+
+        with self.assertRaisesRegex(RuntimeError, "context_only"):
+            self.store.publish_issue(chat_thread["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

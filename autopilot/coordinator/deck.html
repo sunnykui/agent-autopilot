@@ -132,6 +132,13 @@
   .btn-primary:disabled { opacity: 0.45; cursor: default; }
   .btn-secondary { padding: 8px 12px; border-radius: 9px; border: 1px solid var(--hairline-strong); color: var(--ink-soft); font-size: 12.5px; }
   .btn-secondary:hover { border-color: var(--gold); color: var(--ink); }
+  .btn-secondary:disabled { opacity: 0.4; cursor: default; }
+  .btn-archive { grid-column: 1 / -1; padding: 9px 14px; border-radius: 10px; border: 1px solid rgba(108, 201, 164, 0.38); background: var(--sage-soft); color: var(--sage); font-weight: 600; font-size: 12.5px; }
+  .btn-archive:hover { background: rgba(108, 201, 164, 0.22); }
+  .btn-archive:disabled { opacity: 0.4; cursor: default; }
+  .triage-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-radius: 9px; font-size: 12px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--hairline); color: var(--ink-soft); }
+  .triage-bar.chat { border-color: rgba(108, 201, 164, 0.35); background: var(--sage-soft); color: var(--sage); }
+  .triage-bar.bug { border-color: rgba(230, 161, 92, 0.35); background: var(--amber-soft); color: var(--amber); }
   .wf-bar { display: flex; flex-wrap: wrap; gap: 6px; }
   .wf-pill { padding: 5px 10px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--hairline-strong); color: var(--ink-muted); background: var(--bg); }
   .wf-pill:hover { border-color: var(--gold); color: var(--ink); }
@@ -160,6 +167,10 @@
     <div>
       <div class="sec-head"><span>今日脉搏与待读</span><span id="pulseCount">0</span></div>
       <div class="stack" id="pulseList"></div>
+    </div>
+    <div>
+      <div class="sec-head"><span>已归档上下文总结</span><span id="summaryCount">0</span></div>
+      <div class="stack" id="summaryList"></div>
     </div>
     <div>
       <div class="sec-head"><span>最近会话</span><span id="threadCount">0</span></div>
@@ -191,6 +202,7 @@
     <div class="card">
       <div class="sec-head" style="margin:0"><span>实时工作流产物预览卡</span><span id="issueNum">未建单</span></div>
       <div class="wf-bar" id="wfBar"></div>
+      <div class="triage-bar" id="triageBar" style="display:none"></div>
       <div class="repo-row">
         <span class="repo-slug" id="repoSlug">等待识别仓库</span>
         <span class="state-pill" id="statePill">空闲</span>
@@ -201,15 +213,16 @@
       <div class="privacy-note" id="privacyNote">出口隐私阀就绪：所有外发正文在建单前自动检查并脱敏。</div>
       <div class="action-row">
         <button class="btn-primary" id="publishBtn" disabled>确认创建 GitHub Issue（挂 agent:auto）</button>
-        <button class="btn-secondary" id="pauseBtn">挂起暂停</button>
-        <button class="btn-secondary" id="resumeBtn">恢复执行</button>
+        <button class="btn-archive" id="archiveBtn" disabled>不需要创建 Issue（归档进上下文总结）</button>
+        <button class="btn-secondary" id="pauseBtn" disabled>挂起暂停</button>
+        <button class="btn-secondary" id="resumeBtn" disabled>恢复执行</button>
       </div>
     </div>
   </aside>
 </div>
 
 <script>
-let state = { context: null, threads: [], activeThread: null, pendingPulseId: null };
+let state = { context: null, threads: [], summaries: [], activeThread: null, pendingPulseId: null };
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -352,6 +365,31 @@ function renderContext() {
   });
 }
 
+function renderSummaries() {
+  document.getElementById("summaryCount").textContent = String(state.summaries.length);
+  const el = document.getElementById("summaryList");
+  el.innerHTML = "";
+  if (!state.summaries.length) {
+    const empty = document.createElement("div");
+    empty.className = "pulse-sub";
+    empty.textContent = "点击右侧「不需要创建 Issue」后，正常沟通会自动沉淀到这里。";
+    el.appendChild(empty);
+    return;
+  }
+  state.summaries.slice(0, 10).forEach(s => {
+    const card = document.createElement("button");
+    card.className = "pulse-card";
+    card.innerHTML = `<div class="pulse-top"><span class="badge b-agent">已归档上下文</span><span class="pulse-time">${escapeHtml(s.project_key || "通用")}</span></div><div class="pulse-title"></div><div class="pulse-sub"></div>`;
+    card.querySelector(".pulse-title").textContent = s.title;
+    card.querySelector(".pulse-sub").textContent = s.summary;
+    card.onclick = () => {
+      const found = state.threads.find(x => x.id === s.thread_id);
+      if (found) { state.activeThread = found; renderActive(); renderThreads(); }
+    };
+    el.appendChild(card);
+  });
+}
+
 function renderThreads() {
   document.getElementById("threadCount").textContent = String(state.threads.length);
   const el = document.getElementById("threadList");
@@ -379,13 +417,30 @@ function renderActive() {
     document.getElementById("issueTitle").textContent = "新建会话后实时生成 Issue 预览";
     document.getElementById("issueLabels").innerHTML = "";
     document.getElementById("issueBody").textContent = "左侧选择脉搏或直接输入想法。";
+    document.getElementById("triageBar").style.display = "none";
     document.getElementById("publishBtn").disabled = true;
+    document.getElementById("archiveBtn").disabled = true;
+    document.getElementById("pauseBtn").disabled = true;
+    document.getElementById("resumeBtn").disabled = true;
     return;
   }
   renderWorkflowBar(t.workflow || "engineering_issue");
   document.getElementById("stageTitle").textContent = t.title;
   document.getElementById("repoSlug").textContent = t.repo_slug;
-  document.getElementById("issueNum").textContent = t.issue_number ? `#${t.issue_number}` : "草稿未建单";
+  document.getElementById("issueNum").textContent = t.issue_number
+    ? `#${t.issue_number}`
+    : t.status === "context_only"
+      ? "仅归档上下文"
+      : "草稿未建单";
+  const triageBar = document.getElementById("triageBar");
+  if (t.triage && t.triage.label) {
+    triageBar.style.display = "flex";
+    triageBar.className = "triage-bar " + (t.triage.kind === "normal_chat" ? "chat" : t.triage.kind === "bug_or_task" ? "bug" : "");
+    const srcTag = t.triage.source === "llm" ? "模型分诊" : "规则分诊";
+    triageBar.textContent = `${srcTag} · ${t.triage.label}（${t.triage.reason || ""}）`;
+  } else {
+    triageBar.style.display = "none";
+  }
   document.getElementById("issueTitle").textContent = t.title;
   document.getElementById("issueBody").innerHTML = renderRichMarkdown(t.issue_body);
   const labelsEl = document.getElementById("issueLabels");
@@ -396,15 +451,30 @@ function renderActive() {
     s.textContent = l;
     labelsEl.appendChild(s);
   });
+  const statusLabels = {
+    clarifying: "待澄清",
+    preview_ready: "可建单/预览",
+    issue_linked: "已建单执行中",
+    paused: "已挂起暂停",
+    closed: "已关单",
+    context_only: "仅归档上下文",
+  };
   const pill = document.getElementById("statePill");
-  pill.className = "state-pill " + (t.status === "preview_ready" || t.status === "issue_linked" ? "ready" : t.status === "paused" || t.status === "closed" ? "paused" : "");
-  pill.textContent = t.status;
+  pill.className = "state-pill " + (t.status === "preview_ready" || t.status === "issue_linked" || t.status === "context_only" ? "ready" : t.status === "paused" || t.status === "closed" ? "paused" : "");
+  pill.textContent = statusLabels[t.status] || t.status;
   const priv = document.getElementById("privacyNote");
   priv.className = "privacy-note" + (t.privacy && !t.privacy.passed ? " blocked" : "");
-  priv.textContent = t.privacy && !t.privacy.passed
-    ? "出口隐私阀拦截：" + (t.privacy.blocked_reasons || []).join(", ")
-    : "出口隐私阀已通过（已检查并脱敏本地路径与凭据）";
-  document.getElementById("publishBtn").disabled = Boolean(t.issue_number) || !t.project_key || (t.privacy && !t.privacy.passed);
+  priv.textContent = t.status === "context_only"
+    ? "已归档进上下文总结，不创建 GitHub Issue（随时可点上方「工程 Issue」重新转为建单）"
+    : t.privacy && !t.privacy.passed
+      ? "出口隐私阀拦截：" + (t.privacy.blocked_reasons || []).join(", ")
+      : "出口隐私阀已通过（已检查并脱敏本地路径与凭据）";
+  const hasIssue = Boolean(t.issue_number);
+  const isArchived = t.status === "context_only";
+  document.getElementById("publishBtn").disabled = hasIssue || isArchived || !t.project_key || (t.privacy && !t.privacy.passed);
+  document.getElementById("archiveBtn").disabled = hasIssue || isArchived;
+  document.getElementById("pauseBtn").disabled = !hasIssue || t.status === "paused" || t.status === "closed";
+  document.getElementById("resumeBtn").disabled = !hasIssue || t.status === "issue_linked";
 
   t.messages.forEach((m, idx) => {
     const wrap = document.createElement("div");
@@ -480,14 +550,16 @@ async function sendReply(text, choiceId) {
 }
 
 async function refreshThreads() {
-  const data = await api("/api/deck/threads");
+  const [data, sumData] = await Promise.all([api("/api/deck/threads"), api("/api/deck/summaries")]);
   state.threads = data.threads || [];
+  state.summaries = sumData.summaries || [];
   if (state.activeThread) {
     const updated = state.threads.find(x => x.id === state.activeThread.id);
     if (updated) state.activeThread = updated;
   } else if (state.threads.length) {
     state.activeThread = state.threads[0];
   }
+  renderSummaries();
   renderThreads();
   renderActive();
 }
@@ -505,6 +577,16 @@ document.getElementById("publishBtn").onclick = async () => {
   setError("");
   try {
     state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/publish`, { method: "POST", body: "{}" });
+    await refreshThreads();
+  } catch (e) { setError(e.message); }
+};
+document.getElementById("archiveBtn").onclick = async () => {
+  if (!state.activeThread) return;
+  setError("");
+  try {
+    state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/archive`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({})
+    });
     await refreshThreads();
   } catch (e) { setError(e.message); }
 };
