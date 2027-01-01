@@ -365,6 +365,60 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertNotIn("live-100", custom_store.handled_pulse_ids())
         self.assertIn("unarchived", sink.read_text(encoding="utf-8"))
 
+    def test_decisions_and_feature_maps_hot_reload_and_render_in_preview(self) -> None:
+        (self.brain / "now").mkdir(parents=True, exist_ok=True)
+        decisions_md = self.brain / "now" / "decisions.md"
+        decisions_md.write_text(
+            "\n".join(
+                [
+                    "| 日期 | 主题 | 状态 | 内容与边界 | 依据 |",
+                    "| :--- | :--- | :--- | :--- | :--- |",
+                    "| 2027-01-01 | public-toolkit 合并单仓 | `superseded` | 曾讨论合并，已推翻 | 拍板 |",
+                    "| 2027-01-02 | public-toolkit 分仓运行 | `decided` | 保持独立仓库运行 | 拍板 |",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        fmaps_md = self.brain / "projects" / "feature-maps.md"
+        fmaps_md.write_text(
+            "\n".join(
+                [
+                    "| 项目 | 核心入口 | 关键流转 | 成功指标 | 必跑验收 | 硬禁区 |",
+                    "| :--- | :--- | :--- | :--- | :--- | :--- |",
+                    "| `public-toolkit` | `src/main.py` | 输入→输出 | 零误报 | `pytest` | 禁止直写生产 |",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        bridge = ContextBridge.load(self.brain)
+        snap = bridge.snapshot()
+        self.assertEqual(snap["decision_count"], 2)
+        self.assertEqual(snap["superseded_count"], 1)
+        self.assertEqual(snap["feature_map_count"], 1)
+        fmap = bridge.feature_map_for("public-toolkit")
+        self.assertIsNotNone(fmap)
+        assert fmap is not None
+        self.assertEqual(fmap.north_star, "零误报")
+        decs = bridge.decisions_for("public-toolkit", "合并单仓")
+        self.assertEqual(decs[0].status, "superseded")
+
+        store = CommandDeckStore(self.base / "fm-store", bridge)
+        thread = store.create_thread("修复 public-toolkit 登录报错")
+        self.assertIn("成功指标：零误报", thread["issue_body"])
+        self.assertIn("硬禁区：禁止直写生产", thread["issue_body"])
+        self.assertIn("superseded · 禁止复活", thread["issue_body"])
+
+        decisions_md.write_text(
+            decisions_md.read_text(encoding="utf-8") + "\n| 2027-01-03 | public-toolkit 夜间模式 | `open` | 待评估 |\n",
+            encoding="utf-8",
+        )
+        import os
+        import time
+
+        os.utime(decisions_md, (time.time() + 5, time.time() + 5))
+        self.assertTrue(bridge.reload_if_changed())
+        self.assertEqual(bridge.snapshot()["decision_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -204,7 +204,12 @@ class Reports:
         health = self._health(now)
         date = time.strftime("%Y-%m-%d", time.localtime(now))
         delivered = len(self._closed_within(now - DAY, now))
-        parts = [f"待你处理 {asks} 项"] * bool(asks) + [f"系统异常 {len(health)} 项"] * bool(health)
+        handed_off = len(self._handed_off_within(now - DAY, now))
+        parts = (
+            [f"交接验收 {handed_off} 单"] * bool(handed_off)
+            + [f"待你处理 {asks} 项"] * bool(asks)
+            + [f"系统异常 {len(health)} 项"] * bool(health)
+        )
         title = f"{date} · 24h 交付 {delivered} 单 · " + (" · ".join(parts) or "无需你介入")
         if not asks and health:
             banner, tone = f"⚠️ 有 {len(health)} 项系统异常需要你看一下（不用签名），见 ①", WARN
@@ -390,8 +395,9 @@ class Reports:
         return out
 
     def _finished(self, now: float) -> list[Row]:
-        """Tickets that ended in the last day: delivered, given back, or out of rounds."""
+        """Tickets that ended in the last day: delivered, handed off for acceptance, given back, or out of rounds."""
         out: list[Row] = []
+        handed_off = self._handed_off_tickets()
         for event in self.ledger.events(kind=EventKind.TICKET):
             to = str(event.payload.get("to"))
             if to not in OUTCOMES or not now - DAY <= event.ts <= now:
@@ -400,7 +406,8 @@ class Reports:
             first = self.ledger.events(kind=EventKind.TICKET, ticket_id=ticket)[0]
             facts, figures = self.ledger.facts(ticket), self._figures(ticket)
             pull = str(facts.get("pull") or "")
-            out.append((ticket, str(facts.get("title") or "—")[:40], OUTCOMES[to], f"#{pull}" if pull else "—",
+            outcome = "已交接验收（待对端验收）" if to == "closed" and ticket in handed_off else OUTCOMES[to]
+            out.append((ticket, str(facts.get("title") or "—")[:40], outcome, f"#{pull}" if pull else "—",
                         _age(event.ts - first.ts), str(_int(figures.get("writer_runs"))),
                         f"{_number(figures.get('cost_usd')):.2f}"))  # fmt: skip
         return out[-MAX_FINISHED:]
@@ -792,10 +799,43 @@ class Reports:
         except Exception:  # noqa: BLE001 - a report never fails on one ticket's history
             return []
 
+    def _handed_off_tickets(self) -> set[str]:
+        """Tickets closed locally only because acceptance was handed off to another host."""
+        handed: set[str] = set()
+        for event in self.ledger.events(kind=EventKind.GATE_DECISION):
+            if (
+                event.payload.get("gate") == "claims"
+                and event.payload.get("decision") == "handed_off_to_acceptance"
+                and event.ticket_id is not None
+            ):
+                handed.add(str(event.ticket_id))
+        for event in self.ledger.events(kind=EventKind.TICKET):
+            if (
+                event.payload.get("to") == "closed"
+                and event.payload.get("reason") == "merged; handed to the host that runs the acceptance"
+                and event.ticket_id is not None
+            ):
+                handed.add(str(event.ticket_id))
+        return handed
+
+    def _handed_off_within(self, start: float, end: float) -> list[str]:
+        handed = self._handed_off_tickets()
+        return [
+            str(event.ticket_id)
+            for event in self.ledger.events(kind=EventKind.TICKET)
+            if event.payload.get("to") == "closed"
+            and start <= event.ts <= end
+            and event.ticket_id is not None
+            and str(event.ticket_id) in handed
+        ]
+
     def _closed_within(self, start: float, end: float) -> list[tuple[str, float]]:
+        handed = self._handed_off_tickets()
         out = []
         for event in self.ledger.events(kind=EventKind.TICKET):
             if event.payload.get("to") == "closed" and start <= event.ts <= end:
+                if event.ticket_id is not None and str(event.ticket_id) in handed:
+                    continue
                 first = self.ledger.events(kind=EventKind.TICKET, ticket_id=event.ticket_id)[0]
                 out.append((str(event.ticket_id), event.ts - first.ts))
         return out
