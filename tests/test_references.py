@@ -440,6 +440,17 @@ class PageGuardTest(unittest.TestCase):
                 "<body><h1>Head</h1><p>one &amp; two</p><svg><text>no</text></svg><p>three</p></body></html>")
         self.assertEqual(html_text(page), "T\nHead\none & two\nthree")
 
+    def test_table_cells_cannot_join_into_a_number_the_source_never_stated(self) -> None:
+        table = ("<table><tr><th>Hours</th><th>Minutes</th></tr>"
+                 "<tr><td>8</td><td>1<b>5</b></td></tr></table>UTC")
+        reply = Reply(200, {"content-type": "text/html"}, (HELLO + table).encode())
+        fetcher, _ = self.fetcher(answers=[reply])
+        self.assertEqual(fetcher.read("https://example.org/"), HELLO + "\nHours Minutes\n8 15 UTC")
+
+    def test_new_cell_starts_a_value_even_when_the_previous_closing_tag_is_omitted(self) -> None:
+        page = "Totals<table><tr><th>A<th>B<tr><td>3<td><i>4</i>.5</table>"
+        self.assertEqual(html_text(page), "Totals\nA B\n3 4.5")
+
     def test_a_listed_page_is_read_into_the_context_and_an_unlisted_one_is_listed_as_not_read(self) -> None:
         forge = FakeForge()
         fetcher, _ = self.fetcher()
