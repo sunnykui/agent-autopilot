@@ -33,7 +33,7 @@
 
   .shell {
     display: grid;
-    grid-template-columns: 280px minmax(0, 1.15fr) minmax(340px, 0.95fr);
+    grid-template-columns: 312px minmax(0, 1.12fr) minmax(360px, 0.96fr);
     grid-template-rows: 58px minmax(0, 1fr);
     height: 100vh;
     background:
@@ -55,23 +55,24 @@
   .pill-btn { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--hairline-strong); color: var(--ink-soft); font-size: 12px; }
   .pill-btn:hover { border-color: var(--gold); color: var(--ink); }
 
-  .rail { border-right: 1px solid var(--hairline); padding: 18px 16px; overflow: auto; display: flex; flex-direction: column; gap: 20px; }
+  .rail { border-right: 1px solid var(--hairline); padding: 18px 14px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 20px; min-width: 0; }
   .sec-head { display: flex; align-items: center; justify-content: space-between; font: 600 11px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-muted); margin-bottom: 10px; }
-  .stack { display: grid; gap: 8px; }
+  .stack { display: grid; gap: 8px; min-width: 0; }
   .pulse-card {
     background: var(--surface); border: 1px solid var(--hairline); border-radius: 12px;
-    padding: 12px 13px; display: grid; gap: 6px; text-align: left; width: 100%; transition: 0.15s;
+    padding: 12px 13px; display: grid; gap: 6px; text-align: left; width: 100%; min-width: 0; overflow: hidden; transition: 0.15s;
   }
   .pulse-card:hover { border-color: var(--hairline-strong); background: var(--surface-2); }
   .pulse-card.active { border-color: rgba(217, 184, 114, 0.55); background: linear-gradient(180deg, rgba(217, 184, 114, 0.08), var(--surface)); }
-  .pulse-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--ink-muted); }
-  .badge { font: 500 11px/1 var(--mono); padding: 3px 7px; border-radius: 6px; }
+  .pulse-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--ink-muted); min-width: 0; }
+  .pulse-time { flex-shrink: 0; font-family: var(--mono); font-size: 10.5px; color: var(--ink-muted); }
+  .badge { font: 500 11px/1 var(--mono); padding: 3px 7px; border-radius: 6px; flex-shrink: 0; }
   .b-chat { background: var(--sky-soft); color: var(--sky); }
   .b-agent { background: var(--sage-soft); color: var(--sage); }
   .b-doc { background: var(--gold-soft); color: var(--gold); }
   .b-warn { background: var(--amber-soft); color: var(--amber); }
-  .pulse-title { font-weight: 550; font-size: 13px; color: var(--ink); line-height: 1.4; }
-  .pulse-sub { font-size: 12px; color: var(--ink-muted); line-height: 1.45; }
+  .pulse-title { font-weight: 550; font-size: 13px; color: var(--ink); line-height: 1.42; overflow-wrap: anywhere; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .pulse-sub { font-size: 12px; color: var(--ink-muted); line-height: 1.48; overflow-wrap: anywhere; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .proj-chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
   .proj-chip { font-size: 11.5px; color: var(--ink-soft); padding: 4px 9px; border-radius: 999px; background: var(--surface); border: 1px solid var(--hairline); }
 
@@ -86,10 +87,10 @@
   .msg.steward { align-self: flex-start; }
   .msg-label { font: 500 11px/1 var(--mono); color: var(--ink-muted); display: flex; gap: 8px; }
   .msg.owner .msg-label { justify-content: flex-end; }
-  .bubble { padding: 13px 16px; border-radius: 14px; font-size: 13.5px; line-height: 1.62; white-space: pre-wrap; }
+  .bubble { padding: 13px 16px; border-radius: 14px; font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; word-break: break-word; }
   .msg.owner .bubble { background: #1e242d; border: 1px solid rgba(255, 255, 255, 0.1); color: var(--ink); }
   .msg.steward .bubble { background: var(--surface); border: 1px solid var(--hairline); color: var(--ink-soft); }
-  .evidence-strip { margin-top: 8px; padding: 8px 11px; border-radius: 9px; background: rgba(255, 255, 255, 0.03); border-left: 2px solid var(--gold); font-size: 12px; color: var(--ink-muted); display: grid; gap: 3px; }
+  .evidence-strip { margin-top: 10px; padding: 9px 12px; border-radius: 9px; background: rgba(255, 255, 255, 0.03); border-left: 2px solid var(--gold); font-size: 12px; color: var(--ink-muted); display: grid; gap: 5px; overflow-wrap: anywhere; }
   .clarify-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
   .choice-btn { padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; border: 1px solid rgba(217, 184, 114, 0.35); background: var(--gold-soft); color: var(--gold); }
   .choice-btn:hover { background: rgba(217, 184, 114, 0.24); }
@@ -111,7 +112,19 @@
   .issue-meta { display: flex; flex-wrap: wrap; gap: 6px; }
   .label-tag { font: 500 11px/1 var(--mono); padding: 4px 8px; border-radius: 6px; border: 1px solid var(--hairline-strong); color: var(--ink-soft); }
   .label-tag.auto { border-color: rgba(108, 201, 164, 0.35); color: var(--sage); background: var(--sage-soft); }
-  .issue-body { background: var(--bg); border: 1px solid var(--hairline); border-radius: 10px; padding: 12px 14px; font-size: 12.5px; line-height: 1.65; color: var(--ink-soft); white-space: pre-wrap; max-height: 300px; overflow: auto; }
+  .issue-body { background: var(--bg); border: 1px solid var(--hairline); border-radius: 10px; padding: 14px 16px; font-size: 13px; line-height: 1.68; color: var(--ink-soft); max-height: 360px; overflow: auto; overflow-wrap: anywhere; }
+  .md-h2 { font: 600 12px/1.3 var(--mono); letter-spacing: 0.04em; color: var(--gold); margin: 14px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--hairline); }
+  .md-h2:first-child { margin-top: 0; }
+  .md-h3 { font: 600 12.5px/1.35 var(--sans); color: var(--ink); margin: 10px 0 4px; }
+  .md-p { margin: 0 0 8px; color: var(--ink-soft); }
+  .md-p:last-child { margin-bottom: 0; }
+  .md-ul { margin: 4px 0 10px; padding-left: 18px; display: grid; gap: 5px; }
+  .md-ul li { color: var(--ink-soft); }
+  .md-check { list-style: none; margin-left: -14px; display: flex; gap: 7px; align-items: flex-start; }
+  .md-box { color: var(--gold); font-family: var(--mono); font-size: 12px; flex-shrink: 0; }
+  .md-code { font: 500 11.5px/1 var(--mono); padding: 2px 6px; border-radius: 5px; background: rgba(255, 255, 255, 0.07); color: var(--ink); }
+  .md-link { color: var(--sky); text-decoration: none; border-bottom: 1px solid rgba(122, 167, 232, 0.35); }
+  .md-link:hover { color: var(--gold); border-bottom-color: var(--gold); }
   .privacy-note { font-size: 11.5px; color: var(--sage); padding: 8px 10px; border-radius: 8px; background: var(--sage-soft); }
   .privacy-note.blocked { color: var(--amber); background: var(--amber-soft); }
   .action-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -207,6 +220,70 @@ async function api(path, opts) {
 
 function setError(msg) { document.getElementById("errBanner").textContent = msg || ""; }
 
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatInline(raw) {
+  let s = escapeHtml(raw);
+  s = s.replace(/`([^`]+)`/g, '<code class="md-code">$1</code>');
+  s = s.replace(/(https?:\/\/[^\s<)]+)/g, url => {
+    const label = url.length > 48 ? url.slice(0, 45) + "…" : url;
+    return `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+  });
+  return s;
+}
+
+function renderRichMarkdown(raw) {
+  const lines = String(raw || "").split(/\r?\n/);
+  let html = "";
+  let inList = false;
+  const closeList = () => { if (inList) { html += "</ul>"; inList = false; } };
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) { closeList(); continue; }
+    if (trimmed.startsWith("## ")) {
+      closeList();
+      html += `<div class="md-h2">${formatInline(trimmed.slice(3))}</div>`;
+    } else if (trimmed.startsWith("### ")) {
+      closeList();
+      html += `<div class="md-h3">${formatInline(trimmed.slice(4))}</div>`;
+    } else if (trimmed.startsWith("- [ ] ") || trimmed.startsWith("- [x] ")) {
+      if (!inList) { html += '<ul class="md-ul">'; inList = true; }
+      const checked = trimmed.startsWith("- [x] ");
+      html += `<li class="md-check"><span class="md-box">${checked ? "☑" : "☐"}</span><span>${formatInline(trimmed.slice(6))}</span></li>`;
+    } else if (trimmed.startsWith("- ")) {
+      if (!inList) { html += '<ul class="md-ul">'; inList = true; }
+      html += `<li>${formatInline(trimmed.slice(2))}</li>`;
+    } else {
+      closeList();
+      html += `<p class="md-p">${formatInline(trimmed)}</p>`;
+    }
+  }
+  closeList();
+  return html || '<p class="md-p"></p>';
+}
+
+function formatShortTime(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) {
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return `${hh}:${mm}`;
+    }
+  }
+  const m = s.match(/\d{4}-(\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/);
+  if (m) return m[2] ? `${m[1]} ${m[2]}` : m[1];
+  return s.slice(0, 11);
+}
+
 function badgeClass(kind) {
   if (kind === "chat") return "b-chat";
   if (kind === "agent" || kind === "source_card") return "b-agent";
@@ -248,7 +325,7 @@ function renderContext() {
   const ctx = state.context || { connected: false, project_count: 0, pulse: [], projects: [] };
   const statusEl = document.getElementById("contextStatus");
   statusEl.innerHTML = ctx.connected
-    ? `<span class="dot"></span>已挂载 ${ctx.project_count} 个项目 · 脉搏更新 ${ctx.pulse_updated_at || "已同步"}`
+    ? `<span class="dot"></span>已挂载 ${ctx.project_count} 个项目 · 脉搏更新 ${formatShortTime(ctx.pulse_updated_at) || "已同步"}`
     : `<span class="dot" style="background:var(--amber)"></span>离线降级模式（未挂载外部私库）`;
   document.getElementById("pulseCount").textContent = String(ctx.pulse.length);
   document.getElementById("projCount").textContent = String(ctx.project_count);
@@ -258,7 +335,7 @@ function renderContext() {
   ctx.pulse.forEach(item => {
     const btn = document.createElement("button");
     btn.className = "pulse-card";
-    btn.innerHTML = `<div class="pulse-top"><span class="badge ${badgeClass(item.kind)}">${item.source_label || item.kind}</span><span>${item.observed_at || ""}</span></div><div class="pulse-title"></div><div class="pulse-sub"></div>`;
+    btn.innerHTML = `<div class="pulse-top"><span class="badge ${badgeClass(item.kind)}">${escapeHtml(item.source_label || item.kind)}</span><span class="pulse-time">${escapeHtml(formatShortTime(item.observed_at))}</span></div><div class="pulse-title"></div><div class="pulse-sub"></div>`;
     btn.querySelector(".pulse-title").textContent = item.title;
     btn.querySelector(".pulse-sub").textContent = item.summary;
     btn.onclick = () => startFromPulse(item);
@@ -310,7 +387,7 @@ function renderActive() {
   document.getElementById("repoSlug").textContent = t.repo_slug;
   document.getElementById("issueNum").textContent = t.issue_number ? `#${t.issue_number}` : "草稿未建单";
   document.getElementById("issueTitle").textContent = t.title;
-  document.getElementById("issueBody").textContent = t.issue_body;
+  document.getElementById("issueBody").innerHTML = renderRichMarkdown(t.issue_body);
   const labelsEl = document.getElementById("issueLabels");
   labelsEl.innerHTML = "";
   t.labels.forEach(l => {
@@ -337,13 +414,13 @@ function renderActive() {
     label.textContent = m.role === "owner" ? "你" : "Steward";
     const bubble = document.createElement("div");
     bubble.className = "bubble";
-    bubble.textContent = m.content;
+    bubble.innerHTML = renderRichMarkdown(m.content);
     if (m.evidence && m.evidence.length) {
       const ev = document.createElement("div");
       ev.className = "evidence-strip";
       m.evidence.forEach(line => {
         const d = document.createElement("div");
-        d.textContent = "依据 · " + line;
+        d.innerHTML = "依据 · " + formatInline(line);
         ev.appendChild(d);
       });
       bubble.appendChild(ev);
@@ -373,7 +450,7 @@ async function startFromPulse(item) {
     const t = await api("/api/deck/threads", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: `${item.title}：${item.summary}`, pulse_id: item.id }),
+      body: JSON.stringify({ text: `${item.title}\n${item.summary}`, pulse_id: item.id }),
     });
     state.activeThread = t;
     await refreshThreads();
