@@ -1,0 +1,60 @@
+{
+  "generated_at": "2027-01-01T09:30:27.050155+00:00",
+  "schema_version": 2,
+  "sources": {
+    "agents": "~/.agents/skills",
+    "codex": "~/.codex/skills",
+    "claude": "~/.claude/skills",
+    "pi": "~/.pi/agent/skills"
+  },
+  "skills": [
+    {
+      "name": "bug-class-sweep",
+      "source": "agents",
+      "source_path": "~/.agents/skills/bug-class-sweep",
+      "target": "shared/skills/bug-class-sweep",
+      "sha256": "9391c06a98f57d64e685b4383bfa79e31f3936a40c244d3dc2a8d82dfcb065bc",
+      "classification": "shared"
+    },
+    {
+      "name": "executive-brief",
+      "source": "agents",
+      "source_path": "~/.agents/skills/executive-brief",
+      "target": "shared/skills/executive-brief",
+      "sha256": "2eead76e0a4eb8f4c8c99d62ffe94a49a929f02aa73ddc52ecb0e5c6f626bc81",
+      "classification": "shared"
+    },
+    {
+      "name": "safe-remote-exec",
+      "source": "agents",
+      "source_path": "~/.agents/skills/safe-remote-exec",
+      "target": "shared/skills/safe-remote-exec",
+      "sha256": "286bf509081b16dde737f14e105726ffed0c2e4a83ba13908a5f5bf96d59d4a6",
+      "classification": "shared"
+    },
+    {
+      "name": "task-state",
+      "source": "agents",
+      "source_path": "~/.agents/skills/task-state",
+      "target": "shared/skills/task-state",
+      "sha256": "0f1d2b533a605e50bbae2b3f2034e7e07b92ceee5ea7e68b35a9435f644054ce",
+      "classification": "shared"
+    },
+    {
+      "name": "ui-global-parity",
+      "source": "agents",
+      "source_path": "~/.agents/skills/ui-global-parity",
+      "target": "shared/skills/ui-global-parity",
+      "sha256": "4891a6bf99ccf3c41e4a98e358af8002a2cd33e9468c405762518592f1c2e94b",
+      "classification": "shared"
+    },
+    {
+      "name": "worktree-bootstrap",
+      "source": "agents",
+      "source_path": "~/.agents/skills/worktree-bootstrap",
+      "target": "shared/skills/worktree-bootstrap",
+      "sha256": "b898718c991b6b221ecd1949918cc94d49719e7078fa90b8aa1be454b62c67da",
+      "classification": "shared"
+    }
+  ]
+}

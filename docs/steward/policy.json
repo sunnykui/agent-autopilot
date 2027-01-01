@@ -1,0 +1,30 @@
+{
+  "gateway": {
+    "projects": [
+      {
+        "name": "example",
+        "aliases": [
+          "阅读器"
+        ],
+        "goal": "对照固定版本说明原因和验证办法",
+        "principle": "只读，不操作工单",
+        "version": "example-1",
+        "valid_until": "2000-01-01",
+        "repo": {
+          "name": "example/reader",
+          "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "files": [
+            "src/main.py",
+            "test_main.py"
+          ]
+        },
+        "reference": "docs/product.md",
+        "replaces": ""
+      }
+    ],
+    "hosts": [],
+    "fx": false
+  },
+  "model": null,
+  "engineering": []
+}

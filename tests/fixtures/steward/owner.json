@@ -1,0 +1,21 @@
+{
+  "body": {
+    "content": "{\"text\": \"Steward sample\"}"
+  },
+  "chat_default_name": "",
+  "chat_id": "oc_target",
+  "chat_type": "p2p",
+  "create_time": "1735000000111",
+  "deleted": false,
+  "message_id": "om_example",
+  "msg_type": "text",
+  "sender": {
+    "id": "ou_owner",
+    "id_type": "open_id",
+    "is_agent": false,
+    "sender_type": "user",
+    "tenant_key": "tenant"
+  },
+  "update_time": "1735000000111",
+  "updated": false
+}

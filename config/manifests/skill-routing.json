@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "claude_shared": [
+    "bug-class-sweep",
+    "executive-brief",
+    "safe-remote-exec",
+    "task-state",
+    "ui-global-parity",
+    "worktree-bootstrap"
+  ],
+  "codex_excluded": [],
+  "codex_disabled_sources": [],
+  "retired_links": []
+}

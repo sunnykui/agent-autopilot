@@ -1,0 +1,29 @@
+{
+    "code": 200,
+    "tweet": {
+        "id": "1234567891234567890",
+        "author": {
+            "screen_name": "example"
+        },
+        "text": "short description",
+        "article": {
+            "title": "Sample",
+            "content": {
+                "blocks": [
+                    {
+                        "type": "unstyled",
+                        "text": "Synthetic block 0"
+                    },
+                    {
+                        "type": "unstyled",
+                        "text": "Synthetic block 1"
+                    },
+                    {
+                        "type": "unstyled",
+                        "text": "Synthetic block 2"
+                    }
+                ]
+            }
+        }
+    }
+}

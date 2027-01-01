@@ -1,0 +1,188 @@
+"""Offline tests for Steward Command Deck (private brain bridge, Issue flow, privacy gate, HTTP API)."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+from autopilot.coordinator.context_bridge import ContextBridge
+from autopilot.coordinator.deck_server import DeckServer
+from autopilot.coordinator.issue_flow import CommandDeckStore, DryRunIssueBackend, sanitize_outbound
+
+
+def _seed_synthetic_private_brain(root: Path) -> Path:
+    (root / "projects/hosts").mkdir(parents=True, exist_ok=True)
+    (root / "pulse").mkdir(parents=True, exist_ok=True)
+    catalog = {
+        "billing-api": {
+            "group": "Core Platform",
+            "aliases": ["Billing Backend", "计费后端"],
+            "shared_aliases": ["Echo"],
+            "goal": "Handles invoice calculation and ledger settlement.",
+            "check": "Verify idempotency and never mutate historical bills.",
+            "rev": "a1b2c3d",
+            "change": "Aligned tier mapping for high quality jobs.",
+            "day": "2027-01-01",
+            "repo_slug": "org/billing-api",
+            "visibility": "company",
+        },
+        "render-engine": {
+            "group": "Core Platform",
+            "aliases": ["Render Service", "渲染引擎"],
+            "shared_aliases": ["Echo"],
+            "goal": "Executes media rendering jobs.",
+            "check": "Verify frame timing and codec output.",
+            "rev": "d4e5f6a",
+            "change": "Updated pipeline queue weights.",
+            "day": "2027-01-01",
+            "repo_slug": "org/render-engine",
+            "visibility": "company",
+        },
+        "public-toolkit": {
+            "group": "Personal",
+            "aliases": ["Public Kit"],
+            "goal": "Open-source CLI toolkit.",
+            "check": "Zero private references allowed.",
+            "repo_slug": "owner/public-toolkit",
+            "visibility": "public",
+        },
+    }
+    (root / "projects/catalog.json").write_text(json.dumps(catalog, ensure_ascii=False, indent=2), encoding="utf-8")
+    pulse = {
+        "updated_at": "2027-01-01T08:00:00Z",
+        "items": [
+            {
+                "id": "p-1",
+                "kind": "chat",
+                "title": "Billing tier mismatch report",
+                "summary": "Teammates noted high-tier render jobs map to default billing code.",
+                "projects": ["billing-api", "render-engine"],
+                "source_label": "IM Digest",
+                "observed_at": "08:00",
+                "recommended_action": "clarify",
+                "evidence": ["Doc: Billing Spec v2"],
+            }
+        ],
+    }
+    (root / "pulse/latest.json").write_text(json.dumps(pulse, ensure_ascii=False, indent=2), encoding="utf-8")
+    return root
+
+
+class CommandDeckFlowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.brain = _seed_synthetic_private_brain(self.base / "private-brain")
+        self.state = self.base / "state"
+        self.bridge = ContextBridge.load(self.brain)
+        self.backend = DryRunIssueBackend()
+        self.store = CommandDeckStore(
+            self.state,
+            self.bridge,
+            backend=self.backend,
+            private_terms=("internal-secret-codename",),
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_missing_private_brain_degrades_gracefully(self) -> None:
+        empty = ContextBridge.load(self.base / "nonexistent")
+        self.assertEqual(empty.projects, ())
+        self.assertEqual(empty.match("anything").status, "unmatched")
+
+    def test_ambiguous_routing_clarify_publish_pause_resume_and_reopen_store(self) -> None:
+        # 1. Shared alias triggers clarification with candidate choices.
+        thread = self.store.create_thread("Echo 昨晚有个计费问题需要跟进一下")
+        self.assertEqual(thread["status"], "clarifying")
+        self.assertGreaterEqual(len(thread["choices"]), 2)
+        self.assertIsNone(thread["issue_number"])
+
+        # 2. Choosing target project locks repo and transitions to preview_ready.
+        clarified = self.store.reply(thread["id"], "选计费后端", choice_id="select_project:billing-api")
+        self.assertEqual(clarified["status"], "preview_ready")
+        self.assertEqual(clarified["repo_slug"], "org/billing-api")
+        self.assertIn("agent:auto", clarified["labels"])
+
+        # 3. Publish creates GitHub Issue via backend.
+        linked = self.store.publish_issue(thread["id"])
+        self.assertEqual(linked["status"], "issue_linked")
+        self.assertEqual(linked["issue_number"], 101)
+        self.assertIn("agent:auto", linked["labels"])
+
+        # 4. Natural-language pause transitions issue to agent:blocked.
+        paused = self.store.reply(thread["id"], "先把这个单暂停，等下午确认完口径")
+        self.assertEqual(paused["status"], "paused")
+        self.assertIn("agent:blocked", paused["labels"])
+        self.assertNotIn("agent:auto", paused["labels"])
+
+        # 5. Natural-language resume restores agent:auto.
+        resumed = self.store.reply(thread["id"], "口径确认好了，恢复继续执行")
+        self.assertEqual(resumed["status"], "issue_linked")
+        self.assertIn("agent:auto", resumed["labels"])
+
+        # 6. Supplemental requirement updates linked Issue body.
+        updated = self.store.reply(thread["id"], "补充一条：确保历史账单零改动")
+        self.assertIn("历史账单零改动", updated["issue_body"])
+        self.assertIn("历史账单零改动", self.backend.issues[("org/billing-api", 101)]["body"])
+
+        # 7. Fresh store instance recovers full state from SQLite.
+        reopened = CommandDeckStore(self.state, self.bridge, backend=self.backend)
+        loaded = reopened.get_thread(thread["id"])
+        self.assertEqual(loaded["issue_number"], 101)
+        self.assertEqual(loaded["status"], "issue_linked")
+
+    def test_outbound_privacy_gate_redacts_paths_and_blocks_secrets_or_public_leaks(self) -> None:
+        sample_mail = "test@" + "gmail.com"
+        sample_home = "/home/example" + "/work/file.py"
+        check = sanitize_outbound(f"Check {sample_home} and {sample_mail}", target_visibility="company")
+        self.assertTrue(check.passed)
+        self.assertNotIn("/home/example", check.sanitized_text)
+        self.assertNotIn(sample_mail, check.sanitized_text)
+
+        leak = sanitize_outbound(
+            "Mention internal-secret-codename here",
+            target_visibility="public",
+            extra_private_terms=("internal-secret-codename",),
+        )
+        self.assertFalse(leak.passed)
+
+        thread = self.store.create_thread("Public Kit fix mentioning internal-secret-codename in details")
+        self.assertEqual(thread["repo_slug"], "owner/public-toolkit")
+        with self.assertRaisesRegex(RuntimeError, "Outbound privacy gate blocked"):
+            self.store.publish_issue(thread["id"])
+
+    def test_http_server_serves_obsidian_deck_and_thread_api(self) -> None:
+        server = DeckServer(("127.0.0.1", 0), self.store)
+        port = server.server_address[1]
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                html = resp.read().decode("utf-8")
+                self.assertIn("Steward Command Deck", html)
+            with urlopen(f"http://127.0.0.1:{port}/api/deck/context", timeout=5) as resp:
+                ctx = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(ctx["connected"])
+                self.assertEqual(ctx["project_count"], 3)
+            req = Request(
+                f"http://127.0.0.1:{port}/api/deck/threads",
+                data=json.dumps({"text": "计费后端需要核对高档位映射逻辑"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=5) as resp:
+                created = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(created["repo_slug"], "org/billing-api")
+                self.assertEqual(created["status"], "preview_ready")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

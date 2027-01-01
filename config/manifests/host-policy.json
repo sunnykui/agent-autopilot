@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "description": "Default portable host policy without machine-specific identifiers. Private host inventories belong in private overlays outside the public repository.",
+  "hosts": {},
+  "clients": {
+    "opencode": {
+      "parent_dir": ".config/opencode",
+      "skill_root": ".config/opencode/skills",
+      "source": "shared-skills"
+    },
+    "zcode": {
+      "parent_dir": ".zcode",
+      "skill_root": ".zcode/skills",
+      "via_agents_hosts": [],
+      "source": "shared-skills"
+    }
+  },
+  "skills": {
+    "shared": {
+      "default": true
+    },
+    "host_local": {},
+    "external_owned_prefixes": [],
+    "external_owned": {},
+    "retired": {}
+  }
+}

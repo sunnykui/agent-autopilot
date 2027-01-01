@@ -1,0 +1,7 @@
+{
+  "owner": 0,
+  "server": "replace-with-server-stable-id",
+  "devices": ["replace-with-client-stable-id"],
+  "allowed": ["请检查这份模拟材料的三个风险。", "只回三条风险"],
+  "public": false
+}
