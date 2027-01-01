@@ -157,7 +157,7 @@ class CommandDeckFlowTest(unittest.TestCase):
             self.store.publish_issue(thread["id"])
 
     def test_http_server_serves_obsidian_deck_and_thread_api(self) -> None:
-        server = DeckServer(("127.0.0.1", 0), self.store)
+        server = DeckServer(("127.0.0.1", 0), self.store, enable_gh_board=False)
         port = server.server_address[1]
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -190,6 +190,18 @@ class CommandDeckFlowTest(unittest.TestCase):
                 switched = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(switched["workflow"], "knowledge_card")
                 self.assertIn("知识卡摘要", switched["issue_body"])
+            proj_req = Request(
+                f"http://127.0.0.1:{port}/api/deck/threads/{created['id']}/project",
+                data=json.dumps({"project_key": "render-engine"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(proj_req, timeout=5) as resp:
+                retargeted = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(retargeted["repo_slug"], "org/render-engine")
+            with urlopen(f"http://127.0.0.1:{port}/api/deck/active-issues", timeout=5) as resp:
+                board = json.loads(resp.read().decode("utf-8"))
+                self.assertGreaterEqual(board["counts"]["total"], 1)
         finally:
             server.shutdown()
             server.server_close()

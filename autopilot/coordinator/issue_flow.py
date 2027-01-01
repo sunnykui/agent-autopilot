@@ -864,17 +864,32 @@ class CommandDeckStore:
 
         return self._append_clarification(thread, cleaned, now)
 
+    def set_project(self, thread_id: str, project_key: str) -> dict[str, Any]:
+        """Manually switch the target project before an Issue is created, refreshing context & privacy gate."""
+        thread = self.get_thread(thread_id)
+        if thread["issue_number"] is not None:
+            raise RuntimeError("Cannot change target project after a GitHub Issue has been created")
+        chosen = self.context.get_project(project_key)
+        if chosen is None:
+            raise ValueError(f"Unknown project key: {project_key}")
+        now = int(time.time())
+        return self._switch_project(thread, chosen, f"手动切换目标项目为 {chosen.repo_slug}", now)
+
     def _switch_project(
         self, thread: dict[str, Any], project: ProjectEntry, owner_text: str, now: int
     ) -> dict[str, Any]:
         first_owner = next((m["content"] for m in thread["messages"] if m["role"] == "owner"), thread["title"])
         related = self.context.match(project.key).related_pulse
-        raw_body = self._compose_issue_body(first_owner, project, related, [f"目标仓已确认为 {project.repo_slug}"])
+        workflow = str(thread.get("workflow") or "engineering_issue")
+        raw_body = self._compose_issue_body(
+            first_owner, project, related, [f"目标仓已确认为 {project.repo_slug}"], workflow=workflow
+        )
         privacy = sanitize_outbound(
             raw_body, target_visibility=project.visibility, extra_private_terms=self.private_terms
         )
         title = self._derive_title(first_owner, project)
-        reply_msg = f"目标仓库已锁定为 `{project.repo_slug}`，右侧 Issue 预览卡已刷新并就绪。"
+        labels = ["agent:auto"] if workflow == "engineering_issue" else [f"workflow:{workflow}"]
+        reply_msg = f"目标仓库已切换为 `{project.repo_slug}`，右侧预览卡与出口隐私阀已同步刷新。"
         with self._connect() as conn:
             conn.execute(
                 """
@@ -890,7 +905,7 @@ class CommandDeckStore:
                     project.visibility,
                     title,
                     privacy.sanitized_text,
-                    json.dumps(["agent:auto"], ensure_ascii=False),
+                    json.dumps(labels, ensure_ascii=False),
                     json.dumps(
                         {
                             "passed": privacy.passed,

@@ -77,7 +77,27 @@
   .proj-chip { font-size: 11.5px; color: var(--ink-soft); padding: 4px 9px; border-radius: 999px; background: var(--surface); border: 1px solid var(--hairline); }
 
   .stage { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--hairline); }
-  .stage-hero { padding: 20px 28px 15px; border-bottom: 1px solid var(--hairline); }
+  .stage-hero { padding: 16px 26px 14px; border-bottom: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 10px; }
+  .stage-tabs { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .tab-group { display: inline-flex; gap: 6px; padding: 3px; border-radius: 10px; background: var(--surface); border: 1px solid var(--hairline); }
+  .tab-btn { padding: 6px 12px; border-radius: 7px; font-size: 12.5px; color: var(--ink-muted); font-weight: 550; }
+  .tab-btn.active { background: var(--gold-soft); color: var(--gold); }
+  .board-view { flex: 1; overflow: auto; padding: 20px 26px; display: none; flex-direction: column; gap: 14px; }
+  .board-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .stat-card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 11px; padding: 12px 14px; display: grid; gap: 4px; }
+  .stat-num { font: 600 22px/1.1 var(--mono); color: var(--ink); }
+  .stat-lbl { font-size: 11.5px; color: var(--ink-muted); }
+  .issue-row-card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 12px; padding: 13px 15px; display: grid; gap: 7px; }
+  .issue-row-card:hover { border-color: var(--hairline-strong); }
+  .issue-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .issue-row-title { font-weight: 550; font-size: 13.5px; color: var(--ink); text-decoration: none; }
+  .issue-row-title:hover { color: var(--gold); }
+  .proj-select {
+    background: var(--bg); color: var(--gold); border: 1px solid var(--hairline-strong);
+    border-radius: 8px; padding: 5px 9px; font: 600 12px/1.2 var(--mono); max-width: 240px; cursor: pointer;
+  }
+  .proj-select:focus { outline: none; border-color: var(--gold); }
+  .proj-select:disabled { opacity: 0.65; cursor: default; }
   .stage-kicker { font: 500 11px/1 var(--mono); color: var(--gold); letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 8px; }
   .stage-title { font: 600 22px/1.3 var(--serif); margin: 0 0 6px; color: var(--ink); }
   .stage-desc { font-size: 13px; color: var(--ink-muted); margin: 0; }
@@ -184,12 +204,29 @@
 
   <main class="stage">
     <div class="stage-hero">
-      <div class="stage-kicker" id="kicker">统一自然入口 · 自动路由与多轮澄清</div>
-      <h1 class="stage-title" id="stageTitle">随口说一件事，自动定位仓库并生成可执行 Issue</h1>
-      <p class="stage-desc" id="stageDesc">左侧点选今日脉搏，或在下方直接输入需求、改口、暂停或恢复指令。</p>
+      <div class="stage-tabs">
+        <div class="tab-group">
+          <button class="tab-btn active" id="tabChat">统一对话工作台</button>
+          <button class="tab-btn" id="tabBoard">在途 Issue 看板 (<span id="boardBadge">0</span>)</button>
+        </div>
+        <button class="pill-btn" id="refreshBoardBtn" style="display:none">刷新实时状态</button>
+      </div>
+      <div id="chatHero">
+        <div class="stage-kicker" id="kicker">统一自然入口 · 自动路由与多轮澄清</div>
+        <h1 class="stage-title" id="stageTitle">随口说一件事，自动定位仓库并生成可执行 Issue</h1>
+        <p class="stage-desc" id="stageDesc">左侧点选今日脉搏，或在下方直接输入需求、改口、暂停或恢复指令。</p>
+      </div>
+    </div>
+    <div class="board-view" id="boardView">
+      <div class="board-stats">
+        <div class="stat-card"><span class="stat-num" id="stRunning" style="color:var(--sage)">0</span><span class="stat-lbl">执行中 / 自动队列</span></div>
+        <div class="stat-card"><span class="stat-num" id="stBlocked" style="color:var(--amber)">0</span><span class="stat-lbl">阻塞待确认</span></div>
+        <div class="stat-card"><span class="stat-num" id="stOpen" style="color:var(--sky)">0</span><span class="stat-lbl">其他进行中 / 草稿</span></div>
+      </div>
+      <div class="stack" id="boardList"></div>
     </div>
     <div class="thread" id="threadMessages"></div>
-    <div class="composer">
+    <div class="composer" id="composerWrap">
       <div class="composer-box">
         <textarea id="inputBox" placeholder="输入需求、粘贴 YouTube/X/公众号/小红书/抖音链接，或说“暂停” / “恢复”"></textarea>
         <button class="send-btn" id="sendBtn">发送</button>
@@ -204,7 +241,7 @@
       <div class="wf-bar" id="wfBar"></div>
       <div class="triage-bar" id="triageBar" style="display:none"></div>
       <div class="repo-row">
-        <span class="repo-slug" id="repoSlug">等待识别仓库</span>
+        <select class="proj-select" id="projectSelect" title="系统自动建议项目，可随时手动改选"></select>
         <span class="state-pill" id="statePill">空闲</span>
       </div>
       <div class="issue-title" id="issueTitle">新建会话后实时生成 Issue 预览</div>
@@ -222,7 +259,7 @@
 </div>
 
 <script>
-let state = { context: null, threads: [], summaries: [], activeThread: null, pendingPulseId: null };
+let state = { context: null, threads: [], summaries: [], board: null, activeTab: "chat", activeThread: null, pendingPulseId: null };
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -405,14 +442,86 @@ function renderThreads() {
   });
 }
 
+function populateProjectSelect(selectedKey, disabled) {
+  const sel = document.getElementById("projectSelect");
+  const projects = (state.context && state.context.projects) || [];
+  sel.innerHTML = "";
+  const emptyOpt = document.createElement("option");
+  emptyOpt.value = "";
+  emptyOpt.textContent = selectedKey ? "— 切换目标项目 —" : "待选目标项目（点击手选）";
+  sel.appendChild(emptyOpt);
+  projects.forEach(p => {
+    const opt = document.createElement("option");
+    opt.value = p.key;
+    opt.textContent = `${p.key} · ${p.repo_slug}`;
+    if (p.key === selectedKey) opt.selected = true;
+    sel.appendChild(opt);
+  });
+  sel.disabled = Boolean(disabled);
+}
+
+function renderBoard() {
+  const b = state.board || { counts: { total: 0, running: 0, blocked: 0, open: 0 }, items: [], warning: "" };
+  document.getElementById("boardBadge").textContent = String(b.counts.total || 0);
+  document.getElementById("stRunning").textContent = String(b.counts.running || 0);
+  document.getElementById("stBlocked").textContent = String(b.counts.blocked || 0);
+  document.getElementById("stOpen").textContent = String(b.counts.open || 0);
+  const list = document.getElementById("boardList");
+  list.innerHTML = "";
+  if (b.warning) {
+    const w = document.createElement("div");
+    w.className = "privacy-note blocked";
+    w.textContent = b.warning;
+    list.appendChild(w);
+  }
+  if (!b.items.length) {
+    const e = document.createElement("div");
+    e.className = "pulse-sub";
+    e.textContent = "当前没有进行中的 Issue。";
+    list.appendChild(e);
+    return;
+  }
+  b.items.forEach(it => {
+    const card = document.createElement("div");
+    card.className = "issue-row-card";
+    const badgeCls = it.status_code === "running" || it.status_code === "queued" ? "b-agent" : it.status_code === "blocked" ? "b-warn" : "b-chat";
+    const numTxt = it.number ? `#${it.number}` : "草稿";
+    const titleHtml = it.url
+      ? `<a class="issue-row-title" href="${escapeHtml(it.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(it.title)}</a>`
+      : `<span class="issue-row-title">${escapeHtml(it.title)}</span>`;
+    const tags = (it.labels || []).slice(0, 5).map(l => `<span class="label-tag${l === "agent:auto" ? " auto" : ""}">${escapeHtml(l)}</span>`).join("");
+    card.innerHTML = `
+      <div class="issue-row-top">
+        <span class="repo-slug">${escapeHtml(it.repo)} ${escapeHtml(numTxt)}</span>
+        <span class="badge ${badgeCls}">${escapeHtml(it.status_label)}</span>
+      </div>
+      ${titleHtml}
+      <div class="issue-meta">${tags}</div>
+    `;
+    list.appendChild(card);
+  });
+}
+
+function setActiveTab(tab) {
+  state.activeTab = tab;
+  const isBoard = tab === "board";
+  document.getElementById("tabChat").classList.toggle("active", !isBoard);
+  document.getElementById("tabBoard").classList.toggle("active", isBoard);
+  document.getElementById("chatHero").style.display = isBoard ? "none" : "block";
+  document.getElementById("threadMessages").style.display = isBoard ? "none" : "flex";
+  document.getElementById("composerWrap").style.display = isBoard ? "none" : "block";
+  document.getElementById("boardView").style.display = isBoard ? "flex" : "none";
+  document.getElementById("refreshBoardBtn").style.display = isBoard ? "inline-block" : "none";
+}
+
 function renderActive() {
   const t = state.activeThread;
   const msgsEl = document.getElementById("threadMessages");
   msgsEl.innerHTML = "";
   if (!t) {
     renderWorkflowBar("engineering_issue");
+    populateProjectSelect("", true);
     document.getElementById("stageTitle").textContent = "随口说一件事，自动定位仓库并生成可执行 Issue";
-    document.getElementById("repoSlug").textContent = "等待识别仓库";
     document.getElementById("issueNum").textContent = "未建单";
     document.getElementById("issueTitle").textContent = "新建会话后实时生成 Issue 预览";
     document.getElementById("issueLabels").innerHTML = "";
@@ -425,8 +534,8 @@ function renderActive() {
     return;
   }
   renderWorkflowBar(t.workflow || "engineering_issue");
+  populateProjectSelect(t.project_key || "", Boolean(t.issue_number));
   document.getElementById("stageTitle").textContent = t.title;
-  document.getElementById("repoSlug").textContent = t.repo_slug;
   document.getElementById("issueNum").textContent = t.issue_number
     ? `#${t.issue_number}`
     : t.status === "context_only"
@@ -549,6 +658,13 @@ async function sendReply(text, choiceId) {
   } catch (e) { setError(e.message); }
 }
 
+async function refreshBoard(force) {
+  try {
+    state.board = await api("/api/deck/active-issues" + (force ? "?refresh=1" : ""));
+    renderBoard();
+  } catch (e) { setError(e.message); }
+}
+
 async function refreshThreads() {
   const [data, sumData] = await Promise.all([api("/api/deck/threads"), api("/api/deck/summaries")]);
   state.threads = data.threads || [];
@@ -562,6 +678,7 @@ async function refreshThreads() {
   renderSummaries();
   renderThreads();
   renderActive();
+  refreshBoard(false);
 }
 
 document.getElementById("sendBtn").onclick = () => {
@@ -571,7 +688,23 @@ document.getElementById("sendBtn").onclick = () => {
   box.value = "";
   sendReply(txt, null);
 };
-document.getElementById("newThreadBtn").onclick = () => { state.activeThread = null; renderActive(); renderThreads(); };
+document.getElementById("tabChat").onclick = () => setActiveTab("chat");
+document.getElementById("tabBoard").onclick = () => { setActiveTab("board"); refreshBoard(false); };
+document.getElementById("refreshBoardBtn").onclick = () => refreshBoard(true);
+document.getElementById("projectSelect").onchange = async (ev) => {
+  const key = ev.target.value;
+  if (!state.activeThread || !key || key === state.activeThread.project_key) return;
+  setError("");
+  try {
+    state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/project`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ project_key: key }),
+    });
+    await refreshThreads();
+  } catch (e) { setError(e.message); }
+};
+document.getElementById("newThreadBtn").onclick = () => { setActiveTab("chat"); state.activeThread = null; renderActive(); renderThreads(); };
 document.getElementById("publishBtn").onclick = async () => {
   if (!state.activeThread) return;
   setError("");
