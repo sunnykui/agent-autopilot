@@ -59,6 +59,7 @@
   .app {
     display: grid;
     grid-template-columns: 208px minmax(340px, 0.88fr) minmax(440px, 1.12fr);
+    grid-template-rows: minmax(0, 1fr);
     height: 100vh;
     overflow: hidden;
   }
@@ -69,7 +70,7 @@
     border-right: 1px solid var(--line);
     padding: 15px 10px;
     display: flex; flex-direction: column; gap: 16px;
-    min-width: 0;
+    min-width: 0; min-height: 0; height: 100%; overflow-y: auto;
   }
   .brand { display: flex; align-items: center; justify-content: space-between; padding: 3px 9px; }
   .brand-left { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 14px; letter-spacing: -0.01em; }
@@ -119,7 +120,7 @@
   .queue {
     background: var(--bg-1);
     border-right: 1px solid var(--line);
-    display: flex; flex-direction: column; min-width: 0;
+    display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden;
   }
   .queue-head {
     min-height: 50px; padding: 8px 16px;
@@ -170,12 +171,19 @@
   /* Right Focused Decision Inspector */
   .detail {
     background: var(--bg-0);
-    display: flex; flex-direction: column; min-width: 0;
+    display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden;
   }
   .detail-head {
-    height: 50px; padding: 0 24px;
+    height: 50px; flex-shrink: 0; padding: 0 24px;
     border-bottom: 1px solid var(--line);
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .mode-pill {
+    font: 500 10.5px/1 var(--mono); padding: 4px 8px; border-radius: 5px; flex-shrink: 0;
+    background: var(--bug-bg); color: var(--bug); border: 1px solid rgba(245, 158, 11, 0.28);
+  }
+  .mode-pill.live {
+    background: var(--ok-bg); color: var(--ok); border-color: rgba(52, 211, 153, 0.28);
   }
   .breadcrumb { font: 500 12px/1 var(--mono); color: var(--ink-3); display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
   .breadcrumb strong { color: var(--ink-1); font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -196,6 +204,13 @@
   .triage-strip b { color: var(--ink-1); font-weight: 600; }
 
   .doc-title { font-size: 19px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.35; margin: 0; color: var(--ink-1); }
+  .doc-title-input {
+    width: 100%; background: transparent; border: 1px solid transparent; border-radius: 7px;
+    padding: 4px 7px; margin: -4px -7px; font-size: 19px; font-weight: 650; letter-spacing: -0.02em;
+    line-height: 1.35; color: var(--ink-1); outline: none; transition: 0.12s;
+  }
+  .doc-title-input:hover { border-color: var(--line); background: var(--bg-1); }
+  .doc-title-input:focus { border-color: var(--line-strong); background: var(--bg-1); }
 
   .source-quote {
     padding: 13px 15px; border-radius: 9px;
@@ -254,9 +269,12 @@
 
   /* Sticky Bottom Action Dock */
   .action-dock {
-    padding: 13px 24px;
+    padding: 11px 24px 13px; flex-shrink: 0;
     border-top: 1px solid var(--line);
     background: var(--bg-1);
+    display: grid; gap: 9px;
+  }
+  .dock-bottom {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   }
   .btn-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -301,6 +319,8 @@
     box-shadow: 0 12px 32px rgba(0,0,0,0.45); font-size: 12.5px; z-index: 60;
   }
   .toast.show { display: flex; }
+  .undo-link { color: var(--info); font-weight: 600; padding: 2px 6px; border-radius: 5px; }
+  .undo-link:hover { background: rgba(96, 165, 250, 0.14); }
   .empty { padding: 64px 24px; text-align: center; color: var(--ink-3); display: grid; gap: 6px; }
   .empty strong { color: var(--ink-1); font-size: 14.5px; }
 
@@ -352,7 +372,10 @@
   <main class="detail">
     <div class="detail-head">
       <div class="breadcrumb"><span id="bcSource">Steward</span><span>/</span><strong id="bcTarget">等待选择</strong></div>
-      <span class="queue-sub" id="bcTime"></span>
+      <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
+        <span class="queue-sub" id="bcTime"></span>
+        <span class="mode-pill" id="ghModePill">沙盒演练（不写 GitHub）</span>
+      </div>
     </div>
     <div class="detail-body" id="detailBody"></div>
     <div class="action-dock" id="actionDock"></div>
@@ -379,8 +402,9 @@
     <div class="modal-head"><span>键盘快捷键（Linear / Superhuman 极速流）</span><span class="kbd">ESC</span></div>
     <div class="modal-body" style="font-size:13px;color:var(--ink-2)">
       <div><span class="kbd">J</span> / <span class="kbd">K</span> 或 <span class="kbd">↑</span> / <span class="kbd">↓</span> — 上下切换队列条目</div>
-      <div><span class="kbd">1</span> — 确认创建 GitHub Issue（走出口隐私阀）</div>
-      <div><span class="kbd">E</span> — 无需建单，归档进上下文总结并从队列消隐</div>
+      <div><span class="kbd">1</span> — 工程流创建 GitHub Issue / 内容与知识流保存至私库草稿箱</div>
+      <div><span class="kbd">E</span> — 无需建单，归档进上下文总结并回流每日脉搏</div>
+      <div><span class="kbd">Z</span> — 一键撤回刚刚归档或保存的条目</div>
       <div><span class="kbd">⌘K</span> 或 <span class="kbd">/</span> — 打开全局新建 / 贴链接指令框</div>
       <div><span class="kbd">O</span> / <span class="kbd">C</span> — 在途 Issue 视图中打开 GitHub / 复制链接</div>
       <div><span class="kbd">?</span> — 显示或关闭此帮助</div>
@@ -388,7 +412,7 @@
   </div>
 </div>
 
-<div class="toast" id="toast"><span id="toastMsg"></span></div>
+<div class="toast" id="toast"><span id="toastMsg"></span><button class="undo-link" id="toastUndoBtn" style="display:none">撤回 (Z)</button></div>
 
 <script>
 const WORKFLOWS = [
@@ -407,6 +431,7 @@ let state = {
   summaries: [],
   board: { counts: { total: 0, running: 0, blocked: 0, open: 0 }, items: [], warning: "" },
   activeThread: null,
+  lastUndoThreadId: null,
   busy: false,
 };
 
@@ -477,11 +502,18 @@ function formatShortTime(raw) {
 }
 
 let toastTimer;
-function showToast(msg) {
+function showToast(msg, undoThreadId) {
   document.getElementById("toastMsg").textContent = msg;
+  const undoBtn = document.getElementById("toastUndoBtn");
+  if (undoThreadId) {
+    state.lastUndoThreadId = undoThreadId;
+    undoBtn.style.display = "inline-block";
+  } else {
+    undoBtn.style.display = "none";
+  }
   document.getElementById("toast").classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => document.getElementById("toast").classList.remove("show"), 3200);
+  toastTimer = setTimeout(() => document.getElementById("toast").classList.remove("show"), 4800);
 }
 
 function buildTriageQueue() {
@@ -595,6 +627,10 @@ function renderNavAndQueue() {
   document.getElementById("contextStatus").innerHTML = ctx.connected
     ? `<span class="dot"></span>${ctx.project_count} 个真实仓库 · 同步 ${formatShortTime(ctx.pulse_updated_at) || "就绪"}`
     : `<span class="dot warn"></span>离线模式（未挂载私库）`;
+  const modePill = document.getElementById("ghModePill");
+  modePill.className = "mode-pill" + (ctx.live_gh ? " live" : "");
+  modePill.textContent = ctx.live_gh ? "● GitHub 实发已启用" : "沙盒演练（不写 GitHub）";
+  window.history.replaceState(null, "", `#view=${state.view}`);
 
   ["triage", "active", "archive"].forEach(v => {
     document.getElementById("nav-" + v).classList.toggle("active", state.view === v);
@@ -706,7 +742,7 @@ function renderDetail(item) {
       btns += `<button class="btn-ghost" onclick="transitionState('${linkedThread.id}','paused')">挂起暂停</button>`;
       btns += `<button class="btn-ghost" onclick="transitionState('${linkedThread.id}','active')">恢复执行</button>`;
     }
-    dock.innerHTML = `<div class="btn-group">${btns}</div><div class="hint-keys"><span>J / K 切换</span></div>`;
+    dock.innerHTML = `<div class="dock-bottom"><div class="btn-group">${btns}</div><div class="hint-keys"><span>J / K 切换</span></div></div>`;
     return;
   }
 
@@ -724,7 +760,7 @@ function renderDetail(item) {
       </div>
     `;
     dock.innerHTML = t
-      ? `<div class="btn-group"><button class="btn-ghost" onclick="reopenAsIssue('${t.id}')">反悔：重新转为工程 Issue</button></div><div class="hint-keys"><span>已归档</span></div>`
+      ? `<div class="dock-bottom"><div class="btn-group"><button class="btn-ghost" onclick="reopenAsIssue('${t.id}')">反悔：重新转为工程 Issue</button></div><div class="hint-keys"><span>已归档</span></div></div>`
       : "";
     return;
   }
@@ -747,11 +783,13 @@ function renderDetail(item) {
       <div class="queue-sub">点击下方动作或按快捷键，系统会自动完成分诊、项目路由与隐私阀检查。</div>
     `;
     dock.innerHTML = `
-      <div class="btn-group">
-        <button class="btn-main" onclick="quickTriage('issue')">进入建单预览 <span class="kbd">1</span></button>
-        <button class="btn-ghost" onclick="quickTriage('archive')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+      <div class="dock-bottom">
+        <div class="btn-group">
+          <button class="btn-main" onclick="quickTriage('issue')">进入建单预览 <span class="kbd">1</span></button>
+          <button class="btn-ghost" onclick="quickTriage('archive')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+        </div>
+        <div class="hint-keys"><span>J / K 切换</span><span>⌘K 新建</span></div>
       </div>
-      <div class="hint-keys"><span>J / K 切换</span><span>⌘K 新建</span></div>
     `;
     return;
   }
@@ -769,39 +807,58 @@ function renderDetail(item) {
     `<button class="wf-pill ${t.workflow === k ? "active" : ""}" onclick="changeWorkflow('${t.id}','${k}')">${lbl}</button>`
   ).join("");
 
+  const isEng = t.workflow === "engineering_issue";
   body.innerHTML = `
     <div class="triage-strip ${triage.kind === "bug_or_task" ? "bug" : triage.kind === "normal_chat" ? "ok" : ""}">
       <span><b>${escapeHtml(triage.label || "待决策")}</b>${triage.reason ? " · " + escapeHtml(triage.reason) : ""}</span>
     </div>
-    <h1 class="doc-title">${escapeHtml(t.title)}</h1>
+    <input class="doc-title-input" value="${escapeHtml(t.title)}" title="点击可直接修改标题，回车或失焦自动保存"
+      onchange="saveTitle('${t.id}', this.value)" onkeydown="if(event.key==='Enter'){this.blur()}" />
     <div class="source-quote">
       <div class="source-meta"><span>原始上下文</span><span>${escapeHtml(t.id)}</span></div>
       <div class="source-text">${formatInline(origMsg)}</div>
     </div>
     <div class="prop-grid">
-      <div class="prop-k">目标仓库</div>
+      <div class="prop-k">${isEng ? "目标仓库" : "关联项目（可选）"}</div>
       <div><select class="prop-select" onchange="changeProject('${t.id}', this.value)">${buildGroupedProjectOptions(t.project_key)}</select></div>
       <div class="prop-k">处理路径</div>
       <div class="wf-pills">${wfHtml}</div>
     </div>
     <div class="md-card">${renderRichMarkdown(t.issue_body)}</div>
     <div class="privacy-line ${privOk ? "" : "blocked"}">
-      ${privOk ? "● 出口隐私阀已通过（已脱敏本地路径与凭据 · 建单为唯一不可逆外发动作）" : "● 出口隐私阀拦截：" + escapeHtml((t.privacy.blocked_reasons || []).join(", "))}
+      ${privOk ? "● 出口隐私阀已通过（已脱敏本地路径与凭据）" : "● 出口隐私阀拦截：" + escapeHtml((t.privacy.blocked_reasons || []).join(", "))}
     </div>
+  `;
+
+  const steerHtml = `
     <div class="steer-row">
       <input id="steerInput" placeholder="补充验收标准、纠正方向，或输入“不用建单”回车执行…" onkeydown="if(event.key==='Enter'){submitSteer('${t.id}')}" />
       <button class="steer-send" onclick="submitSteer('${t.id}')">补充</button>
     </div>
   `;
 
-  const canPublish = Boolean(t.project_key) && t.repo_slug !== "unassigned" && privOk && !t.issue_number;
-  dock.innerHTML = `
-    <div class="btn-group">
-      <button class="btn-main" ${canPublish ? "" : "disabled"} onclick="publishThread('${t.id}')">确认创建 GitHub Issue <span class="kbd">1</span></button>
-      <button class="btn-ghost" onclick="archiveThread('${t.id}')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
-    </div>
-    <div class="hint-keys"><span>J / K 切换</span><span>⌘K 新建</span></div>
-  `;
+  if (isEng) {
+    const canPublish = Boolean(t.project_key) && t.repo_slug !== "unassigned" && privOk && !t.issue_number;
+    dock.innerHTML = steerHtml + `
+      <div class="dock-bottom">
+        <div class="btn-group">
+          <button class="btn-main" ${canPublish ? "" : "disabled"} onclick="publishThread('${t.id}')">确认创建 GitHub Issue <span class="kbd">1</span></button>
+          <button class="btn-ghost" onclick="archiveThread('${t.id}')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+        </div>
+        <div class="hint-keys"><span>J / K 切换</span><span>Z 撤回</span></div>
+      </div>
+    `;
+  } else {
+    dock.innerHTML = steerHtml + `
+      <div class="dock-bottom">
+        <div class="btn-group">
+          <button class="btn-main" onclick="saveArtifact('${t.id}')">保存至私库草稿箱 <span class="kbd">1</span></button>
+          <button class="btn-ghost" onclick="archiveThread('${t.id}')">仅归档上下文摘要 <span class="kbd">E</span></button>
+        </div>
+        <div class="hint-keys"><span>J / K 切换</span><span>Z 撤回</span></div>
+      </div>
+    `;
+  }
 }
 
 async function quickTriage(mode) {
@@ -820,8 +877,42 @@ async function quickTriage(mode) {
   }
   if (row.rowType === "thread") {
     if (mode === "archive") await archiveThread(row.thread.id);
+    else if (row.thread.workflow !== "engineering_issue") await saveArtifact(row.thread.id);
     else await publishThread(row.thread.id);
   }
+}
+
+async function saveTitle(tid, title) {
+  if (!title.trim()) return;
+  try {
+    const updated = await api(`/api/deck/threads/${tid}/title`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }),
+    });
+    state.activeThread = updated;
+    showToast("标题已更新");
+    await refreshAll(false, tid);
+  } catch (e) { showToast(e.message); }
+}
+
+async function saveArtifact(tid) {
+  try {
+    const saved = await api(`/api/deck/threads/${tid}/save-artifact`, { method: "POST", body: "{}" });
+    showToast(`已保存至私库草稿箱（${saved.workflow}）`, tid);
+    await refreshAll(false, null);
+  } catch (e) { showToast(e.message); }
+}
+
+async function undoLastAction() {
+  const tid = state.lastUndoThreadId;
+  if (!tid) return;
+  state.lastUndoThreadId = null;
+  try {
+    await api(`/api/deck/threads/${tid}/unarchive`, { method: "POST", body: "{}" });
+    document.getElementById("toast").classList.remove("show");
+    state.view = "triage";
+    await refreshAll(false, tid);
+    showToast("已撤回并恢复至待分诊队列");
+  } catch (e) { showToast(e.message); }
 }
 
 async function changeProject(tid, key) {
@@ -874,16 +965,16 @@ async function archiveThread(tid) {
     await api(`/api/deck/threads/${tid}/archive`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
     });
-    showToast("已归档进上下文总结，并从待分诊队列移除");
+    showToast("已归档进上下文总结并回流私库", tid);
     await refreshAll(false, null);
   } catch (e) { showToast(e.message); }
 }
 
 async function reopenAsIssue(tid) {
-  await changeWorkflow(tid, "engineering_issue");
+  await api(`/api/deck/threads/${tid}/unarchive`, { method: "POST", body: "{}" });
   state.view = "triage";
   await refreshAll(false, tid);
-  showToast("已重新转为工程 Issue 草稿");
+  showToast("已恢复至待分诊队列");
 }
 
 async function transitionState(tid, action) {
@@ -980,12 +1071,17 @@ document.getElementById("themeToggleBtn").onclick = () => {
   applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
 };
 
+document.getElementById("toastUndoBtn").onclick = undoLastAction;
+const initHash = window.location.hash.match(/view=(triage|active|archive)/);
+if (initHash) state.view = initHash[1];
+
 // Keyboard Shortcuts (Linear / Superhuman flow)
 window.addEventListener("keydown", e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); return; }
   if (e.key === "Escape") { closeModals(); return; }
   const tag = e.target.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  if (e.key === "z" || e.key === "Z") { undoLastAction(); return; }
   const list = getVisibleList();
   if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); state.idx = Math.min(list.length - 1, state.idx + 1); renderNavAndQueue(); }
   else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); state.idx = Math.max(0, state.idx - 1); renderNavAndQueue(); }

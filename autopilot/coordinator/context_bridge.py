@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -89,21 +90,42 @@ class ContextBridge:
         pulse_items: tuple[PulseItem, ...] = (),
         pulse_updated_at: str = "",
         source_root: Path | None = None,
+        live_pulse_path: Path | None = None,
+        mtimes: tuple[int, int, int] = (0, 0, 0),
     ) -> None:
         self.projects = projects
         self.pulse_items = pulse_items
         self.pulse_updated_at = pulse_updated_at
         self.source_root = source_root
+        self.live_pulse_path = live_pulse_path
+        self._mtimes = mtimes
+        self._lock = threading.Lock()
         self._by_key = {p.key: p for p in projects}
 
+    @staticmethod
+    def _file_mtime_ns(path: Path | None) -> int:
+        if path is None:
+            return 0
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return 0
+
     @classmethod
-    def load(cls, root: Path | None) -> ContextBridge:
+    def load(cls, root: Path | None, *, live_pulse_path: Path | None = None) -> ContextBridge:
         if root is None:
-            return cls()
+            return cls(live_pulse_path=live_pulse_path)
         resolved = root.resolve()
+        resolved_live = live_pulse_path.resolve() if live_pulse_path is not None else None
         catalog_path = resolved / "projects/catalog.json"
+        latest_path = resolved / "pulse/latest.json"
+        mtimes = (
+            cls._file_mtime_ns(catalog_path),
+            cls._file_mtime_ns(latest_path),
+            cls._file_mtime_ns(resolved_live),
+        )
         if not catalog_path.is_file():
-            return cls(source_root=resolved)
+            return cls(source_root=resolved, live_pulse_path=resolved_live, mtimes=mtimes)
 
         host_origins = cls._load_host_origins(resolved / "projects/hosts")
         raw_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
@@ -136,13 +158,45 @@ class ContextBridge:
                     )
                 )
 
-        pulse_items, updated_at = cls._load_pulse(resolved / "pulse/latest.json")
+        repo_pulse, repo_updated = cls._load_pulse(latest_path)
+        live_pulse, live_updated = cls._load_pulse(resolved_live) if resolved_live is not None else ((), "")
+        merged_pulse: list[PulseItem] = []
+        seen_ids: set[str] = set()
+        for item in (*live_pulse, *repo_pulse):
+            if item.item_id not in seen_ids:
+                seen_ids.add(item.item_id)
+                merged_pulse.append(item)
+        updated_at = max(live_updated, repo_updated)
         return cls(
             projects=tuple(entries),
-            pulse_items=pulse_items,
+            pulse_items=tuple(merged_pulse),
             pulse_updated_at=updated_at,
             source_root=resolved,
+            live_pulse_path=resolved_live,
+            mtimes=mtimes,
         )
+
+    def reload_if_changed(self) -> bool:
+        """Hot-reload catalog and pulse JSON files when their disk mtime changes."""
+        if self.source_root is None:
+            return False
+        current = (
+            self._file_mtime_ns(self.source_root / "projects/catalog.json"),
+            self._file_mtime_ns(self.source_root / "pulse/latest.json"),
+            self._file_mtime_ns(self.live_pulse_path),
+        )
+        if current == self._mtimes:
+            return False
+        with self._lock:
+            if current == self._mtimes:
+                return False
+            fresh = self.load(self.source_root, live_pulse_path=self.live_pulse_path)
+            self.projects = fresh.projects
+            self.pulse_items = fresh.pulse_items
+            self.pulse_updated_at = fresh.pulse_updated_at
+            self._by_key = fresh._by_key
+            self._mtimes = fresh._mtimes
+            return True
 
     @staticmethod
     def _load_host_origins(hosts_dir: Path) -> dict[str, str]:

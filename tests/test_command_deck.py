@@ -268,6 +268,77 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertEqual(route.status, "ambiguous")
         self.assertEqual([c.key for c in route.candidates], ["suite-api", "suite-web"])
 
+    def test_hot_reload_negated_triage_url_ingest_artifact_save_and_undo(self) -> None:
+        # 1. Negated phrase ("没问题") must NOT be misclassified as a bug
+        ok_msg = self.store.create_thread("计费后端灰度我核对过了，一切正常没问题")
+        self.assertEqual(ok_msg["triage"]["kind"], "normal_chat")
+        self.assertFalse(ok_msg["triage"]["needs_issue"])
+
+        # 2. Hot reload picks up updated pulse/latest.json + live_pulse_path without restarting
+        live_pulse = self.base / "pulse-live.json"
+        live_pulse.write_text(
+            json.dumps(
+                {
+                    "updated_at": "2027-01-01T14:00:00Z",
+                    "items": [{"id": "live-99", "kind": "feed", "title": "Hot item", "summary": "Live update"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        bridge = ContextBridge.load(self.brain, live_pulse_path=live_pulse)
+        self.assertEqual(bridge.pulse_items[0].item_id, "live-99")
+        live_pulse.write_text(
+            json.dumps(
+                {
+                    "updated_at": "2027-01-01T16:00:00Z",
+                    "items": [
+                        {"id": "live-100", "kind": "feed", "title": "Newer hot item", "summary": "Hot reloaded"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.assertTrue(bridge.reload_if_changed())
+        self.assertEqual(bridge.pulse_items[0].item_id, "live-100")
+
+        # 3. URL ingestor + local artifact save + summary sink feedback + Undo (unarchive)
+        sink = self.base / "deck-summaries.jsonl"
+        drafts = self.base / "drafts"
+        custom_store = CommandDeckStore(
+            self.base / "state2",
+            bridge,
+            url_ingestor=lambda u: {
+                "title": "Real Extracted Video Title",
+                "summary": "Full transcript summary of the video.",
+                "coverage": "subtitles_only",
+                "extractor": "yt-dlp",
+                "recommended_workflow": "video_recipe",
+            }
+            if "youtu.be" in u
+            else None,
+            summary_sink_path=sink,
+            artifact_dir=drafts,
+        )
+        ingested = custom_store.create_thread("https://youtu.be/real999", pulse_id="live-100")
+        self.assertIn("Real Extracted Video Title", ingested["title"])
+        self.assertIn("subtitles_only", ingested["issue_body"])
+        self.assertEqual(ingested["workflow"], "video_recipe")
+
+        renamed = custom_store.set_title(ingested["id"], "自定义拆解标题：前 3 秒钩子")
+        self.assertEqual(renamed["title"], "自定义拆解标题：前 3 秒钩子")
+
+        saved = custom_store.save_local_artifact(ingested["id"])
+        self.assertEqual(saved["status"], "artifact_saved")
+        self.assertTrue(Path(saved["artifact_path"]).is_file())
+        self.assertIn("live-100", custom_store.handled_pulse_ids())
+        self.assertTrue(sink.is_file() and "artifact_saved" in sink.read_text(encoding="utf-8"))
+
+        undone = custom_store.unarchive_thread(ingested["id"])
+        self.assertEqual(undone["status"], "preview_ready")
+        self.assertEqual(undone["workflow"], "video_recipe")
+        self.assertNotIn("live-100", custom_store.handled_pulse_ids())
+        self.assertIn("unarchived", sink.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

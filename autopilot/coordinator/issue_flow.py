@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -37,6 +38,7 @@ _BUG_SIGNAL_RE = re.compile(
     r"(bug|报错|黑屏|崩溃|异常|失败|卡死|超时|漏了|有些问题|不对|修复|排查|消耗|缓存复用|打不开|crash|error|fix)",
     re.I,
 )
+_NEGATED_OK_RE = re.compile(r"(没问题|没有问题|无问题|无异常|已修复|处理干净了|一切正常|不用修)", re.I)
 _CHAT_SIGNAL_RE = re.compile(
     r"(用了吗|记得提交|新鲜事|同步一下|辛苦|收到|好的|谢谢|求互动|周报|日历|有空吗|问一下|怎么看)",
     re.I,
@@ -45,11 +47,13 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 _AT_TAG_RE = re.compile(r"<at\b[^>]*>(.*?)</at>", re.I | re.S)
 _AT_ALL_RE = re.compile(r"@_all\b", re.I)
 _IMG_TOKEN_RE = re.compile(r"!\[[^\]]*\]\((?:img_v\d+[^)]*)\)")
+_CARD_TAG_RE = re.compile(r'<card\b[^>]*?(?:title="([^"]*)")?[^>]*/?>|</card>', re.I)
+_FILE_TAG_RE = re.compile(r'<file\b[^>]*?(?:name="([^"]*)")?[^>]*/?>|</file>', re.I)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 
 
 def clean_intake_text(text: str) -> str:
-    """Normalize raw IM/Markdown markup (<at>, ![Image](img_v3_...), duplicate [url](url)) into readable text."""
+    """Normalize raw IM/Markdown markup (<at>, <card>, <file>, ![Image](img_v3_...), duplicate [url](url))."""
     def _at(m: re.Match[str]) -> str:
         inner = m.group(1).strip()
         if inner:
@@ -63,8 +67,18 @@ def clean_intake_text(text: str) -> str:
             return url
         return f"{label} ({url})"
 
+    def _card(m: re.Match[str]) -> str:
+        return "" if m.group(0).lower() == "</card>" else (m.group(1) or "").strip()
+
+    def _file(m: re.Match[str]) -> str:
+        if m.group(0).lower() == "</file>":
+            return ""
+        return f"[文件: {m.group(1).strip()}]" if m.group(1) else "[文件]"
+
     cleaned = _AT_TAG_RE.sub(_at, text)
     cleaned = _AT_ALL_RE.sub("@所有人", cleaned)
+    cleaned = _CARD_TAG_RE.sub(_card, cleaned)
+    cleaned = _FILE_TAG_RE.sub(_file, cleaned)
     cleaned = _IMG_TOKEN_RE.sub("[图片]", cleaned)
     cleaned = _MD_LINK_RE.sub(_link, cleaned)
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
@@ -138,6 +152,36 @@ class TriageResult:
 
 
 TriageClassifier = Callable[[str], TriageResult | None]
+UrlIngestor = Callable[[str], dict[str, Any] | None]
+
+
+def make_script_url_ingestor(script_path: Path, *, python_bin: str = "python3", timeout: int = 25) -> UrlIngestor:
+    """Invoke an external SourceIngest CLI (e.g. me-context/scripts/source_ingest.py --no-store)."""
+    resolved = script_path.resolve()
+
+    def _ingest(url: str) -> dict[str, Any] | None:
+        if not resolved.is_file():
+            return None
+        try:
+            proc = subprocess.run(
+                [python_bin, "-IB", str(resolved), "--no-store", url],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    return _ingest
 
 
 def make_openai_triage_classifier(
@@ -206,7 +250,8 @@ def triage_intake(text: str, *, classifier: TriageClassifier | None = None) -> T
         llm_result = classifier(cleaned)
         if llm_result is not None:
             return llm_result
-    if _BUG_SIGNAL_RE.search(cleaned):
+    stripped_negations = _NEGATED_OK_RE.sub(" ", cleaned)
+    if _BUG_SIGNAL_RE.search(stripped_negations):
         return TriageResult(
             "bug_or_task",
             "疑似 Bug / 工程任务",
@@ -222,14 +267,16 @@ def triage_intake(text: str, *, classifier: TriageClassifier | None = None) -> T
             "包含外部参考链接，建议沉淀为知识卡或创作素材",
             "heuristic",
         )
-    if _CHAT_SIGNAL_RE.search(cleaned) or (
-        len(cleaned) < 42 and ("?" in cleaned or "？" in cleaned or "了吗" in cleaned)
+    if (
+        _NEGATED_OK_RE.search(cleaned)
+        or _CHAT_SIGNAL_RE.search(cleaned)
+        or (len(cleaned) < 42 and ("?" in cleaned or "？" in cleaned or "了吗" in cleaned))
     ):
         return TriageResult(
             "normal_chat",
             "正常沟通 · 无需建单",
             False,
-            "属于同事问询或日常提醒，建议仅归档进上下文总结",
+            "属于同事问询、状态确认或日常提醒，建议仅归档进上下文总结",
             "heuristic",
         )
     return TriageResult(
@@ -437,6 +484,9 @@ class CommandDeckStore:
         *,
         private_terms: tuple[str, ...] = (),
         triage_classifier: TriageClassifier | None = None,
+        url_ingestor: UrlIngestor | None = None,
+        summary_sink_path: Path | None = None,
+        artifact_dir: Path | None = None,
     ) -> None:
         self.state_dir = state_dir.resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -445,6 +495,9 @@ class CommandDeckStore:
         self.context = context
         self.backend: IssueBackend = backend or DryRunIssueBackend()
         self.private_terms = private_terms
+        self.url_ingestor = url_ingestor
+        self.summary_sink_path = summary_sink_path.resolve() if summary_sink_path is not None else None
+        self.artifact_dir = artifact_dir.resolve() if artifact_dir is not None else (self.state_dir / "drafts")
         if triage_classifier is not None:
             self.triage_classifier: TriageClassifier | None = triage_classifier
         else:
@@ -512,11 +565,50 @@ class CommandDeckStore:
                 conn.execute("ALTER TABLE threads ADD COLUMN triage_json TEXT NOT NULL DEFAULT '{}'")
             if "pulse_id" not in cols:
                 conn.execute("ALTER TABLE threads ADD COLUMN pulse_id TEXT NOT NULL DEFAULT ''")
+            if "artifact_path" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN artifact_path TEXT NOT NULL DEFAULT ''")
 
     def _next_id(self, conn: sqlite3.Connection) -> str:
-        row = conn.execute("SELECT COUNT(*) AS n FROM threads").fetchone()
-        count = int(row["n"]) if row else 0
-        return f"D-{count + 1:05d}"
+        row = conn.execute(
+            "SELECT COALESCE(MAX(CAST(SUBSTR(id, 3) AS INTEGER)), 0) AS n FROM threads WHERE id LIKE 'D-%'"
+        ).fetchone()
+        max_num = int(row["n"]) if row else 0
+        return f"D-{max_num + 1:05d}"
+
+    def _emit_summary_sink(self, record: dict[str, Any]) -> None:
+        if self.summary_sink_path is None:
+            return
+        self.summary_sink_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self.summary_sink_path.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def backfill_summary_sink(self) -> int:
+        """Sync any existing archived summaries into summary_sink_path if missing."""
+        if self.summary_sink_path is None:
+            return 0
+        existing_ids: set[str] = set()
+        if self.summary_sink_path.is_file():
+            for line in self.summary_sink_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    existing_ids.add(str(json.loads(line).get("thread_id") or ""))
+                except ValueError:
+                    continue
+        written = 0
+        for row in reversed(self.list_context_summaries(limit=200)):
+            if row["thread_id"] not in existing_ids:
+                self._emit_summary_sink(
+                    {
+                        "thread_id": row["thread_id"],
+                        "action": "archived",
+                        "kind": row["triage_kind"],
+                        "project_key": row["project_key"],
+                        "title": row["title"],
+                        "summary": row["summary"],
+                        "updated_at": row["created_at"],
+                    }
+                )
+                written += 1
+        return written
 
     def _compose_issue_body(
         self,
@@ -636,9 +728,25 @@ class CommandDeckStore:
             raise ValueError("input text must not be empty")
         now = int(time.time())
         pulse_item = self.context.get_pulse(pulse_id) if pulse_id else None
+        urls = _URL_RE.findall(cleaned)
+        ingested_card: dict[str, Any] | None = None
+        if urls and self.url_ingestor is not None:
+            ingested_card = self.url_ingestor(urls[0])
+        extra_notes: list[str] = []
+        if ingested_card:
+            ing_title = str(ingested_card.get("title") or "").strip()
+            ing_summary = str(ingested_card.get("summary") or "").strip()
+            ing_cov = str(ingested_card.get("coverage") or "metadata_only").strip()
+            ing_ext = str(ingested_card.get("extractor") or "source_ingest").strip()
+            if ing_title and ing_title != urls[0] and cleaned == urls[0]:
+                cleaned = f"{ing_title}\n{urls[0]}"
+            if ing_summary:
+                extra_notes.append(f"自动解析摘要（{ing_ext} · 覆盖度 `{ing_cov}`）：{ing_summary}")
         triage = triage_intake(cleaned, classifier=self.triage_classifier)
         if workflow in _VALID_WORKFLOWS:
             resolved_workflow = workflow
+        elif ingested_card and str(ingested_card.get("recommended_workflow")) in _VALID_WORKFLOWS:
+            resolved_workflow = str(ingested_card["recommended_workflow"])
         elif not triage.needs_issue and triage.kind == "normal_chat":
             resolved_workflow = "knowledge_card"
         else:
@@ -716,7 +824,7 @@ class CommandDeckStore:
         repo_slug = project.repo_slug if project else "unassigned"
         visibility = project.visibility if project else "private"
         title = self._derive_title(cleaned, project)
-        raw_body = self._compose_issue_body(cleaned, project, related, [], workflow=resolved_workflow)
+        raw_body = self._compose_issue_body(cleaned, project, related, extra_notes, workflow=resolved_workflow)
         privacy = sanitize_outbound(raw_body, target_visibility=visibility, extra_private_terms=self.private_terms)
         if resolved_workflow != "engineering_issue":
             labels = [f"workflow:{resolved_workflow}"]
@@ -729,7 +837,9 @@ class CommandDeckStore:
             evidence_raw.append(f"项目线索 · {project.key} @ {project.recent_rev} ({project.recent_day})")
         evidence = list(dict.fromkeys(evidence_raw))
 
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
             tid = self._next_id(conn)
             conn.execute(
                 """
@@ -771,7 +881,23 @@ class CommandDeckStore:
                 "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, ?, ?)",
                 (tid, "steward", reply, json.dumps(evidence, ensure_ascii=False), now),
             )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
         return self.get_thread(tid)
+
+    def set_title(self, thread_id: str, new_title: str) -> dict[str, Any]:
+        cleaned = clean_intake_text(new_title).splitlines()[0].strip() if new_title.strip() else ""
+        if not cleaned:
+            raise ValueError("title must not be empty")
+        _ = self.get_thread(thread_id)
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute("UPDATE threads SET title = ?, updated_at = ? WHERE id = ?", (cleaned[:110], now, thread_id))
+        return self.get_thread(thread_id)
 
     def set_workflow(self, thread_id: str, workflow: str) -> dict[str, Any]:
         if workflow not in _VALID_WORKFLOWS:
@@ -1042,6 +1168,99 @@ class CommandDeckStore:
                 "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, '[]', ?)",
                 (thread_id, "steward", reply_msg, now),
             )
+        self._emit_summary_sink(
+            {
+                "thread_id": thread_id,
+                "action": "archived",
+                "kind": triage_kind,
+                "project_key": str(thread["project_key"]),
+                "title": str(thread["title"]),
+                "summary": compact_summary,
+                "updated_at": now,
+            }
+        )
+        return self.get_thread(thread_id)
+
+    def unarchive_thread(self, thread_id: str) -> dict[str, Any]:
+        """Single-key Undo (Z): restore a context_only or artifact_saved thread back to active triage."""
+        thread = self.get_thread(thread_id)
+        if thread["status"] not in {"context_only", "artifact_saved"}:
+            return thread
+        now = int(time.time())
+        workflow = str(thread.get("workflow") or "engineering_issue")
+        restored_status = (
+            "preview_ready" if (workflow != "engineering_issue" or thread["project_key"]) else "clarifying"
+        )
+        labels = ["agent:auto"] if workflow == "engineering_issue" else [f"workflow:{workflow}"]
+        artifact_p = str(thread.get("artifact_path") or "")
+        if artifact_p:
+            with contextlib.suppress(OSError):
+                Path(artifact_p).unlink(missing_ok=True)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE threads
+                SET status = ?, labels_json = ?, artifact_path = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (restored_status, json.dumps(labels, ensure_ascii=False), now, thread_id),
+            )
+            conn.execute("DELETE FROM context_summaries WHERE thread_id = ?", (thread_id,))
+        self._emit_summary_sink({"thread_id": thread_id, "action": "unarchived", "updated_at": now})
+        return self.get_thread(thread_id)
+
+    def save_local_artifact(self, thread_id: str) -> dict[str, Any]:
+        """Persist non-engineering workflows (content_draft / video_recipe / knowledge_card) to local Markdown."""
+        thread = self.get_thread(thread_id)
+        if thread["issue_number"] is not None:
+            raise RuntimeError("Thread already has a linked GitHub Issue")
+        now = int(time.time())
+        workflow = str(thread.get("workflow") or "knowledge_card")
+        self.artifact_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        slug = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff_-]+", "-", str(thread["title"])).strip("-")[:36] or "draft"
+        out_path = self.artifact_dir / f"{thread_id}-{workflow}-{slug}.md"
+        md_text = (
+            f"# {thread['title']}\n\n"
+            f"- 工作流：`{workflow}`\n"
+            f"- 关联项目：`{thread['project_key'] or '通用'}`\n\n"
+            f"{thread['issue_body']}\n"
+        )
+        out_path.write_text(md_text, encoding="utf-8")
+        summary_line = re.sub(r"\s+", " ", str(thread["issue_body"])).strip()[:200]
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE threads
+                SET status = 'artifact_saved', labels_json = ?, artifact_path = ?, choices_json = '[]', updated_at = ?
+                WHERE id = ?
+                """,
+                (json.dumps([f"saved:{workflow}"], ensure_ascii=False), str(out_path), now, thread_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO context_summaries (thread_id, project_key, title, summary, triage_kind, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    project_key = excluded.project_key,
+                    title = excluded.title,
+                    summary = excluded.summary,
+                    triage_kind = excluded.triage_kind,
+                    created_at = excluded.created_at
+                """,
+                (thread_id, str(thread["project_key"]), str(thread["title"]), summary_line, workflow, now),
+            )
+        self._emit_summary_sink(
+            {
+                "thread_id": thread_id,
+                "action": "artifact_saved",
+                "kind": workflow,
+                "project_key": str(thread["project_key"]),
+                "title": str(thread["title"]),
+                "summary": summary_line,
+                "artifact_path": str(out_path),
+                "updated_at": now,
+            }
+        )
         return self.get_thread(thread_id)
 
     def handled_pulse_ids(self) -> set[str]:
@@ -1054,7 +1273,7 @@ class CommandDeckStore:
                 LEFT JOIN messages m ON m.id = (
                     SELECT MIN(id) FROM messages WHERE thread_id = t.id AND role = 'owner'
                 )
-                WHERE t.status IN ('context_only', 'issue_linked', 'closed')
+                WHERE t.status IN ('context_only', 'artifact_saved', 'issue_linked', 'closed')
                 """
             ).fetchall()
         handled = {str(r["pulse_id"]) for r in rows if str(r["pulse_id"] or "").strip()}
@@ -1180,26 +1399,16 @@ class CommandDeckStore:
             )
         return self.get_thread(thread_id)
 
-    def list_threads(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute("SELECT id FROM threads ORDER BY updated_at DESC, id DESC LIMIT 50").fetchall()
-        return [self.get_thread(str(r["id"])) for r in rows]
-
-    def get_thread(self, thread_id: str) -> dict[str, Any]:
-        with self._connect() as conn:
-            row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
-            if row is None:
-                raise KeyError(f"Thread not found: {thread_id}")
-            msgs = conn.execute(
-                "SELECT role, content, evidence_json, created_at FROM messages WHERE thread_id = ? ORDER BY id ASC",
-                (thread_id,),
-            ).fetchall()
+    @staticmethod
+    def _row_to_thread(row: sqlite3.Row, msgs: list[sqlite3.Row]) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "id": str(row["id"]),
             "status": str(row["status"]),
             "workflow": str(row["workflow"]),
             "triage": json.loads(str(row["triage_json"] or "{}")),
             "pulse_id": str(row["pulse_id"] or ""),
+            "artifact_path": str(row["artifact_path"] or "") if "artifact_path" in keys else "",
             "project_key": str(row["project_key"]),
             "repo_slug": str(row["repo_slug"]),
             "visibility": str(row["visibility"]),
@@ -1222,3 +1431,32 @@ class CommandDeckStore:
                 for m in msgs
             ],
         }
+
+    def list_threads(self) -> list[dict[str, Any]]:
+        """Batch-fetch recent threads and their messages in a single SQLite connection (zero N+1)."""
+        with self._connect() as conn:
+            t_rows = conn.execute("SELECT * FROM threads ORDER BY updated_at DESC, id DESC LIMIT 50").fetchall()
+            if not t_rows:
+                return []
+            t_ids = [str(r["id"]) for r in t_rows]
+            placeholders = ",".join("?" for _ in t_ids)
+            m_rows = conn.execute(
+                f"SELECT thread_id, role, content, evidence_json, created_at FROM messages "
+                f"WHERE thread_id IN ({placeholders}) ORDER BY id ASC",
+                t_ids,
+            ).fetchall()
+        msgs_by_tid: dict[str, list[sqlite3.Row]] = {tid: [] for tid in t_ids}
+        for m in m_rows:
+            msgs_by_tid[str(m["thread_id"])].append(m)
+        return [self._row_to_thread(r, msgs_by_tid[str(r["id"])]) for r in t_rows]
+
+    def get_thread(self, thread_id: str) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Thread not found: {thread_id}")
+            msgs = conn.execute(
+                "SELECT role, content, evidence_json, created_at FROM messages WHERE thread_id = ? ORDER BY id ASC",
+                (thread_id,),
+            ).fetchall()
+        return self._row_to_thread(row, msgs)
