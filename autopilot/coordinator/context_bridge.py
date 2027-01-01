@@ -63,6 +63,107 @@ class RouteMatch:
     related_pulse: tuple[PulseItem, ...]
 
 
+@dataclass(frozen=True)
+class DecisionEntry:
+    """One decision ledger row parsed from ``now/decisions.md``."""
+
+    date: str
+    topic: str
+    status: str  # "decided" | "superseded" | "idea" | "open"
+    detail: str
+    source: str
+
+
+@dataclass(frozen=True)
+class FeatureMapEntry:
+    """One project skeleton row parsed from ``projects/feature-maps.md``."""
+
+    key: str
+    entrypoints: str
+    flows: str
+    north_star: str
+    verify_rollback: str
+    boundaries: str
+
+
+_TABLE_SEP_RE = re.compile(r"^[\s|:-]+$")
+_HTML_BR_RE = re.compile(r"<br\s*/?>", re.I)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+
+
+def _clean_cell(raw: str) -> str:
+    text = _HTML_BR_RE.sub(" ", raw.strip())
+    text = _MD_LINK_RE.sub(r"\1", text)
+    return text.replace("**", "").replace("`", "").strip()
+
+
+def _parse_markdown_table(path: Path) -> list[list[str]]:
+    if not path.is_file():
+        return []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    rows: list[list[str]] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|") or not stripped.endswith("|"):
+            continue
+        if _TABLE_SEP_RE.match(stripped):
+            continue
+        cells = [_clean_cell(c) for c in stripped.strip("|").split("|")]
+        rows.append(cells)
+    return rows
+
+
+def _parse_decisions(path: Path) -> tuple[DecisionEntry, ...]:
+    rows = _parse_markdown_table(path)
+    out: list[DecisionEntry] = []
+    for idx, cells in enumerate(rows):
+        if len(cells) < 4:
+            continue
+        status = cells[2].strip().casefold()
+        if idx == 0 and status in {"状态", "status"}:
+            continue
+        if status not in {"decided", "superseded", "idea", "open"}:
+            continue
+        out.append(
+            DecisionEntry(
+                date=cells[0],
+                topic=cells[1],
+                status=status,
+                detail=cells[3],
+                source=cells[4] if len(cells) >= 5 else "",
+            )
+        )
+    return tuple(out)
+
+
+def _parse_feature_maps(path: Path) -> tuple[FeatureMapEntry, ...]:
+    rows = _parse_markdown_table(path)
+    out: list[FeatureMapEntry] = []
+    for idx, cells in enumerate(rows):
+        if len(cells) < 6:
+            continue
+        first = cells[0]
+        if idx == 0 and first in {"项目", "project"}:
+            continue
+        key = first.split("（", 1)[0].split("(", 1)[0].strip()
+        if not key:
+            continue
+        out.append(
+            FeatureMapEntry(
+                key=key,
+                entrypoints=cells[1],
+                flows=cells[2],
+                north_star=cells[3],
+                verify_rollback=cells[4],
+                boundaries=cells[5],
+            )
+        )
+    return tuple(out)
+
+
 def _infer_visibility(group: str, entry: dict[str, Any]) -> str:
     explicit = entry.get("visibility")
     if isinstance(explicit, str) and explicit in {"public", "private", "company"}:
@@ -92,16 +193,21 @@ class ContextBridge:
         pulse_updated_at: str = "",
         source_root: Path | None = None,
         live_pulse_path: Path | None = None,
-        mtimes: tuple[int, int, int] = (0, 0, 0),
+        decisions: tuple[DecisionEntry, ...] = (),
+        feature_maps: tuple[FeatureMapEntry, ...] = (),
+        mtimes: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0),
     ) -> None:
         self.projects = projects
         self.pulse_items = pulse_items
         self.pulse_updated_at = pulse_updated_at
         self.source_root = source_root
         self.live_pulse_path = live_pulse_path
+        self.decisions = decisions
+        self.feature_maps = feature_maps
         self._mtimes = mtimes
         self._lock = threading.Lock()
         self._by_key = {p.key: p for p in projects}
+        self._fm_by_key = {f.key.casefold(): f for f in feature_maps}
 
     @staticmethod
     def _file_mtime_ns(path: Path | None) -> int:
@@ -120,13 +226,25 @@ class ContextBridge:
         resolved_live = live_pulse_path.resolve() if live_pulse_path is not None else None
         catalog_path = resolved / "projects/catalog.json"
         latest_path = resolved / "pulse/latest.json"
+        decisions_path = resolved / "now/decisions.md"
+        feature_maps_path = resolved / "projects/feature-maps.md"
         mtimes = (
             cls._file_mtime_ns(catalog_path),
             cls._file_mtime_ns(latest_path),
             cls._file_mtime_ns(resolved_live),
+            cls._file_mtime_ns(decisions_path),
+            cls._file_mtime_ns(feature_maps_path),
         )
+        decisions = _parse_decisions(decisions_path)
+        feature_maps = _parse_feature_maps(feature_maps_path)
         if not catalog_path.is_file():
-            return cls(source_root=resolved, live_pulse_path=resolved_live, mtimes=mtimes)
+            return cls(
+                source_root=resolved,
+                live_pulse_path=resolved_live,
+                decisions=decisions,
+                feature_maps=feature_maps,
+                mtimes=mtimes,
+            )
 
         host_origins = cls._load_host_origins(resolved / "projects/hosts")
         raw_catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
@@ -181,17 +299,21 @@ class ContextBridge:
             pulse_updated_at=updated_at,
             source_root=resolved,
             live_pulse_path=resolved_live,
+            decisions=decisions,
+            feature_maps=feature_maps,
             mtimes=mtimes,
         )
 
     def reload_if_changed(self) -> bool:
-        """Hot-reload catalog and pulse JSON files when their disk mtime changes."""
+        """Hot-reload catalog, pulse JSON, decision ledger, and feature maps on mtime changes."""
         if self.source_root is None:
             return False
         current = (
             self._file_mtime_ns(self.source_root / "projects/catalog.json"),
             self._file_mtime_ns(self.source_root / "pulse/latest.json"),
             self._file_mtime_ns(self.live_pulse_path),
+            self._file_mtime_ns(self.source_root / "now/decisions.md"),
+            self._file_mtime_ns(self.source_root / "projects/feature-maps.md"),
         )
         if current == self._mtimes:
             return False
@@ -202,7 +324,10 @@ class ContextBridge:
             self.projects = fresh.projects
             self.pulse_items = fresh.pulse_items
             self.pulse_updated_at = fresh.pulse_updated_at
+            self.decisions = fresh.decisions
+            self.feature_maps = fresh.feature_maps
             self._by_key = fresh._by_key
+            self._fm_by_key = fresh._fm_by_key
             self._mtimes = fresh._mtimes
             return True
 
@@ -265,6 +390,47 @@ class ContextBridge:
 
     def get_project(self, key: str) -> ProjectEntry | None:
         return self._by_key.get(key)
+
+    def feature_map_for(self, project_key: str) -> FeatureMapEntry | None:
+        """Return the matching project feature map (exact key, else owning group)."""
+        if not project_key:
+            return None
+        direct = self._fm_by_key.get(project_key.casefold())
+        if direct is not None:
+            return direct
+        proj = self._by_key.get(project_key)
+        if proj is not None and proj.group:
+            return self._fm_by_key.get(proj.group.casefold())
+        return None
+
+    def decisions_for(self, project_key: str, text: str = "") -> tuple[DecisionEntry, ...]:
+        """Return decision ledger entries relevant to a project or request, surfacing conflicts first."""
+        if not self.decisions:
+            return ()
+        terms: set[str] = set()
+        proj = self._by_key.get(project_key) if project_key else None
+        if project_key:
+            terms.add(project_key.casefold())
+        if proj is not None:
+            for candidate in (proj.group, proj.repo_slug, *proj.aliases):
+                t = candidate.strip().casefold()
+                if len(t) >= 3:
+                    terms.add(t)
+        req_cf = text.casefold()
+        req_tokens = {tok for tok in re.findall(r"[a-z0-9][a-z0-9_.-]{3,}|[\u4e00-\u9fff]{2,}", req_cf)}
+        rank = {"superseded": 0, "decided": 1, "open": 2, "idea": 3}
+        matched: list[tuple[int, DecisionEntry]] = []
+        for entry in self.decisions:
+            hay = f"{entry.topic} {entry.detail}".casefold()
+            topic_cf = entry.topic.casefold()
+            if (
+                (terms and any(t in hay for t in terms))
+                or (len(topic_cf) >= 3 and topic_cf in req_cf)
+                or (req_tokens and any(tok in topic_cf for tok in req_tokens))
+            ):
+                matched.append((rank.get(entry.status, 9), entry))
+        matched.sort(key=lambda pair: (pair[0], pair[1].date))
+        return tuple(entry for _, entry in matched)
 
     def get_pulse(self, item_id: str) -> PulseItem | None:
         for item in self.pulse_items:
@@ -351,6 +517,18 @@ class ContextBridge:
             "connected": self.source_root is not None and bool(self.projects),
             "project_count": len(real_projects),
             "pulse_updated_at": self.pulse_updated_at,
+            "decision_count": len(self.decisions),
+            "superseded_count": sum(1 for d in self.decisions if d.status == "superseded"),
+            "feature_map_count": len(self.feature_maps),
+            "decisions": [
+                {
+                    "date": d.date,
+                    "topic": d.topic,
+                    "status": d.status,
+                    "detail": d.detail,
+                }
+                for d in self.decisions
+            ],
             "projects": [
                 {
                     "key": p.key,

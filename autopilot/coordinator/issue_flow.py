@@ -717,6 +717,21 @@ class CommandDeckStore:
                 lines.append(f"- 核对要点：{project.check}")
             if project.recent_rev and project.recent_change:
                 lines.append(f"- 近期提交：`{project.recent_rev}` ({project.recent_day}) {project.recent_change}")
+            fmap = self.context.feature_map_for(project.key)
+            if fmap is not None:
+                if fmap.north_star:
+                    lines.append(f"- 成功指标：{fmap.north_star}")
+                if fmap.verify_rollback:
+                    lines.append(f"- 必跑验收/回滚：{fmap.verify_rollback}")
+                if fmap.boundaries:
+                    lines.append(f"- 硬禁区：{fmap.boundaries}")
+            lines.append("")
+        decisions = self.context.decisions_for(project.key if project is not None else "", request)
+        if decisions:
+            lines.append("## 决策约束（防旧结论复辟）")
+            for dec in decisions[:4]:
+                tag = "superseded · 禁止复活" if dec.status == "superseded" else dec.status
+                lines.append(f"- [{tag}] {dec.topic}：{dec.detail}")
             lines.append("")
         if related:
             lines.append("## 关联脉搏与依据")

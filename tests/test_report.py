@@ -300,6 +300,35 @@ class ReportTest(unittest.TestCase):
         self.assertIn("- 审查员 lenient：最近 10 次审查全部通过", report)
         self.assertNotIn("fair", report)
 
+    def test_handoff_closed_ticket_is_not_counted_as_delivered(self) -> None:
+        self.now[0] = MONDAY_10 - 12_000
+        handed = self.ticket(
+            1,
+            State.CLAIMED,
+            State.RUNNING,
+            State.PUBLISHED,
+            State.ENQUEUED,
+            State.MERGED,
+            State.DEPLOYED,
+            State.VERIFIED,
+            State.CLOSED,
+            reason="merged; handed to the host that runs the acceptance",
+        )
+        self.ledger.record(
+            EventKind.GATE_DECISION,
+            handed,
+            {"gate": "claims", "decision": "handed_off_to_acceptance", "pull": 11, "merge_sha": "abc"},
+        )
+        delivered = self.closed(2, {"write": 600})
+        self.now[0] = MONDAY_10
+        page = self.reports.daily_page()
+        report = self.reports.daily()
+        self.assertIn("24h 交付 1 单 · 交接验收 1 单", page.title)
+        self.assertIn(f"{handed}", report)
+        self.assertIn("已交接验收（待对端验收）", report)
+        self.assertIn(f"{delivered}", report)
+        self.assertIn("· 24h 解决工单：1 单（近 7 日 1 单）", report)
+
 
 if __name__ == "__main__":
     unittest.main()
