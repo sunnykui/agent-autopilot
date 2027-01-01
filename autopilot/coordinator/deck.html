@@ -513,6 +513,7 @@
       <div class="nav-label">工作流</div>
       <button class="nav-item active" id="nav-triage" type="button"><span>待分诊队列</span><span class="nav-count" id="cnt-triage">0</span></button>
       <button class="nav-item" id="nav-active" type="button"><span>在途 Issue</span><span class="nav-count" id="cnt-active">0</span></button>
+      <button class="nav-item" id="nav-studio" type="button"><span>内容工作台</span><span class="nav-count" id="cnt-studio">0</span></button>
       <button class="nav-item" id="nav-archive" type="button"><span>上下文归档</span><span class="nav-count" id="cnt-archive">0</span></button>
     </div>
 
@@ -538,6 +539,12 @@
         <button class="filter-pill" data-filter="running" type="button">执行中 <span class="filter-cnt" id="bf-running">0</span></button>
         <button class="filter-pill" data-filter="blocked" type="button">阻塞 <span class="filter-cnt" id="bf-blocked">0</span></button>
         <button class="filter-pill" data-filter="refresh" type="button" title="强制拉取 GitHub 最新状态">↻ 刷新</button>
+      </div>
+      <div class="filter-bar" id="studioFilters" style="display:none">
+        <button class="filter-pill active" data-sfilter="all" type="button">全部 <span class="filter-cnt" id="sf-all">0</span></button>
+        <button class="filter-pill" data-sfilter="draft" type="button">草稿 <span class="filter-cnt" id="sf-draft">0</span></button>
+        <button class="filter-pill" data-sfilter="ready" type="button">可发 <span class="filter-cnt" id="sf-ready">0</span></button>
+        <button class="filter-pill" data-sfilter="published" type="button">已发 <span class="filter-cnt" id="sf-pub">0</span></button>
       </div>
     </div>
     <div class="queue-list" id="queueList"></div>
@@ -617,9 +624,10 @@ const WORKFLOWS = [
 ];
 
 let state = {
-  view: "triage", // "triage" | "active" | "archive"
+  view: "triage", // "triage" | "active" | "studio" | "archive"
   triageFilter: "all", // "all" | "action" | "context"
   boardFilter: "all",
+  studioFilter: "all",
   idx: 0,
   selectedKey: "",
   editingBody: false,
@@ -627,6 +635,7 @@ let state = {
   context: { connected: false, project_count: 0, pulse: [], projects: [] },
   threads: [],
   summaries: [],
+  studioCards: [],
   board: { counts: { total: 0, running: 0, blocked: 0, open: 0 }, items: [], warning: "" },
   lastUndoThreadId: null,
   pendingCmdAtts: [],
@@ -840,6 +849,13 @@ function getVisibleList() {
     if (state.boardFilter === "blocked") return items.filter(x => x.status_code === "blocked");
     return items;
   }
+  if (state.view === "studio") {
+    const cards = state.studioCards || [];
+    if (state.studioFilter === "draft") return cards.filter(c => c.status === "draft");
+    if (state.studioFilter === "ready") return cards.filter(c => c.status === "ready");
+    if (state.studioFilter === "published") return cards.filter(c => c.status === "published" || c.status === "knowledge");
+    return cards;
+  }
   return state.summaries || [];
 }
 
@@ -906,6 +922,12 @@ function renderNavAndQueue(scrollSelectedIntoView) {
   document.getElementById("bf-running").textContent = String(runningCnt);
   document.getElementById("bf-blocked").textContent = String(blockedCnt);
 
+  const studioCards = state.studioCards || [];
+  document.getElementById("cnt-studio").textContent = String(studioCards.length);
+  document.getElementById("sf-all").textContent = String(studioCards.length);
+  document.getElementById("sf-draft").textContent = String(studioCards.filter(c => c.status === "draft").length);
+  document.getElementById("sf-ready").textContent = String(studioCards.filter(c => c.status === "ready").length);
+  document.getElementById("sf-pub").textContent = String(studioCards.filter(c => c.status === "published" || c.status === "knowledge").length);
   document.getElementById("cnt-archive").textContent = String((state.summaries || []).length);
 
   const ctx = state.context;
@@ -917,21 +939,23 @@ function renderNavAndQueue(scrollSelectedIntoView) {
   modePill.textContent = ctx.live_gh ? "● GitHub 实发已启用" : "沙盒演练（不写 GitHub）";
   window.history.replaceState(null, "", `#view=${state.view}`);
 
-  ["triage", "active", "archive"].forEach(v => {
+  ["triage", "active", "studio", "archive"].forEach(v => {
     document.getElementById("nav-" + v).classList.toggle("active", state.view === v);
   });
   document.getElementById("triageFilters").style.display = state.view === "triage" ? "flex" : "none";
   document.getElementById("boardFilters").style.display = state.view === "active" ? "flex" : "none";
+  document.getElementById("studioFilters").style.display = state.view === "studio" ? "flex" : "none";
   const titles = {
     triage: "待分诊队列",
     active: "在途 Issue",
+    studio: "内容工作台",
     archive: "上下文归档",
   };
   document.getElementById("queueTitle").textContent = titles[state.view];
 
   const list = getVisibleList();
   if (state.selectedKey) {
-    const kIdx = list.findIndex(x => (x.rowKey || x.thread_id || `${x.repo}#${x.number}`) === state.selectedKey);
+    const kIdx = list.findIndex(x => (x.rowKey || x.filename || x.thread_id || `${x.repo}#${x.number}`) === state.selectedKey);
     if (kIdx >= 0) state.idx = kIdx;
   }
   if (state.idx >= list.length) state.idx = Math.max(0, list.length - 1);
@@ -944,14 +968,16 @@ function renderNavAndQueue(scrollSelectedIntoView) {
       ? ["零噪声 · 队列已清空", "切点前飞书历史已归档；此后仅疑似 Bug 与需介入私聊会出现在这里，按 ⌘K 可随时新建或拖入附件。"]
       : state.view === "active"
       ? ["当前没有匹配的在途 Issue", "新建并确认发布的 Issue 会实时出现在这里。"]
-      : ["暂无已归档上下文", "按 E 归档的日常沟通与资料草稿会沉淀在这里。"];
+      : state.view === "studio"
+      ? ["内容工作台还是空的", "按 ⌘K 粘贴任意公众号、X 或视频链接，自动提炼观点、反例与多平台角度并落盘 content-studio/drafts/。"]
+      : ["暂无已归档上下文", "按 E 归档的日常沟通会沉淀在这里。"];
     el.innerHTML = `<div class="empty"><strong>${emptyCopy[0]}</strong><span>${emptyCopy[1]}</span></div>`;
     renderDetail(null);
     return;
   }
 
   list.forEach((item, i) => {
-    const itemKey = item.rowKey || item.thread_id || `${item.repo}#${item.number}`;
+    const itemKey = item.rowKey || item.filename || item.thread_id || `${item.repo}#${item.number}`;
     if (i === state.idx) state.selectedKey = itemKey;
     const row = document.createElement("div");
     row.className = "row" + (i === state.idx ? " selected" : "");
@@ -988,6 +1014,23 @@ function renderNavAndQueue(scrollSelectedIntoView) {
           <div class="row-line2">
             <span class="tag-mini ${sig}">${escapeHtml(item.status_label)}</span>
             <span class="row-proj" style="max-width:200px">${escapeHtml(item.repo)}${item.number ? "#" + item.number : ""}</span>
+          </div>
+        </div>`;
+    } else if (state.view === "studio") {
+      const sig = item.status === "ready" || item.status === "published" ? "ok" : "feed";
+      const platLabel = { wechat: "公众号", x: "X", youtube: "YouTube", douyin: "抖音", xiaohongshu: "小红书", web: "网页" }[item.platform] || item.platform;
+      const covLabel = { full_text: "全文", subtitles_only: "字幕", metadata_only: "仅元信息" }[item.coverage] || item.coverage;
+      row.innerHTML = `
+        <span class="sig ${sig}"></span>
+        <div class="row-main">
+          <div class="row-line1">
+            <span class="row-title">${escapeHtml(item.title)}</span>
+            <span class="row-time">${escapeHtml(formatShortTime(item.updated_at))}</span>
+          </div>
+          <div class="row-line2">
+            <span class="tag-mini ${sig}">${escapeHtml(item.status_label)}</span>
+            <span class="row-proj">${escapeHtml(platLabel)} · ${escapeHtml(covLabel)}</span>
+            <span class="row-chan">${escapeHtml(item.channel_label)}</span>
           </div>
         </div>`;
     } else {
@@ -1125,6 +1168,81 @@ function renderDetail(item) {
       btns += `<button class="btn-ghost" type="button" onclick="transitionState('${linkedThread.id}','active')">恢复执行</button>`;
     }
     dock.innerHTML = `<div class="dock-inner"><div class="dock-bottom"><div class="btn-group">${btns}</div><div class="hint-keys"><span>J / K 切换</span></div></div></div>`;
+    return;
+  }
+
+  if (state.view === "studio") {
+    const platLabel = { wechat: "公众号", x: "X / Twitter", youtube: "YouTube", douyin: "抖音", xiaohongshu: "小红书", web: "网页" }[item.platform] || item.platform;
+    const covLabel = { full_text: "全文已读", subtitles_only: "仅字幕", metadata_only: "仅元信息（受限未拿全文）" }[item.coverage] || item.coverage;
+    const stCls = item.status === "published" || item.status === "ready" ? "ok" : "feed";
+    const channels = [
+      ["x", "X 短帖"],
+      ["wechat", "公众号"],
+      ["xiaohongshu", "小红书"],
+      ["video", "视频配方"],
+      ["knowledge", "知识卡"],
+    ];
+    const chHtml = channels.map(([k, lbl]) =>
+      `<button class="wf-pill ${item.channel === k ? "active" : ""}" type="button" onclick="studioUpdate('${escapeHtml(item.filename)}',{channel:'${k}'})">${lbl}</button>`
+    ).join("");
+    document.getElementById("bcSource").textContent = `内容工作台 · ${platLabel}`;
+    document.getElementById("bcTarget").textContent = item.channel_label;
+    document.getElementById("bcTime").textContent = formatShortTime(item.updated_at);
+    body.innerHTML = `
+      <div class="eyebrow-bar">
+        <div class="eyebrow-left">
+          <span class="verdict-chip ${stCls}">● ${escapeHtml(item.status_label)}</span>
+          <span class="eyebrow-reason">${escapeHtml(covLabel)}${item.model ? " · " + escapeHtml(item.model) : ""}</span>
+        </div>
+        ${item.source_url ? `<a class="raw-toggle" style="text-decoration:none" href="${escapeHtml(item.source_url)}" target="_blank" rel="noopener noreferrer">原链接 ↗</a>` : ""}
+      </div>
+      <section class="artifact-sheet">
+        <div class="sheet-head">
+          <h1 class="doc-title">${escapeHtml(item.title)}</h1>
+          <div class="meta-controls">
+            <div class="prop-k">发布去处</div>
+            <div class="wf-pills" role="group" aria-label="目标渠道">${chHtml}</div>
+          </div>
+        </div>
+        <div class="sheet-subbar">
+          <div class="sheet-subleft">
+            <span>直连 content-studio/drafts/${escapeHtml(item.filename)}</span>
+          </div>
+          <button class="edit-toggle" type="button" onclick="toggleBodyEdit()">
+            ${state.editingBody ? "返回预览" : "编辑正文"} <span class="kbd">M</span>
+          </button>
+        </div>
+        ${state.editingBody
+          ? `<div class="body-editor-wrap">
+              <textarea id="bodyEditor" class="body-textarea" aria-label="草稿正文编辑器">${escapeHtml(item.body)}</textarea>
+              <div class="editor-actions">
+                <button class="btn-ghost" type="button" onclick="cancelBodyEdit()">取消</button>
+                <button class="btn-main" type="button" onclick="saveStudioBody('${escapeHtml(item.filename)}')">保存草稿 <span class="kbd">⌘↵</span></button>
+              </div>
+            </div>`
+          : `<div class="sheet-body">${renderRichMarkdown(item.body)}</div>`}
+      </section>
+    `;
+    const nextAction = item.status === "draft"
+      ? `<button class="btn-main" type="button" onclick="studioUpdate('${escapeHtml(item.filename)}',{status:'ready'})">标记为可发草稿</button>`
+      : item.status === "ready"
+      ? `<button class="btn-main" type="button" onclick="studioUpdate('${escapeHtml(item.filename)}',{status:'published'})">标记已发布</button>`
+      : `<button class="btn-ghost" type="button" onclick="studioUpdate('${escapeHtml(item.filename)}',{status:'draft'})">退回草稿</button>`;
+    dock.innerHTML = `<div class="dock-inner">
+      <div class="steer-row">
+        <input id="studioSteerInput" aria-label="改稿指令" placeholder="接着聊改稿：如“按 X 推文口吻改一版，去掉废话”或“补一个反例”… (R)"
+          onkeydown="if(event.key==='Enter'){studioRevise('${escapeHtml(item.filename)}')}" />
+        <button class="steer-send" type="button" onclick="studioRevise('${escapeHtml(item.filename)}')">改稿</button>
+      </div>
+      <div class="dock-bottom">
+        <div class="btn-group">
+          ${nextAction}
+          <button class="btn-ghost" type="button" onclick="studioUpdate('${escapeHtml(item.filename)}',{status:'knowledge',channel:'knowledge'})">仅留知识卡</button>
+          <button class="btn-ghost" type="button" onclick="copyText(getActiveStudioBody())">复制 Markdown</button>
+        </div>
+        <div class="hint-keys"><span>J/K</span><span>M 改稿</span></div>
+      </div>
+    </div>`;
     return;
   }
 
@@ -1503,18 +1621,63 @@ function copyText(text) {
   if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => showToast("已复制 GitHub 链接"));
 }
 
+function getActiveStudioBody() {
+  const c = getVisibleList()[state.idx];
+  return c ? (c.body || "") : "";
+}
+
+async function studioUpdate(filename, patch) {
+  if (state.busy) return;
+  setBusy(true, "保存内容卡…");
+  try {
+    const updated = await api(`/api/deck/studio/${encodeURIComponent(filename)}/update`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+    });
+    state.selectedKey = updated.filename;
+    await refreshAll(false, null);
+    showToast(`已更新为「${updated.status_label} · ${updated.channel_label}」`);
+  } catch (e) { showToast(e.message); }
+  finally { setBusy(false); }
+}
+
+async function saveStudioBody(filename) {
+  const ta = document.getElementById("bodyEditor");
+  if (!ta || !ta.value.trim()) return;
+  state.editingBody = false;
+  await studioUpdate(filename, { body: ta.value.trim() });
+}
+
+async function studioRevise(filename) {
+  const el = document.getElementById("studioSteerInput");
+  if (!el || !el.value.trim() || state.busy) return;
+  const instruction = el.value.trim();
+  el.value = "";
+  setBusy(true, "Qwen4 / gpt-6-luna 改稿中…");
+  try {
+    const updated = await api(`/api/deck/studio/${encodeURIComponent(filename)}/revise`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ instruction }),
+    });
+    state.selectedKey = updated.filename;
+    await refreshAll(false, null);
+    showToast(`改稿完成（${updated.model || "已保存"}）`);
+  } catch (e) { showToast(e.message); }
+  finally { setBusy(false); }
+}
+
 async function refreshAll(forceBoard, selectThreadId) {
   try {
-    const [ctx, th, sm, bd] = await Promise.all([
+    const [ctx, th, sm, bd, st] = await Promise.all([
       api("/api/deck/context"),
       api("/api/deck/threads"),
       api("/api/deck/summaries"),
       api("/api/deck/active-issues" + (forceBoard ? "?refresh=1" : "")),
+      api("/api/deck/studio"),
     ]);
     state.context = ctx;
     state.threads = th.threads || [];
     state.summaries = sm.summaries || [];
     state.board = bd;
+    state.studioCards = (st && st.cards) || [];
     if (selectThreadId) {
       state.selectedKey = `thread:${selectThreadId}`;
     }
@@ -1525,9 +1688,17 @@ async function refreshAll(forceBoard, selectThreadId) {
 }
 
 // Navigation, Filters & Modals
-["triage", "active", "archive"].forEach(v => {
+["triage", "active", "studio", "archive"].forEach(v => {
   document.getElementById("nav-" + v).onclick = () => {
     state.view = v; state.idx = 0; state.selectedKey = ""; state.editingBody = false; state.showRawLog = false;
+    renderNavAndQueue(true);
+  };
+});
+document.querySelectorAll("#studioFilters .filter-pill").forEach(btn => {
+  btn.onclick = () => {
+    const f = btn.dataset.sfilter;
+    state.studioFilter = f; state.idx = 0; state.selectedKey = "";
+    document.querySelectorAll("#studioFilters .filter-pill").forEach(b => b.classList.toggle("active", b.dataset.sfilter === f));
     renderNavAndQueue(true);
   };
 });
@@ -1677,7 +1848,30 @@ async function submitCmd() {
   state.pendingCmdAtts = [];
   renderCmdAttachments();
   closeModals();
-  setBusy(true, /https?:\/\//i.test(txt) ? "正在抓取链接正文…" : "正在生成预览稿…");
+  const urlMatch = txt.match(/https?:\/\/[^\s<>\"'`\)\]]+/i);
+  const isPureContentUrl = Boolean(urlMatch) && !atts.length && !/(bug|报错|异常|修复|issue|pr)/i.test(txt);
+  if (isPureContentUrl) {
+    setBusy(true, "正在抓取原文并用 Qwen4/gpt-6-luna 拆解观点…");
+    try {
+      const card = await api("/api/deck/studio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: urlMatch[0], title: txt.replace(urlMatch[0], "").trim() }),
+      });
+      state.view = "studio";
+      state.studioFilter = "all";
+      state.selectedKey = card.filename;
+      document.querySelectorAll("#studioFilters .filter-pill").forEach(b => b.classList.toggle("active", b.dataset.sfilter === "all"));
+      await refreshAll(false, null);
+      showToast("已生成 5 段拆解卡并落盘 content-studio/drafts/");
+    } catch (e) {
+      showToast(e.message);
+    } finally {
+      setBusy(false);
+    }
+    return;
+  }
+  setBusy(true, urlMatch ? "正在抓取链接正文…" : "正在生成预览稿…");
   try {
     const created = await api("/api/deck/threads", {
       method: "POST",
@@ -1712,7 +1906,7 @@ document.getElementById("themeToggleBtn").onclick = () => {
 };
 
 document.getElementById("toastUndoBtn").onclick = undoLastAction;
-const initHash = window.location.hash.match(/view=(triage|active|archive)/);
+const initHash = window.location.hash.match(/view=(triage|active|studio|archive)/);
 if (initHash) state.view = initHash[1];
 
 // Keyboard Shortcuts (Linear / Superhuman zero-mouse flow)
@@ -1749,10 +1943,10 @@ window.addEventListener("keydown", e => {
   } else if ((e.key === "p" || e.key === "P") && state.view === "triage") {
     const sel = document.getElementById("repoSelect");
     if (sel) { e.preventDefault(); sel.focus(); }
-  } else if ((e.key === "m" || e.key === "M") && state.view === "triage") {
+  } else if ((e.key === "m" || e.key === "M") && (state.view === "triage" || state.view === "studio")) {
     e.preventDefault(); toggleBodyEdit();
-  } else if ((e.key === "r" || e.key === "R") && state.view === "triage") {
-    const inp = document.getElementById("steerInput");
+  } else if ((e.key === "r" || e.key === "R") && (state.view === "triage" || state.view === "studio")) {
+    const inp = document.getElementById(state.view === "studio" ? "studioSteerInput" : "steerInput");
     if (inp) { e.preventDefault(); inp.focus(); }
   } else if (e.key === "1" && state.view === "triage") {
     e.preventDefault(); handlePrimaryAction();

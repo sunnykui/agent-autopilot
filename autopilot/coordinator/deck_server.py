@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from autopilot.coordinator.attachments import MAX_UPLOAD_BYTES, AttachmentStore
+from autopilot.coordinator.content_studio import ContentStudioStore
 from autopilot.coordinator.context_bridge import ContextBridge
 from autopilot.coordinator.issue_flow import (
     CommandDeckStore,
@@ -132,11 +133,13 @@ class DeckServer(ThreadingHTTPServer):
         store: CommandDeckStore,
         *,
         attachment_store: AttachmentStore | None = None,
+        studio_store: ContentStudioStore | None = None,
         enable_gh_board: bool = True,
         live_gh: bool = False,
     ) -> None:
         self.store = store
         self.attachment_store = attachment_store or AttachmentStore(store.state_dir / "uploads")
+        self.studio_store = studio_store or ContentStudioStore(store.artifact_dir)
         self.enable_gh_board = enable_gh_board
         self.live_gh = live_gh
         self._gh_cache_ts: float = 0.0
@@ -254,6 +257,16 @@ class _DeckHandler(BaseHTTPRequestHandler):
         if path == "/api/deck/summaries":
             self._send_json({"summaries": self.server.store.list_context_summaries()})
             return
+        if path == "/api/deck/studio":
+            self._send_json({"cards": self.server.studio_store.list_cards()})
+            return
+        if path.startswith("/api/deck/studio/"):
+            fname = unquote(path.removeprefix("/api/deck/studio/").strip("/"))
+            try:
+                self._send_json(self.server.studio_store.get_card(fname))
+            except (ValueError, FileNotFoundError) as error:
+                self._send_json({"error": str(error)}, status=HTTPStatus.NOT_FOUND)
+            return
         if path == "/api/deck/active-issues":
             qs = parse_qs(parsed.query)
             force = qs.get("refresh", ["0"])[0] in {"1", "true", "yes"}
@@ -307,6 +320,50 @@ class _DeckHandler(BaseHTTPRequestHandler):
                 return
 
             body = self._read_json()
+            if path == "/api/deck/studio":
+                raw_url = str(body.get("url") or "").strip()
+                raw_title = str(body.get("title") or "").strip()
+                raw_content = str(body.get("content") or "").strip()
+                coverage = str(body.get("coverage") or "metadata_only").strip()
+                platform = str(body.get("platform") or "").strip()
+                channel = str(body.get("channel") or "").strip()
+                if raw_url and self.server.store.url_ingestor is not None and not raw_content:
+                    ing = self.server.store.url_ingestor(raw_url)
+                    if ing:
+                        raw_title = raw_title or str(ing.get("title") or raw_url)
+                        raw_content = str(ing.get("summary") or "")
+                        coverage = str(ing.get("coverage") or coverage)
+                        platform = platform or str(ing.get("platform") or "")
+                card = self.server.studio_store.create_card_from_source(
+                    title=raw_title or raw_url or "未命名内容卡",
+                    source_url=raw_url,
+                    raw_content=raw_content,
+                    platform=platform,
+                    coverage=coverage,
+                    channel=channel,
+                    use_llm=bool(body.get("use_llm", True)),
+                )
+                self._send_json(card, status=HTTPStatus.CREATED)
+                return
+            parts = path.strip("/").split("/")
+            if len(parts) == 5 and parts[:3] == ["api", "deck", "studio"]:
+                fname, action = unquote(parts[3]), parts[4]
+                if action == "update":
+                    self._send_json(
+                        self.server.studio_store.update_meta_or_body(
+                            fname,
+                            status=str(body["status"]) if body.get("status") else None,
+                            channel=str(body["channel"]) if body.get("channel") else None,
+                            body=str(body["body"]) if body.get("body") else None,
+                            title=str(body["title"]) if body.get("title") else None,
+                        )
+                    )
+                    return
+                if action == "revise":
+                    self._send_json(
+                        self.server.studio_store.revise_with_llm(fname, str(body.get("instruction") or ""))
+                    )
+                    return
             if path == "/api/deck/threads":
                 atts = body.get("attachments")
                 thread = self.server.store.create_thread(
@@ -414,7 +471,14 @@ def main(argv: list[str] | None = None) -> int:
     if upload_dir is None:
         upload_dir = args.state.resolve().parent / "steward-media/uploads"
     att_store = AttachmentStore(upload_dir)
-    server = DeckServer((args.host, args.port), store, attachment_store=att_store, live_gh=args.enable_live_gh)
+    studio_store = ContentStudioStore(store.artifact_dir)
+    server = DeckServer(
+        (args.host, args.port),
+        store,
+        attachment_store=att_store,
+        studio_store=studio_store,
+        live_gh=args.enable_live_gh,
+    )
     print(
         f"Steward Command Deck listening on http://{args.host}:{args.port} (live_gh={args.enable_live_gh})",
         flush=True,
