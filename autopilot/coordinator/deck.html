@@ -382,6 +382,12 @@ function renderContext() {
 
   const pulseList = document.getElementById("pulseList");
   pulseList.innerHTML = "";
+  if (!ctx.pulse.length) {
+    const done = document.createElement("div");
+    done.className = "pulse-sub";
+    done.textContent = "今日脉搏已全部处理完。";
+    pulseList.appendChild(done);
+  }
   ctx.pulse.forEach(item => {
     const btn = document.createElement("button");
     btn.className = "pulse-card";
@@ -666,7 +672,12 @@ async function refreshBoard(force) {
 }
 
 async function refreshThreads() {
-  const [data, sumData] = await Promise.all([api("/api/deck/threads"), api("/api/deck/summaries")]);
+  const [ctxData, data, sumData] = await Promise.all([
+    api("/api/deck/context"),
+    api("/api/deck/threads"),
+    api("/api/deck/summaries"),
+  ]);
+  state.context = ctxData;
   state.threads = data.threads || [];
   state.summaries = sumData.summaries || [];
   if (state.activeThread) {
@@ -675,6 +686,7 @@ async function refreshThreads() {
   } else if (state.threads.length) {
     state.activeThread = state.threads[0];
   }
+  renderContext();
   renderSummaries();
   renderThreads();
   renderActive();

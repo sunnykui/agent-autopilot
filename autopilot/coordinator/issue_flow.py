@@ -472,6 +472,7 @@ class CommandDeckStore:
                     status TEXT NOT NULL,
                     workflow TEXT NOT NULL DEFAULT 'engineering_issue',
                     triage_json TEXT NOT NULL DEFAULT '{}',
+                    pulse_id TEXT NOT NULL DEFAULT '',
                     project_key TEXT NOT NULL,
                     repo_slug TEXT NOT NULL,
                     visibility TEXT NOT NULL,
@@ -509,6 +510,8 @@ class CommandDeckStore:
                 conn.execute("ALTER TABLE threads ADD COLUMN workflow TEXT NOT NULL DEFAULT 'engineering_issue'")
             if "triage_json" not in cols:
                 conn.execute("ALTER TABLE threads ADD COLUMN triage_json TEXT NOT NULL DEFAULT '{}'")
+            if "pulse_id" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN pulse_id TEXT NOT NULL DEFAULT ''")
 
     def _next_id(self, conn: sqlite3.Connection) -> str:
         row = conn.execute("SELECT COUNT(*) AS n FROM threads").fetchone()
@@ -731,15 +734,16 @@ class CommandDeckStore:
             conn.execute(
                 """
                 INSERT INTO threads (
-                    id, status, workflow, triage_json, project_key, repo_slug, visibility, title, issue_body,
+                    id, status, workflow, triage_json, pulse_id, project_key, repo_slug, visibility, title, issue_body,
                     labels_json, choices_json, issue_number, issue_url, privacy_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
                 """,
                 (
                     tid,
                     status,
                     resolved_workflow,
                     json.dumps(triage.to_dict(), ensure_ascii=False),
+                    pulse_id or "",
                     project.key if project else "",
                     repo_slug,
                     visibility,
@@ -1040,6 +1044,29 @@ class CommandDeckStore:
             )
         return self.get_thread(thread_id)
 
+    def handled_pulse_ids(self) -> set[str]:
+        """Return pulse IDs already resolved (archived as context_only, linked to an Issue, or closed)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.pulse_id, m.content AS first_msg
+                FROM threads t
+                LEFT JOIN messages m ON m.id = (
+                    SELECT MIN(id) FROM messages WHERE thread_id = t.id AND role = 'owner'
+                )
+                WHERE t.status IN ('context_only', 'issue_linked', 'closed')
+                """
+            ).fetchall()
+        handled = {str(r["pulse_id"]) for r in rows if str(r["pulse_id"] or "").strip()}
+        legacy_msgs = [str(r["first_msg"] or "") for r in rows if not str(r["pulse_id"] or "").strip()]
+        if legacy_msgs:
+            for item in self.context.pulse_items:
+                sig = f"{item.title}\n{item.summary}"
+                alt_sig = f"{item.title}：{item.summary}"
+                if any(msg in (sig, alt_sig) or (item.summary and item.summary in msg) for msg in legacy_msgs):
+                    handled.add(item.item_id)
+        return handled
+
     def list_context_summaries(self, *, limit: int = 30) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -1172,6 +1199,7 @@ class CommandDeckStore:
             "status": str(row["status"]),
             "workflow": str(row["workflow"]),
             "triage": json.loads(str(row["triage_json"] or "{}")),
+            "pulse_id": str(row["pulse_id"] or ""),
             "project_key": str(row["project_key"]),
             "repo_slug": str(row["repo_slug"]),
             "visibility": str(row["visibility"]),
