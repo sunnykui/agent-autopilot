@@ -199,7 +199,11 @@ class _DeckHandler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
         if path == "/api/deck/context":
-            self._send_json(self.server.store.context.snapshot())
+            snap = self.server.store.context.snapshot()
+            handled = self.server.store.handled_pulse_ids()
+            snap["pulse"] = [item for item in snap.get("pulse", []) if item.get("id") not in handled]
+            snap["handled_pulse_count"] = len(handled)
+            self._send_json(snap)
             return
         if path == "/api/deck/threads":
             self._send_json({"threads": self.server.store.list_threads()})

@@ -234,15 +234,17 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertEqual(bug_thread["triage"]["kind"], "bug_or_task")
         self.assertTrue(bug_thread["triage"]["needs_issue"])
 
-        chat_thread = self.store.create_thread("计费后端 playground skill 用了吗")
+        chat_thread = self.store.create_thread("计费后端 playground skill 用了吗", pulse_id="p-1")
         self.assertEqual(chat_thread["triage"]["kind"], "normal_chat")
         self.assertFalse(chat_thread["triage"]["needs_issue"])
         self.assertEqual(chat_thread["workflow"], "knowledge_card")
+        self.assertNotIn("p-1", self.store.handled_pulse_ids())
 
         archived = self.store.archive_context_only(chat_thread["id"], note="正常沟通，留作上下文即可")
         self.assertEqual(archived["status"], "context_only")
         self.assertIsNone(archived["issue_number"])
         self.assertIn("context:archived", archived["labels"])
+        self.assertIn("p-1", self.store.handled_pulse_ids())
         summaries = self.store.list_context_summaries()
         self.assertEqual(len(summaries), 1)
         self.assertEqual(summaries[0]["thread_id"], chat_thread["id"])
