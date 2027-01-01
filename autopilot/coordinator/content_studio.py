@@ -324,7 +324,7 @@ class ContentStudioStore:
         body = ""
         if use_llm:
             prompt = build_analysis_prompt(clean_title, source_url, plat, coverage, raw_content or clean_title)
-            body, model_used = _call_llm(prompt, max_tokens=950, timeout=28)
+            body, model_used = _call_llm(prompt, max_tokens=2400, timeout=45)
         if not body:
             body = _fallback_card_body(clean_title, source_url, plat, coverage, raw_content or clean_title)
 
@@ -389,7 +389,7 @@ class ContentStudioStore:
             f"用户要求：{instr}\n\n"
             f"当前正文：\n{card.body[:5500]}"
         )
-        revised, model_used = _call_llm(prompt, max_tokens=1100, timeout=30)
+        revised, model_used = _call_llm(prompt, max_tokens=2600, timeout=45)
         if not revised:
             revised = card.body.rstrip() + f"\n\n### 待处理改稿要求\n- {instr}"
             model_used = f"{card.model}|queued"
