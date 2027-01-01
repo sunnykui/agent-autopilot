@@ -119,6 +119,10 @@
   .btn-primary:disabled { opacity: 0.45; cursor: default; }
   .btn-secondary { padding: 8px 12px; border-radius: 9px; border: 1px solid var(--hairline-strong); color: var(--ink-soft); font-size: 12.5px; }
   .btn-secondary:hover { border-color: var(--gold); color: var(--ink); }
+  .wf-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+  .wf-pill { padding: 5px 10px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--hairline-strong); color: var(--ink-muted); background: var(--bg); }
+  .wf-pill:hover { border-color: var(--gold); color: var(--ink); }
+  .wf-pill.active { border-color: rgba(217, 184, 114, 0.55); background: var(--gold-soft); color: var(--gold); font-weight: 600; }
 
   @media (max-width: 1100px) {
     .shell { grid-template-columns: 1fr; grid-template-rows: 58px auto auto auto; height: auto; }
@@ -163,7 +167,7 @@
     <div class="thread" id="threadMessages"></div>
     <div class="composer">
       <div class="composer-box">
-        <textarea id="inputBox" placeholder="直接输入需求，或对当前单说“暂停” / “恢复” / “补充验收标准…”"></textarea>
+        <textarea id="inputBox" placeholder="输入需求、粘贴 YouTube/X/公众号/小红书/抖音链接，或说“暂停” / “恢复”"></textarea>
         <button class="send-btn" id="sendBtn">发送</button>
       </div>
       <div class="error-banner" id="errBanner"></div>
@@ -172,7 +176,8 @@
 
   <aside class="inspector">
     <div class="card">
-      <div class="sec-head" style="margin:0"><span>实时 GitHub Issue 预览卡</span><span id="issueNum">未建单</span></div>
+      <div class="sec-head" style="margin:0"><span>实时工作流产物预览卡</span><span id="issueNum">未建单</span></div>
+      <div class="wf-bar" id="wfBar"></div>
       <div class="repo-row">
         <span class="repo-slug" id="repoSlug">等待识别仓库</span>
         <span class="state-pill" id="statePill">空闲</span>
@@ -204,8 +209,39 @@ function setError(msg) { document.getElementById("errBanner").textContent = msg 
 
 function badgeClass(kind) {
   if (kind === "chat") return "b-chat";
-  if (kind === "agent") return "b-agent";
+  if (kind === "agent" || kind === "source_card") return "b-agent";
+  if (kind === "feed") return "b-warn";
   return "b-doc";
+}
+
+const WORKFLOWS = [
+  ["engineering_issue", "工程 Issue"],
+  ["content_draft", "内容草稿"],
+  ["video_recipe", "视频拆解"],
+  ["knowledge_card", "知识卡"],
+];
+
+function renderWorkflowBar(activeWf) {
+  const bar = document.getElementById("wfBar");
+  bar.innerHTML = "";
+  WORKFLOWS.forEach(([key, label]) => {
+    const b = document.createElement("button");
+    b.className = "wf-pill" + (activeWf === key ? " active" : "");
+    b.textContent = label;
+    b.onclick = async () => {
+      if (!state.activeThread || state.activeThread.workflow === key) return;
+      setError("");
+      try {
+        state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/workflow`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ workflow: key }),
+        });
+        await refreshThreads();
+      } catch (e) { setError(e.message); }
+    };
+    bar.appendChild(b);
+  });
 }
 
 function renderContext() {
@@ -259,6 +295,7 @@ function renderActive() {
   const msgsEl = document.getElementById("threadMessages");
   msgsEl.innerHTML = "";
   if (!t) {
+    renderWorkflowBar("engineering_issue");
     document.getElementById("stageTitle").textContent = "随口说一件事，自动定位仓库并生成可执行 Issue";
     document.getElementById("repoSlug").textContent = "等待识别仓库";
     document.getElementById("issueNum").textContent = "未建单";
@@ -268,6 +305,7 @@ function renderActive() {
     document.getElementById("publishBtn").disabled = true;
     return;
   }
+  renderWorkflowBar(t.workflow || "engineering_issue");
   document.getElementById("stageTitle").textContent = t.title;
   document.getElementById("repoSlug").textContent = t.repo_slug;
   document.getElementById("issueNum").textContent = t.issue_number ? `#${t.issue_number}` : "草稿未建单";

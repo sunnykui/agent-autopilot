@@ -179,9 +179,34 @@ class CommandDeckFlowTest(unittest.TestCase):
                 created = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(created["repo_slug"], "org/billing-api")
                 self.assertEqual(created["status"], "preview_ready")
+                self.assertEqual(created["workflow"], "engineering_issue")
+            switch_req = Request(
+                f"http://127.0.0.1:{port}/api/deck/threads/{created['id']}/workflow",
+                data=json.dumps({"workflow": "knowledge_card"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(switch_req, timeout=5) as resp:
+                switched = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(switched["workflow"], "knowledge_card")
+                self.assertIn("知识卡摘要", switched["issue_body"])
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_url_auto_routes_to_video_recipe_and_content_draft(self) -> None:
+        yt_thread = self.store.create_thread("帮我拆解这个视频 https://youtu.be/demo123")
+        self.assertEqual(yt_thread["workflow"], "video_recipe")
+        self.assertEqual(yt_thread["status"], "preview_ready")
+        self.assertIn("视频拆解对象", yt_thread["issue_body"])
+
+        x_thread = self.store.create_thread("收藏这篇帖子 https://x.com/demo/status/999")
+        self.assertEqual(x_thread["workflow"], "content_draft")
+        self.assertIn("创作草稿骨架", x_thread["issue_body"])
+
+        switched = self.store.set_workflow(x_thread["id"], "engineering_issue")
+        self.assertEqual(switched["workflow"], "engineering_issue")
+        self.assertIn("验收标准", switched["issue_body"])
 
 
 if __name__ == "__main__":

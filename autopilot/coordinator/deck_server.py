@@ -83,6 +83,7 @@ class _DeckHandler(BaseHTTPRequestHandler):
                 thread = self.server.store.create_thread(
                     str(body.get("text", "")),
                     pulse_id=str(body["pulse_id"]) if body.get("pulse_id") else None,
+                    workflow=str(body["workflow"]) if body.get("workflow") else None,
                 )
                 self._send_json(thread, status=HTTPStatus.CREATED)
                 return
@@ -95,6 +96,9 @@ class _DeckHandler(BaseHTTPRequestHandler):
                     return
                 if action == "publish":
                     self._send_json(self.server.store.publish_issue(tid))
+                    return
+                if action == "workflow":
+                    self._send_json(self.server.store.set_workflow(tid, str(body.get("workflow", ""))))
                     return
                 if action == "state":
                     self._send_json(
