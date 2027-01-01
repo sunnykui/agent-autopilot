@@ -29,6 +29,55 @@ _PERSONAL_EMAIL_RE = re.compile(
 _PAUSE_RE = re.compile(r"(暂停|先停|挂起|hold|block)", re.I)
 _RESUME_RE = re.compile(r"(恢复|继续|放行|resume|unblock)", re.I)
 _CLOSE_RE = re.compile(r"(关单|关闭\s*issue|取消这单|close\s*issue)", re.I)
+_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.I)
+
+WORKFLOW_LABELS: dict[str, str] = {
+    "engineering_issue": "工程 Issue",
+    "content_draft": "内容草稿",
+    "video_recipe": "视频拆解",
+    "knowledge_card": "知识卡",
+}
+_VALID_WORKFLOWS = frozenset(WORKFLOW_LABELS)
+
+
+def detect_url_platform(url: str) -> str:
+    lower = url.casefold()
+    if "youtube.com" in lower or "youtu.be" in lower:
+        return "youtube"
+    if "x.com/" in lower or "twitter.com/" in lower:
+        return "x"
+    if "mp.weixin.qq.com" in lower:
+        return "wechat"
+    if "xiaohongshu.com" in lower or "xhslink.com" in lower:
+        return "xiaohongshu"
+    if "douyin.com" in lower or "iesdouyin.com" in lower:
+        return "douyin"
+    if "tiktok.com" in lower:
+        return "tiktok"
+    if "instagram.com" in lower:
+        return "instagram"
+    return "web"
+
+
+def infer_workflow(text: str, *, pulse_action: str = "") -> str:
+    if pulse_action in _VALID_WORKFLOWS:
+        return pulse_action
+    urls = _URL_RE.findall(text)
+    lower = text.casefold()
+    if urls:
+        platform = detect_url_platform(urls[0])
+        if platform in {"youtube", "douyin", "tiktok", "instagram"}:
+            return "video_recipe"
+        if platform in {"x", "wechat", "xiaohongshu"}:
+            return "content_draft"
+        return "knowledge_card"
+    if any(k in lower for k in ("分镜", "剪辑", "视频拆解", "爆款配方", "video recipe")):
+        return "video_recipe"
+    if any(k in lower for k in ("写篇", "公众号", "小红书", "推文", "内容草稿", "选题")):
+        return "content_draft"
+    if any(k in lower for k in ("知识卡", "总结归档", "笔记沉淀", "digest_only")):
+        return "knowledge_card"
+    return "engineering_issue"
 
 
 @dataclass(frozen=True)
@@ -250,6 +299,7 @@ class CommandDeckStore:
                 CREATE TABLE IF NOT EXISTS threads (
                     id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
+                    workflow TEXT NOT NULL DEFAULT 'engineering_issue',
                     project_key TEXT NOT NULL,
                     repo_slug TEXT NOT NULL,
                     visibility TEXT NOT NULL,
@@ -273,6 +323,9 @@ class CommandDeckStore:
                 );
                 """
             )
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            if "workflow" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN workflow TEXT NOT NULL DEFAULT 'engineering_issue'")
 
     def _next_id(self, conn: sqlite3.Connection) -> str:
         row = conn.execute("SELECT COUNT(*) AS n FROM threads").fetchone()
@@ -285,7 +338,78 @@ class CommandDeckStore:
         project: ProjectEntry | None,
         related: tuple[PulseItem, ...],
         extra_notes: list[str],
+        *,
+        workflow: str = "engineering_issue",
     ) -> str:
+        urls = _URL_RE.findall(request)
+        if workflow == "content_draft":
+            lines = ["## 内容选题与原始素材", request.strip(), ""]
+            if urls:
+                lines.append("## 来源链接")
+                for u in urls[:3]:
+                    lines.append(f"- [{detect_url_platform(u)}] {u}")
+                lines.append("")
+            if related:
+                lines.append("## 关联脉搏参考")
+                for item in related[:3]:
+                    lines.append(f"- [{item.source_label or item.kind}] {item.title}: {item.summary}")
+                lines.append("")
+            if extra_notes:
+                lines.append("## 补充要求")
+                lines.extend(f"- {n}" for n in extra_notes)
+                lines.append("")
+            lines.extend(
+                [
+                    "## 创作草稿骨架",
+                    "- 核心钩子：提炼 1 句反直觉或高价值结论",
+                    "- 实测依据：核对原文/代码/数据边界，不编造未验证细节",
+                    "- 分发适配：提炼 X 短帖 / 公众号长文 / 小红书卡片要点",
+                ]
+            )
+            return "\n".join(lines).strip()
+
+        if workflow == "video_recipe":
+            lines = ["## 视频拆解对象", request.strip(), ""]
+            if urls:
+                lines.append("## 视频来源")
+                for u in urls[:3]:
+                    lines.append(f"- [{detect_url_platform(u)}] {u}")
+                lines.append("")
+            if extra_notes:
+                lines.append("## 补充要求")
+                lines.extend(f"- {n}" for n in extra_notes)
+                lines.append("")
+            lines.extend(
+                [
+                    "## 拆解配方结构（覆盖度按实际下载字幕/画面诚实标注）",
+                    "- [ ] 黄金前 3 秒钩子与冲突点",
+                    "- [ ] 镜头节奏、转场与信息密度拆解",
+                    "- [ ] 可复刻脚本骨架与自有素材替换点",
+                ]
+            )
+            return "\n".join(lines).strip()
+
+        if workflow == "knowledge_card":
+            lines = ["## 知识卡摘要", request.strip(), ""]
+            if urls:
+                lines.append("## 原始出处")
+                for u in urls[:3]:
+                    lines.append(f"- [{detect_url_platform(u)}] {u}")
+                lines.append("")
+            if extra_notes:
+                lines.append("## 补充笔记")
+                lines.extend(f"- {n}" for n in extra_notes)
+                lines.append("")
+            lines.extend(
+                [
+                    "## 沉淀要点",
+                    "- 核心结论：待提炼 3 条可复用结论",
+                    "- 适用边界与反例：记录什么场景下不适用",
+                    "- 关联动作：决定仅存档还是转为后续工程/内容任务",
+                ]
+            )
+            return "\n".join(lines).strip()
+
         lines = ["## 目标与背景", request.strip(), ""]
         if project is not None:
             lines.append("## 项目上下文")
@@ -316,12 +440,19 @@ class CommandDeckStore:
             return f"[{project.key}] {short}"
         return short
 
-    def create_thread(self, text: str, *, pulse_id: str | None = None) -> dict[str, Any]:
+    def create_thread(
+        self, text: str, *, pulse_id: str | None = None, workflow: str | None = None
+    ) -> dict[str, Any]:
         cleaned = text.strip()
         if not cleaned:
             raise ValueError("input text must not be empty")
         now = int(time.time())
         pulse_item = self.context.get_pulse(pulse_id) if pulse_id else None
+        resolved_workflow = (
+            workflow
+            if workflow in _VALID_WORKFLOWS
+            else infer_workflow(cleaned, pulse_action=pulse_item.recommended_action if pulse_item else "")
+        )
         route = self.context.match(cleaned)
         candidates = route.candidates
         if not candidates and pulse_item is not None:
@@ -333,9 +464,17 @@ class CommandDeckStore:
             related = (pulse_item, *related)
 
         choices: list[dict[str, str]] = []
-        if len(candidates) == 1:
+        if resolved_workflow != "engineering_issue":
+            project: ProjectEntry | None = candidates[0] if candidates else None
+            status = "preview_ready"
+            wf_label = WORKFLOW_LABELS[resolved_workflow]
+            reply = (
+                f"已按「{wf_label}」工作流生成右侧结构化预览卡。"
+                "你可以在右侧一键切换其他工作流（工程 Issue / 内容草稿 / 视频拆解 / 知识卡），或继续补充要求。"
+            )
+        elif len(candidates) == 1:
             matched_project = candidates[0]
-            project: ProjectEntry | None = matched_project
+            project = matched_project
             if len(cleaned) < 12:
                 status = "clarifying"
                 choices = [
@@ -374,10 +513,15 @@ class CommandDeckStore:
         repo_slug = project.repo_slug if project else "unassigned"
         visibility = project.visibility if project else "private"
         title = self._derive_title(cleaned, project)
-        raw_body = self._compose_issue_body(cleaned, project, related, [])
+        raw_body = self._compose_issue_body(cleaned, project, related, [], workflow=resolved_workflow)
         privacy = sanitize_outbound(raw_body, target_visibility=visibility, extra_private_terms=self.private_terms)
-        labels = ["agent:auto"] if status == "preview_ready" else ["needs-clarification"]
+        if resolved_workflow != "engineering_issue":
+            labels = [f"workflow:{resolved_workflow}"]
+        else:
+            labels = ["agent:auto"] if status == "preview_ready" else ["needs-clarification"]
         evidence = [f"{item.source_label or item.kind} · {item.title}" for item in related[:3]]
+        for url in _URL_RE.findall(cleaned)[:2]:
+            evidence.append(f"外部来源 · {detect_url_platform(url)} · {url}")
         if project and project.recent_rev:
             evidence.append(f"项目线索 · {project.key} @ {project.recent_rev} ({project.recent_day})")
 
@@ -386,13 +530,14 @@ class CommandDeckStore:
             conn.execute(
                 """
                 INSERT INTO threads (
-                    id, status, project_key, repo_slug, visibility, title, issue_body,
+                    id, status, workflow, project_key, repo_slug, visibility, title, issue_body,
                     labels_json, choices_json, issue_number, issue_url, privacy_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
                 """,
                 (
                     tid,
                     status,
+                    resolved_workflow,
                     project.key if project else "",
                     repo_slug,
                     visibility,
@@ -422,12 +567,63 @@ class CommandDeckStore:
             )
         return self.get_thread(tid)
 
+    def set_workflow(self, thread_id: str, workflow: str) -> dict[str, Any]:
+        if workflow not in _VALID_WORKFLOWS:
+            raise ValueError(f"Unsupported workflow: {workflow}")
+        thread = self.get_thread(thread_id)
+        now = int(time.time())
+        first_owner = next((m["content"] for m in thread["messages"] if m["role"] == "owner"), thread["title"])
+        project = self.context.get_project(str(thread["project_key"])) if thread["project_key"] else None
+        related = self.context.match(str(thread["project_key"] or first_owner)).related_pulse
+        raw_body = self._compose_issue_body(first_owner, project, related, [], workflow=workflow)
+        privacy = sanitize_outbound(
+            raw_body, target_visibility=str(thread["visibility"]), extra_private_terms=self.private_terms
+        )
+        labels = ["agent:auto"] if workflow == "engineering_issue" else [f"workflow:{workflow}"]
+        new_status = thread["status"]
+        if thread["issue_number"] is None:
+            new_status = "preview_ready" if (workflow != "engineering_issue" or project is not None) else "clarifying"
+        reply_msg = f"已切换至「{WORKFLOW_LABELS[workflow]}」工作流，并按对应模板刷新右侧预览卡。"
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE threads
+                SET status = ?, workflow = ?, issue_body = ?, labels_json = ?, privacy_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_status,
+                    workflow,
+                    privacy.sanitized_text,
+                    json.dumps(labels, ensure_ascii=False),
+                    json.dumps(
+                        {
+                            "passed": privacy.passed,
+                            "redactions": list(privacy.redactions),
+                            "blocked_reasons": list(privacy.blocked_reasons),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    thread_id,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, '[]', ?)",
+                (thread_id, "steward", reply_msg, now),
+            )
+        return self.get_thread(thread_id)
+
     def reply(self, thread_id: str, text: str, *, choice_id: str | None = None) -> dict[str, Any]:
         thread = self.get_thread(thread_id)
         cleaned = text.strip()
         if not cleaned and not choice_id:
             raise ValueError("reply text or choice_id is required")
         now = int(time.time())
+
+        if choice_id and choice_id.startswith("workflow:"):
+            wf = choice_id.split(":", 1)[1]
+            return self.set_workflow(thread_id, wf)
 
         if choice_id and choice_id.startswith("select_project:"):
             key = choice_id.split(":", 1)[1]
@@ -668,6 +864,7 @@ class CommandDeckStore:
         return {
             "id": str(row["id"]),
             "status": str(row["status"]),
+            "workflow": str(row["workflow"]),
             "project_key": str(row["project_key"]),
             "repo_slug": str(row["repo_slug"]),
             "visibility": str(row["visibility"]),
