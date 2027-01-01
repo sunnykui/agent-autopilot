@@ -213,6 +213,62 @@ class PrivatePage(StoreCase):
         self.assertNotEqual(ACCESS.address(), replace(ACCESS, devices=("node-2",)).address())
         self.assertNotEqual(ACCESS.address(), replace(ACCESS, public=True).address())
 
+    def test_page_separates_the_effective_request_from_material_and_feedback(self) -> None:
+        self.db.clock = lambda: 100.0
+        task = self.send(text=X)["task"]
+        original = self.desk.snapshot()["tasks"][0]
+        self.assertEqual(original["title"], X)
+        self.assertEqual(original["request"], "")
+        job = self.db.claim()
+        assert job
+        self.db.finish(job, "private detail", summary="brief")
+        self.send("01" * 16, "rate", task=task, rev=1, text="修改后用")
+        self.db.clock = lambda: 700.0
+        self.send("02" * 16, "revise", task=task, rev=1, text="只回三条风险")
+        self.send("03" * 16, "append", task=task, rev=2, text=X)
+        entry = self.desk.snapshot(task)["tasks"][0]
+        self.assertEqual(entry["title"], X)
+        self.assertEqual(entry["request"], "只回三条风险")
+        self.assertEqual(entry["rev"], 3)
+        self.assertEqual((entry["created"], entry["updated"]), (100, 700))
+        self.assertEqual((entry["rating"], entry["rating_rev"]), ("修改后用", 1))
+        self.assertNotIn("result", entry)
+        self.assertNotIn("private detail", str(entry))
+        self.assertNotIn("instruction", entry)
+        self.assertNotIn("source", entry)
+
+    def test_page_never_promotes_pasted_lines_or_retains_pruned_input(self) -> None:
+        access = replace(ACCESS, public=True)
+        self.db = Store(self.home / "preview", access.address())
+        self.desk = Desk(Controller(self.db.path.parent, self.db.address, self.policy), access)
+        task = self.send(text="原始标题\n未公开的第二行")["task"]
+        self.send("02" * 16, "revise", task=task, rev=1, text="甲" * 240 + "\n别把第二行当作新要求")
+        self.send("03" * 16, "append", task=task, rev=2, text="原文片段\n其他材料")
+        self.send("04" * 16, "cancel", task=task, rev=3)
+        item = self.desk.snapshot()["tasks"][0]
+        self.assertEqual(item["title"], "原始标题")
+        self.assertTrue(item["request"].endswith("…"))
+        self.assertLessEqual(len(item["request"]), 220)
+        self.assertNotIn("第二行", str(item))
+        self.assertNotIn("原文片段", str(item))
+        self.db.clock = lambda: item["updated"] + 86402.0
+        self.db.prune()
+        cleaned = self.desk.snapshot(task)["tasks"][0]
+        self.assertEqual((cleaned["title"], cleaned["request"]), ("", ""))
+
+    def test_recent_window_orders_by_activity_and_exact_lookup_can_reach_older_tasks(self) -> None:
+        now = 250.0
+        self.db.clock = lambda: now
+        tasks = [self.send(f"{n:032x}", text=X)["task"] for n in range(32)]
+        self.assertEqual([t["task"] for t in self.desk.snapshot()["tasks"]], tasks[:1:-1])
+        self.assertEqual(self.desk.snapshot(tasks[0])["tasks"][0]["task"], tasks[0])
+        now += 5
+        self.send("fe" * 16, "revise", task=tasks[0], rev=1, text="只回三条风险")
+        recent = self.desk.snapshot()["tasks"]
+        self.assertEqual(len(recent), 30)
+        self.assertEqual((recent[0]["task"], recent[0]["rev"], recent[0]["updated"]), (tasks[0], 2, 255))
+        self.assertNotIn(tasks[1], [t["task"] for t in recent])
+
     def test_public_input_rehydrates_pending_urls_after_process_exit(self) -> None:
         access = replace(ACCESS, public=True, allowed=())
         self.db = Store(self.home / "test-public", access.address())

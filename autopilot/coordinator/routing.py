@@ -73,6 +73,11 @@ class Route:
     request: str = ""
 
 
+def owner_edits(instruction: str) -> list[str]:
+    """Only owner revisions, never URLs or the separately marked pasted lines."""
+    return [_URL.sub("", s).strip() for s in instruction.splitlines() if not s.startswith(("补充", "追加", "补文"))]
+
+
 def route(source: str, instruction: str, projects: tuple[Project, ...]) -> Route:
     # Only a first-line owner request and owner revisions may identify a project.
     first, _, rest = source.strip().partition("\n")
@@ -83,7 +88,7 @@ def route(source: str, instruction: str, projects: tuple[Project, ...]) -> Route
         for s in changes
         if s.startswith(("补充", "追加", "补文"))
     ]
-    edits = [_URL.sub("", s).strip() for s in changes if not s.startswith(("补充", "追加", "补文"))]
+    edits = owner_edits(instruction)
     # The latest explicit change controls the deliverable. A later unambiguous
     # project selection resolves an earlier ambiguous reference.
     current = next((s for s in reversed(edits) if s.strip()), "")

@@ -19,6 +19,7 @@ from dataclasses import astuple, dataclass
 from pathlib import Path
 
 from autopilot.coordinator.commands import command, number, ref
+from autopilot.coordinator.routing import owner_edits
 
 type Describe = Callable[[str, str], str]
 
@@ -765,7 +766,9 @@ class Store:
                     notices[note["kind"]] = note["body"].partition("　")[2]
                 if describe and row["state"] in _BUSY and "precheck" not in notices:
                     notices["precheck"] = describe(row["source"], row["instruction"])
-                rating = c.execute("SELECT rating FROM feedback WHERE task=?", (tid,)).fetchone()
+                rating = c.execute("SELECT rating,rev FROM feedback WHERE task=?", (tid,)).fetchone()
+                edits = owner_edits(row["instruction"])
+                request = next((s for s in reversed(edits) if s), "").removeprefix("改为 ")
                 items.append(
                     {
                         "task": ref(tid),
@@ -773,8 +776,11 @@ class Store:
                         "state": row["state"],
                         "label": _DISPLAY[row["state"]],
                         "title": row["source"].split("\n")[0][:120],
+                        "request": request if len(request) <= 220 else request[:219] + "…",
                         "created": int(row["created"]),
+                        "updated": int(row["updated"]),
                         "rating": rating[0] if rating else "",
+                        "rating_rev": rating[1] if rating else None,
                         "reason": row["reason"],
                         **notices,
                     }
