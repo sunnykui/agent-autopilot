@@ -86,6 +86,66 @@ class Operations(StoreCase):
         heartbeat(self.home, {"transport": "ok", "oldest_waiting": 0, "oldest_pending": 0})
         self.assertEqual(health(self.home)["alarms"], [])
 
+    def test_restarting_a_worker_is_not_an_immediate_stall(self) -> None:
+        first = self.create()
+        old = self.store.claim(lease_seconds=900)
+        assert old is not None
+        self.now += 200
+        self.create("another question")
+        self.now += 10
+        self.store.startup("")
+        stats = self.store.stats()
+        heartbeat(self.home, {**stats, "transport": "ok"})
+        self.assertEqual(health(self.home)["alarms"], [])
+        self.assertEqual((stats["running"], stats["waiting"], stats["oldest_expired"]), (0, 2, 0))
+        self.now -= 1  # Even a backward clock step cannot revive the previous worker.
+        self.assertFalse(self.store.active(old))
+        self.assertFalse(self.store.finish(old, "stale"))
+        self.assertEqual(self.work().task, first.task)
+
+    def test_repeated_recovery_does_not_restart_the_worker_alarm_clock(self) -> None:
+        self.create()
+        self.work()
+        self.store.recover()
+        self.now += 60
+        self.open().startup("")
+        stats = self.store.stats()
+        heartbeat(self.home, {**stats, "transport": "ok"})
+        self.assertEqual(stats["oldest_expired"], 60)
+        self.assertEqual(health(self.home)["alarms"], [])
+        self.now += 1
+        self.open().recover()
+        heartbeat(self.home, {**self.store.stats(), "transport": "ok"})
+        self.assertEqual(health(self.home)["alarms"], ["worker"])
+        self.work()
+        self.assertEqual(self.store.stats()["oldest_expired"], 0)
+
+    def test_restart_preserves_already_expired_work_age(self) -> None:
+        self.create()
+        self.work()  # 10-second lease
+        self.now += 122
+        self.store.startup("")
+        self.assertEqual(self.store.stats()["oldest_expired"], 112)
+        heartbeat(self.home, {**self.store.stats(), "transport": "ok"})
+        self.assertEqual(health(self.home)["alarms"], ["worker"])
+
+    def test_revocation_age_is_per_attempt_and_compatible_with_old_ledgers(self) -> None:
+        self.create()
+        self.work()
+        self.store.recover()
+        self.now += 75
+        self.work()
+        self.store.freeze()
+        stats = {**self.store.stats(), "frozen": self.store.frozen()}
+        self.assertEqual(stats["oldest_expired"], 0)
+        heartbeat(self.home, {**stats, "transport": "ok"})
+        self.assertEqual(health(self.home)["alarms"], ["disabled"])
+        with self.store.write() as conn:
+            # Before lease-end events, a restart wrote only a zero deadline.
+            conn.execute("DELETE FROM events WHERE action='lease-ended'")
+        self.now += 80
+        self.assertEqual(self.open().stats()["oldest_expired"], 80)
+
     def test_trial_anonymity_first_rating_and_missing_times(self) -> None:
         t = self.create("PRIVATE EXAMPLE")
         w = self.work()

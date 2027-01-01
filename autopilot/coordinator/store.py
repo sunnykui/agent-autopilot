@@ -479,7 +479,14 @@ class Store:
             return {
                 "oldest_pending": age("SELECT min(created) FROM outbox WHERE status='pending'"),
                 "oldest_waiting": age("SELECT min(updated) FROM tasks WHERE state='queued'"),
-                "oldest_expired": age("SELECT min(lease) FROM tasks WHERE state='running'"),
+                # Zero fences a revoked lease even if the clock moves backwards. Its end
+                # is recorded separately. Older ledgers can only bound it by last update.
+                "oldest_expired": age(
+                    "SELECT min(COALESCE(NULLIF(lease,0),"
+                    " (SELECT at FROM events WHERE task=t.id AND rev=t.rev AND generation=t.generation"
+                    " AND action='lease-ended' ORDER BY seq DESC LIMIT 1),updated))"
+                    " FROM tasks t WHERE state='running'"
+                ),
                 "failed_sends": int(c.execute("SELECT count(*) FROM outbox WHERE status='failed'").fetchone()[0]),
                 "tasks": int(c.execute("SELECT count(*) FROM tasks").fetchone()[0]),
                 "calls": int(c.execute("SELECT count(*) FROM charges WHERE at>=?", (now - 86400,)).fetchone()[0]),
@@ -606,11 +613,21 @@ class Store:
                     (op,),
                 )
 
+    def _end_leases(self, c: sqlite3.Connection) -> None:
+        # Keep the earlier of natural expiry and revocation, once per attempt.
+        # Do not change task.updated: it also orders claims and the inbox.
+        c.execute(
+            "INSERT INTO events(at,task,rev,action,generation)"
+            " SELECT min(lease,?),id,rev,'lease-ended',generation FROM tasks WHERE state='running' AND lease>0",
+            (self.clock(),),
+        )
+        c.execute("UPDATE tasks SET lease=0 WHERE state='running' AND lease>0")
+
     def recover(self) -> None:
         """Called only under the service's exclusive lock on startup."""
         with self.write() as c:
             c.execute("UPDATE outbox SET status='unknown' WHERE status='inflight'")
-            c.execute("UPDATE tasks SET lease=0 WHERE state='running'")
+            self._end_leases(c)
 
     def cursor(self) -> int:
         with self.connection() as c:
@@ -628,7 +645,7 @@ class Store:
     def freeze(self) -> None:
         with self.write() as c:
             c.execute("INSERT OR REPLACE INTO meta VALUES('frozen','yes')")
-            c.execute("UPDATE tasks SET lease=0 WHERE state='running'")
+            self._end_leases(c)
 
     def frozen(self) -> bool:
         with self.connection() as c:
@@ -671,7 +688,7 @@ class Store:
             if old != profile or changed:
                 c.execute("INSERT OR REPLACE INTO meta VALUES('frozen','policy')")
             c.execute("UPDATE outbox SET status='unknown' WHERE status='inflight'")
-            c.execute("UPDATE tasks SET lease=0 WHERE state='running'")
+            self._end_leases(c)
 
     def reconcile(self, echoes: list[list[str]]) -> int:
         matched = 0
