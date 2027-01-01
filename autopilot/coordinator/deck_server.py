@@ -234,7 +234,11 @@ class _DeckHandler(BaseHTTPRequestHandler):
             self.server.store.context.reload_if_changed()
             snap = self.server.store.context.snapshot()
             handled = self.server.store.handled_pulse_ids()
-            snap["pulse"] = [item for item in snap.get("pulse", []) if item.get("id") not in handled]
+            snap["pulse"] = [
+                self.server.store.preview_pulse_item(item)
+                for item in snap.get("pulse", [])
+                if item.get("id") not in handled
+            ]
             snap["handled_pulse_count"] = len(handled)
             snap["live_gh"] = self.server.live_gh
             self._send_json(snap)
@@ -289,6 +293,9 @@ class _DeckHandler(BaseHTTPRequestHandler):
                     return
                 if action == "title":
                     self._send_json(self.server.store.set_title(tid, str(body.get("title", ""))))
+                    return
+                if action == "body":
+                    self._send_json(self.server.store.set_body(tid, str(body.get("issue_body", ""))))
                     return
                 if action == "archive":
                     self._send_json(

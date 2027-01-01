@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 _URL_RE = re.compile(r"https?://[^\s<>，。；、“”‘’（）【】]+", re.I)
+_REF_TOKEN_RE = re.compile(r"\bref:([A-Za-z0-9_-]{6,})")
 
 
 @dataclass(frozen=True)
@@ -162,10 +163,17 @@ class ContextBridge:
         live_pulse, live_updated = cls._load_pulse(resolved_live) if resolved_live is not None else ((), "")
         merged_pulse: list[PulseItem] = []
         seen_ids: set[str] = set()
+        seen_sigs: set[str] = set()
         for item in (*live_pulse, *repo_pulse):
-            if item.item_id not in seen_ids:
-                seen_ids.add(item.item_id)
-                merged_pulse.append(item)
+            if item.item_id in seen_ids:
+                continue
+            ref_m = _REF_TOKEN_RE.search(" ".join(item.evidence))
+            sig = f"ref:{ref_m.group(1)}" if ref_m else f"{item.kind}|{item.observed_at}|{item.title}"
+            if sig in seen_sigs:
+                continue
+            seen_ids.add(item.item_id)
+            seen_sigs.add(sig)
+            merged_pulse.append(item)
         updated_at = max(live_updated, repo_updated)
         return cls(
             projects=tuple(entries),

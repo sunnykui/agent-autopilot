@@ -49,11 +49,13 @@ _AT_ALL_RE = re.compile(r"@_all\b", re.I)
 _IMG_TOKEN_RE = re.compile(r"!\[[^\]]*\]\((?:img_v\d+[^)]*)\)")
 _CARD_TAG_RE = re.compile(r'<card\b[^>]*?(?:title="([^"]*)")?[^>]*/?>|</card>', re.I)
 _FILE_TAG_RE = re.compile(r'<file\b[^>]*?(?:name="([^"]*)")?[^>]*/?>|</file>', re.I)
+_HTML_BREAK_RE = re.compile(r"</?(?:p|br|div|li|blockquote)\b[^>]*>", re.I)
+_HTML_INLINE_RE = re.compile(r"</?(?:span|b|strong|i|em|u|s|ul|ol)\b[^>]*>", re.I)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 
 
 def clean_intake_text(text: str) -> str:
-    """Normalize raw IM/Markdown markup (<at>, <card>, <file>, ![Image](img_v3_...), duplicate [url](url))."""
+    """Normalize raw IM/Markdown markup (<at>, <card>, <file>, <p>, ![Image](img_v3_...), duplicate [url](url))."""
     def _at(m: re.Match[str]) -> str:
         inner = m.group(1).strip()
         if inner:
@@ -79,6 +81,8 @@ def clean_intake_text(text: str) -> str:
     cleaned = _AT_ALL_RE.sub("@所有人", cleaned)
     cleaned = _CARD_TAG_RE.sub(_card, cleaned)
     cleaned = _FILE_TAG_RE.sub(_file, cleaned)
+    cleaned = _HTML_BREAK_RE.sub("\n", cleaned)
+    cleaned = _HTML_INLINE_RE.sub(" ", cleaned)
     cleaned = _IMG_TOKEN_RE.sub("[图片]", cleaned)
     cleaned = _MD_LINK_RE.sub(_link, cleaned)
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
@@ -91,6 +95,16 @@ WORKFLOW_LABELS: dict[str, str] = {
     "knowledge_card": "知识卡",
 }
 _VALID_WORKFLOWS = frozenset(WORKFLOW_LABELS)
+_PLATFORM_DISPLAY: dict[str, str] = {
+    "x": "X / Twitter",
+    "youtube": "YouTube",
+    "wechat": "微信公众号",
+    "xiaohongshu": "小红书",
+    "douyin": "抖音",
+    "tiktok": "TikTok",
+    "instagram": "Instagram",
+    "web": "网页链接",
+}
 
 
 def detect_url_platform(url: str) -> str:
@@ -280,10 +294,10 @@ def triage_intake(text: str, *, classifier: TriageClassifier | None = None) -> T
             "heuristic",
         )
     return TriageResult(
-        "bug_or_task",
-        "待确认事项",
-        True,
-        "可按需建单，若仅属沟通可一键归档上下文",
+        "needs_review",
+        "待人工判断",
+        False,
+        "未命中明确故障或排查词，请按需建单或归档上下文",
         "heuristic",
     )
 
@@ -625,7 +639,8 @@ class CommandDeckStore:
             if urls:
                 lines.append("## 来源链接")
                 for u in urls[:3]:
-                    lines.append(f"- [{detect_url_platform(u)}] {u}")
+                    plat = detect_url_platform(u)
+                    lines.append(f"- **{_PLATFORM_DISPLAY.get(plat, plat)}** · {u}")
                 lines.append("")
             if related:
                 lines.append("## 关联脉搏参考")
@@ -651,7 +666,8 @@ class CommandDeckStore:
             if urls:
                 lines.append("## 视频来源")
                 for u in urls[:3]:
-                    lines.append(f"- [{detect_url_platform(u)}] {u}")
+                    plat = detect_url_platform(u)
+                    lines.append(f"- **{_PLATFORM_DISPLAY.get(plat, plat)}** · {u}")
                 lines.append("")
             if extra_notes:
                 lines.append("## 补充要求")
@@ -672,7 +688,8 @@ class CommandDeckStore:
             if urls:
                 lines.append("## 原始出处")
                 for u in urls[:3]:
-                    lines.append(f"- [{detect_url_platform(u)}] {u}")
+                    plat = detect_url_platform(u)
+                    lines.append(f"- **{_PLATFORM_DISPLAY.get(plat, plat)}** · {u}")
                 lines.append("")
             if extra_notes:
                 lines.append("## 补充笔记")
@@ -714,8 +731,17 @@ class CommandDeckStore:
     def _derive_title(self, text: str, project: ProjectEntry | None) -> str:
         cleaned = clean_intake_text(text)
         first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "新建任务")
-        first_line = re.sub(r"^(?:\[@我\]\s*|@所有人\s*)+", "", first_line).strip()
-        short = first_line[:56].rstrip("，。；,.-:： ")
+        first_line = re.sub(r"^(?:\[@我\]\s*|@所有人\s*|@[^\s，。：:、]+\s*)+", "", first_line).strip(" ，。：:—-")
+        max_len = 52
+        if len(first_line) > max_len:
+            head = first_line[:max_len]
+            m_bound = list(re.finditer(r"[。！？!?；;，,]", head))
+            if m_bound and m_bound[-1].start() >= 10:
+                short = head[: m_bound[-1].start()].strip(" ，。；,.-:：")
+            else:
+                short = head.rstrip("，。；,.-:： ")
+        else:
+            short = first_line.rstrip("，。；,.-:： ")
         if project is not None and project.key.casefold() not in short.casefold():
             return f"[{project.key}] {short}"
         return short
@@ -726,6 +752,15 @@ class CommandDeckStore:
         cleaned = clean_intake_text(text)
         if not cleaned:
             raise ValueError("input text must not be empty")
+        if pulse_id:
+            with self._connect() as conn:
+                existing = conn.execute(
+                    "SELECT id FROM threads WHERE pulse_id = ? AND status IN ('clarifying', 'preview_ready') "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (pulse_id,),
+                ).fetchone()
+            if existing is not None:
+                return self.get_thread(str(existing["id"]))
         now = int(time.time())
         pulse_item = self.context.get_pulse(pulse_id) if pulse_id else None
         urls = _URL_RE.findall(cleaned)
@@ -898,6 +933,99 @@ class CommandDeckStore:
         with self._connect() as conn:
             conn.execute("UPDATE threads SET title = ?, updated_at = ? WHERE id = ?", (cleaned[:110], now, thread_id))
         return self.get_thread(thread_id)
+
+    def set_body(self, thread_id: str, new_body: str) -> dict[str, Any]:
+        """Directly update the draft/issue Markdown body while enforcing the outbound privacy gate."""
+        stripped = new_body.strip()
+        if not stripped:
+            raise ValueError("issue_body must not be empty")
+        thread = self.get_thread(thread_id)
+        privacy = sanitize_outbound(
+            stripped,
+            target_visibility=str(thread["visibility"]),
+            extra_private_terms=self.private_terms,
+        )
+        if thread["issue_number"] is not None:
+            if not privacy.passed:
+                raise RuntimeError("Outbound privacy gate blocked issue update: " + ", ".join(privacy.blocked_reasons))
+            self.backend.update_issue(
+                str(thread["repo_slug"]),
+                int(thread["issue_number"]),
+                body=privacy.sanitized_text,
+            )
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE threads
+                SET issue_body = ?, privacy_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    privacy.sanitized_text,
+                    json.dumps(
+                        {
+                            "passed": privacy.passed,
+                            "redactions": list(privacy.redactions),
+                            "blocked_reasons": list(privacy.blocked_reasons),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    thread_id,
+                ),
+            )
+        return self.get_thread(thread_id)
+
+    def preview_pulse_item(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Enrich a raw pulse dict in-memory with zero-latency triage, repo suggestions, and artifact preview."""
+        title = clean_intake_text(str(item.get("title") or ""))
+        summary = clean_intake_text(str(item.get("summary") or ""))
+        title_stem = title.rstrip("….").strip()
+        is_chat = str(item.get("kind") or "") == "chat"
+        if summary and (is_chat or not title_stem or title_stem in summary):
+            raw_text = summary
+        elif title and summary:
+            raw_text = f"{title}\n{summary}"
+        else:
+            raw_text = summary or title or "未命名脉搏"
+
+        triage = triage_intake(raw_text)
+        if not triage.needs_issue and triage.kind == "normal_chat":
+            workflow = "knowledge_card"
+        else:
+            workflow = infer_workflow(raw_text, pulse_action=str(item.get("recommended_action") or ""))
+
+        route = self.context.match(raw_text)
+        candidates = list(route.candidates)
+        if not candidates:
+            raw_keys = [str(k).strip() for k in (item.get("projects") or []) if str(k).strip()]
+            direct_entries = tuple(p for k in raw_keys if (p := self.context.get_project(k)) is not None)
+            candidates = list(self.context._expand_real_repos(direct_entries))
+
+        primary: ProjectEntry | None = candidates[0] if candidates else None
+        visibility = primary.visibility if primary else "company"
+        title_source = raw_text if (is_chat and title.endswith("…")) else (title or raw_text)
+        preview_title = self._derive_title(title_source, primary)
+        preview_body = self._compose_issue_body(raw_text, primary, (), [], workflow=workflow)
+        privacy = sanitize_outbound(preview_body, target_visibility=visibility, extra_private_terms=self.private_terms)
+
+        enriched = dict(item)
+        enriched["title"] = title or str(item.get("title") or "")
+        enriched["summary"] = summary or str(item.get("summary") or "")
+        enriched["raw_text"] = raw_text
+        enriched["triage"] = triage.to_dict()
+        enriched["suggested_workflow"] = workflow
+        enriched["suggested_project_key"] = primary.key if primary else ""
+        enriched["suggested_repo_slug"] = primary.repo_slug if primary else ""
+        enriched["suggested_candidates"] = [
+            {"key": c.key, "repo_slug": c.repo_slug, "group": c.group, "my_repo": c.my_repo}
+            for c in candidates[:4]
+        ]
+        enriched["preview_title"] = preview_title
+        enriched["preview_body"] = privacy.sanitized_text
+        enriched["privacy_passed"] = privacy.passed
+        return enriched
 
     def set_workflow(self, thread_id: str, workflow: str) -> dict[str, Any]:
         if workflow not in _VALID_WORKFLOWS:
