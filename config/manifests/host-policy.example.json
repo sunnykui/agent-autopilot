@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "description": "Fictional multi-host policy example demonstrating host-local skill filtering and external-owned skill preservation.",
+  "hosts": {
+    "workstation-alpha": {
+      "label": "Example macOS workstation",
+      "hostnames": ["workstation-alpha.example.invalid"],
+      "platforms": ["Darwin"],
+      "optional_clients": ["cursor", "opencode", "zcode", "antigravity"]
+    },
+    "worker-node-1": {
+      "label": "Example Linux worker",
+      "hostnames": ["worker-node-1", "worker-node-1.example.invalid"],
+      "optional_clients": ["opencode", "antigravity"]
+    }
+  },
+  "clients": {
+    "opencode": {
+      "parent_dir": ".config/opencode",
+      "skill_root": ".config/opencode/skills",
+      "source": "shared-skills"
+    },
+    "zcode": {
+      "parent_dir": ".zcode",
+      "skill_root": ".zcode/skills",
+      "via_agents_hosts": ["workstation-alpha"],
+      "source": "shared-skills"
+    }
+  },
+  "skills": {
+    "shared": {
+      "default": true
+    },
+    "host_local": {},
+    "external_owned_prefixes": ["vendor-"],
+    "external_owned": {
+      "browser-companion": {
+        "owner": "external-app",
+        "reason": "Managed by local desktop companion installer; never overwrite."
+      }
+    },
+    "retired": {}
+  }
+}

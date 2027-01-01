@@ -42,6 +42,8 @@ def check_tree(pkg_root: Path) -> list[str]:
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
     problems = check_tree(root / "autopilot")
+    if (root / "config").is_dir():
+        problems.extend(check_tree(root / "config"))
     for line in problems:
         print(line, file=sys.stderr)
     return 1 if problems else 0
