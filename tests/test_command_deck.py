@@ -169,6 +169,8 @@ class CommandDeckFlowTest(unittest.TestCase):
                 ctx = json.loads(resp.read().decode("utf-8"))
                 self.assertTrue(ctx["connected"])
                 self.assertEqual(ctx["project_count"], 3)
+                self.assertIn("preview_body", ctx["pulse"][0])
+                self.assertIn("suggested_candidates", ctx["pulse"][0])
             req = Request(
                 f"http://127.0.0.1:{port}/api/deck/threads",
                 data=json.dumps({"text": "计费后端需要核对高档位映射逻辑"}).encode("utf-8"),
@@ -199,6 +201,15 @@ class CommandDeckFlowTest(unittest.TestCase):
             with urlopen(proj_req, timeout=5) as resp:
                 retargeted = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(retargeted["repo_slug"], "org/render-engine")
+            body_req = Request(
+                f"http://127.0.0.1:{port}/api/deck/threads/{created['id']}/body",
+                data=json.dumps({"issue_body": "## 目标与背景\n手动修订后的验收标准与说明"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(body_req, timeout=5) as resp:
+                edited_body = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("手动修订后的验收标准与说明", edited_body["issue_body"])
             with urlopen(f"http://127.0.0.1:{port}/api/deck/active-issues", timeout=5) as resp:
                 board = json.loads(resp.read().decode("utf-8"))
                 self.assertGreaterEqual(board["counts"]["total"], 1)
@@ -215,16 +226,20 @@ class CommandDeckFlowTest(unittest.TestCase):
         x_thread = self.store.create_thread("收藏这篇帖子 https://x.com/demo/status/999")
         self.assertEqual(x_thread["workflow"], "content_draft")
         self.assertIn("创作草稿骨架", x_thread["issue_body"])
+        self.assertIn("**X / Twitter**", x_thread["issue_body"])
+        self.assertNotIn("- [x] https://", x_thread["issue_body"])
 
         switched = self.store.set_workflow(x_thread["id"], "engineering_issue")
         self.assertEqual(switched["workflow"], "engineering_issue")
         self.assertIn("验收标准", switched["issue_body"])
 
         dirty = self.store.create_thread(
-            'One2X\n<at user_id="all"></at> 每周新鲜事 '
+            'One2X\n<at user_id="all"></at> <p>每周新鲜事</p><p></p><p>第二段</p> '
             "[https://example.com/p/1](https://example.com/p/1) ![Image](img_v3_abc)"
         )
         self.assertNotIn("<at", dirty["title"])
+        self.assertNotIn("<p>", dirty["title"])
+        self.assertNotIn("<p>", dirty["issue_body"])
         self.assertNotIn("<at", dirty["issue_body"])
         self.assertNotIn("img_v3_", dirty["issue_body"])
         self.assertNotIn("](https://example.com/p/1)", dirty["issue_body"])
@@ -235,6 +250,8 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertTrue(bug_thread["triage"]["needs_issue"])
 
         chat_thread = self.store.create_thread("计费后端 playground skill 用了吗", pulse_id="p-1")
+        dup_thread = self.store.create_thread("重复点击同一条脉搏", pulse_id="p-1")
+        self.assertEqual(dup_thread["id"], chat_thread["id"])
         self.assertEqual(chat_thread["triage"]["kind"], "normal_chat")
         self.assertFalse(chat_thread["triage"]["needs_issue"])
         self.assertEqual(chat_thread["workflow"], "knowledge_card")
@@ -269,10 +286,19 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertEqual([c.key for c in route.candidates], ["suite-api", "suite-web"])
 
     def test_hot_reload_negated_triage_url_ingest_artifact_save_and_undo(self) -> None:
-        # 1. Negated phrase ("没问题") must NOT be misclassified as a bug
+        # 1. Negated phrase ("没问题") and casual ambiguous chatter must NOT trigger fake bug alarms
         ok_msg = self.store.create_thread("计费后端灰度我核对过了，一切正常没问题")
         self.assertEqual(ok_msg["triage"]["kind"], "normal_chat")
         self.assertFalse(ok_msg["triage"]["needs_issue"])
+        chatter = self.store.create_thread("我也是")
+        self.assertEqual(chatter["triage"]["kind"], "needs_review")
+        self.assertFalse(chatter["triage"]["needs_issue"])
+        long_title_thread = self.store.create_thread(
+            "@张三 计费后端你之前弄的采集数据缓存复用有些问题，"
+            "抽时间帮忙核对下账单命中率以及环境变量缺失情况还有线上回放脚本的执行结果和日志细节"
+        )
+        self.assertNotIn("抽时", long_title_thread["title"])
+        self.assertTrue(long_title_thread["title"].endswith("缓存复用有些问题"))
 
         # 2. Hot reload picks up updated pulse/latest.json + live_pulse_path without restarting
         live_pulse = self.base / "pulse-live.json"
