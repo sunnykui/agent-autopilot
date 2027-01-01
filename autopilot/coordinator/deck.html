@@ -1,265 +1,414 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Steward Command Deck</title>
 <style>
-  :root {
-    --bg: #0c0e11;
-    --surface: #13161b;
-    --surface-2: #191d24;
-    --hairline: rgba(255, 255, 255, 0.08);
-    --hairline-strong: rgba(255, 255, 255, 0.14);
-    --ink: #f3f0e8;
-    --ink-soft: #b2b7c2;
-    --ink-muted: #767d8a;
+  :root, [data-theme="dark"] {
+    --bg-0: #0a0b0d;
+    --bg-1: #101216;
+    --bg-2: #16191f;
+    --bg-3: #1e222a;
+    --line: rgba(255, 255, 255, 0.075);
+    --line-strong: rgba(255, 255, 255, 0.14);
+    --ink-1: #f2f4f8;
+    --ink-2: #a5acb9;
+    --ink-3: #687080;
+    --inv-bg: #f2f4f8;
+    --inv-ink: #0a0b0d;
+    --bug: #f59e0b;
+    --bug-bg: rgba(245, 158, 11, 0.12);
+    --ok: #34d399;
+    --ok-bg: rgba(52, 211, 153, 0.12);
+    --info: #60a5fa;
+    --info-bg: rgba(96, 165, 250, 0.12);
     --gold: #d9b872;
-    --gold-soft: rgba(217, 184, 114, 0.14);
-    --sage: #6cc9a4;
-    --sage-soft: rgba(108, 201, 164, 0.12);
-    --amber: #e6a15c;
-    --amber-soft: rgba(230, 161, 92, 0.13);
-    --sky: #7aa7e8;
-    --sky-soft: rgba(122, 167, 232, 0.12);
-    --serif: "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
-    --sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Inter", sans-serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif;
     --mono: ui-monospace, "SFMono-Regular", Menlo, monospace;
   }
+  [data-theme="light"] {
+    --bg-0: #fafafa;
+    --bg-1: #ffffff;
+    --bg-2: #f3f4f6;
+    --bg-3: #e5e7eb;
+    --line: rgba(15, 23, 42, 0.08);
+    --line-strong: rgba(15, 23, 42, 0.16);
+    --ink-1: #111827;
+    --ink-2: #4b5563;
+    --ink-3: #6b7280;
+    --inv-bg: #111827;
+    --inv-ink: #ffffff;
+    --bug: #b45309;
+    --bug-bg: rgba(245, 158, 11, 0.14);
+    --ok: #047857;
+    --ok-bg: rgba(16, 185, 129, 0.13);
+    --info: #1d4ed8;
+    --info-bg: rgba(59, 130, 246, 0.12);
+    --gold: #9a6b16;
+  }
   * { box-sizing: border-box; }
-  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 var(--sans); -webkit-font-smoothing: antialiased; }
-  button, input, textarea { font: inherit; color: inherit; }
-  button { cursor: pointer; border: 0; background: none; }
+  html, body {
+    height: 100%; margin: 0; background: var(--bg-0); color: var(--ink-1);
+    font: 13.5px/1.55 var(--sans); -webkit-font-smoothing: antialiased;
+  }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { border: 0; background: none; cursor: pointer; }
+  a { color: inherit; }
 
-  .shell {
+  .app {
     display: grid;
-    grid-template-columns: 312px minmax(0, 1.12fr) minmax(360px, 0.96fr);
-    grid-template-rows: 58px minmax(0, 1fr);
+    grid-template-columns: 208px minmax(340px, 0.88fr) minmax(440px, 1.12fr);
     height: 100vh;
-    background:
-      radial-gradient(900px 420px at 78% -10%, rgba(217, 184, 114, 0.08), transparent 62%),
-      radial-gradient(700px 380px at 14% 0%, rgba(108, 201, 164, 0.05), transparent 60%),
-      var(--bg);
+    overflow: hidden;
   }
-  .mast {
-    grid-column: 1 / -1;
+
+  /* Left Navigation Rail */
+  .nav {
+    background: var(--bg-0);
+    border-right: 1px solid var(--line);
+    padding: 15px 10px;
+    display: flex; flex-direction: column; gap: 16px;
+    min-width: 0;
+  }
+  .brand { display: flex; align-items: center; justify-content: space-between; padding: 3px 9px; }
+  .brand-left { display: flex; align-items: center; gap: 8px; font-weight: 650; font-size: 14px; letter-spacing: -0.01em; }
+  .brand-mark { width: 8px; height: 8px; border-radius: 2px; background: var(--ink-1); }
+  .kbd {
+    font: 500 10.5px/1 var(--mono); color: var(--ink-3);
+    padding: 3px 6px; border-radius: 5px;
+    border: 1px solid var(--line-strong); background: var(--bg-2);
+  }
+  .cmd-btn {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 10px; border-radius: 8px;
+    background: var(--bg-1); border: 1px solid var(--line);
+    color: var(--ink-3); font-size: 12.5px; transition: 0.12s;
+  }
+  .cmd-btn:hover { border-color: var(--line-strong); color: var(--ink-1); }
+
+  .nav-group { display: grid; gap: 2px; }
+  .nav-label {
+    font: 600 10.5px/1 var(--mono); color: var(--ink-3);
+    text-transform: uppercase; letter-spacing: 0.08em; padding: 6px 10px 4px;
+  }
+  .nav-item {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 0 22px; border-bottom: 1px solid var(--hairline);
-    background: rgba(12, 14, 17, 0.84); backdrop-filter: blur(12px);
+    padding: 7px 10px; border-radius: 7px; color: var(--ink-2); font-size: 13px; text-align: left;
   }
-  .brand { display: flex; align-items: baseline; gap: 12px; }
-  .brand-name { font: 600 20px/1 var(--serif); letter-spacing: 0.02em; }
-  .brand-tag { font: 500 11px/1 var(--mono); color: var(--gold); letter-spacing: 0.08em; text-transform: uppercase; padding: 4px 8px; border: 1px solid rgba(217, 184, 114, 0.3); border-radius: 999px; }
-  .mast-meta { display: flex; align-items: center; gap: 16px; color: var(--ink-muted); font-size: 12px; }
-  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--sage); margin-right: 6px; box-shadow: 0 0 8px rgba(108, 201, 164, 0.65); }
-  .pill-btn { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--hairline-strong); color: var(--ink-soft); font-size: 12px; }
-  .pill-btn:hover { border-color: var(--gold); color: var(--ink); }
+  .nav-item:hover { background: var(--bg-2); color: var(--ink-1); }
+  .nav-item.active { background: var(--bg-2); color: var(--ink-1); font-weight: 600; }
+  .nav-count { font: 500 11.5px/1 var(--mono); color: var(--ink-3); }
+  .nav-item.active .nav-count { color: var(--ink-1); }
 
-  .rail { border-right: 1px solid var(--hairline); padding: 18px 14px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 20px; min-width: 0; }
-  .sec-head { display: flex; align-items: center; justify-content: space-between; font: 600 11px/1 var(--mono); letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink-muted); margin-bottom: 10px; }
-  .stack { display: grid; gap: 8px; min-width: 0; }
-  .pulse-card {
-    background: var(--surface); border: 1px solid var(--hairline); border-radius: 12px;
-    padding: 12px 13px; display: grid; gap: 6px; text-align: left; width: 100%; min-width: 0; overflow: hidden; transition: 0.15s;
+  .nav-footer {
+    margin-top: auto; padding: 10px 8px 2px; border-top: 1px solid var(--line);
+    font-size: 11.5px; color: var(--ink-3); display: grid; gap: 8px;
   }
-  .pulse-card:hover { border-color: var(--hairline-strong); background: var(--surface-2); }
-  .pulse-card.active { border-color: rgba(217, 184, 114, 0.55); background: linear-gradient(180deg, rgba(217, 184, 114, 0.08), var(--surface)); }
-  .pulse-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--ink-muted); min-width: 0; }
-  .pulse-time { flex-shrink: 0; font-family: var(--mono); font-size: 10.5px; color: var(--ink-muted); }
-  .badge { font: 500 11px/1 var(--mono); padding: 3px 7px; border-radius: 6px; flex-shrink: 0; }
-  .b-chat { background: var(--sky-soft); color: var(--sky); }
-  .b-agent { background: var(--sage-soft); color: var(--sage); }
-  .b-doc { background: var(--gold-soft); color: var(--gold); }
-  .b-warn { background: var(--amber-soft); color: var(--amber); }
-  .pulse-title { font-weight: 550; font-size: 13px; color: var(--ink); line-height: 1.42; overflow-wrap: anywhere; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .pulse-sub { font-size: 12px; color: var(--ink-muted); line-height: 1.48; overflow-wrap: anywhere; word-break: break-word; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-  .proj-chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
-  .proj-chip { font-size: 11.5px; color: var(--ink-soft); padding: 4px 9px; border-radius: 999px; background: var(--surface); border: 1px solid var(--hairline); }
-
-  .stage { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--hairline); }
-  .stage-hero { padding: 16px 26px 14px; border-bottom: 1px solid var(--hairline); display: flex; flex-direction: column; gap: 10px; }
-  .stage-tabs { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .tab-group { display: inline-flex; gap: 6px; padding: 3px; border-radius: 10px; background: var(--surface); border: 1px solid var(--hairline); }
-  .tab-btn { padding: 6px 12px; border-radius: 7px; font-size: 12.5px; color: var(--ink-muted); font-weight: 550; }
-  .tab-btn.active { background: var(--gold-soft); color: var(--gold); }
-  .board-view { flex: 1; overflow: auto; padding: 20px 26px; display: none; flex-direction: column; gap: 14px; }
-  .board-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
-  .stat-card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 11px; padding: 12px 14px; display: grid; gap: 4px; }
-  .stat-num { font: 600 22px/1.1 var(--mono); color: var(--ink); }
-  .stat-lbl { font-size: 11.5px; color: var(--ink-muted); }
-  .issue-row-card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 12px; padding: 13px 15px; display: grid; gap: 7px; }
-  .issue-row-card:hover { border-color: var(--hairline-strong); }
-  .issue-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .issue-row-title { font-weight: 550; font-size: 13.5px; color: var(--ink); text-decoration: none; }
-  .issue-row-title:hover { color: var(--gold); }
-  .proj-select {
-    background: var(--bg); color: var(--gold); border: 1px solid var(--hairline-strong);
-    border-radius: 8px; padding: 5px 9px; font: 600 12px/1.2 var(--mono); max-width: 240px; cursor: pointer;
+  .status-line { display: flex; align-items: center; gap: 6px; color: var(--ink-2); font-size: 11.5px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+  .dot.warn { background: var(--bug); }
+  .footer-tools { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .tool-chip {
+    padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line);
+    font-size: 11.5px; color: var(--ink-2); background: var(--bg-1);
   }
-  .proj-select:focus { outline: none; border-color: var(--gold); }
-  .proj-select:disabled { opacity: 0.65; cursor: default; }
-  .stage-kicker { font: 500 11px/1 var(--mono); color: var(--gold); letter-spacing: 0.08em; text-transform: uppercase; margin-bottom: 8px; }
-  .stage-title { font: 600 22px/1.3 var(--serif); margin: 0 0 6px; color: var(--ink); }
-  .stage-desc { font-size: 13px; color: var(--ink-muted); margin: 0; }
-  .thread { flex: 1; overflow: auto; padding: 20px 28px; display: flex; flex-direction: column; gap: 16px; }
-  .msg { max-width: 92%; display: grid; gap: 6px; }
-  .msg.owner { align-self: flex-end; }
-  .msg.steward { align-self: flex-start; }
-  .msg-label { font: 500 11px/1 var(--mono); color: var(--ink-muted); display: flex; gap: 8px; }
-  .msg.owner .msg-label { justify-content: flex-end; }
-  .bubble { padding: 13px 16px; border-radius: 14px; font-size: 13.5px; line-height: 1.65; overflow-wrap: anywhere; word-break: break-word; }
-  .msg.owner .bubble { background: #1e242d; border: 1px solid rgba(255, 255, 255, 0.1); color: var(--ink); }
-  .msg.steward .bubble { background: var(--surface); border: 1px solid var(--hairline); color: var(--ink-soft); }
-  .evidence-strip { margin-top: 10px; padding: 9px 12px; border-radius: 9px; background: rgba(255, 255, 255, 0.03); border-left: 2px solid var(--gold); font-size: 12px; color: var(--ink-muted); display: grid; gap: 5px; overflow-wrap: anywhere; }
-  .clarify-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-  .choice-btn { padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 500; border: 1px solid rgba(217, 184, 114, 0.35); background: var(--gold-soft); color: var(--gold); }
-  .choice-btn:hover { background: rgba(217, 184, 114, 0.24); }
-  .composer { padding: 14px 24px 18px; border-top: 1px solid var(--hairline); background: rgba(19, 22, 27, 0.72); }
-  .composer-box { display: flex; align-items: flex-end; gap: 10px; background: var(--bg); border: 1px solid var(--hairline-strong); border-radius: 12px; padding: 10px 12px; }
-  .composer-box:focus-within { border-color: var(--gold); }
-  .composer textarea { flex: 1; background: transparent; border: 0; outline: none; resize: none; min-height: 40px; max-height: 110px; font-size: 13.5px; }
-  .send-btn { padding: 8px 16px; border-radius: 9px; background: var(--gold); color: #16130c; font-weight: 600; font-size: 13px; }
-  .error-banner { margin-top: 8px; font-size: 12px; color: var(--amber); }
+  .tool-chip:hover { border-color: var(--line-strong); color: var(--ink-1); }
 
-  .inspector { padding: 20px 22px; overflow: auto; display: flex; flex-direction: column; gap: 16px; background: rgba(19, 22, 27, 0.45); }
-  .card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 14px; padding: 16px 18px; display: grid; gap: 12px; }
-  .repo-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-  .repo-slug { font: 600 13px/1.2 var(--mono); color: var(--gold); }
-  .state-pill { font: 600 11px/1 var(--mono); padding: 4px 9px; border-radius: 999px; background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(230, 161, 92, 0.3); }
-  .state-pill.ready { background: var(--sage-soft); color: var(--sage); border-color: rgba(108, 201, 164, 0.35); }
-  .state-pill.paused { background: rgba(180, 185, 198, 0.12); color: var(--ink-soft); border-color: var(--hairline-strong); }
-  .issue-title { font: 600 16px/1.4 var(--serif); color: var(--ink); }
-  .issue-meta { display: flex; flex-wrap: wrap; gap: 6px; }
-  .label-tag { font: 500 11px/1 var(--mono); padding: 4px 8px; border-radius: 6px; border: 1px solid var(--hairline-strong); color: var(--ink-soft); }
-  .label-tag.auto { border-color: rgba(108, 201, 164, 0.35); color: var(--sage); background: var(--sage-soft); }
-  .issue-body { background: var(--bg); border: 1px solid var(--hairline); border-radius: 10px; padding: 14px 16px; font-size: 13px; line-height: 1.68; color: var(--ink-soft); max-height: 360px; overflow: auto; overflow-wrap: anywhere; }
-  .md-h2 { font: 600 12px/1.3 var(--mono); letter-spacing: 0.04em; color: var(--gold); margin: 14px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--hairline); }
+  /* Center Queue List */
+  .queue {
+    background: var(--bg-1);
+    border-right: 1px solid var(--line);
+    display: flex; flex-direction: column; min-width: 0;
+  }
+  .queue-head {
+    min-height: 50px; padding: 8px 16px;
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .queue-title { font-weight: 600; font-size: 13.5px; display: flex; align-items: center; gap: 8px; }
+  .queue-sub { font: 500 11px/1 var(--mono); color: var(--ink-3); }
+  .filter-bar { display: flex; gap: 4px; flex-wrap: wrap; }
+  .filter-pill {
+    padding: 3px 8px; border-radius: 6px; font-size: 11.5px; color: var(--ink-3);
+    border: 1px solid transparent;
+  }
+  .filter-pill:hover { color: var(--ink-1); background: var(--bg-2); }
+  .filter-pill.active { color: var(--ink-1); background: var(--bg-2); border-color: var(--line-strong); font-weight: 550; }
+  .queue-list { flex: 1; overflow-y: auto; overflow-x: hidden; }
+
+  .row {
+    display: grid; grid-template-columns: 12px minmax(0, 1fr) auto;
+    gap: 10px; align-items: start;
+    padding: 12px 16px; border-bottom: 1px solid var(--line);
+    cursor: pointer; position: relative; transition: background 0.1s;
+  }
+  .row:hover { background: var(--bg-2); }
+  .row.selected { background: var(--bg-2); }
+  .row.selected::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--ink-1);
+  }
+  .sig { width: 7px; height: 7px; border-radius: 50%; margin-top: 6px; }
+  .sig.bug { background: var(--bug); }
+  .sig.chat { background: var(--ink-3); }
+  .sig.feed { background: var(--info); }
+  .sig.ok { background: var(--ok); }
+
+  .row-main { min-width: 0; display: grid; gap: 3px; }
+  .row-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .row-title { font-weight: 550; font-size: 13px; color: var(--ink-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-proj { font: 500 10.5px/1 var(--mono); color: var(--ink-3); flex-shrink: 0; }
+  .row-snippet { font-size: 12px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-meta { text-align: right; display: grid; gap: 5px; justify-items: end; flex-shrink: 0; }
+  .row-time { font: 500 10.5px/1 var(--mono); color: var(--ink-3); }
+  .tag-mini { font: 500 10.5px/1 var(--mono); padding: 3px 6px; border-radius: 4px; }
+  .tag-mini.bug { background: var(--bug-bg); color: var(--bug); }
+  .tag-mini.chat { background: var(--bg-3); color: var(--ink-2); }
+  .tag-mini.feed { background: var(--info-bg); color: var(--info); }
+  .tag-mini.ok { background: var(--ok-bg); color: var(--ok); }
+
+  /* Right Focused Decision Inspector */
+  .detail {
+    background: var(--bg-0);
+    display: flex; flex-direction: column; min-width: 0;
+  }
+  .detail-head {
+    height: 50px; padding: 0 24px;
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .breadcrumb { font: 500 12px/1 var(--mono); color: var(--ink-3); display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
+  .breadcrumb strong { color: var(--ink-1); font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .detail-body {
+    flex: 1; overflow-y: auto; padding: 24px 26px 28px;
+    display: flex; flex-direction: column; gap: 18px;
+    max-width: 780px; width: 100%;
+  }
+
+  .triage-strip {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 9px 13px; border-radius: 8px;
+    background: var(--bg-1); border: 1px solid var(--line);
+    font-size: 12.5px; color: var(--ink-2);
+  }
+  .triage-strip.bug { border-color: rgba(245, 158, 11, 0.3); }
+  .triage-strip.ok { border-color: rgba(52, 211, 153, 0.3); }
+  .triage-strip b { color: var(--ink-1); font-weight: 600; }
+
+  .doc-title { font-size: 19px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.35; margin: 0; color: var(--ink-1); }
+
+  .source-quote {
+    padding: 13px 15px; border-radius: 9px;
+    background: var(--bg-1); border: 1px solid var(--line);
+    display: grid; gap: 6px;
+  }
+  .source-meta { display: flex; align-items: center; justify-content: space-between; font: 500 11px/1 var(--mono); color: var(--ink-3); }
+  .source-text { font-size: 13.5px; line-height: 1.65; color: var(--ink-1); overflow-wrap: anywhere; }
+
+  .prop-grid {
+    display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 11px 14px; align-items: center;
+    padding: 13px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  }
+  .prop-k { color: var(--ink-3); font-size: 12px; }
+  .prop-select {
+    background: var(--bg-1); border: 1px solid var(--line-strong); border-radius: 7px;
+    padding: 6px 10px; color: var(--ink-1); font: 500 12px/1.2 var(--mono); max-width: 380px; width: 100%;
+  }
+  .prop-select:disabled { opacity: 0.65; }
+  .wf-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .wf-pill {
+    padding: 5px 10px; border-radius: 6px; font-size: 12px; color: var(--ink-2);
+    border: 1px solid var(--line); background: var(--bg-1);
+  }
+  .wf-pill:hover { border-color: var(--line-strong); color: var(--ink-1); }
+  .wf-pill.active { background: var(--inv-bg); color: var(--inv-ink); border-color: var(--inv-bg); font-weight: 600; }
+
+  .md-card {
+    background: var(--bg-1); border: 1px solid var(--line); border-radius: 9px;
+    padding: 14px 16px; font-size: 13px; line-height: 1.66; color: var(--ink-2); overflow-wrap: anywhere;
+  }
+  .md-h2 { font: 600 11.5px/1.3 var(--mono); letter-spacing: 0.04em; color: var(--gold); margin: 13px 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
   .md-h2:first-child { margin-top: 0; }
-  .md-h3 { font: 600 12.5px/1.35 var(--sans); color: var(--ink); margin: 10px 0 4px; }
-  .md-p { margin: 0 0 8px; color: var(--ink-soft); }
+  .md-h3 { font: 600 12.5px/1.35 var(--sans); color: var(--ink-1); margin: 10px 0 4px; }
+  .md-p { margin: 0 0 7px; }
   .md-p:last-child { margin-bottom: 0; }
-  .md-ul { margin: 4px 0 10px; padding-left: 18px; display: grid; gap: 5px; }
-  .md-ul li { color: var(--ink-soft); }
+  .md-ul { margin: 4px 0 8px; padding-left: 18px; display: grid; gap: 4px; }
   .md-check { list-style: none; margin-left: -14px; display: flex; gap: 7px; align-items: flex-start; }
-  .md-box { color: var(--gold); font-family: var(--mono); font-size: 12px; flex-shrink: 0; }
-  .md-code { font: 500 11.5px/1 var(--mono); padding: 2px 6px; border-radius: 5px; background: rgba(255, 255, 255, 0.07); color: var(--ink); }
-  .md-link { color: var(--sky); text-decoration: none; border-bottom: 1px solid rgba(122, 167, 232, 0.35); }
-  .md-link:hover { color: var(--gold); border-bottom-color: var(--gold); }
-  .privacy-note { font-size: 11.5px; color: var(--sage); padding: 8px 10px; border-radius: 8px; background: var(--sage-soft); }
-  .privacy-note.blocked { color: var(--amber); background: var(--amber-soft); }
-  .action-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .btn-primary { grid-column: 1 / -1; padding: 10px 14px; border-radius: 10px; background: var(--gold); color: #16130c; font-weight: 650; font-size: 13px; }
-  .btn-primary:disabled { opacity: 0.45; cursor: default; }
-  .btn-secondary { padding: 8px 12px; border-radius: 9px; border: 1px solid var(--hairline-strong); color: var(--ink-soft); font-size: 12.5px; }
-  .btn-secondary:hover { border-color: var(--gold); color: var(--ink); }
-  .btn-secondary:disabled { opacity: 0.4; cursor: default; }
-  .btn-archive { grid-column: 1 / -1; padding: 9px 14px; border-radius: 10px; border: 1px solid rgba(108, 201, 164, 0.38); background: var(--sage-soft); color: var(--sage); font-weight: 600; font-size: 12.5px; }
-  .btn-archive:hover { background: rgba(108, 201, 164, 0.22); }
-  .btn-archive:disabled { opacity: 0.4; cursor: default; }
-  .triage-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-radius: 9px; font-size: 12px; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--hairline); color: var(--ink-soft); }
-  .triage-bar.chat { border-color: rgba(108, 201, 164, 0.35); background: var(--sage-soft); color: var(--sage); }
-  .triage-bar.bug { border-color: rgba(230, 161, 92, 0.35); background: var(--amber-soft); color: var(--amber); }
-  .wf-bar { display: flex; flex-wrap: wrap; gap: 6px; }
-  .wf-pill { padding: 5px 10px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--hairline-strong); color: var(--ink-muted); background: var(--bg); }
-  .wf-pill:hover { border-color: var(--gold); color: var(--ink); }
-  .wf-pill.active { border-color: rgba(217, 184, 114, 0.55); background: var(--gold-soft); color: var(--gold); font-weight: 600; }
+  .md-box { color: var(--gold); font-family: var(--mono); flex-shrink: 0; }
+  .md-code { font: 500 11.5px/1 var(--mono); padding: 2px 5px; border-radius: 4px; background: var(--bg-3); color: var(--ink-1); }
+  .md-link { color: var(--info); text-decoration: none; border-bottom: 1px solid rgba(96, 165, 250, 0.35); }
+  .md-link:hover { border-bottom-color: var(--info); }
 
-  @media (max-width: 1100px) {
-    .shell { grid-template-columns: 1fr; grid-template-rows: 58px auto auto auto; height: auto; }
-    .rail, .stage { border-right: 0; border-bottom: 1px solid var(--hairline); }
+  .privacy-line { font-size: 11.5px; color: var(--ok); display: flex; align-items: center; gap: 6px; }
+  .privacy-line.blocked { color: var(--bug); }
+
+  .steer-row {
+    display: flex; gap: 8px; align-items: center;
+    background: var(--bg-1); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px 6px 12px;
+  }
+  .steer-row:focus-within { border-color: var(--line-strong); }
+  .steer-row input { flex: 1; background: transparent; border: 0; outline: none; font-size: 12.5px; }
+  .steer-row input::placeholder { color: var(--ink-3); }
+  .steer-send { padding: 4px 10px; border-radius: 6px; background: var(--bg-2); color: var(--ink-1); font-size: 12px; border: 1px solid var(--line); }
+  .steer-send:hover { border-color: var(--line-strong); }
+
+  /* Sticky Bottom Action Dock */
+  .action-dock {
+    padding: 13px 24px;
+    border-top: 1px solid var(--line);
+    background: var(--bg-1);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  }
+  .btn-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn-main {
+    padding: 8px 14px; border-radius: 7px;
+    background: var(--inv-bg); color: var(--inv-ink);
+    font-weight: 600; font-size: 13px; display: inline-flex; align-items: center; gap: 8px;
+  }
+  .btn-main:disabled { opacity: 0.4; cursor: default; }
+  .btn-main .kbd { background: rgba(128,128,128,0.22); border-color: transparent; color: inherit; }
+  .btn-ghost {
+    padding: 8px 13px; border-radius: 7px;
+    border: 1px solid var(--line-strong); color: var(--ink-1); background: var(--bg-0);
+    font-size: 13px; display: inline-flex; align-items: center; gap: 8px;
+  }
+  .btn-ghost:hover:not(:disabled) { background: var(--bg-2); }
+  .btn-ghost:disabled { opacity: 0.4; cursor: default; }
+  .hint-keys { font: 500 11px/1 var(--mono); color: var(--ink-3); display: flex; gap: 10px; }
+
+  /* Modals (Cmd+K & Shortcuts) */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(4px);
+    display: none; align-items: flex-start; justify-content: center; padding-top: 14vh; z-index: 50;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%; max-width: 560px; background: var(--bg-1); border: 1px solid var(--line-strong);
+    border-radius: 12px; overflow: hidden; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  }
+  .modal-head { padding: 12px 16px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 13px; }
+  .modal-body { padding: 14px 16px; display: grid; gap: 12px; }
+  .modal textarea {
+    width: 100%; min-height: 88px; background: var(--bg-0); border: 1px solid var(--line-strong);
+    border-radius: 8px; padding: 10px 12px; outline: none; resize: vertical; font-size: 13.5px;
+  }
+  .modal-foot { display: flex; justify-content: space-between; align-items: center; }
+
+  .toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: var(--bg-3); color: var(--ink-1); border: 1px solid var(--line-strong);
+    border-radius: 8px; padding: 9px 14px; display: none; align-items: center; gap: 10px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.45); font-size: 12.5px; z-index: 60;
+  }
+  .toast.show { display: flex; }
+  .empty { padding: 64px 24px; text-align: center; color: var(--ink-3); display: grid; gap: 6px; }
+  .empty strong { color: var(--ink-1); font-size: 14.5px; }
+
+  @media (max-width: 1040px) {
+    .app { grid-template-columns: 1fr; height: auto; overflow: visible; }
+    .nav, .queue { border-right: 0; border-bottom: 1px solid var(--line); }
   }
 </style>
 </head>
 <body>
-<div class="shell">
-  <header class="mast">
+<div class="app">
+  <aside class="nav">
     <div class="brand">
-      <span class="brand-name">Steward</span>
-      <span class="brand-tag">Command Deck</span>
+      <div class="brand-left"><span class="brand-mark"></span>Steward</div>
+      <span class="kbd">DECK</span>
     </div>
-    <div class="mast-meta">
-      <span id="contextStatus"><span class="dot"></span>正在连接私有大脑…</span>
-      <button class="pill-btn" id="newThreadBtn">新建会话</button>
-    </div>
-  </header>
+    <button class="cmd-btn" id="openCmdBtn"><span>新建 / 贴链接…</span><span class="kbd">⌘K</span></button>
 
-  <aside class="rail">
-    <div>
-      <div class="sec-head"><span>今日脉搏与待读</span><span id="pulseCount">0</span></div>
-      <div class="stack" id="pulseList"></div>
+    <div class="nav-group">
+      <div class="nav-label">工作流</div>
+      <button class="nav-item active" id="nav-triage"><span>待分诊队列</span><span class="nav-count" id="cnt-triage">0</span></button>
+      <button class="nav-item" id="nav-active"><span>在途 Issue</span><span class="nav-count" id="cnt-active">0</span></button>
+      <button class="nav-item" id="nav-archive"><span>上下文归档</span><span class="nav-count" id="cnt-archive">0</span></button>
     </div>
-    <div>
-      <div class="sec-head"><span>已归档上下文总结</span><span id="summaryCount">0</span></div>
-      <div class="stack" id="summaryList"></div>
-    </div>
-    <div>
-      <div class="sec-head"><span>最近会话</span><span id="threadCount">0</span></div>
-      <div class="stack" id="threadList"></div>
-    </div>
-    <div>
-      <div class="sec-head"><span>已挂载项目</span><span id="projCount">0</span></div>
-      <div class="proj-chip-list" id="projList"></div>
+
+    <div class="nav-footer">
+      <div class="status-line" id="contextStatus"><span class="dot"></span>正在连接私有大脑…</div>
+      <div class="footer-tools">
+        <button class="tool-chip" id="themeToggleBtn">浅色/深色</button>
+        <button class="tool-chip" id="helpBtn">快捷键 ?</button>
+      </div>
     </div>
   </aside>
 
-  <main class="stage">
-    <div class="stage-hero">
-      <div class="stage-tabs">
-        <div class="tab-group">
-          <button class="tab-btn active" id="tabChat">统一对话工作台</button>
-          <button class="tab-btn" id="tabBoard">在途 Issue 看板 (<span id="boardBadge">0</span>)</button>
-        </div>
-        <button class="pill-btn" id="refreshBoardBtn" style="display:none">刷新实时状态</button>
+  <section class="queue">
+    <div class="queue-head">
+      <div class="queue-title" id="queueTitle">待分诊队列 <span class="queue-sub" id="queueSub">Inbox Zero</span></div>
+      <div class="filter-bar" id="boardFilters" style="display:none">
+        <button class="filter-pill active" data-filter="all">全部</button>
+        <button class="filter-pill" data-filter="running">执行中</button>
+        <button class="filter-pill" data-filter="blocked">阻塞</button>
+        <button class="filter-pill" data-filter="refresh">刷新</button>
       </div>
-      <div id="chatHero">
-        <div class="stage-kicker" id="kicker">统一自然入口 · 自动路由与多轮澄清</div>
-        <h1 class="stage-title" id="stageTitle">随口说一件事，自动定位仓库并生成可执行 Issue</h1>
-        <p class="stage-desc" id="stageDesc">左侧点选今日脉搏，或在下方直接输入需求、改口、暂停或恢复指令。</p>
-      </div>
+      <span class="kbd" id="queueKbd">J / K</span>
     </div>
-    <div class="board-view" id="boardView">
-      <div class="board-stats">
-        <div class="stat-card"><span class="stat-num" id="stRunning" style="color:var(--sage)">0</span><span class="stat-lbl">执行中 / 自动队列</span></div>
-        <div class="stat-card"><span class="stat-num" id="stBlocked" style="color:var(--amber)">0</span><span class="stat-lbl">阻塞待确认</span></div>
-        <div class="stat-card"><span class="stat-num" id="stOpen" style="color:var(--sky)">0</span><span class="stat-lbl">其他进行中 / 草稿</span></div>
-      </div>
-      <div class="stack" id="boardList"></div>
+    <div class="queue-list" id="queueList"></div>
+  </section>
+
+  <main class="detail">
+    <div class="detail-head">
+      <div class="breadcrumb"><span id="bcSource">Steward</span><span>/</span><strong id="bcTarget">等待选择</strong></div>
+      <span class="queue-sub" id="bcTime"></span>
     </div>
-    <div class="thread" id="threadMessages"></div>
-    <div class="composer" id="composerWrap">
-      <div class="composer-box">
-        <textarea id="inputBox" placeholder="输入需求、粘贴 YouTube/X/公众号/小红书/抖音链接，或说“暂停” / “恢复”"></textarea>
-        <button class="send-btn" id="sendBtn">发送</button>
-      </div>
-      <div class="error-banner" id="errBanner"></div>
-    </div>
+    <div class="detail-body" id="detailBody"></div>
+    <div class="action-dock" id="actionDock"></div>
   </main>
-
-  <aside class="inspector">
-    <div class="card">
-      <div class="sec-head" style="margin:0"><span>实时工作流产物预览卡</span><span id="issueNum">未建单</span></div>
-      <div class="wf-bar" id="wfBar"></div>
-      <div class="triage-bar" id="triageBar" style="display:none"></div>
-      <div class="repo-row">
-        <select class="proj-select" id="projectSelect" title="系统自动建议项目，可随时手动改选"></select>
-        <span class="state-pill" id="statePill">空闲</span>
-      </div>
-      <div class="issue-title" id="issueTitle">新建会话后实时生成 Issue 预览</div>
-      <div class="issue-meta" id="issueLabels"></div>
-      <div class="issue-body" id="issueBody">左侧选择脉搏或直接输入想法，系统会结合项目图谱自动路由并在模糊时向你追问。</div>
-      <div class="privacy-note" id="privacyNote">出口隐私阀就绪：所有外发正文在建单前自动检查并脱敏。</div>
-      <div class="action-row">
-        <button class="btn-primary" id="publishBtn" disabled>确认创建 GitHub Issue（挂 agent:auto）</button>
-        <button class="btn-archive" id="archiveBtn" disabled>不需要创建 Issue（归档进上下文总结）</button>
-        <button class="btn-secondary" id="pauseBtn" disabled>挂起暂停</button>
-        <button class="btn-secondary" id="resumeBtn" disabled>恢复执行</button>
-      </div>
-    </div>
-  </aside>
 </div>
 
+<!-- Cmd+K Modal -->
+<div class="modal-backdrop" id="cmdModal">
+  <div class="modal">
+    <div class="modal-head"><span>新建任务 / 粘贴文章或视频链接</span><span class="kbd">ESC</span></div>
+    <div class="modal-body">
+      <textarea id="cmdInput" placeholder="直接输入需求，或粘贴 YouTube / X / 公众号 / 小红书 / 抖音链接…"></textarea>
+      <div class="modal-foot">
+        <span class="queue-sub">自动识别仓库、分诊类型与工作流（可逆预览，确认才建单）</span>
+        <button class="btn-main" id="cmdSubmitBtn">进入分诊 <span class="kbd">⌘↵</span></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Help Modal -->
+<div class="modal-backdrop" id="helpModal">
+  <div class="modal">
+    <div class="modal-head"><span>键盘快捷键（Linear / Superhuman 极速流）</span><span class="kbd">ESC</span></div>
+    <div class="modal-body" style="font-size:13px;color:var(--ink-2)">
+      <div><span class="kbd">J</span> / <span class="kbd">K</span> 或 <span class="kbd">↑</span> / <span class="kbd">↓</span> — 上下切换队列条目</div>
+      <div><span class="kbd">1</span> — 确认创建 GitHub Issue（走出口隐私阀）</div>
+      <div><span class="kbd">E</span> — 无需建单，归档进上下文总结并从队列消隐</div>
+      <div><span class="kbd">⌘K</span> 或 <span class="kbd">/</span> — 打开全局新建 / 贴链接指令框</div>
+      <div><span class="kbd">O</span> / <span class="kbd">C</span> — 在途 Issue 视图中打开 GitHub / 复制链接</div>
+      <div><span class="kbd">?</span> — 显示或关闭此帮助</div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"><span id="toastMsg"></span></div>
+
 <script>
-let state = { context: null, threads: [], summaries: [], board: null, activeTab: "chat", activeThread: null, pendingPulseId: null };
+const WORKFLOWS = [
+  ["engineering_issue", "工程 Issue"],
+  ["content_draft", "内容草稿"],
+  ["video_recipe", "视频拆解"],
+  ["knowledge_card", "知识卡"],
+];
+
+let state = {
+  view: "triage", // "triage" | "active" | "archive"
+  boardFilter: "all",
+  idx: 0,
+  context: { connected: false, project_count: 0, pulse: [], projects: [] },
+  threads: [],
+  summaries: [],
+  board: { counts: { total: 0, running: 0, blocked: 0, open: 0 }, items: [], warning: "" },
+  activeThread: null,
+  busy: false,
+};
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
@@ -268,21 +417,16 @@ async function api(path, opts) {
   return data;
 }
 
-function setError(msg) { document.getElementById("errBanner").textContent = msg || ""; }
-
 function escapeHtml(str) {
   return String(str || "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 function formatInline(raw) {
   let s = escapeHtml(raw);
   s = s.replace(/`([^`]+)`/g, '<code class="md-code">$1</code>');
   s = s.replace(/(https?:\/\/[^\s<)]+)/g, url => {
-    const label = url.length > 48 ? url.slice(0, 45) + "…" : url;
+    const label = url.length > 52 ? url.slice(0, 49) + "…" : url;
     return `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   });
   return s;
@@ -324,9 +468,7 @@ function formatShortTime(raw) {
   if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
     const d = new Date(s);
     if (!Number.isNaN(d.getTime())) {
-      const hh = String(d.getHours()).padStart(2, "0");
-      const mm = String(d.getMinutes()).padStart(2, "0");
-      return `${hh}:${mm}`;
+      return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
     }
   }
   const m = s.match(/\d{4}-(\d{2}-\d{2})(?:\s+(\d{2}:\d{2}))?/);
@@ -334,435 +476,531 @@ function formatShortTime(raw) {
   return s.slice(0, 11);
 }
 
-function badgeClass(kind) {
-  if (kind === "chat") return "b-chat";
-  if (kind === "agent" || kind === "source_card") return "b-agent";
-  if (kind === "feed") return "b-warn";
-  return "b-doc";
+let toastTimer;
+function showToast(msg) {
+  document.getElementById("toastMsg").textContent = msg;
+  document.getElementById("toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => document.getElementById("toast").classList.remove("show"), 3200);
 }
 
-const WORKFLOWS = [
-  ["engineering_issue", "工程 Issue"],
-  ["content_draft", "内容草稿"],
-  ["video_recipe", "视频拆解"],
-  ["knowledge_card", "知识卡"],
-];
-
-function renderWorkflowBar(activeWf) {
-  const bar = document.getElementById("wfBar");
-  bar.innerHTML = "";
-  WORKFLOWS.forEach(([key, label]) => {
-    const b = document.createElement("button");
-    b.className = "wf-pill" + (activeWf === key ? " active" : "");
-    b.textContent = label;
-    b.onclick = async () => {
-      if (!state.activeThread || state.activeThread.workflow === key) return;
-      setError("");
-      try {
-        state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/workflow`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ workflow: key }),
-        });
-        await refreshThreads();
-      } catch (e) { setError(e.message); }
-    };
-    bar.appendChild(b);
-  });
-}
-
-function renderContext() {
-  const ctx = state.context || { connected: false, project_count: 0, pulse: [], projects: [] };
-  const statusEl = document.getElementById("contextStatus");
-  statusEl.innerHTML = ctx.connected
-    ? `<span class="dot"></span>已挂载 ${ctx.project_count} 个项目 · 脉搏更新 ${formatShortTime(ctx.pulse_updated_at) || "已同步"}`
-    : `<span class="dot" style="background:var(--amber)"></span>离线降级模式（未挂载外部私库）`;
-  document.getElementById("pulseCount").textContent = String(ctx.pulse.length);
-  document.getElementById("projCount").textContent = String(ctx.project_count);
-
-  const pulseList = document.getElementById("pulseList");
-  pulseList.innerHTML = "";
-  if (!ctx.pulse.length) {
-    const done = document.createElement("div");
-    done.className = "pulse-sub";
-    done.textContent = "今日脉搏已全部处理完。";
-    pulseList.appendChild(done);
-  }
-  ctx.pulse.forEach(item => {
-    const btn = document.createElement("button");
-    btn.className = "pulse-card";
-    btn.innerHTML = `<div class="pulse-top"><span class="badge ${badgeClass(item.kind)}">${escapeHtml(item.source_label || item.kind)}</span><span class="pulse-time">${escapeHtml(formatShortTime(item.observed_at))}</span></div><div class="pulse-title"></div><div class="pulse-sub"></div>`;
-    btn.querySelector(".pulse-title").textContent = item.title;
-    btn.querySelector(".pulse-sub").textContent = item.summary;
-    btn.onclick = () => startFromPulse(item);
-    pulseList.appendChild(btn);
-  });
-
-  const projList = document.getElementById("projList");
-  projList.innerHTML = "";
-  ctx.projects.slice(0, 14).forEach(p => {
-    const span = document.createElement("span");
-    span.className = "proj-chip";
-    span.textContent = p.key;
-    projList.appendChild(span);
-  });
-}
-
-function renderSummaries() {
-  document.getElementById("summaryCount").textContent = String(state.summaries.length);
-  const el = document.getElementById("summaryList");
-  el.innerHTML = "";
-  if (!state.summaries.length) {
-    const empty = document.createElement("div");
-    empty.className = "pulse-sub";
-    empty.textContent = "点击右侧「不需要创建 Issue」后，正常沟通会自动沉淀到这里。";
-    el.appendChild(empty);
-    return;
-  }
-  state.summaries.slice(0, 10).forEach(s => {
-    const card = document.createElement("button");
-    card.className = "pulse-card";
-    card.innerHTML = `<div class="pulse-top"><span class="badge b-agent">已归档上下文</span><span class="pulse-time">${escapeHtml(s.project_key || "通用")}</span></div><div class="pulse-title"></div><div class="pulse-sub"></div>`;
-    card.querySelector(".pulse-title").textContent = s.title;
-    card.querySelector(".pulse-sub").textContent = s.summary;
-    card.onclick = () => {
-      const found = state.threads.find(x => x.id === s.thread_id);
-      if (found) { state.activeThread = found; renderActive(); renderThreads(); }
-    };
-    el.appendChild(card);
-  });
-}
-
-function renderThreads() {
-  document.getElementById("threadCount").textContent = String(state.threads.length);
-  const el = document.getElementById("threadList");
-  el.innerHTML = "";
-  state.threads.forEach(t => {
-    const btn = document.createElement("button");
-    btn.className = "pulse-card" + (state.activeThread && state.activeThread.id === t.id ? " active" : "");
-    btn.innerHTML = `<div class="pulse-top"><span class="badge b-agent">${t.id}</span><span>${t.status}</span></div><div class="pulse-title"></div><div class="pulse-sub"></div>`;
-    btn.querySelector(".pulse-title").textContent = t.title;
-    btn.querySelector(".pulse-sub").textContent = t.repo_slug;
-    btn.onclick = () => { state.activeThread = t; renderActive(); renderThreads(); };
-    el.appendChild(btn);
-  });
-}
-
-function populateProjectSelect(selectedKey, disabled) {
-  const sel = document.getElementById("projectSelect");
-  const projects = (state.context && state.context.projects) || [];
-  sel.innerHTML = "";
-  const emptyOpt = document.createElement("option");
-  emptyOpt.value = "";
-  emptyOpt.textContent = selectedKey ? "— 切换目标项目 —" : "待选目标项目（点击手选）";
-  sel.appendChild(emptyOpt);
-  projects.forEach(p => {
-    const opt = document.createElement("option");
-    opt.value = p.key;
-    opt.textContent = `${p.key} · ${p.repo_slug}`;
-    if (p.key === selectedKey) opt.selected = true;
-    sel.appendChild(opt);
-  });
-  sel.disabled = Boolean(disabled);
-}
-
-function renderBoard() {
-  const b = state.board || { counts: { total: 0, running: 0, blocked: 0, open: 0 }, items: [], warning: "" };
-  document.getElementById("boardBadge").textContent = String(b.counts.total || 0);
-  document.getElementById("stRunning").textContent = String(b.counts.running || 0);
-  document.getElementById("stBlocked").textContent = String(b.counts.blocked || 0);
-  document.getElementById("stOpen").textContent = String(b.counts.open || 0);
-  const list = document.getElementById("boardList");
-  list.innerHTML = "";
-  if (b.warning) {
-    const w = document.createElement("div");
-    w.className = "privacy-note blocked";
-    w.textContent = b.warning;
-    list.appendChild(w);
-  }
-  if (!b.items.length) {
-    const e = document.createElement("div");
-    e.className = "pulse-sub";
-    e.textContent = "当前没有进行中的 Issue。";
-    list.appendChild(e);
-    return;
-  }
-  b.items.forEach(it => {
-    const card = document.createElement("div");
-    card.className = "issue-row-card";
-    const badgeCls = it.status_code === "running" || it.status_code === "queued" ? "b-agent" : it.status_code === "blocked" ? "b-warn" : "b-chat";
-    const numTxt = it.number ? `#${it.number}` : "草稿";
-    const titleHtml = it.url
-      ? `<a class="issue-row-title" href="${escapeHtml(it.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(it.title)}</a>`
-      : `<span class="issue-row-title">${escapeHtml(it.title)}</span>`;
-    const tags = (it.labels || []).slice(0, 5).map(l => `<span class="label-tag${l === "agent:auto" ? " auto" : ""}">${escapeHtml(l)}</span>`).join("");
-    card.innerHTML = `
-      <div class="issue-row-top">
-        <span class="repo-slug">${escapeHtml(it.repo)} ${escapeHtml(numTxt)}</span>
-        <span class="badge ${badgeCls}">${escapeHtml(it.status_label)}</span>
-      </div>
-      ${titleHtml}
-      <div class="issue-meta">${tags}</div>
-    `;
-    list.appendChild(card);
-  });
-}
-
-function setActiveTab(tab) {
-  state.activeTab = tab;
-  const isBoard = tab === "board";
-  document.getElementById("tabChat").classList.toggle("active", !isBoard);
-  document.getElementById("tabBoard").classList.toggle("active", isBoard);
-  document.getElementById("chatHero").style.display = isBoard ? "none" : "block";
-  document.getElementById("threadMessages").style.display = isBoard ? "none" : "flex";
-  document.getElementById("composerWrap").style.display = isBoard ? "none" : "block";
-  document.getElementById("boardView").style.display = isBoard ? "flex" : "none";
-  document.getElementById("refreshBoardBtn").style.display = isBoard ? "inline-block" : "none";
-}
-
-function renderActive() {
-  const t = state.activeThread;
-  const msgsEl = document.getElementById("threadMessages");
-  msgsEl.innerHTML = "";
-  if (!t) {
-    renderWorkflowBar("engineering_issue");
-    populateProjectSelect("", true);
-    document.getElementById("stageTitle").textContent = "随口说一件事，自动定位仓库并生成可执行 Issue";
-    document.getElementById("issueNum").textContent = "未建单";
-    document.getElementById("issueTitle").textContent = "新建会话后实时生成 Issue 预览";
-    document.getElementById("issueLabels").innerHTML = "";
-    document.getElementById("issueBody").textContent = "左侧选择脉搏或直接输入想法。";
-    document.getElementById("triageBar").style.display = "none";
-    document.getElementById("publishBtn").disabled = true;
-    document.getElementById("archiveBtn").disabled = true;
-    document.getElementById("pauseBtn").disabled = true;
-    document.getElementById("resumeBtn").disabled = true;
-    return;
-  }
-  renderWorkflowBar(t.workflow || "engineering_issue");
-  populateProjectSelect(t.project_key || "", Boolean(t.issue_number));
-  document.getElementById("stageTitle").textContent = t.title;
-  document.getElementById("issueNum").textContent = t.issue_number
-    ? `#${t.issue_number}`
-    : t.status === "context_only"
-      ? "仅归档上下文"
-      : "草稿未建单";
-  const triageBar = document.getElementById("triageBar");
-  if (t.triage && t.triage.label) {
-    triageBar.style.display = "flex";
-    triageBar.className = "triage-bar " + (t.triage.kind === "normal_chat" ? "chat" : t.triage.kind === "bug_or_task" ? "bug" : "");
-    const srcTag = t.triage.source === "llm" ? "模型分诊" : "规则分诊";
-    triageBar.textContent = `${srcTag} · ${t.triage.label}（${t.triage.reason || ""}）`;
-  } else {
-    triageBar.style.display = "none";
-  }
-  document.getElementById("issueTitle").textContent = t.title;
-  document.getElementById("issueBody").innerHTML = renderRichMarkdown(t.issue_body);
-  const labelsEl = document.getElementById("issueLabels");
-  labelsEl.innerHTML = "";
-  t.labels.forEach(l => {
-    const s = document.createElement("span");
-    s.className = "label-tag" + (l === "agent:auto" ? " auto" : "");
-    s.textContent = l;
-    labelsEl.appendChild(s);
-  });
-  const statusLabels = {
-    clarifying: "待澄清",
-    preview_ready: "可建单/预览",
-    issue_linked: "已建单执行中",
-    paused: "已挂起暂停",
-    closed: "已关单",
-    context_only: "仅归档上下文",
-  };
-  const pill = document.getElementById("statePill");
-  pill.className = "state-pill " + (t.status === "preview_ready" || t.status === "issue_linked" || t.status === "context_only" ? "ready" : t.status === "paused" || t.status === "closed" ? "paused" : "");
-  pill.textContent = statusLabels[t.status] || t.status;
-  const priv = document.getElementById("privacyNote");
-  priv.className = "privacy-note" + (t.privacy && !t.privacy.passed ? " blocked" : "");
-  priv.textContent = t.status === "context_only"
-    ? "已归档进上下文总结，不创建 GitHub Issue（随时可点上方「工程 Issue」重新转为建单）"
-    : t.privacy && !t.privacy.passed
-      ? "出口隐私阀拦截：" + (t.privacy.blocked_reasons || []).join(", ")
-      : "出口隐私阀已通过（已检查并脱敏本地路径与凭据）";
-  const hasIssue = Boolean(t.issue_number);
-  const isArchived = t.status === "context_only";
-  document.getElementById("publishBtn").disabled = hasIssue || isArchived || !t.project_key || (t.privacy && !t.privacy.passed);
-  document.getElementById("archiveBtn").disabled = hasIssue || isArchived;
-  document.getElementById("pauseBtn").disabled = !hasIssue || t.status === "paused" || t.status === "closed";
-  document.getElementById("resumeBtn").disabled = !hasIssue || t.status === "issue_linked";
-
-  t.messages.forEach((m, idx) => {
-    const wrap = document.createElement("div");
-    wrap.className = "msg " + m.role;
-    const label = document.createElement("div");
-    label.className = "msg-label";
-    label.textContent = m.role === "owner" ? "你" : "Steward";
-    const bubble = document.createElement("div");
-    bubble.className = "bubble";
-    bubble.innerHTML = renderRichMarkdown(m.content);
-    if (m.evidence && m.evidence.length) {
-      const ev = document.createElement("div");
-      ev.className = "evidence-strip";
-      m.evidence.forEach(line => {
-        const d = document.createElement("div");
-        d.innerHTML = "依据 · " + formatInline(line);
-        ev.appendChild(d);
-      });
-      bubble.appendChild(ev);
-    }
-    if (m.role === "steward" && idx === t.messages.length - 1 && t.choices && t.choices.length) {
-      const ch = document.createElement("div");
-      ch.className = "clarify-choices";
-      t.choices.forEach(c => {
-        const b = document.createElement("button");
-        b.className = "choice-btn";
-        b.textContent = c.label;
-        b.onclick = () => sendReply(c.label, c.id);
-        ch.appendChild(b);
-      });
-      bubble.appendChild(ch);
-    }
-    wrap.appendChild(label);
-    wrap.appendChild(bubble);
-    msgsEl.appendChild(wrap);
-  });
-  msgsEl.scrollTop = msgsEl.scrollHeight;
-}
-
-async function startFromPulse(item) {
-  setError("");
-  try {
-    const t = await api("/api/deck/threads", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: `${item.title}\n${item.summary}`, pulse_id: item.id }),
+function buildTriageQueue() {
+  // Combine pending draft threads (without pulse_id or already opened) + unhandled pulse items
+  const pulseIdsInDraft = new Set();
+  const draftRows = state.threads
+    .filter(t => t.status === "clarifying" || t.status === "preview_ready")
+    .map(t => {
+      if (t.pulse_id) pulseIdsInDraft.add(t.pulse_id);
+      const isChat = t.triage && t.triage.kind === "normal_chat";
+      const isFeed = t.triage && t.triage.kind === "reference_share";
+      return {
+        rowType: "thread",
+        id: t.id,
+        sig: isChat ? "chat" : isFeed ? "feed" : "bug",
+        badge: isChat ? "正常沟通" : isFeed ? "资料/链接" : "待决策",
+        title: t.title,
+        snippet: (t.messages && t.messages[0] ? t.messages[0].content : t.issue_body).replace(/\s+/g, " "),
+        proj: t.project_key || "待选仓库",
+        time: "草稿",
+        thread: t,
+      };
     });
-    state.activeThread = t;
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
+  const pulseRows = (state.context.pulse || [])
+    .filter(p => !pulseIdsInDraft.has(p.id))
+    .map(p => {
+      const isFeed = p.kind === "feed" || p.kind === "source_card";
+      const hasBug = /(bug|报错|黑屏|异常|失败|有些问题|缓存|排查|修复)/i.test(p.title + " " + p.summary);
+      return {
+        rowType: "pulse",
+        id: p.id,
+        sig: isFeed ? "feed" : hasBug ? "bug" : "chat",
+        badge: isFeed ? (p.source_label || "情报") : hasBug ? "疑似 Bug" : (p.source_label || "飞书"),
+        title: p.title,
+        snippet: p.summary,
+        proj: (p.projects && p.projects[0]) || "",
+        time: formatShortTime(p.observed_at),
+        pulse: p,
+      };
+    });
+  return [...draftRows, ...pulseRows];
 }
 
-async function sendReply(text, choiceId) {
-  setError("");
-  try {
-    let t;
-    if (!state.activeThread) {
-      t = await api("/api/deck/threads", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-    } else {
-      t = await api(`/api/deck/threads/${state.activeThread.id}/reply`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, choice_id: choiceId || null }),
-      });
-    }
-    state.activeThread = t;
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
-}
-
-async function refreshBoard(force) {
-  try {
-    state.board = await api("/api/deck/active-issues" + (force ? "?refresh=1" : ""));
-    renderBoard();
-  } catch (e) { setError(e.message); }
-}
-
-async function refreshThreads() {
-  const [ctxData, data, sumData] = await Promise.all([
-    api("/api/deck/context"),
-    api("/api/deck/threads"),
-    api("/api/deck/summaries"),
-  ]);
-  state.context = ctxData;
-  state.threads = data.threads || [];
-  state.summaries = sumData.summaries || [];
-  if (state.activeThread) {
-    const updated = state.threads.find(x => x.id === state.activeThread.id);
-    if (updated) state.activeThread = updated;
-  } else if (state.threads.length) {
-    state.activeThread = state.threads[0];
+function getVisibleList() {
+  if (state.view === "triage") return buildTriageQueue();
+  if (state.view === "active") {
+    const items = state.board.items || [];
+    if (state.boardFilter === "running") return items.filter(x => x.status_code === "running" || x.status_code === "queued");
+    if (state.boardFilter === "blocked") return items.filter(x => x.status_code === "blocked");
+    return items;
   }
-  renderContext();
-  renderSummaries();
-  renderThreads();
-  renderActive();
-  refreshBoard(false);
+  return state.summaries || [];
 }
 
-document.getElementById("sendBtn").onclick = () => {
-  const box = document.getElementById("inputBox");
+function buildGroupedProjectOptions(selectedKey) {
+  const projects = (state.context && state.context.projects) || [];
+  const mine = projects.filter(p => p.my_repo);
+  const others = projects.filter(p => !p.my_repo);
+  let html = `<option value="">${selectedKey ? "— 切换目标仓库 —" : "请选择目标仓库（仅显示真实 GitHub 仓库）"}</option>`;
+  if (mine.length) {
+    html += `<optgroup label="★ 我参与开发的仓库 (${mine.length})">`;
+    mine.forEach(p => {
+      html += `<option value="${escapeHtml(p.key)}" ${p.key === selectedKey ? "selected" : ""}>${escapeHtml(p.repo_slug)} (${escapeHtml(p.group)})</option>`;
+    });
+    html += "</optgroup>";
+  }
+  const byGroup = {};
+  others.forEach(p => { (byGroup[p.group || "其他"] ||= []).push(p); });
+  Object.keys(byGroup).sort().forEach(g => {
+    html += `<optgroup label="${escapeHtml(g)} (${byGroup[g].length})">`;
+    byGroup[g].forEach(p => {
+      html += `<option value="${escapeHtml(p.key)}" ${p.key === selectedKey ? "selected" : ""}>${escapeHtml(p.repo_slug)}</option>`;
+    });
+    html += "</optgroup>";
+  });
+  return html;
+}
+
+async function ensureThreadForSelection(row) {
+  if (!row) { state.activeThread = null; return null; }
+  if (row.rowType === "thread") { state.activeThread = row.thread; return row.thread; }
+  if (row.rowType === "pulse") {
+    if (state.busy) return null;
+    state.busy = true;
+    try {
+      const created = await api("/api/deck/threads", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: `${row.pulse.title}\n${row.pulse.summary}`, pulse_id: row.pulse.id }),
+      });
+      state.activeThread = created;
+      await refreshAll(false, created.id);
+      return created;
+    } catch (e) {
+      showToast(e.message);
+      return null;
+    } finally {
+      state.busy = false;
+    }
+  }
+  return null;
+}
+
+function renderNavAndQueue() {
+  const triageRows = buildTriageQueue();
+  document.getElementById("cnt-triage").textContent = String(triageRows.length);
+  document.getElementById("cnt-active").textContent = String((state.board.items || []).length);
+  document.getElementById("cnt-archive").textContent = String((state.summaries || []).length);
+
+  const ctx = state.context;
+  document.getElementById("contextStatus").innerHTML = ctx.connected
+    ? `<span class="dot"></span>${ctx.project_count} 个真实仓库 · 同步 ${formatShortTime(ctx.pulse_updated_at) || "就绪"}`
+    : `<span class="dot warn"></span>离线模式（未挂载私库）`;
+
+  ["triage", "active", "archive"].forEach(v => {
+    document.getElementById("nav-" + v).classList.toggle("active", state.view === v);
+  });
+  document.getElementById("boardFilters").style.display = state.view === "active" ? "flex" : "none";
+  document.getElementById("queueKbd").style.display = state.view === "active" ? "none" : "inline-block";
+  const titles = {
+    triage: ["待分诊队列", "Inbox Zero"],
+    active: ["在途 Issue", "GitHub + 本地"],
+    archive: ["上下文归档", "不建单 · 已沉淀"],
+  };
+  document.getElementById("queueTitle").innerHTML = `${titles[state.view][0]} <span class="queue-sub">${titles[state.view][1]}</span>`;
+
+  const list = getVisibleList();
+  if (state.idx >= list.length) state.idx = Math.max(0, list.length - 1);
+  const el = document.getElementById("queueList");
+  el.innerHTML = "";
+  if (!list.length) {
+    el.innerHTML = `<div class="empty"><strong>队列已清空</strong><span>按 ⌘K 随时新建任务或贴链接。</span></div>`;
+    renderDetail(null);
+    return;
+  }
+
+  list.forEach((item, i) => {
+    const row = document.createElement("div");
+    row.className = "row" + (i === state.idx ? " selected" : "");
+    row.onclick = async () => {
+      state.idx = i;
+      if (state.view === "triage" && item.rowType === "pulse") {
+        await ensureThreadForSelection(item);
+      } else {
+        if (state.view === "triage" && item.rowType === "thread") state.activeThread = item.thread;
+        renderNavAndQueue();
+        renderDetail(item);
+      }
+    };
+    if (state.view === "triage") {
+      row.innerHTML = `
+        <span class="sig ${item.sig}"></span>
+        <div class="row-main">
+          <div class="row-top"><span class="row-title">${escapeHtml(item.title)}</span><span class="row-proj">${escapeHtml(item.proj)}</span></div>
+          <div class="row-snippet">${escapeHtml(item.snippet)}</div>
+        </div>
+        <div class="row-meta">
+          <span class="row-time">${escapeHtml(item.time)}</span>
+          <span class="tag-mini ${item.sig}">${escapeHtml(item.badge)}</span>
+        </div>`;
+    } else if (state.view === "active") {
+      const sig = item.status_code === "blocked" ? "bug" : item.status_code === "running" || item.status_code === "queued" ? "ok" : "feed";
+      row.innerHTML = `
+        <span class="sig ${sig}"></span>
+        <div class="row-main">
+          <div class="row-top"><span class="row-title">${escapeHtml(item.title)}</span></div>
+          <div class="row-snippet">${escapeHtml(item.repo)} ${item.number ? "#" + item.number : "草稿"}</div>
+        </div>
+        <div class="row-meta">
+          <span class="tag-mini ${sig}">${escapeHtml(item.status_label)}</span>
+        </div>`;
+    } else {
+      row.innerHTML = `
+        <span class="sig ok"></span>
+        <div class="row-main">
+          <div class="row-top"><span class="row-title">${escapeHtml(item.title)}</span><span class="row-proj">${escapeHtml(item.project_key || "通用")}</span></div>
+          <div class="row-snippet">${escapeHtml(item.summary)}</div>
+        </div>
+        <div class="row-meta"><span class="tag-mini ok">已归档</span></div>`;
+    }
+    el.appendChild(row);
+  });
+
+  renderDetail(list[state.idx]);
+}
+
+function renderDetail(item) {
+  const body = document.getElementById("detailBody");
+  const dock = document.getElementById("actionDock");
+  if (!item) {
+    document.getElementById("bcSource").textContent = "Steward";
+    document.getElementById("bcTarget").textContent = "队列已清空";
+    document.getElementById("bcTime").textContent = "";
+    body.innerHTML = `<div class="empty"><strong>没有待处理项</strong><span>按 ⌘K 随时新建需求、粘贴链接，或切换左侧「在途 Issue」。</span></div>`;
+    dock.innerHTML = "";
+    return;
+  }
+
+  if (state.view === "active") {
+    document.getElementById("bcSource").textContent = item.source === "github" ? "GitHub 实单" : "本地指挥舱";
+    document.getElementById("bcTarget").textContent = `${item.repo}${item.number ? " #" + item.number : ""}`;
+    document.getElementById("bcTime").textContent = formatShortTime(item.updated_at);
+    const linkedThread = item.thread_id ? state.threads.find(t => t.id === item.thread_id) : null;
+    const labelsHtml = (item.labels || []).map(l => `<code class="md-code">${escapeHtml(l)}</code>`).join(" ");
+    body.innerHTML = `
+      <div class="triage-strip ${item.status_code === "blocked" ? "bug" : "ok"}">
+        <span><b>${escapeHtml(item.status_label)}</b> · ${escapeHtml(item.repo)}</span>
+      </div>
+      <h1 class="doc-title">${escapeHtml(item.title)}</h1>
+      <div class="prop-grid">
+        <div class="prop-k">仓库编号</div><div style="font-family:var(--mono);font-size:12.5px">${escapeHtml(item.repo)} ${item.number ? "#" + item.number : "（草稿未发）"}</div>
+        <div class="prop-k">标签</div><div style="display:flex;gap:6px;flex-wrap:wrap">${labelsHtml || '<span class="queue-sub">无</span>'}</div>
+      </div>
+      ${linkedThread ? `<div class="md-card">${renderRichMarkdown(linkedThread.issue_body)}</div>` : `<div class="source-quote"><div class="source-text">此 Issue 来自 GitHub 实时同步，点下方按钮可直接打开原单或复制链接。</div></div>`}
+    `;
+    let btns = "";
+    if (item.url) {
+      btns += `<a class="btn-main" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">在 GitHub 打开 <span class="kbd">O</span></a>`;
+      btns += `<button class="btn-ghost" onclick="copyText('${escapeHtml(item.url)}')">复制链接 <span class="kbd">C</span></button>`;
+    }
+    if (linkedThread && linkedThread.issue_number) {
+      btns += `<button class="btn-ghost" onclick="transitionState('${linkedThread.id}','paused')">挂起暂停</button>`;
+      btns += `<button class="btn-ghost" onclick="transitionState('${linkedThread.id}','active')">恢复执行</button>`;
+    }
+    dock.innerHTML = `<div class="btn-group">${btns}</div><div class="hint-keys"><span>J / K 切换</span></div>`;
+    return;
+  }
+
+  if (state.view === "archive") {
+    const t = state.threads.find(x => x.id === item.thread_id);
+    document.getElementById("bcSource").textContent = "已归档上下文总结";
+    document.getElementById("bcTarget").textContent = item.project_key || "通用";
+    document.getElementById("bcTime").textContent = "不建单";
+    body.innerHTML = `
+      <div class="triage-strip ok"><span><b>已归档进上下文总结</b> · 不会创建 GitHub Issue（可随时反悔转为建单）</span></div>
+      <h1 class="doc-title">${escapeHtml(item.title)}</h1>
+      <div class="source-quote">
+        <div class="source-meta"><span>沉淀摘要</span><span>${escapeHtml(item.triage_kind || "normal_chat")}</span></div>
+        <div class="source-text">${formatInline(item.summary)}</div>
+      </div>
+    `;
+    dock.innerHTML = t
+      ? `<div class="btn-group"><button class="btn-ghost" onclick="reopenAsIssue('${t.id}')">反悔：重新转为工程 Issue</button></div><div class="hint-keys"><span>已归档</span></div>`
+      : "";
+    return;
+  }
+
+  // Triage view (either raw pulse preview or active draft thread)
+  if (item.rowType === "pulse") {
+    const p = item.pulse;
+    document.getElementById("bcSource").textContent = p.source_label || p.kind;
+    document.getElementById("bcTarget").textContent = (p.projects && p.projects[0]) || "待分诊";
+    document.getElementById("bcTime").textContent = formatShortTime(p.observed_at);
+    body.innerHTML = `
+      <div class="triage-strip ${item.sig === "bug" ? "bug" : ""}">
+        <span><b>${escapeHtml(item.badge)}</b> · 按 <span class="kbd">1</span> 建单，或按 <span class="kbd">E</span> 归档进上下文总结</span>
+      </div>
+      <h1 class="doc-title">${escapeHtml(p.title)}</h1>
+      <div class="source-quote">
+        <div class="source-meta"><span>原始上下文 · ${escapeHtml(p.source_label || p.kind)}</span><span>${escapeHtml(formatShortTime(p.observed_at))}</span></div>
+        <div class="source-text">${formatInline(p.summary)}</div>
+      </div>
+      <div class="queue-sub">点击下方动作或按快捷键，系统会自动完成分诊、项目路由与隐私阀检查。</div>
+    `;
+    dock.innerHTML = `
+      <div class="btn-group">
+        <button class="btn-main" onclick="quickTriage('issue')">进入建单预览 <span class="kbd">1</span></button>
+        <button class="btn-ghost" onclick="quickTriage('archive')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+      </div>
+      <div class="hint-keys"><span>J / K 切换</span><span>⌘K 新建</span></div>
+    `;
+    return;
+  }
+
+  const t = item.thread;
+  state.activeThread = t;
+  const origMsg = (t.messages && t.messages.find(m => m.role === "owner")) ? t.messages.find(m => m.role === "owner").content : t.title;
+  const triage = t.triage || {};
+  const privOk = !t.privacy || t.privacy.passed !== false;
+  document.getElementById("bcSource").textContent = triage.source === "llm" ? "模型分诊" : "智能分诊";
+  document.getElementById("bcTarget").textContent = t.repo_slug || "待选仓库";
+  document.getElementById("bcTime").textContent = t.id;
+
+  const wfHtml = WORKFLOWS.map(([k, lbl]) =>
+    `<button class="wf-pill ${t.workflow === k ? "active" : ""}" onclick="changeWorkflow('${t.id}','${k}')">${lbl}</button>`
+  ).join("");
+
+  body.innerHTML = `
+    <div class="triage-strip ${triage.kind === "bug_or_task" ? "bug" : triage.kind === "normal_chat" ? "ok" : ""}">
+      <span><b>${escapeHtml(triage.label || "待决策")}</b>${triage.reason ? " · " + escapeHtml(triage.reason) : ""}</span>
+    </div>
+    <h1 class="doc-title">${escapeHtml(t.title)}</h1>
+    <div class="source-quote">
+      <div class="source-meta"><span>原始上下文</span><span>${escapeHtml(t.id)}</span></div>
+      <div class="source-text">${formatInline(origMsg)}</div>
+    </div>
+    <div class="prop-grid">
+      <div class="prop-k">目标仓库</div>
+      <div><select class="prop-select" onchange="changeProject('${t.id}', this.value)">${buildGroupedProjectOptions(t.project_key)}</select></div>
+      <div class="prop-k">处理路径</div>
+      <div class="wf-pills">${wfHtml}</div>
+    </div>
+    <div class="md-card">${renderRichMarkdown(t.issue_body)}</div>
+    <div class="privacy-line ${privOk ? "" : "blocked"}">
+      ${privOk ? "● 出口隐私阀已通过（已脱敏本地路径与凭据 · 建单为唯一不可逆外发动作）" : "● 出口隐私阀拦截：" + escapeHtml((t.privacy.blocked_reasons || []).join(", "))}
+    </div>
+    <div class="steer-row">
+      <input id="steerInput" placeholder="补充验收标准、纠正方向，或输入“不用建单”回车执行…" onkeydown="if(event.key==='Enter'){submitSteer('${t.id}')}" />
+      <button class="steer-send" onclick="submitSteer('${t.id}')">补充</button>
+    </div>
+  `;
+
+  const canPublish = Boolean(t.project_key) && t.repo_slug !== "unassigned" && privOk && !t.issue_number;
+  dock.innerHTML = `
+    <div class="btn-group">
+      <button class="btn-main" ${canPublish ? "" : "disabled"} onclick="publishThread('${t.id}')">确认创建 GitHub Issue <span class="kbd">1</span></button>
+      <button class="btn-ghost" onclick="archiveThread('${t.id}')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+    </div>
+    <div class="hint-keys"><span>J / K 切换</span><span>⌘K 新建</span></div>
+  `;
+}
+
+async function quickTriage(mode) {
+  const list = getVisibleList();
+  const row = list[state.idx];
+  if (!row) return;
+  if (row.rowType === "pulse") {
+    const t = await ensureThreadForSelection(row);
+    if (!t) return;
+    if (mode === "archive") {
+      await archiveThread(t.id);
+    } else {
+      showToast("已生成决策预览卡，核对目标仓库后按 1 确认建单");
+    }
+    return;
+  }
+  if (row.rowType === "thread") {
+    if (mode === "archive") await archiveThread(row.thread.id);
+    else await publishThread(row.thread.id);
+  }
+}
+
+async function changeProject(tid, key) {
+  if (!key) return;
+  try {
+    const updated = await api(`/api/deck/threads/${tid}/project`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ project_key: key }),
+    });
+    state.activeThread = updated;
+    showToast(`目标仓库已切换为 ${updated.repo_slug}`);
+    await refreshAll(false, tid);
+  } catch (e) { showToast(e.message); }
+}
+
+async function changeWorkflow(tid, wf) {
+  try {
+    const updated = await api(`/api/deck/threads/${tid}/workflow`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ workflow: wf }),
+    });
+    state.activeThread = updated;
+    await refreshAll(false, tid);
+  } catch (e) { showToast(e.message); }
+}
+
+async function submitSteer(tid) {
+  const el = document.getElementById("steerInput");
+  if (!el || !el.value.trim()) return;
+  const text = el.value.trim();
+  el.value = "";
+  try {
+    const updated = await api(`/api/deck/threads/${tid}/reply`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }),
+    });
+    state.activeThread = updated;
+    showToast("已按补充要求刷新预览");
+    await refreshAll(false, updated.status === "context_only" ? null : tid);
+  } catch (e) { showToast(e.message); }
+}
+
+async function publishThread(tid) {
+  try {
+    const linked = await api(`/api/deck/threads/${tid}/publish`, { method: "POST", body: "{}" });
+    showToast(`已创建 ${linked.repo_slug}#${linked.issue_number} 并移入「在途 Issue」`);
+    await refreshAll(true, null);
+  } catch (e) { showToast(e.message); }
+}
+
+async function archiveThread(tid) {
+  try {
+    await api(`/api/deck/threads/${tid}/archive`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}),
+    });
+    showToast("已归档进上下文总结，并从待分诊队列移除");
+    await refreshAll(false, null);
+  } catch (e) { showToast(e.message); }
+}
+
+async function reopenAsIssue(tid) {
+  await changeWorkflow(tid, "engineering_issue");
+  state.view = "triage";
+  await refreshAll(false, tid);
+  showToast("已重新转为工程 Issue 草稿");
+}
+
+async function transitionState(tid, action) {
+  try {
+    await api(`/api/deck/threads/${tid}/state`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
+    });
+    showToast(action === "paused" ? "已挂起暂停" : "已恢复执行");
+    await refreshAll(true, null);
+  } catch (e) { showToast(e.message); }
+}
+
+function copyText(text) {
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => showToast("已复制链接"));
+}
+
+async function refreshAll(forceBoard, selectThreadId) {
+  try {
+    const [ctx, th, sm, bd] = await Promise.all([
+      api("/api/deck/context"),
+      api("/api/deck/threads"),
+      api("/api/deck/summaries"),
+      api("/api/deck/active-issues" + (forceBoard ? "?refresh=1" : "")),
+    ]);
+    state.context = ctx;
+    state.threads = th.threads || [];
+    state.summaries = sm.summaries || [];
+    state.board = bd;
+    if (selectThreadId && state.view === "triage") {
+      const rows = buildTriageQueue();
+      const foundIdx = rows.findIndex(r => r.rowType === "thread" && r.id === selectThreadId);
+      if (foundIdx >= 0) state.idx = foundIdx;
+    }
+    renderNavAndQueue();
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+// Navigation & Modals
+["triage", "active", "archive"].forEach(v => {
+  document.getElementById("nav-" + v).onclick = () => { state.view = v; state.idx = 0; renderNavAndQueue(); };
+});
+document.querySelectorAll("#boardFilters .filter-pill").forEach(btn => {
+  btn.onclick = () => {
+    const f = btn.dataset.filter;
+    if (f === "refresh") { refreshAll(true, null); showToast("已刷新实时 Issue 状态"); return; }
+    state.boardFilter = f; state.idx = 0;
+    document.querySelectorAll("#boardFilters .filter-pill").forEach(b => b.classList.toggle("active", b.dataset.filter === f));
+    renderNavAndQueue();
+  };
+});
+
+function openCmd() {
+  document.getElementById("cmdModal").classList.add("open");
+  setTimeout(() => document.getElementById("cmdInput").focus(), 30);
+}
+function closeModals() {
+  document.getElementById("cmdModal").classList.remove("open");
+  document.getElementById("helpModal").classList.remove("open");
+}
+document.getElementById("openCmdBtn").onclick = openCmd;
+document.getElementById("helpBtn").onclick = () => document.getElementById("helpModal").classList.add("open");
+document.getElementById("cmdModal").onclick = e => { if (e.target.id === "cmdModal") closeModals(); };
+document.getElementById("helpModal").onclick = e => { if (e.target.id === "helpModal") closeModals(); };
+
+async function submitCmd() {
+  const box = document.getElementById("cmdInput");
   const txt = box.value.trim();
   if (!txt) return;
   box.value = "";
-  sendReply(txt, null);
-};
-document.getElementById("tabChat").onclick = () => setActiveTab("chat");
-document.getElementById("tabBoard").onclick = () => { setActiveTab("board"); refreshBoard(false); };
-document.getElementById("refreshBoardBtn").onclick = () => refreshBoard(true);
-document.getElementById("projectSelect").onchange = async (ev) => {
-  const key = ev.target.value;
-  if (!state.activeThread || !key || key === state.activeThread.project_key) return;
-  setError("");
+  closeModals();
   try {
-    state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/project`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project_key: key }),
+    const created = await api("/api/deck/threads", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: txt }),
     });
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
-};
-document.getElementById("newThreadBtn").onclick = () => { setActiveTab("chat"); state.activeThread = null; renderActive(); renderThreads(); };
-document.getElementById("publishBtn").onclick = async () => {
-  if (!state.activeThread) return;
-  setError("");
-  try {
-    state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/publish`, { method: "POST", body: "{}" });
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
-};
-document.getElementById("archiveBtn").onclick = async () => {
-  if (!state.activeThread) return;
-  setError("");
-  try {
-    state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/archive`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({})
-    });
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
-};
-document.getElementById("pauseBtn").onclick = async () => {
-  if (!state.activeThread) return;
-  setError("");
-  try {
-    state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/state`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "paused" })
-    });
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
-};
-document.getElementById("resumeBtn").onclick = async () => {
-  if (!state.activeThread) return;
-  setError("");
-  try {
-    state.activeThread = await api(`/api/deck/threads/${state.activeThread.id}/state`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "active" })
-    });
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
+    state.view = "triage";
+    await refreshAll(false, created.id);
+    showToast("已创建分诊卡片");
+  } catch (e) { showToast(e.message); }
+}
+document.getElementById("cmdSubmitBtn").onclick = submitCmd;
+document.getElementById("cmdInput").addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") submitCmd();
+});
+
+// Theme toggle (persisted like mesh-issues)
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  localStorage.setItem("steward_theme", t);
+}
+applyTheme(localStorage.getItem("steward_theme") || "dark");
+document.getElementById("themeToggleBtn").onclick = () => {
+  applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
 };
 
-(async () => {
-  try {
-    state.context = await api("/api/deck/context");
-    renderContext();
-    await refreshThreads();
-  } catch (e) { setError(e.message); }
-})();
+// Keyboard Shortcuts (Linear / Superhuman flow)
+window.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openCmd(); return; }
+  if (e.key === "Escape") { closeModals(); return; }
+  const tag = e.target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  const list = getVisibleList();
+  if (e.key === "j" || e.key === "ArrowDown") { e.preventDefault(); state.idx = Math.min(list.length - 1, state.idx + 1); renderNavAndQueue(); }
+  else if (e.key === "k" || e.key === "ArrowUp") { e.preventDefault(); state.idx = Math.max(0, state.idx - 1); renderNavAndQueue(); }
+  else if (e.key === "/") { e.preventDefault(); openCmd(); }
+  else if (e.key === "?") { document.getElementById("helpModal").classList.toggle("open"); }
+  else if (e.key === "1" && state.view === "triage") { quickTriage("issue"); }
+  else if ((e.key === "e" || e.key === "E") && state.view === "triage") { quickTriage("archive"); }
+  else if ((e.key === "o" || e.key === "O") && state.view === "active" && list[state.idx] && list[state.idx].url) {
+    window.open(list[state.idx].url, "_blank", "noopener,noreferrer");
+  } else if ((e.key === "c" || e.key === "C") && state.view === "active" && list[state.idx] && list[state.idx].url) {
+    copyText(list[state.idx].url);
+  }
+});
+
+refreshAll(false, null);
 </script>
 </body>
 </html>
