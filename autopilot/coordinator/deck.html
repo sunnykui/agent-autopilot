@@ -269,9 +269,12 @@
 
   /* Sticky Bottom Action Dock */
   .action-dock {
-    padding: 13px 24px; flex-shrink: 0;
+    padding: 11px 24px 13px; flex-shrink: 0;
     border-top: 1px solid var(--line);
     background: var(--bg-1);
+    display: grid; gap: 9px;
+  }
+  .dock-bottom {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   }
   .btn-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -739,7 +742,7 @@ function renderDetail(item) {
       btns += `<button class="btn-ghost" onclick="transitionState('${linkedThread.id}','paused')">挂起暂停</button>`;
       btns += `<button class="btn-ghost" onclick="transitionState('${linkedThread.id}','active')">恢复执行</button>`;
     }
-    dock.innerHTML = `<div class="btn-group">${btns}</div><div class="hint-keys"><span>J / K 切换</span></div>`;
+    dock.innerHTML = `<div class="dock-bottom"><div class="btn-group">${btns}</div><div class="hint-keys"><span>J / K 切换</span></div></div>`;
     return;
   }
 
@@ -757,7 +760,7 @@ function renderDetail(item) {
       </div>
     `;
     dock.innerHTML = t
-      ? `<div class="btn-group"><button class="btn-ghost" onclick="reopenAsIssue('${t.id}')">反悔：重新转为工程 Issue</button></div><div class="hint-keys"><span>已归档</span></div>`
+      ? `<div class="dock-bottom"><div class="btn-group"><button class="btn-ghost" onclick="reopenAsIssue('${t.id}')">反悔：重新转为工程 Issue</button></div><div class="hint-keys"><span>已归档</span></div></div>`
       : "";
     return;
   }
@@ -780,11 +783,13 @@ function renderDetail(item) {
       <div class="queue-sub">点击下方动作或按快捷键，系统会自动完成分诊、项目路由与隐私阀检查。</div>
     `;
     dock.innerHTML = `
-      <div class="btn-group">
-        <button class="btn-main" onclick="quickTriage('issue')">进入建单预览 <span class="kbd">1</span></button>
-        <button class="btn-ghost" onclick="quickTriage('archive')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+      <div class="dock-bottom">
+        <div class="btn-group">
+          <button class="btn-main" onclick="quickTriage('issue')">进入建单预览 <span class="kbd">1</span></button>
+          <button class="btn-ghost" onclick="quickTriage('archive')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+        </div>
+        <div class="hint-keys"><span>J / K 切换</span><span>⌘K 新建</span></div>
       </div>
-      <div class="hint-keys"><span>J / K 切换</span><span>⌘K 新建</span></div>
     `;
     return;
   }
@@ -823,6 +828,9 @@ function renderDetail(item) {
     <div class="privacy-line ${privOk ? "" : "blocked"}">
       ${privOk ? "● 出口隐私阀已通过（已脱敏本地路径与凭据）" : "● 出口隐私阀拦截：" + escapeHtml((t.privacy.blocked_reasons || []).join(", "))}
     </div>
+  `;
+
+  const steerHtml = `
     <div class="steer-row">
       <input id="steerInput" placeholder="补充验收标准、纠正方向，或输入“不用建单”回车执行…" onkeydown="if(event.key==='Enter'){submitSteer('${t.id}')}" />
       <button class="steer-send" onclick="submitSteer('${t.id}')">补充</button>
@@ -831,20 +839,24 @@ function renderDetail(item) {
 
   if (isEng) {
     const canPublish = Boolean(t.project_key) && t.repo_slug !== "unassigned" && privOk && !t.issue_number;
-    dock.innerHTML = `
-      <div class="btn-group">
-        <button class="btn-main" ${canPublish ? "" : "disabled"} onclick="publishThread('${t.id}')">确认创建 GitHub Issue <span class="kbd">1</span></button>
-        <button class="btn-ghost" onclick="archiveThread('${t.id}')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+    dock.innerHTML = steerHtml + `
+      <div class="dock-bottom">
+        <div class="btn-group">
+          <button class="btn-main" ${canPublish ? "" : "disabled"} onclick="publishThread('${t.id}')">确认创建 GitHub Issue <span class="kbd">1</span></button>
+          <button class="btn-ghost" onclick="archiveThread('${t.id}')">无需建单 · 归档上下文 <span class="kbd">E</span></button>
+        </div>
+        <div class="hint-keys"><span>J / K 切换</span><span>Z 撤回</span></div>
       </div>
-      <div class="hint-keys"><span>J / K 切换</span><span>Z 撤回</span></div>
     `;
   } else {
-    dock.innerHTML = `
-      <div class="btn-group">
-        <button class="btn-main" onclick="saveArtifact('${t.id}')">保存至私库草稿箱 <span class="kbd">1</span></button>
-        <button class="btn-ghost" onclick="archiveThread('${t.id}')">仅归档上下文摘要 <span class="kbd">E</span></button>
+    dock.innerHTML = steerHtml + `
+      <div class="dock-bottom">
+        <div class="btn-group">
+          <button class="btn-main" onclick="saveArtifact('${t.id}')">保存至私库草稿箱 <span class="kbd">1</span></button>
+          <button class="btn-ghost" onclick="archiveThread('${t.id}')">仅归档上下文摘要 <span class="kbd">E</span></button>
+        </div>
+        <div class="hint-keys"><span>J / K 切换</span><span>Z 撤回</span></div>
       </div>
-      <div class="hint-keys"><span>J / K 切换</span><span>Z 撤回</span></div>
     `;
   }
 }

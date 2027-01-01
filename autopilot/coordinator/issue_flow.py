@@ -47,11 +47,13 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 _AT_TAG_RE = re.compile(r"<at\b[^>]*>(.*?)</at>", re.I | re.S)
 _AT_ALL_RE = re.compile(r"@_all\b", re.I)
 _IMG_TOKEN_RE = re.compile(r"!\[[^\]]*\]\((?:img_v\d+[^)]*)\)")
+_CARD_TAG_RE = re.compile(r'<card\b[^>]*?(?:title="([^"]*)")?[^>]*/?>|</card>', re.I)
+_FILE_TAG_RE = re.compile(r'<file\b[^>]*?(?:name="([^"]*)")?[^>]*/?>|</file>', re.I)
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
 
 
 def clean_intake_text(text: str) -> str:
-    """Normalize raw IM/Markdown markup (<at>, ![Image](img_v3_...), duplicate [url](url)) into readable text."""
+    """Normalize raw IM/Markdown markup (<at>, <card>, <file>, ![Image](img_v3_...), duplicate [url](url))."""
     def _at(m: re.Match[str]) -> str:
         inner = m.group(1).strip()
         if inner:
@@ -65,8 +67,18 @@ def clean_intake_text(text: str) -> str:
             return url
         return f"{label} ({url})"
 
+    def _card(m: re.Match[str]) -> str:
+        return "" if m.group(0).lower() == "</card>" else (m.group(1) or "").strip()
+
+    def _file(m: re.Match[str]) -> str:
+        if m.group(0).lower() == "</file>":
+            return ""
+        return f"[文件: {m.group(1).strip()}]" if m.group(1) else "[文件]"
+
     cleaned = _AT_TAG_RE.sub(_at, text)
     cleaned = _AT_ALL_RE.sub("@所有人", cleaned)
+    cleaned = _CARD_TAG_RE.sub(_card, cleaned)
+    cleaned = _FILE_TAG_RE.sub(_file, cleaned)
     cleaned = _IMG_TOKEN_RE.sub("[图片]", cleaned)
     cleaned = _MD_LINK_RE.sub(_link, cleaned)
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
