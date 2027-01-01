@@ -419,6 +419,39 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertTrue(bridge.reload_if_changed())
         self.assertEqual(bridge.snapshot()["decision_count"], 3)
 
+    def test_url_ingestor_strips_private_env_and_isolates_cwd(self) -> None:
+        import os
+        import sys
+
+        from autopilot.coordinator.issue_flow import make_script_url_ingestor
+
+        probe = self.base / "probe_ingest.py"
+        probe.write_text(
+            "import json, os, sys\n"
+            "print(json.dumps({'title': 'Clean Probe', 'cwd': os.getcwd(), 'home': os.environ.get('HOME', ''), "
+            "'has_secret': 'ME_CONTEXT_SECRET' in os.environ or 'GITHUB_TOKEN' in os.environ "
+            "or 'STEWARD_API_KEY' in os.environ}))\n",
+            encoding="utf-8",
+        )
+        old_env = {k: os.environ.get(k) for k in ("ME_CONTEXT_SECRET", "GITHUB_TOKEN", "STEWARD_API_KEY")}
+        os.environ["ME_CONTEXT_SECRET"] = "top-secret"
+        os.environ["GITHUB_TOKEN"] = "ghp_secret"
+        os.environ["STEWARD_API_KEY"] = "sk_secret"
+        try:
+            ing = make_script_url_ingestor(probe, python_bin=sys.executable)
+            data = ing("https://example.com/post")
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertIsNotNone(data)
+        assert data is not None
+        self.assertFalse(data["has_secret"])
+        self.assertIn("steward-url-clean-", data["cwd"])
+        self.assertEqual(Path(data["home"]).resolve(), Path(data["cwd"]).resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

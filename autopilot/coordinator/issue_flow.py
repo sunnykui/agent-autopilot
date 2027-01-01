@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -170,22 +171,51 @@ TriageClassifier = Callable[[str], TriageResult | None]
 UrlIngestor = Callable[[str], dict[str, Any] | None]
 
 
+def _build_isolated_ingest_env(temp_home: str) -> dict[str, str]:
+    """Build a minimal environment for untrusted URL fetching with zero private tokens or HOME data."""
+    allowed_keys = (
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    )
+    env: dict[str, str] = {"HOME": temp_home, "TMPDIR": temp_home, "PYTHONDONTWRITEBYTECODE": "1"}
+    for key in allowed_keys:
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    env.setdefault("PATH", "/usr/bin:/bin")
+    return env
+
+
 def make_script_url_ingestor(script_path: Path, *, python_bin: str = "python3", timeout: int = 25) -> UrlIngestor:
-    """Invoke an external SourceIngest CLI (e.g. me-context/scripts/source_ingest.py --no-store)."""
+    """Invoke an external SourceIngest CLI (e.g. me-context/scripts/source_ingest.py --no-store).
+
+    Runs in an isolated empty temporary directory and minimal environment so external URL
+    fetching never sees private credentials, ``HOME`` dotfiles, or repository context.
+    """
     resolved = script_path.resolve()
 
     def _ingest(url: str) -> dict[str, Any] | None:
         if not resolved.is_file():
             return None
         try:
-            proc = subprocess.run(
-                [python_bin, "-IB", str(resolved), "--no-store", url],
-                capture_output=True,
-                text=True,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout,
-                check=False,
-            )
+            with tempfile.TemporaryDirectory(prefix="steward-url-clean-") as empty_home:
+                proc = subprocess.run(
+                    [python_bin, "-IB", str(resolved), "--no-store", url],
+                    cwd=empty_home,
+                    env=_build_isolated_ingest_env(empty_home),
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    check=False,
+                )
         except (OSError, subprocess.TimeoutExpired):
             return None
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -415,15 +445,27 @@ class GhCliIssueBackend:
             raise RuntimeError(f"gh command failed ({proc.returncode}): {proc.stderr.strip()[:240]}")
         return proc.stdout.strip()
 
+    def _existing_labels(self, repo: str) -> set[str]:
+        try:
+            raw = self._run("label", "list", "--repo", repo, "--json", "name", "--limit", "200")
+            rows = json.loads(raw)
+        except (RuntimeError, ValueError):
+            return set()
+        if not isinstance(rows, list):
+            return set()
+        return {str(r["name"]) for r in rows if isinstance(r, dict) and "name" in r}
+
     def create_issue(self, repo: str, title: str, body: str, labels: tuple[str, ...]) -> IssueReceipt:
+        existing = self._existing_labels(repo)
+        applied_labels = tuple(lbl for lbl in labels if lbl in existing) if existing else ()
         cmd = ["issue", "create", "--repo", repo, "--title", title, "--body", body]
-        for lbl in labels:
+        for lbl in applied_labels:
             cmd.extend(["--label", lbl])
         url = self._run(*cmd)
         m = re.search(r"/issues/(\d+)$", url)
         if not m:
             raise RuntimeError(f"Unexpected gh issue create output: {url}")
-        return IssueReceipt(repo, int(m.group(1)), url, "open", labels)
+        return IssueReceipt(repo, int(m.group(1)), url, "open", applied_labels)
 
     def update_issue(
         self,
@@ -435,13 +477,16 @@ class GhCliIssueBackend:
         remove_labels: tuple[str, ...] = (),
         state: str | None = None,
     ) -> IssueReceipt:
+        existing = self._existing_labels(repo) if (add_labels or remove_labels) else set()
         cmd = ["issue", "edit", str(number), "--repo", repo]
         if body is not None:
             cmd.extend(["--body", body])
         for lbl in add_labels:
-            cmd.extend(["--add-label", lbl])
+            if lbl in existing:
+                cmd.extend(["--add-label", lbl])
         for lbl in remove_labels:
-            cmd.extend(["--remove-label", lbl])
+            if lbl in existing:
+                cmd.extend(["--remove-label", lbl])
         if len(cmd) > 5:
             self._run(*cmd)
         if state == "closed":
@@ -793,7 +838,9 @@ class CommandDeckStore:
             if ing_title and ing_title != urls[0] and cleaned == urls[0]:
                 cleaned = f"{ing_title}\n{urls[0]}"
             if ing_summary:
-                extra_notes.append(f"自动解析摘要（{ing_ext} · 覆盖度 `{ing_cov}`）：{ing_summary}")
+                extra_notes.append(
+                    f"自动解析摘要（{ing_ext} · 覆盖度 `{ing_cov}` · 隔离 `url_first_clean`）：{ing_summary}"
+                )
         triage = triage_intake(cleaned, classifier=self.triage_classifier)
         if workflow in _VALID_WORKFLOWS:
             resolved_workflow = workflow
