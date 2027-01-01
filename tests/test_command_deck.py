@@ -252,6 +252,22 @@ class CommandDeckFlowTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "context_only"):
             self.store.publish_issue(chat_thread["id"])
 
+    def test_virtual_product_group_expands_to_real_repos_and_excluded_from_snapshot(self) -> None:
+        brain = self.base / "virtual-brain"
+        (brain / "projects").mkdir(parents=True)
+        catalog = {
+            "suite-group": {"group": "Suite", "is_repo": False, "aliases": ["Suite"]},
+            "suite-api": {"group": "Suite", "is_repo": True, "my_repo": True, "repo_slug": "org/suite-api"},
+            "suite-web": {"group": "Suite", "is_repo": True, "repo_slug": "org/suite-web"},
+        }
+        (brain / "projects/catalog.json").write_text(json.dumps(catalog), encoding="utf-8")
+        bridge = ContextBridge.load(brain)
+        snap = bridge.snapshot()
+        self.assertEqual([p["key"] for p in snap["projects"]], ["suite-api", "suite-web"])
+        route = bridge.match("Suite 有个线上问题")
+        self.assertEqual(route.status, "ambiguous")
+        self.assertEqual([c.key for c in route.candidates], ["suite-api", "suite-web"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,8 @@ class ProjectEntry:
     recent_rev: str
     recent_change: str
     recent_day: str
+    is_repo: bool = True
+    my_repo: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,11 +115,14 @@ class ContextBridge:
                 group = str(item.get("group", "")).strip() or "default"
                 aliases = tuple(str(a).strip() for a in item.get("aliases", []) if str(a).strip())
                 shared = tuple(str(a).strip() for a in item.get("shared_aliases", []) if str(a).strip())
+                slug = _infer_repo_slug(str(key), item, host_origins)
+                is_repo = bool(item.get("is_repo", "/" in slug or "repo_slug" not in item))
+                my_repo = bool(item.get("my_repo", False))
                 entries.append(
                     ProjectEntry(
                         key=str(key),
                         group=group,
-                        repo_slug=_infer_repo_slug(str(key), item, host_origins),
+                        repo_slug=slug,
                         visibility=_infer_visibility(group, item),
                         aliases=aliases,
                         shared_aliases=shared,
@@ -126,6 +131,8 @@ class ContextBridge:
                         recent_rev=str(item.get("rev", "")).strip(),
                         recent_change=str(item.get("change", "")).strip(),
                         recent_day=str(item.get("day", "")).strip(),
+                        is_repo=is_repo,
+                        my_repo=my_repo,
                     )
                 )
 
@@ -203,6 +210,23 @@ class ContextBridge:
                 return item
         return None
 
+    def _expand_real_repos(self, hits: tuple[ProjectEntry, ...]) -> tuple[ProjectEntry, ...]:
+        resolved: list[ProjectEntry] = []
+        seen: set[str] = set()
+        for proj in hits:
+            if proj.is_repo:
+                if proj.key not in seen:
+                    seen.add(proj.key)
+                    resolved.append(proj)
+            else:
+                siblings = [p for p in self.projects if p.is_repo and p.group == proj.group]
+                siblings.sort(key=lambda p: (not p.my_repo, p.key))
+                for sib in siblings[:5]:
+                    if sib.key not in seen:
+                        seen.add(sib.key)
+                        resolved.append(sib)
+        return tuple(resolved)
+
     def match(self, text: str) -> RouteMatch:
         """Match natural owner text against project keys, aliases, and shared aliases.
 
@@ -240,16 +264,16 @@ class ContextBridge:
                 ):
                     continue
                 kept.append((length, alias, proj))
-            unique = tuple(row[2] for row in kept)
+            unique = self._expand_real_repos(tuple(row[2] for row in kept))
             top_alias = kept[0][1]
-            status = "matched" if len(unique) == 1 else "ambiguous"
+            status = "matched" if len(unique) == 1 else ("ambiguous" if unique else "unmatched")
             return RouteMatch(status, unique, top_alias, self._related_pulse(unique))
 
         if shared_hits:
             shared_hits.sort(key=lambda row: (-row[0], row[2].key))
-            unique = tuple(row[2] for row in shared_hits)
+            unique = self._expand_real_repos(tuple(row[2] for row in shared_hits))
             top_alias = shared_hits[0][1]
-            status = "matched" if len(unique) == 1 else "ambiguous"
+            status = "matched" if len(unique) == 1 else ("ambiguous" if unique else "unmatched")
             return RouteMatch(status, unique, top_alias, self._related_pulse(unique))
 
         return RouteMatch("unmatched", (), "", ())
@@ -259,9 +283,11 @@ class ContextBridge:
         return tuple(item for item in self.pulse_items if keys.intersection(item.project_keys))
 
     def snapshot(self) -> dict[str, Any]:
+        real_projects = [p for p in self.projects if p.is_repo]
+        real_projects.sort(key=lambda p: (not p.my_repo, p.group, p.key))
         return {
             "connected": self.source_root is not None and bool(self.projects),
-            "project_count": len(self.projects),
+            "project_count": len(real_projects),
             "pulse_updated_at": self.pulse_updated_at,
             "projects": [
                 {
@@ -269,12 +295,13 @@ class ContextBridge:
                     "group": p.group,
                     "repo_slug": p.repo_slug,
                     "visibility": p.visibility,
+                    "my_repo": p.my_repo,
                     "goal": p.goal,
                     "recent_rev": p.recent_rev,
                     "recent_change": p.recent_change,
                     "recent_day": p.recent_day,
                 }
-                for p in self.projects[:40]
+                for p in real_projects
             ],
             "pulse": [
                 {
