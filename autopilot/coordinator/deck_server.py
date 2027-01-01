@@ -13,7 +13,12 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from autopilot.coordinator.context_bridge import ContextBridge
-from autopilot.coordinator.issue_flow import CommandDeckStore, DryRunIssueBackend, GhCliIssueBackend
+from autopilot.coordinator.issue_flow import (
+    CommandDeckStore,
+    DryRunIssueBackend,
+    GhCliIssueBackend,
+    make_script_url_ingestor,
+)
 
 _HTML_PATH = Path(__file__).with_name("deck.html")
 
@@ -34,63 +39,85 @@ def _classify_gh_issue_status(labels: list[str], state: str) -> tuple[str, str]:
 def fetch_github_active_issues(
     *,
     gh_bin: str = "gh",
-    limit: int = 20,
+    watched_repos: tuple[str, ...] = (),
+    limit: int = 25,
     timeout: int = 12,
 ) -> tuple[list[dict[str, Any]], str]:
-    """Read-only fetch of open GitHub issues assigned to the current user via gh CLI."""
-    cmd = [
-        gh_bin,
-        "search",
-        "issues",
-        "--assignee",
-        "@me",
-        "--state",
-        "open",
-        "--limit",
-        str(limit),
-        "--json",
-        "repository,number,title,state,labels,url,updatedAt",
+    """Read-only fetch of open GitHub issues assigned/authored by @me plus agent issues in watched repos."""
+    queries: list[list[str]] = [
+        ["--assignee", "@me"],
+        ["--author", "@me"],
     ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as err:
-        return [], f"gh 不可用：{err}"
-    if proc.returncode != 0:
-        return [], f"gh 查询失败：{proc.stderr.strip()[:120]}"
-    try:
-        rows = json.loads(proc.stdout or "[]")
-    except ValueError:
-        return [], "gh 返回格式异常"
+    if watched_repos:
+        repo_flags: list[str] = []
+        for slug in watched_repos[:12]:
+            if "/" in slug:
+                repo_flags.extend(["--repo", slug])
+        if repo_flags:
+            queries.append([*repo_flags, "--label", "agent:auto"])
+            queries.append([*repo_flags, "--label", "agent:blocked"])
+
+    seen: set[tuple[str, int]] = set()
     items: list[dict[str, Any]] = []
-    for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict):
+    first_warn = ""
+    for extra in queries:
+        cmd = [
+            gh_bin,
+            "search",
+            "issues",
+            *extra,
+            "--state",
+            "open",
+            "--limit",
+            str(limit),
+            "--json",
+            "repository,number,title,state,labels,url,updatedAt",
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as err:
+            return items, f"gh 不可用：{err}"
+        if proc.returncode != 0:
+            if not first_warn:
+                first_warn = f"gh 查询失败：{proc.stderr.strip()[:120]}"
             continue
-        repo_obj = row.get("repository") or {}
-        repo = str(repo_obj.get("nameWithOwner") or repo_obj.get("name") or "")
-        labels = [str(x.get("name", "")) for x in row.get("labels", []) if isinstance(x, dict) and x.get("name")]
-        st_code, st_label = _classify_gh_issue_status(labels, str(row.get("state", "OPEN")))
-        items.append(
-            {
-                "source": "github",
-                "repo": repo,
-                "number": int(row.get("number") or 0),
-                "title": str(row.get("title") or ""),
-                "status_code": st_code,
-                "status_label": st_label,
-                "labels": labels,
-                "url": str(row.get("url") or ""),
-                "updated_at": str(row.get("updatedAt") or ""),
-                "thread_id": "",
-            }
-        )
-    return items, ""
+        try:
+            rows = json.loads(proc.stdout or "[]")
+        except ValueError:
+            continue
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                continue
+            repo_obj = row.get("repository") or {}
+            repo = str(repo_obj.get("nameWithOwner") or repo_obj.get("name") or "")
+            num = int(row.get("number") or 0)
+            if not repo or not num or (repo, num) in seen:
+                continue
+            seen.add((repo, num))
+            labels = [str(x.get("name", "")) for x in row.get("labels", []) if isinstance(x, dict) and x.get("name")]
+            st_code, st_label = _classify_gh_issue_status(labels, str(row.get("state", "OPEN")))
+            items.append(
+                {
+                    "source": "github",
+                    "repo": repo,
+                    "number": num,
+                    "title": str(row.get("title") or ""),
+                    "status_code": st_code,
+                    "status_label": st_label,
+                    "labels": labels,
+                    "url": str(row.get("url") or ""),
+                    "updated_at": str(row.get("updatedAt") or ""),
+                    "thread_id": "",
+                }
+            )
+    return items, ("" if items else first_warn)
 
 
 class DeckServer(ThreadingHTTPServer):
@@ -102,9 +129,11 @@ class DeckServer(ThreadingHTTPServer):
         store: CommandDeckStore,
         *,
         enable_gh_board: bool = True,
+        live_gh: bool = False,
     ) -> None:
         self.store = store
         self.enable_gh_board = enable_gh_board
+        self.live_gh = live_gh
         self._gh_cache_ts: float = 0.0
         self._gh_cache_items: list[dict[str, Any]] = []
         self._gh_cache_warn: str = ""
@@ -143,7 +172,10 @@ class DeckServer(ThreadingHTTPServer):
         if self.enable_gh_board:
             now = time.time()
             if force_refresh or (now - self._gh_cache_ts) > 60:
-                self._gh_cache_items, self._gh_cache_warn = fetch_github_active_issues()
+                watched = tuple(
+                    p.repo_slug for p in self.store.context.projects if p.is_repo and p.my_repo and "/" in p.repo_slug
+                )
+                self._gh_cache_items, self._gh_cache_warn = fetch_github_active_issues(watched_repos=watched)
                 self._gh_cache_ts = now
             gh_items = [
                 it for it in self._gh_cache_items if (str(it["repo"]), int(it["number"])) not in local_keys
@@ -199,10 +231,12 @@ class _DeckHandler(BaseHTTPRequestHandler):
             self.wfile.write(html)
             return
         if path == "/api/deck/context":
+            self.server.store.context.reload_if_changed()
             snap = self.server.store.context.snapshot()
             handled = self.server.store.handled_pulse_ids()
             snap["pulse"] = [item for item in snap.get("pulse", []) if item.get("id") not in handled]
             snap["handled_pulse_count"] = len(handled)
+            snap["live_gh"] = self.server.live_gh
             self._send_json(snap)
             return
         if path == "/api/deck/threads":
@@ -253,10 +287,19 @@ class _DeckHandler(BaseHTTPRequestHandler):
                 if action == "project":
                     self._send_json(self.server.store.set_project(tid, str(body.get("project_key", ""))))
                     return
+                if action == "title":
+                    self._send_json(self.server.store.set_title(tid, str(body.get("title", ""))))
+                    return
                 if action == "archive":
                     self._send_json(
                         self.server.store.archive_context_only(tid, note=str(body.get("note", "")))
                     )
+                    return
+                if action == "unarchive":
+                    self._send_json(self.server.store.unarchive_thread(tid))
+                    return
+                if action == "save-artifact":
+                    self._send_json(self.server.store.save_local_artifact(tid))
                     return
                 if action == "state":
                     self._send_json(
@@ -278,14 +321,40 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the Steward Command Deck local web server.")
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--context-root", type=Path, default=None)
+    parser.add_argument("--live-pulse-file", type=Path, default=None)
+    parser.add_argument("--summary-sink", type=Path, default=None)
+    parser.add_argument("--artifact-dir", type=Path, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8330)
     parser.add_argument("--enable-live-gh", action="store_true")
     args = parser.parse_args(argv)
-    bridge = ContextBridge.load(args.context_root)
+
+    default_me_state = args.state.resolve().parent / "me-context"
+    live_pulse = args.live_pulse_file
+    if live_pulse is None and (default_me_state / "pulse-live.json").is_file():
+        live_pulse = default_me_state / "pulse-live.json"
+    summary_sink = args.summary_sink
+    if summary_sink is None and args.context_root is not None:
+        summary_sink = default_me_state / "deck-summaries.jsonl"
+
+    url_ingestor = None
+    if args.context_root is not None:
+        cand_ingest = args.context_root.resolve() / "scripts/source_ingest.py"
+        if cand_ingest.is_file():
+            url_ingestor = make_script_url_ingestor(cand_ingest)
+
+    bridge = ContextBridge.load(args.context_root, live_pulse_path=live_pulse)
     backend = GhCliIssueBackend() if args.enable_live_gh else DryRunIssueBackend()
-    store = CommandDeckStore(args.state, bridge, backend=backend)
-    server = DeckServer((args.host, args.port), store)
+    store = CommandDeckStore(
+        args.state,
+        bridge,
+        backend=backend,
+        url_ingestor=url_ingestor,
+        summary_sink_path=summary_sink,
+        artifact_dir=args.artifact_dir,
+    )
+    store.backfill_summary_sink()
+    server = DeckServer((args.host, args.port), store, live_gh=args.enable_live_gh)
     print(
         f"Steward Command Deck listening on http://{args.host}:{args.port} (live_gh={args.enable_live_gh})",
         flush=True,
