@@ -461,6 +461,32 @@
   .undo-link { color: var(--info); font-weight: 600; padding: 2px 7px; border-radius: 5px; }
   .undo-link:hover { background: var(--info-bg); }
 
+  .att-strip { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  .att-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border-radius: 6px;
+    background: var(--bg-ctrl); border: 1px solid var(--line-strong); font-size: 11.5px; color: var(--ink-2);
+    max-width: 240px;
+  }
+  .att-chip img { width: 20px; height: 20px; border-radius: 3px; object-fit: cover; flex-shrink: 0; }
+  .att-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
+  .att-rm { color: var(--ink-3); font-size: 13px; line-height: 1; padding: 0 2px; }
+  .att-rm:hover { color: var(--bug); }
+  .att-btn {
+    padding: 4px 7px; border-radius: 6px; color: var(--ink-2); font-size: 13px;
+    border: 1px solid var(--line); background: var(--bg-ctrl); flex-shrink: 0;
+  }
+  .att-btn:hover { color: var(--ink-1); border-color: var(--line-strong); }
+  .drop-overlay {
+    position: fixed; inset: 0; background: rgba(9, 11, 15, 0.78); backdrop-filter: blur(4px);
+    display: none; align-items: center; justify-content: center; z-index: 80; pointer-events: none;
+  }
+  .drop-overlay.open { display: flex; }
+  .drop-card {
+    padding: 28px 42px; border-radius: 14px; border: 2px dashed var(--gold);
+    background: var(--bg-sheet); color: var(--ink-1); font-size: 15px; font-weight: 600;
+    text-align: center; display: grid; gap: 6px;
+  }
+
   .empty { padding: 56px 24px; text-align: center; color: var(--ink-3); display: grid; gap: 7px; justify-items: center; }
   .empty strong { color: var(--ink-1); font-size: 14.5px; }
 
@@ -534,14 +560,26 @@
 <!-- Cmd+K Modal -->
 <div class="modal-backdrop" id="cmdModal" role="dialog" aria-modal="true" aria-label="新建任务或粘贴链接">
   <div class="modal">
-    <div class="modal-head"><span>新建任务 / 粘贴文章或视频链接</span><span class="kbd">ESC</span></div>
+    <div class="modal-head"><span>新建任务 / 粘贴链接 / 拖拽或粘贴图片·音视频·文件</span><span class="kbd">ESC</span></div>
     <div class="modal-body">
-      <textarea id="cmdInput" placeholder="直接输入工程需求，或粘贴公众号 / X / YouTube / 小红书 / 抖音链接（自动抓取正文并生成结构化草稿）…"></textarea>
+      <textarea id="cmdInput" placeholder="输入需求、粘贴公众号 / X / YouTube / 小红书 / 抖音链接，或直接 Cmd+V 粘贴截图 / 点下方回形针添加音视频与文件…"></textarea>
+      <div class="att-strip" id="cmdAttStrip"></div>
       <div class="modal-foot">
-        <span class="queue-sub">自动匹配真实仓库、分诊类型与隐私阀（可逆预览，确认才建单）</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <button class="att-btn" id="cmdAttachBtn" type="button" title="上传图片、视频、音频、PDF、日志或文件">📎 添加附件</button>
+          <input id="cmdFileInput" type="file" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.log,.json,.csv,.zip,.har" style="display:none" />
+          <span class="queue-sub">支持图文/音视频/PDF/任意链接</span>
+        </div>
         <button class="btn-main" id="cmdSubmitBtn" type="button">生成预览稿 <span class="kbd">⌘↵</span></button>
       </div>
     </div>
+  </div>
+</div>
+
+<div class="drop-overlay" id="dropOverlay">
+  <div class="drop-card">
+    <span>松手添加附件到当前任务</span>
+    <span class="queue-sub">支持图片截图 · PDF · 音频 · 视频 · 日志/文本文件（原件留本机，隐私脱敏后排版进 Issue）</span>
   </div>
 </div>
 
@@ -591,6 +629,7 @@ let state = {
   summaries: [],
   board: { counts: { total: 0, running: 0, blocked: 0, open: 0 }, items: [], warning: "" },
   lastUndoThreadId: null,
+  pendingCmdAtts: [],
   busy: false,
 };
 
@@ -902,7 +941,7 @@ function renderNavAndQueue(scrollSelectedIntoView) {
   el.innerHTML = "";
   if (!list.length) {
     const emptyCopy = state.view === "triage"
-      ? ["当前筛选下已清空", "切换上方筛选，或按 ⌘K 新建任务与粘贴链接。"]
+      ? ["零噪声 · 队列已清空", "切点前飞书历史已归档；此后仅疑似 Bug 与需介入私聊会出现在这里，按 ⌘K 可随时新建或拖入附件。"]
       : state.view === "active"
       ? ["当前没有匹配的在途 Issue", "新建并确认发布的 Issue 会实时出现在这里。"]
       : ["暂无已归档上下文", "按 E 归档的日常沟通与资料草稿会沉淀在这里。"];
@@ -1217,7 +1256,9 @@ function renderDetail(item) {
 
   const steerHtml = `
     <div class="steer-row">
-      <input id="steerInput" aria-label="补充指令" placeholder="补充验收标准、输入仓库名改派，或输入“不用建单”回车执行… (R)"
+      <button class="att-btn" type="button" title="补充图片、视频、音频、PDF 或日志文件" onclick="triggerSteerAttach()">📎</button>
+      <input id="steerFileInput" type="file" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.log,.json,.csv,.zip,.har" style="display:none" onchange="handleSteerFiles(this.files);this.value=''" />
+      <input id="steerInput" aria-label="补充指令" placeholder="补充验收标准、粘贴截图(⌘V)、或输入“不用建单”回车… (R)"
         onkeydown="if(event.key==='Enter'){handleSteerSubmit()}" />
       <button class="steer-send" type="button" onclick="handleSteerSubmit()">补充</button>
     </div>
@@ -1521,16 +1562,127 @@ document.getElementById("helpBtn").onclick = () => document.getElementById("help
 document.getElementById("cmdModal").onclick = e => { if (e.target.id === "cmdModal") closeModals(); };
 document.getElementById("helpModal").onclick = e => { if (e.target.id === "helpModal") closeModals(); };
 
+function renderCmdAttachments() {
+  const el = document.getElementById("cmdAttStrip");
+  if (!el) return;
+  el.innerHTML = state.pendingCmdAtts.map((a, idx) => `
+    <span class="att-chip">
+      ${a.kind === "image" ? `<img src="${escapeHtml(a.preview_url)}" alt="" />` : `<span>${a.kind === "video" ? "🎬" : a.kind === "audio" ? "🎧" : a.kind === "pdf" ? "📄" : "📎"}</span>`}
+      <span class="att-name" title="${escapeHtml(a.filename)}">${escapeHtml(a.filename)}</span>
+      <button class="att-rm" type="button" onclick="removeCmdAtt(${idx})">×</button>
+    </span>
+  `).join("");
+}
+
+function removeCmdAtt(idx) {
+  state.pendingCmdAtts.splice(idx, 1);
+  renderCmdAttachments();
+}
+
+async function uploadOneFile(file) {
+  setBusy(true, `正在上传 ${file.name}…`);
+  try {
+    const res = await fetch("/api/deck/attachments", {
+      method: "POST",
+      headers: { "X-Filename": encodeURIComponent(file.name), "Content-Type": file.type || "application/octet-stream" },
+      body: file,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "附件上传失败");
+    return data;
+  } finally {
+    setBusy(false);
+  }
+}
+
+function triggerSteerAttach() {
+  const el = document.getElementById("steerFileInput");
+  if (el) el.click();
+}
+
+async function handleSteerFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  try {
+    const uploaded = [];
+    for (const f of files) uploaded.push(await uploadOneFile(f));
+    const row = getVisibleList()[state.idx];
+    if (state.view === "triage" && row) {
+      const t = await materializePulseRow(row);
+      await api(`/api/deck/threads/${t.id}/attachments`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ attachments: uploaded }),
+      });
+      await refreshAll(false, t.id);
+      showToast(`已挂载 ${uploaded.length} 个附件并排版进正文`);
+    } else {
+      state.pendingCmdAtts.push(...uploaded);
+      renderCmdAttachments();
+      openCmd();
+    }
+  } catch (e) { showToast(e.message); }
+}
+
+document.getElementById("cmdAttachBtn").onclick = () => document.getElementById("cmdFileInput").click();
+document.getElementById("cmdFileInput").onchange = async e => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = "";
+  for (const f of files) {
+    try { state.pendingCmdAtts.push(await uploadOneFile(f)); } catch (err) { showToast(err.message); }
+  }
+  renderCmdAttachments();
+};
+
+// Paste screenshot (Cmd+V) and Drag-and-Drop anywhere
+window.addEventListener("paste", async e => {
+  const items = Array.from((e.clipboardData && e.clipboardData.items) || []);
+  const files = items.filter(it => it.kind === "file").map(it => it.getAsFile()).filter(Boolean);
+  if (!files.length) return;
+  e.preventDefault();
+  if (document.getElementById("cmdModal").classList.contains("open")) {
+    for (const f of files) {
+      try { state.pendingCmdAtts.push(await uploadOneFile(f)); } catch (err) { showToast(err.message); }
+    }
+    renderCmdAttachments();
+    showToast(`已粘贴 ${files.length} 个附件`);
+  } else {
+    await handleSteerFiles(files);
+  }
+});
+let dragDepth = 0;
+window.addEventListener("dragenter", e => {
+  if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes("Files")) {
+    dragDepth += 1;
+    document.getElementById("dropOverlay").classList.add("open");
+  }
+});
+window.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (!dragDepth) document.getElementById("dropOverlay").classList.remove("open");
+});
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", async e => {
+  e.preventDefault();
+  dragDepth = 0;
+  document.getElementById("dropOverlay").classList.remove("open");
+  const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+  if (files.length) await handleSteerFiles(files);
+});
+
 async function submitCmd() {
   const box = document.getElementById("cmdInput");
   const txt = box.value.trim();
-  if (!txt || state.busy) return;
+  const atts = [...state.pendingCmdAtts];
+  if ((!txt && !atts.length) || state.busy) return;
   box.value = "";
+  state.pendingCmdAtts = [];
+  renderCmdAttachments();
   closeModals();
-  setBusy(true, /https?:\/\//i.test(txt) ? "正在抓取链接正文…" : "正在路由项目…");
+  setBusy(true, /https?:\/\//i.test(txt) ? "正在抓取链接正文…" : "正在生成预览稿…");
   try {
     const created = await api("/api/deck/threads", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: txt }),
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: txt, attachments: atts }),
     });
     state.view = "triage";
     state.triageFilter = "all";

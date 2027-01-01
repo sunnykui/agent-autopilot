@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import mimetypes
 import subprocess
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from autopilot.coordinator.attachments import MAX_UPLOAD_BYTES, AttachmentStore
 from autopilot.coordinator.context_bridge import ContextBridge
 from autopilot.coordinator.issue_flow import (
     CommandDeckStore,
@@ -128,10 +131,12 @@ class DeckServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         store: CommandDeckStore,
         *,
+        attachment_store: AttachmentStore | None = None,
         enable_gh_board: bool = True,
         live_gh: bool = False,
     ) -> None:
         self.store = store
+        self.attachment_store = attachment_store or AttachmentStore(store.state_dir / "uploads")
         self.enable_gh_board = enable_gh_board
         self.live_gh = live_gh
         self._gh_cache_ts: float = 0.0
@@ -208,9 +213,9 @@ class _DeckHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self, *, max_bytes: int = 262_144) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
-        if length < 0 or length > 262_144:
+        if length < 0 or length > max_bytes:
             raise ValueError("invalid request body size")
         raw = self.rfile.read(length) if length else b"{}"
         data = json.loads(raw.decode("utf-8"))
@@ -254,6 +259,22 @@ class _DeckHandler(BaseHTTPRequestHandler):
             force = qs.get("refresh", ["0"])[0] in {"1", "true", "yes"}
             self._send_json(self.server.active_issues_snapshot(force_refresh=force))
             return
+        if path.startswith("/api/deck/attachments/"):
+            att_id = path.removeprefix("/api/deck/attachments/").strip("/")
+            try:
+                fpath = self.server.attachment_store.resolve_path(att_id)
+                blob = fpath.read_bytes()
+                mime = mimetypes.guess_type(fpath.name)[0] or "application/octet-stream"
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(blob)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                self.wfile.write(blob)
+            except (ValueError, FileNotFoundError) as error:
+                self._send_json({"error": str(error)}, status=HTTPStatus.NOT_FOUND)
+            return
         if path.startswith("/api/deck/threads/"):
             tid = path.removeprefix("/api/deck/threads/").strip("/")
             try:
@@ -266,18 +287,45 @@ class _DeckHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         try:
+            if path == "/api/deck/attachments":
+                ctype = str(self.headers.get("Content-Type") or "").lower()
+                if "application/json" in ctype:
+                    payload = self._read_json(max_bytes=int(MAX_UPLOAD_BYTES * 1.4))
+                    fname = str(payload.get("filename") or "attachment.bin")
+                    b64 = str(payload.get("content_base64") or "")
+                    if "," in b64 and b64.startswith("data:"):
+                        b64 = b64.split(",", 1)[1]
+                    raw_bytes = base64.b64decode(b64, validate=True)
+                else:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > MAX_UPLOAD_BYTES:
+                        raise ValueError("invalid upload size")
+                    fname = unquote(str(self.headers.get("X-Filename") or "attachment.bin"))
+                    raw_bytes = self.rfile.read(length)
+                meta = self.server.attachment_store.save_bytes(fname, raw_bytes)
+                self._send_json(meta, status=HTTPStatus.CREATED)
+                return
+
             body = self._read_json()
             if path == "/api/deck/threads":
+                atts = body.get("attachments")
                 thread = self.server.store.create_thread(
                     str(body.get("text", "")),
                     pulse_id=str(body["pulse_id"]) if body.get("pulse_id") else None,
                     workflow=str(body["workflow"]) if body.get("workflow") else None,
+                    attachments=atts if isinstance(atts, list) else None,
                 )
                 self._send_json(thread, status=HTTPStatus.CREATED)
                 return
             parts = path.strip("/").split("/")
             if len(parts) == 5 and parts[:3] == ["api", "deck", "threads"]:
                 tid, action = parts[3], parts[4]
+                if action == "attachments":
+                    atts = body.get("attachments")
+                    if not isinstance(atts, list):
+                        raise ValueError("attachments must be a list")
+                    self._send_json(self.server.store.add_attachments(tid, atts))
+                    return
                 if action == "reply":
                     choice = str(body["choice_id"]) if body.get("choice_id") else None
                     self._send_json(self.server.store.reply(tid, str(body.get("text", "")), choice_id=choice))
@@ -331,6 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--live-pulse-file", type=Path, default=None)
     parser.add_argument("--summary-sink", type=Path, default=None)
     parser.add_argument("--artifact-dir", type=Path, default=None)
+    parser.add_argument("--upload-dir", type=Path, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8330)
     parser.add_argument("--enable-live-gh", action="store_true")
@@ -361,7 +410,11 @@ def main(argv: list[str] | None = None) -> int:
         artifact_dir=args.artifact_dir,
     )
     store.backfill_summary_sink()
-    server = DeckServer((args.host, args.port), store, live_gh=args.enable_live_gh)
+    upload_dir = args.upload_dir
+    if upload_dir is None:
+        upload_dir = args.state.resolve().parent / "steward-media/uploads"
+    att_store = AttachmentStore(upload_dir)
+    server = DeckServer((args.host, args.port), store, attachment_store=att_store, live_gh=args.enable_live_gh)
     print(
         f"Steward Command Deck listening on http://{args.host}:{args.port} (live_gh={args.enable_live_gh})",
         flush=True,

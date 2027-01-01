@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from autopilot.coordinator.attachments import format_attachments_markdown
 from autopilot.coordinator.context_bridge import ContextBridge, ProjectEntry, PulseItem
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -581,6 +582,8 @@ class CommandDeckStore:
                 conn.execute("ALTER TABLE threads ADD COLUMN pulse_id TEXT NOT NULL DEFAULT ''")
             if "artifact_path" not in cols:
                 conn.execute("ALTER TABLE threads ADD COLUMN artifact_path TEXT NOT NULL DEFAULT ''")
+            if "attachments_json" not in cols:
+                conn.execute("ALTER TABLE threads ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'")
 
     def _next_id(self, conn: sqlite3.Connection) -> str:
         row = conn.execute(
@@ -747,20 +750,19 @@ class CommandDeckStore:
         return short
 
     def create_thread(
-        self, text: str, *, pulse_id: str | None = None, workflow: str | None = None
+        self,
+        text: str,
+        *,
+        pulse_id: str | None = None,
+        workflow: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         cleaned = clean_intake_text(text)
+        clean_atts = [a for a in (attachments or []) if isinstance(a, dict)]
+        if not cleaned and clean_atts:
+            cleaned = f"附件反馈：{clean_atts[0].get('filename', 'attachment')}"
         if not cleaned:
             raise ValueError("input text must not be empty")
-        if pulse_id:
-            with self._connect() as conn:
-                existing = conn.execute(
-                    "SELECT id FROM threads WHERE pulse_id = ? AND status IN ('clarifying', 'preview_ready') "
-                    "ORDER BY updated_at DESC LIMIT 1",
-                    (pulse_id,),
-                ).fetchone()
-            if existing is not None:
-                return self.get_thread(str(existing["id"]))
         now = int(time.time())
         pulse_item = self.context.get_pulse(pulse_id) if pulse_id else None
         urls = _URL_RE.findall(cleaned)
@@ -860,6 +862,8 @@ class CommandDeckStore:
         visibility = project.visibility if project else "private"
         title = self._derive_title(cleaned, project)
         raw_body = self._compose_issue_body(cleaned, project, related, extra_notes, workflow=resolved_workflow)
+        if clean_atts:
+            raw_body = raw_body.rstrip() + "\n\n" + format_attachments_markdown(clean_atts)
         privacy = sanitize_outbound(raw_body, target_visibility=visibility, extra_private_terms=self.private_terms)
         if resolved_workflow != "engineering_issue":
             labels = [f"workflow:{resolved_workflow}"]
@@ -873,29 +877,122 @@ class CommandDeckStore:
         evidence = list(dict.fromkeys(evidence_raw))
 
         conn = self._connect()
+        existing_tid = ""
         try:
             conn.execute("BEGIN IMMEDIATE")
-            tid = self._next_id(conn)
+            if pulse_id:
+                existing = conn.execute(
+                    "SELECT id FROM threads WHERE pulse_id = ? AND status IN ('clarifying', 'preview_ready') "
+                    "ORDER BY updated_at DESC LIMIT 1",
+                    (pulse_id,),
+                ).fetchone()
+                if existing is not None:
+                    existing_tid = str(existing["id"])
+            if existing_tid:
+                conn.rollback()
+            else:
+                tid = self._next_id(conn)
+                conn.execute(
+                    """
+                    INSERT INTO threads (
+                        id, status, workflow, triage_json, pulse_id, project_key, repo_slug, visibility,
+                        title, issue_body, labels_json, choices_json, issue_number, issue_url, privacy_json,
+                        attachments_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?, ?)
+                    """,
+                    (
+                        tid,
+                        status,
+                        resolved_workflow,
+                        json.dumps(triage.to_dict(), ensure_ascii=False),
+                        pulse_id or "",
+                        project.key if project else "",
+                        repo_slug,
+                        visibility,
+                        title,
+                        privacy.sanitized_text,
+                        json.dumps(labels, ensure_ascii=False),
+                        json.dumps(choices, ensure_ascii=False),
+                        json.dumps(
+                            {
+                                "passed": privacy.passed,
+                                "redactions": list(privacy.redactions),
+                                "blocked_reasons": list(privacy.blocked_reasons),
+                            },
+                            ensure_ascii=False,
+                        ),
+                        json.dumps(clean_atts, ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (tid, "owner", cleaned, "[]", now),
+                )
+                conn.execute(
+                    "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (tid, "steward", reply, json.dumps(evidence, ensure_ascii=False), now),
+                )
+                conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        if existing_tid:
+            if clean_atts:
+                return self.add_attachments(existing_tid, clean_atts)
+            return self.get_thread(existing_tid)
+        return self.get_thread(tid)
+
+    def add_attachments(self, thread_id: str, new_attachments: list[dict[str, Any]]) -> dict[str, Any]:
+        """Append multimodal attachments (images/PDF/audio/video/logs) and update formatted Issue Markdown."""
+        clean_new = [a for a in new_attachments if isinstance(a, dict) and a.get("id")]
+        if not clean_new:
+            raise ValueError("no valid attachments supplied")
+        thread = self.get_thread(thread_id)
+        existing: list[dict[str, Any]] = list(thread.get("attachments") or [])
+        seen_ids = {str(a.get("id")) for a in existing}
+        added: list[dict[str, Any]] = []
+        for att in clean_new:
+            aid = str(att["id"])
+            if aid not in seen_ids:
+                existing.append(att)
+                added.append(att)
+                seen_ids.add(aid)
+        if not added:
+            return thread
+
+        base_body = re.sub(r"\n*## 附件与复现证据[\s\S]*$", "", str(thread["issue_body"])).rstrip()
+        updated_body = base_body + "\n\n" + format_attachments_markdown(existing)
+        privacy = sanitize_outbound(
+            updated_body,
+            target_visibility=str(thread["visibility"]),
+            extra_private_terms=self.private_terms,
+        )
+        if thread["issue_number"] is not None:
+            if not privacy.passed:
+                raise RuntimeError("Outbound privacy gate blocked issue update: " + ", ".join(privacy.blocked_reasons))
+            self.backend.update_issue(
+                str(thread["repo_slug"]),
+                int(thread["issue_number"]),
+                body=privacy.sanitized_text,
+            )
+        now = int(time.time())
+        names = "、".join(str(a.get("filename") or a.get("id")) for a in added[:3])
+        with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO threads (
-                    id, status, workflow, triage_json, pulse_id, project_key, repo_slug, visibility, title, issue_body,
-                    labels_json, choices_json, issue_number, issue_url, privacy_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', ?, ?, ?)
+                UPDATE threads
+                SET issue_body = ?, attachments_json = ?, privacy_json = ?, updated_at = ?
+                WHERE id = ?
                 """,
                 (
-                    tid,
-                    status,
-                    resolved_workflow,
-                    json.dumps(triage.to_dict(), ensure_ascii=False),
-                    pulse_id or "",
-                    project.key if project else "",
-                    repo_slug,
-                    visibility,
-                    title,
                     privacy.sanitized_text,
-                    json.dumps(labels, ensure_ascii=False),
-                    json.dumps(choices, ensure_ascii=False),
+                    json.dumps(existing, ensure_ascii=False),
                     json.dumps(
                         {
                             "passed": privacy.passed,
@@ -905,24 +1002,18 @@ class CommandDeckStore:
                         ensure_ascii=False,
                     ),
                     now,
-                    now,
+                    thread_id,
                 ),
             )
             conn.execute(
-                "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (tid, "owner", cleaned, "[]", now),
+                "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, '[]', ?)",
+                (thread_id, "owner", f"补充附件：{names}", now),
             )
             conn.execute(
-                "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, ?, ?)",
-                (tid, "steward", reply, json.dumps(evidence, ensure_ascii=False), now),
+                "INSERT INTO messages (thread_id, role, content, evidence_json, created_at) VALUES (?, ?, ?, '[]', ?)",
+                (thread_id, "steward", f"已挂载 {len(added)} 个附件并重新排版「附件与复现证据」区块。", now),
             )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-        return self.get_thread(tid)
+        return self.get_thread(thread_id)
 
     def set_title(self, thread_id: str, new_title: str) -> dict[str, Any]:
         cleaned = clean_intake_text(new_title).splitlines()[0].strip() if new_title.strip() else ""
@@ -1537,6 +1628,7 @@ class CommandDeckStore:
             "triage": json.loads(str(row["triage_json"] or "{}")),
             "pulse_id": str(row["pulse_id"] or ""),
             "artifact_path": str(row["artifact_path"] or "") if "artifact_path" in keys else "",
+            "attachments": json.loads(str(row["attachments_json"] or "[]")) if "attachments_json" in keys else [],
             "project_key": str(row["project_key"]),
             "repo_slug": str(row["repo_slug"]),
             "visibility": str(row["visibility"]),
