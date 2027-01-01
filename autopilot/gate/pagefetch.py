@@ -292,12 +292,17 @@ class _Text(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in _SKIPPED:
             self._skip += 1
+        elif tag in ("td", "th") and not self._skip:
+            # Adjacent cells are distinct even when HTML omits the previous closing tag.
+            self.parts.append(" ")
         elif tag in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "pre", "section", "article"):
             self.parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in _SKIPPED:
             self._skip = max(0, self._skip - 1)
+        elif tag in ("td", "th", "table") and not self._skip:
+            self.parts.append(" ")
 
     def handle_data(self, data: str) -> None:
         if not self._skip:
