@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from autopilot.coordinator.context_bridge import ContextBridge
 from autopilot.coordinator.issue_flow import CommandDeckStore, DryRunIssueBackend, GhCliIssueBackend
@@ -16,12 +18,147 @@ from autopilot.coordinator.issue_flow import CommandDeckStore, DryRunIssueBacken
 _HTML_PATH = Path(__file__).with_name("deck.html")
 
 
+def _classify_gh_issue_status(labels: list[str], state: str) -> tuple[str, str]:
+    lower = {lbl.casefold() for lbl in labels}
+    if state.upper() == "CLOSED":
+        return "closed", "已关闭"
+    if "agent:blocked" in lower or "needs-decision" in lower or "needs-clarification" in lower:
+        return "blocked", "阻塞待确认"
+    if "agent:in-progress" in lower or "agent:running" in lower or "in-progress" in lower:
+        return "running", "Agent 执行中"
+    if "agent:auto" in lower:
+        return "queued", "自动队列中"
+    return "open", "进行中"
+
+
+def fetch_github_active_issues(
+    *,
+    gh_bin: str = "gh",
+    limit: int = 20,
+    timeout: int = 12,
+) -> tuple[list[dict[str, Any]], str]:
+    """Read-only fetch of open GitHub issues assigned to the current user via gh CLI."""
+    cmd = [
+        gh_bin,
+        "search",
+        "issues",
+        "--assignee",
+        "@me",
+        "--state",
+        "open",
+        "--limit",
+        str(limit),
+        "--json",
+        "repository,number,title,state,labels,url,updatedAt",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        return [], f"gh 不可用：{err}"
+    if proc.returncode != 0:
+        return [], f"gh 查询失败：{proc.stderr.strip()[:120]}"
+    try:
+        rows = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return [], "gh 返回格式异常"
+    items: list[dict[str, Any]] = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        repo_obj = row.get("repository") or {}
+        repo = str(repo_obj.get("nameWithOwner") or repo_obj.get("name") or "")
+        labels = [str(x.get("name", "")) for x in row.get("labels", []) if isinstance(x, dict) and x.get("name")]
+        st_code, st_label = _classify_gh_issue_status(labels, str(row.get("state", "OPEN")))
+        items.append(
+            {
+                "source": "github",
+                "repo": repo,
+                "number": int(row.get("number") or 0),
+                "title": str(row.get("title") or ""),
+                "status_code": st_code,
+                "status_label": st_label,
+                "labels": labels,
+                "url": str(row.get("url") or ""),
+                "updated_at": str(row.get("updatedAt") or ""),
+                "thread_id": "",
+            }
+        )
+    return items, ""
+
+
 class DeckServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, server_address: tuple[str, int], store: CommandDeckStore) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        store: CommandDeckStore,
+        *,
+        enable_gh_board: bool = True,
+    ) -> None:
         self.store = store
+        self.enable_gh_board = enable_gh_board
+        self._gh_cache_ts: float = 0.0
+        self._gh_cache_items: list[dict[str, Any]] = []
+        self._gh_cache_warn: str = ""
         super().__init__(server_address, _DeckHandler)
+
+    def active_issues_snapshot(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        local_items: list[dict[str, Any]] = []
+        local_keys: set[tuple[str, int]] = set()
+        for t in self.store.list_threads():
+            if t["status"] in {"issue_linked", "paused", "preview_ready"}:
+                st_map = {
+                    "issue_linked": ("running", "已建单执行中"),
+                    "paused": ("blocked", "已挂起暂停"),
+                    "preview_ready": ("draft", "待确认建单"),
+                }
+                st_code, st_label = st_map.get(str(t["status"]), ("open", str(t["status"])))
+                num = int(t["issue_number"]) if t["issue_number"] else 0
+                if num:
+                    local_keys.add((str(t["repo_slug"]), num))
+                local_items.append(
+                    {
+                        "source": "deck",
+                        "repo": str(t["repo_slug"]),
+                        "number": num,
+                        "title": str(t["title"]),
+                        "status_code": st_code,
+                        "status_label": st_label,
+                        "labels": list(t["labels"]),
+                        "url": str(t["issue_url"]),
+                        "updated_at": str(t["updated_at"]),
+                        "thread_id": str(t["id"]),
+                    }
+                )
+        gh_items: list[dict[str, Any]] = []
+        warning = ""
+        if self.enable_gh_board:
+            now = time.time()
+            if force_refresh or (now - self._gh_cache_ts) > 60:
+                self._gh_cache_items, self._gh_cache_warn = fetch_github_active_issues()
+                self._gh_cache_ts = now
+            gh_items = [
+                it for it in self._gh_cache_items if (str(it["repo"]), int(it["number"])) not in local_keys
+            ]
+            warning = self._gh_cache_warn
+        combined = [*local_items, *gh_items]
+        order = {"running": 0, "blocked": 1, "queued": 2, "draft": 3, "open": 4, "closed": 5}
+        combined.sort(key=lambda x: (order.get(str(x["status_code"]), 9), str(x["repo"]), -int(x["number"])))
+        counts = {
+            "total": len(combined),
+            "running": sum(1 for x in combined if x["status_code"] in {"running", "queued"}),
+            "blocked": sum(1 for x in combined if x["status_code"] == "blocked"),
+            "open": sum(1 for x in combined if x["status_code"] in {"open", "draft"}),
+        }
+        return {"counts": counts, "warning": warning, "items": combined}
 
 
 class _DeckHandler(BaseHTTPRequestHandler):
@@ -50,7 +187,8 @@ class _DeckHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path in {"/", "/index.html"}:
             html = _HTML_PATH.read_bytes()
             self.send_response(HTTPStatus.OK)
@@ -65,6 +203,14 @@ class _DeckHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/deck/threads":
             self._send_json({"threads": self.server.store.list_threads()})
+            return
+        if path == "/api/deck/summaries":
+            self._send_json({"summaries": self.server.store.list_context_summaries()})
+            return
+        if path == "/api/deck/active-issues":
+            qs = parse_qs(parsed.query)
+            force = qs.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+            self._send_json(self.server.active_issues_snapshot(force_refresh=force))
             return
         if path.startswith("/api/deck/threads/"):
             tid = path.removeprefix("/api/deck/threads/").strip("/")
@@ -99,6 +245,14 @@ class _DeckHandler(BaseHTTPRequestHandler):
                     return
                 if action == "workflow":
                     self._send_json(self.server.store.set_workflow(tid, str(body.get("workflow", ""))))
+                    return
+                if action == "project":
+                    self._send_json(self.server.store.set_project(tid, str(body.get("project_key", ""))))
+                    return
+                if action == "archive":
+                    self._send_json(
+                        self.server.store.archive_context_only(tid, note=str(body.get("note", "")))
+                    )
                     return
                 if action == "state":
                     self._send_json(

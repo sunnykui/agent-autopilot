@@ -157,7 +157,7 @@ class CommandDeckFlowTest(unittest.TestCase):
             self.store.publish_issue(thread["id"])
 
     def test_http_server_serves_obsidian_deck_and_thread_api(self) -> None:
-        server = DeckServer(("127.0.0.1", 0), self.store)
+        server = DeckServer(("127.0.0.1", 0), self.store, enable_gh_board=False)
         port = server.server_address[1]
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -190,6 +190,18 @@ class CommandDeckFlowTest(unittest.TestCase):
                 switched = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(switched["workflow"], "knowledge_card")
                 self.assertIn("知识卡摘要", switched["issue_body"])
+            proj_req = Request(
+                f"http://127.0.0.1:{port}/api/deck/threads/{created['id']}/project",
+                data=json.dumps({"project_key": "render-engine"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(proj_req, timeout=5) as resp:
+                retargeted = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(retargeted["repo_slug"], "org/render-engine")
+            with urlopen(f"http://127.0.0.1:{port}/api/deck/active-issues", timeout=5) as resp:
+                board = json.loads(resp.read().decode("utf-8"))
+                self.assertGreaterEqual(board["counts"]["total"], 1)
         finally:
             server.shutdown()
             server.server_close()
@@ -216,6 +228,27 @@ class CommandDeckFlowTest(unittest.TestCase):
         self.assertNotIn("<at", dirty["issue_body"])
         self.assertNotIn("img_v3_", dirty["issue_body"])
         self.assertNotIn("](https://example.com/p/1)", dirty["issue_body"])
+
+    def test_triage_distinguishes_bug_vs_normal_chat_and_archives_context_only(self) -> None:
+        bug_thread = self.store.create_thread("计费后端报错黑屏，麻烦抽时间排查一下")
+        self.assertEqual(bug_thread["triage"]["kind"], "bug_or_task")
+        self.assertTrue(bug_thread["triage"]["needs_issue"])
+
+        chat_thread = self.store.create_thread("计费后端 playground skill 用了吗")
+        self.assertEqual(chat_thread["triage"]["kind"], "normal_chat")
+        self.assertFalse(chat_thread["triage"]["needs_issue"])
+        self.assertEqual(chat_thread["workflow"], "knowledge_card")
+
+        archived = self.store.archive_context_only(chat_thread["id"], note="正常沟通，留作上下文即可")
+        self.assertEqual(archived["status"], "context_only")
+        self.assertIsNone(archived["issue_number"])
+        self.assertIn("context:archived", archived["labels"])
+        summaries = self.store.list_context_summaries()
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["thread_id"], chat_thread["id"])
+
+        with self.assertRaisesRegex(RuntimeError, "context_only"):
+            self.store.publish_issue(chat_thread["id"])
 
 
 if __name__ == "__main__":
