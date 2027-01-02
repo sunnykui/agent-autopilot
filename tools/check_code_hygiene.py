@@ -1,9 +1,9 @@
-"""Deterministic code-hygiene check for ``autopilot/`` production code.
+"""Deterministic code-hygiene check for production code: ``autopilot/`` and, when present, ``config/``.
 
 Prevents recurring agent defects at the source:
-1. No runtime ``assert`` statements in ``autopilot/`` (compiled out under ``python3 -O``; raise domain errors).
-2. No ``# type: ignore`` comments in ``autopilot/`` (strict typing without escape hatches).
-3. No static imports from ``tests`` in ``autopilot/`` (production/test directory boundary).
+1. No runtime ``assert`` statements (compiled out under ``python3 -O``; raise domain errors).
+2. No ``# type: ignore`` comments (strict typing without escape hatches).
+3. No static imports from ``tests`` (production/test directory boundary).
 """
 
 from __future__ import annotations

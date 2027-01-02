@@ -11,7 +11,7 @@ Split execution into separate Linux system identities (`gate`, `workspace`, `exe
 ## Consequences
 - Credentials never enter workspace or forensic rooms; no model CLI runs under the gate user.
 - The gate independently validates test collection, exits, and review verdicts before pushing remote branches.
-- Operational setup requires dedicated Linux users and periodic host probes (`install/probe_*.sh|py`).
+- Operational setup requires dedicated Linux users (`install/identities.sh`) and host-side checks (`install/service_check.py`, `install/probe_deps_cache.py`).
 
 ## Rejected Alternatives
 - **Single-user execution with prompt-level rules**: Cannot prevent accidental or adversarial access to credentials or receipt files.

@@ -8,7 +8,7 @@ Sanitized milestone history distilled from repository history and prior operatio
 
 ## 2027-01-01
 - **Acceptance handoff reporting fix (PR #50)**: Separated `handed_off_to_acceptance` from delivered counts in `autopilot/gate/report.py` with unit test coverage.
-- **URL isolation & E2E check (PR #51)**: Verified end-to-end issue lifecycle in an isolated public testbed repository.
+- **URL ingest isolation (PR #51)**: Ran the coordinator's URL ingest in an empty directory with an allowlisted environment and stopped it failing on labels a repository lacks; verified on an isolated public testbed repository. The module it changed was removed with the Command Deck UI in PR #52.
 
 ## 2026-12-31
 - **Portable agent config integration (`config/`)**: Migrated MIT-licensed shared rules, sync/validation/rollback scripts, client adapters, and 6 first-party skills into `config/`, isolated from `install/app.sh` engineering gate deployment.
@@ -22,7 +22,7 @@ Sanitized milestone history distilled from repository history and prior operatio
 - **Cost pre-check, active stop & multi-host fixes**: Blocked expensive family resets when remaining budget is below `$3.0`; stopped running worker process groups promptly on `hold_labels` or issue closure; recorded `referee_retry` instead of hard deny when referee login/quota is unavailable; reused open PRs on hand-back; persisted `adopted_branch_head` across hosts; added `writer_format` auto-formatting before exit gates.
 
 ## 2026-12-18
-- **Local review release gate**: Added `gate/local_review.py` and `gate/flow_local_review.py` so PR-only checks can be satisfied by a host-configured local command before falling back to cloud checks, with optional `max_reworks`.
+- **Local review release gate**: Added `gate/local_review.py`, wired into `gate/flow.py`, so PR-only checks can be satisfied by a host-configured local command before falling back to cloud checks, with optional `max_reworks`.
 
 ## 2026-12-09
 - **Unattended hardening**: Reopened closed issues on failed post-merge acceptance; disabled late-stage downgrade for high-risk/security findings; added 24h circuit-breaking for repeatedly failing model families; skipped spawning a second reviewer once the first emits blocking findings; added pre-push base sync, conflict fast-path sync, per-project dependency copying, Chinese HTML daily reports, and third-family convergence triage.
