@@ -2,8 +2,8 @@
 
 ``install/launch.py`` runs as root and removes trees an unprivileged user filled. A directory the user made
 unreadable, a link to somewhere else, a very deep chain and a pipe must each be removed (or at worst left in the
-root-only trash for a later retry), never followed out of the tree, and never crash the launcher. Here the function is run on
-its own; no host probe exercises the real launcher under real users any more.
+root-only trash for a later retry), never followed out of the tree, and never crash the launcher. Here the function
+is run on its own; no host probe exercises the real launcher under real users any more.
 """
 
 from __future__ import annotations
