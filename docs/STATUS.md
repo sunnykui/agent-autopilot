@@ -6,10 +6,10 @@
 
 ## 1. Current State on `master` (Verified)
 
-- **Engineering gate & OS isolation** (`autopilot/kernel/`, `autopilot/gate/`, `install/`): 4-room privilege separation (`gate`, `workspace`, `exec`, `review`) plus per-environment verification identities; stdin/stdout patch streaming via `install/launch.py`; verified on host probes (`probe_identities.sh`, `probe_launcher.py`, `probe_flow.py`).
+- **Engineering gate & OS isolation** (`autopilot/kernel/`, `autopilot/gate/`, `install/`): 4-room privilege separation (`gate`, `workspace`, `exec`, `review`) plus per-environment verification identities; stdin/stdout patch streaming via `install/launch.py`; covered by unit tests (`tests/test_isolation_launcher.py`) and the host-side checks `install/service_check.py` and `install/probe_deps_cache.py`.
 - **Pre-work analysis & investigation** (`autopilot/gate/`): scope feasibility, acceptance contract, and read-only owner-command investigation before writing code.
 - **Review, dispute & recovery loops**: cross-family independent review, `DISPUTE` adjudication, `writer_family_reset` before deadlock, cost pre-check before family reset, active worker stop on `hold_labels` or issue close, `adopted_branch_head` multi-host handoff, and automatic `writer_format`.
-- **Local review release** (`autopilot/gate/local_review.py`, `flow_local_review.py`): optional host-configured local check runner with optional `release_comment` and rework cap (`max_reworks`).
+- **Local review release** (`autopilot/gate/local_review.py`, wired in `autopilot/gate/flow.py`): optional host-configured local check runner with optional `release_comment` and rework cap (`max_reworks`).
 - **Post-merge quality & calibration**: leak-rate reporting (`gate/report.py`, PR #50 separated `handed_off_to_acceptance` from delivered counts), live site browser verification (`gate/live.py`, reference runner `install/live_browser.py`), rule tickets (`gate/rules.py`, default off), and review exam runner (`gate/exam.py`).
 - **Read-only coordinator kernel** (`autopilot/coordinator/`): custom web Command Deck UI (9 files, `-6,179` lines) retired in PR #52 in favor of external orchestration/chat UIs; read-only package stays disabled by default ([ADR-0003](adr/0003-retire-command-deck-keep-readonly-coordinator.md)).
 - **Portable multi-client agent config** (`config/`): pure-stdlib validator, manifest checker, transactional installer (`sync.py`), rollback receipts, shared rules, and 6 MIT skills integrated separately from `install/app.sh` ([ADR-0002](adr/0002-portable-config-separation.md)).
@@ -30,13 +30,13 @@ python3 config/scripts/validate_source.py         # portable config offline chec
 sudo install/app.sh install /opt/ap2/app          # deploy from merged master checkout
 ```
 
-Host probes (on Linux runtime host, after reinstalling launcher/app):
+Host probe (on the Linux runtime host, as the gate user; safe on a live host):
 
 ```bash
-sudo install/probe_identities.sh ap2
-sudo -u ap2-gate python3 -I - ap2 < install/probe_launcher.py
-sudo -u ap2-gate python3 -I - ap2 /opt/ap2/app < install/probe_flow.py
+sudo -u ap2-gate python3 -I - ap2 < install/probe_deps_cache.py   # launcher dependency cache
 ```
+
+The earlier identity, launcher, and end-to-end flow probes were removed on 2026-12-21; nothing replaces them on the host today.
 
 Non-Git state kept outside this repository:
 - Host configuration & credentials: `/etc/autopilot/host.toml`, `agents.toml`, `owner-commands.json` (private, never committed).

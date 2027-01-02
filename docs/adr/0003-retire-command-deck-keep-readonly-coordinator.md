@@ -11,7 +11,7 @@ Remove the custom Command Deck UI and related bridge/test files (PR #52). Retain
 ## Consequences
 - Dramatically smaller maintenance surface and clearer boundary between engineering gate and personal UI tools.
 - Daily triage, review, and content workflows live outside this public repository in the owner's chosen orchestration client.
-- No hidden background web server or write-capable personal bridge remains in `agent-autopilot`.
+- The only web surface left in `agent-autopilot` is the opt-in, disabled-by-default private-network inbox page of `autopilot/coordinator/` ([`../STEWARD.md`](../STEWARD.md)).
 
 ## Rejected Alternatives
 - **Continuing to evolve a custom web UI inside `agent-autopilot`**: High UI/UX polish cost and duplicated session/automation primitives.

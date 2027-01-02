@@ -22,7 +22,7 @@ Sanitized milestone history distilled from repository history and prior operatio
 - **Cost pre-check, active stop & multi-host fixes**: Blocked expensive family resets when remaining budget is below `$3.0`; stopped running worker process groups promptly on `hold_labels` or issue closure; recorded `referee_retry` instead of hard deny when referee login/quota is unavailable; reused open PRs on hand-back; persisted `adopted_branch_head` across hosts; added `writer_format` auto-formatting before exit gates.
 
 ## 2026-12-18
-- **Local review release gate**: Added `gate/local_review.py` and `gate/flow_local_review.py` so PR-only checks can be satisfied by a host-configured local command before falling back to cloud checks, with optional `max_reworks`.
+- **Local review release gate**: Added `gate/local_review.py`, wired into `gate/flow.py`, so PR-only checks can be satisfied by a host-configured local command before falling back to cloud checks, with optional `max_reworks`.
 
 ## 2026-12-09
 - **Unattended hardening**: Reopened closed issues on failed post-merge acceptance; disabled late-stage downgrade for high-risk/security findings; added 24h circuit-breaking for repeatedly failing model families; skipped spawning a second reviewer once the first emits blocking findings; added pre-push base sync, conflict fast-path sync, per-project dependency copying, Chinese HTML daily reports, and third-family convergence triage.
