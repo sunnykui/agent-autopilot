@@ -6,6 +6,8 @@ Turn an assigned GitHub issue into a verified production release while involving
 
 ## Milestones
 
+Milestones group the work; the order in which open items are picked up is set in [`STATUS.md`](STATUS.md) §2.
+
 ### Done
 - [x] **M1 · Normative spec & OS isolation foundation**: [`SPEC.md`](SPEC.md) v1.0, [`METRICS.md`](METRICS.md), 4-room privilege separation, stdin/stdout launcher, and host probe suite.
 - [x] **M2 · End-to-end engineering gate**: Intake, pre-work analysis & investigation, patch validation, cross-family review, `DISPUTE` adjudication, CI wait, delivery, rollback/fix-forward, and multi-host claim coordination.

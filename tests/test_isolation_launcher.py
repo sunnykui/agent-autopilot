@@ -1,6 +1,6 @@
 """The launcher backend against a stand-in launcher (no root needed).
 
-The real launcher is exercised by ``install/probe_launcher.py`` under real system users.
+Nothing in this repository exercises the real launcher under real system users any more (its host probe was removed).
 """
 
 from __future__ import annotations

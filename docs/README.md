@@ -15,6 +15,8 @@ This directory follows a minimal **Diátaxis + MADR + progressive-disclosure** l
 | [`ROADMAP.md`](ROADMAP.md) | Goals & plan | Mission, Done/Now/Next/Later milestones, and explicit non-goals |
 | [`CHANGELOG.md`](CHANGELOG.md) | History | Sanitized reverse-chronological log of shipped milestones |
 | [`STEWARD.md`](STEWARD.md) | Runbook / guide | Setup and usage for the optional read-only `autopilot/coordinator` inbox |
+| `steward/*.json` | Templates | Example binding, policy, and private-network files that `STEWARD.md` tells the owner to copy and fill in |
+| [`SPEC-history.md`](SPEC-history.md) | History | Review-round revision tables that led to `SPEC.md` v1.0 (not normative) |
 | [`../config/README.md`](../config/README.md) | Subsystem guide | Scope, layout, and offline validation commands for portable `config/` |
 
 ## Conflict Resolution Order
@@ -24,7 +26,12 @@ When two documents disagree, follow this precedence (highest first):
 1. [`SPEC.md`](SPEC.md) (normative specification)
 2. [`adr/`](adr/README.md) (accepted architecture decision records)
 3. [`METRICS.md`](METRICS.md) (metric definitions and quotas)
-4. [`STATUS.md`](STATUS.md) (current verified state)
-5. [`../README.md`](../README.md) / [`../README.zh-CN.md`](../README.zh-CN.md)
+4. [`../AGENTS.md`](../AGENTS.md) (a summary of the above for agents; it never overrides them)
+5. [`STATUS.md`](STATUS.md) (current verified state and the order of open work)
+6. [`ROADMAP.md`](ROADMAP.md) (milestones and non-goals)
+7. [`STEWARD.md`](STEWARD.md) and [`../config/README.md`](../config/README.md) (guides for their own subsystem only)
+8. [`../README.md`](../README.md) / [`../README.zh-CN.md`](../README.zh-CN.md)
+
+[`CHANGELOG.md`](CHANGELOG.md) and [`SPEC-history.md`](SPEC-history.md) record the past and never decide a conflict.
 
 Fix stale lower-precedence docs in the same PR when code or decisions change.
