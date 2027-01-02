@@ -8,6 +8,9 @@ cd "$(dirname "$0")"
 python3 tools/check_code_hygiene.py
 python3 tools/check_install.py
 python3 tools/check_private.py  # set PRIVATE_WORDS to a list kept outside the repository
+python3 tools/check_docs.py
+python3 config/scripts/manifest.py --check
+python3 config/scripts/validate_source.py
 python3 - <<'PY'
 import concurrent.futures, glob, os, subprocess, sys
 
