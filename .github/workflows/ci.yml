@@ -20,4 +20,14 @@ jobs:
       - name: Install type checker and linter
         run: python -m pip install --upgrade pip "mypy==2.5.0" "ruff==0.17.8"
       - name: Run check suite
-        run: ./check.sh
+        env:
+          # One private word per line; kept as a repository secret because the list itself is private.
+          PRIVATE_WORDS_LIST: ${{ secrets.PRIVATE_WORDS_LIST }}
+        run: |
+          if [ -n "$PRIVATE_WORDS_LIST" ]; then
+            printf '%s\n' "$PRIVATE_WORDS_LIST" > "$RUNNER_TEMP/private-words"
+            export PRIVATE_WORDS="$RUNNER_TEMP/private-words"
+          else
+            echo "::warning::PRIVATE_WORDS_LIST is not set (fork or missing secret): the private-word rule did not run"
+          fi
+          ./check.sh

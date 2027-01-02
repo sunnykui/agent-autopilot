@@ -207,7 +207,7 @@ class FlowTest(unittest.TestCase):
         self.ledger.record(EventKind.FACT, "o/r#1", {"pull": "", "owner_merge": ["merge.by_owner"]})
         self.assertIs(flow._owner_merged("o/r#1"), Step.IDLE)
 
-    # 2026-12-10 (meme-sticker #1862, #1868-#1870): the owner merged the pull request of a ticket that waited for
+    # 2026-12-10 (ticket #1862, #1868-#1870): the owner merged the pull request of a ticket that waited for
     # another reason and closed the issue; ``_let_go`` rightly never releases it (the change is on main) and
     # ``_owner_merged`` only looked at migration tickets waiting at published, so it waited forever.
     def owner_wait_at(self, *, at_work: bool) -> tuple[TicketFlow, int]:

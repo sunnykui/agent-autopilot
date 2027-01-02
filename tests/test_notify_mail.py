@@ -127,12 +127,12 @@ class MailerTest(unittest.TestCase):
         # Two hosts mail the same owner: the second one's notices say where they came from.
         mail.run(self.cfg, self.sender)
         self.append(_line("o/r#1:waiting_human:0", True))
-        mail.run({**self.cfg, "host": "claude-vps2"}, self.sender)
+        mail.run({**self.cfg, "host": "host-b"}, self.sender)
         self.append(_line("o/r#2:waiting_human:0", True))
         mail.run(self.cfg, self.sender)
         titles = [e["title"] for e in self.sent]
-        self.assertEqual(titles, ["claude-vps2 · o/r#1:waiting_human:0", "o/r#2:waiting_human:0"])
-        self.assertEqual(mail.subject_of(self.sent[0]), "[Autopilot 待你处理] claude-vps2 · o/r#1:waiting_human:0")
+        self.assertEqual(titles, ["host-b · o/r#1:waiting_human:0", "o/r#2:waiting_human:0"])
+        self.assertEqual(mail.subject_of(self.sent[0]), "[Autopilot 待你处理] host-b · o/r#1:waiting_human:0")
 
     def test_values_replace_whole_arguments_only_and_the_body_is_escaped(self) -> None:
         argv = mail.command(["/bin/x", "--subject", "{subject}", "--body", "{body}", "x{body}"],

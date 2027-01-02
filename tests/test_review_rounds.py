@@ -611,7 +611,7 @@ class QuotaTest(Rounds):
 
 class FamilyShortTest(Rounds):
     """Too few review families passed: the owner only when the configuration can never give enough; a family that
-    is only out of quota or benched for now is waited for (meme-sticker#1849/#1870/#1871, 2026-12-10)."""
+    is only out of quota or benched for now is waited for (ticket #1849/#1870/#1871, 2026-12-10)."""
 
     START = QuotaTest.START
 
