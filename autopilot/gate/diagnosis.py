@@ -65,7 +65,7 @@ _RULES: tuple[tuple[FailureClass, re.Pattern[str]], ...] = (
     (FailureClass.TOOL_CRASH, re.compile(
         r"segmentation fault|core dumped|\bSIGSEGV\b|\bSIGKILL\b|killed by signal|out of memory|\bOOM\b|"
         r"cannot allocate memory|\bpanic: runtime error|bus error|illegal instruction|"
-        r"exec runtime was replaced", re.I)),  # codex restarted its tool runtime under the run (meme-sticker#1846)
+        r"exec runtime was replaced", re.I)),  # codex restarted its tool runtime under the run (ticket #1846)
 )
 
 _DISPUTE = re.compile(r"^DISPUTE:[ \t]*(\S.*)$")

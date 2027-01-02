@@ -49,7 +49,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertFalse(FailureClass.UNKNOWN.environment)
 
     def test_a_dropped_connection_or_a_replaced_runtime_is_the_environments(self) -> None:
-        # meme-sticker#1960 / #1846 (2026-12-10): codex died on a dropped stream or a restarted exec runtime and the
+        # ticket #1960 / #1846 (2026-12-10): codex died on a dropped stream or a restarted exec runtime and the
         # ticket went to the owner as the writer's failure.
         cases = {
             "ERROR codex_api: h2 protocol error: error reading a body from connection": FailureClass.NETWORK,
@@ -76,7 +76,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertIs(classify("stream disconnected before completion: error sending request"), FailureClass.NETWORK)
 
     def test_an_oversized_input_with_codex_sandbox_banner_is_not_a_room_error(self) -> None:
-        # 2026-12-11 (meme-sticker#1960): codex prints "outside the sandbox" right above input_too_large;
+        # 2026-12-11 (ticket #1960): codex prints "outside the sandbox" right above input_too_large;
         # waiting 9h as a transient room fault never shrinks the prompt.
         text = (
             "crashed: warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow "
@@ -293,7 +293,7 @@ class EnvironmentWaitTest(Harness):
         self.assertIn(self.facts().get("writer_failures"), (0, None))
 
     def test_a_writer_cut_off_by_a_dropped_stream_is_waited_for_and_never_charged(self) -> None:
-        # meme-sticker#1960: codex ended "crashed" with these last lines and the ticket went to the owner.
+        # ticket #1960: codex ended "crashed" with these last lines and the ticket went to the owner.
         self.writer_fails(
             "2026-12-11T09:01:02Z ERROR codex_api::endpoint: h2 protocol error: error reading a body from connection\n"
             "2026-12-11T09:01:02Z WARN codex_exec: stream closed because of a broken pipe (BrokenPipe)\n"
@@ -308,7 +308,7 @@ class EnvironmentWaitTest(Harness):
         self.assertIn(self.facts().get("writer_runs"), (0, None))  # the run was handed back
 
     def test_a_claude_five_hour_limit_is_a_quota_wait_not_the_owners(self) -> None:
-        # meme-sticker#1868-#1871 (2026-12-10 06:11): this text, as claude -p reports it, went to the owner.
+        # ticket #1868-#1871 (2026-12-10 06:11): this text, as claude -p reports it, went to the owner.
         self.writer_fails("You've hit your 5-hour limit \u00b7 resets 10:10am (America/Los_Angeles)")
         flow = self.flow()
         self.assertEqual(flow.run_once(), [(TICKET, Step.WAITING)])

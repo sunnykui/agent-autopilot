@@ -330,7 +330,7 @@ class SyncTest(unittest.TestCase):
         self.assertIn("# started", mirror_text)  # the backup went on from the first writer's edits
 
     def test_a_hand_over_that_would_leave_no_independent_reviewer_waits_for_the_first_writer(self) -> None:
-        # meme-sticker#1849/#1870/#1871 (2026-12-10): claude ran out of quota, codex went on from its edits, both
+        # ticket #1849/#1870/#1871 (2026-12-10): claude ran out of quota, codex went on from its edits, both
         # families had written the head and the two reviewer families left none independent: "needs 1 review
         # families, one not the writer's; passed: openai: configure more reviewers", hours after the reset.
         h = self.h

@@ -1,6 +1,6 @@
 """A ticket that names a prerequisite ("Depends on #N", or the host's own phrases) waits for it: nothing is
 claimed while the prerequisite is open, a ticket already claimed waits before analysis, and both go on by
-themselves once it is closed (meme-sticker#1976-#1978, 2026-12-11: analysed and worked before #1975 had landed)."""
+themselves once it is closed (ticket #1976-#1978, 2026-12-11: analysed and worked before #1975 had landed)."""
 
 from __future__ import annotations
 
