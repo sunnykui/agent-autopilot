@@ -226,7 +226,7 @@ class SpecTest(unittest.TestCase):
             return CliAgent(spec).run(room, TaskPackage("t1", "work"), Budget(20))
 
     def test_words_a_command_printed_are_no_denied_tool(self) -> None:
-        # meme-sticker#1861 / #1846 / #1868 (2026-12-10): codex's event stream carried a killed tsc (exit 143), a
+        # ticket #1861 / #1846 / #1868 (2026-12-10): codex's event stream carried a killed tsc (exit 143), a
         # source file or a git status; the denial rule read that stream and the writer went to the owner with
         # "writer ended with tool_denied: <the command's output>". Only the CLI's own words say a tool was denied.
         item = {"type": "item.completed", "item": {"id": "item_67", "type": "command_execution",

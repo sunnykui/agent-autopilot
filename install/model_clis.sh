@@ -2,7 +2,7 @@
 # Keep the run rooms' model CLIs (/opt/ap2/bin/{claude,codex,agy} and codex's helpers) at the version the
 # installing user runs. provision_peer_worker.sh copies them once; the CLIs then update themselves for that user
 # while the rooms kept the old copy, so a model the new version knows was refused in every room
-# (meme-sticker, 2026-12-12: rooms on codex 0.174.0 rejected gpt-6.3-astra, the user's 0.177.3 accepted it).
+# (2026-12-12: rooms on codex 0.174.0 rejected gpt-6.3-astra, the user's 0.177.3 accepted it).
 #
 #   model_clis.sh refresh [USER]          copy each CLI whose version differs (atomic replace, root-owned 755)
 #                                         and write /opt/ap2/cli-versions.json for `autopilot doctor`

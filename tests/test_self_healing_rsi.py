@@ -163,7 +163,7 @@ class WiringAndTuningRsiTest(unittest.TestCase):
             dreamer = Dreamer(
                 ledger=ledger, mirrors=lambda _r: mirror, rooms=LocalIsolation(), agents=(dream_agent,),
                 repos=lambda: ("o/r",), base_branch=lambda _r: "main", snapshot_bytes=lambda _r: 10_000_000,
-                host_id="claude-vps2", min_new_lessons=6, clock=lambda: now[0], sync_peer=fake_sync,
+                host_id="host-b", min_new_lessons=6, clock=lambda: now[0], sync_peer=fake_sync,
             )
             # First tick hits deterministic jitter window -> defers without calling model.
             if dreamer._peer_jitter_seconds("o/r") > 0:
@@ -183,7 +183,7 @@ class ZombieTicketAndTakeoverLearningTest(unittest.TestCase):
         self.addCleanup(self.h.doCleanups)
 
     def test_closed_issue_carrying_hold_label_self_heals_from_waiting_resource(self) -> None:
-        """Regression for meme-sticker#2682 stuck forever in waiting_resource when closed while carrying hold label."""
+        """Regression for ticket #2682 stuck forever in waiting_resource when closed while carrying hold label."""
         flow = self.h.flow()
         tid = f"{test_flow.REPO}#1"
         self.h.issue(1, "t", labels=frozenset({"autopilot-hold"}))
@@ -198,7 +198,7 @@ class ZombieTicketAndTakeoverLearningTest(unittest.TestCase):
         self.assertEqual(flow.ledger.ticket(tid).state, State.RELEASED)
 
     def test_post_merge_waiting_human_ticket_closes_when_owner_closes_issue(self) -> None:
-        """Regression for videoclaw#558 stuck in waiting_human (resume_to=merged) days after owner closed issue."""
+        """Regression for ticket #558 stuck in waiting_human (resume_to=merged) days after owner closed issue."""
         flow = self.h.flow()
         tid = f"{test_flow.REPO}#1"
         flow.ledger.adopt_merged(
